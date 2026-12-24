@@ -20,6 +20,30 @@ enforces the v2 refusal before provider dispatch. Runtime-internal services reta
 their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
 
+## Versions of the app interface
+
+`elastos/wit-bus-v2/elastos-bus-v2.wit` is the source. An app names it by the
+SHA-256 of the whole file, so every change means that every app is built again.
+The packages under `elastos/wit/packages/` carry their own digests and say the
+same as the source. The file may change until ElastOS 3.0 is released. After
+that release it is frozen: a change gets a new version beside it.
+
+## Files and pictures
+
+An app asks for a file with `file-picker-intent`. Home shows the person's own
+files and the person chooses one or cancels. The app gets `file-picked` with a
+grant for that one file, read through `elastos://picker/selection`. It never
+gets a name, a folder or a path. The right to read ends when it is revoked, when
+the app stops, when the app has been handed 32 newer files, and when the person
+who shared the file signs out.
+
+`media-surface` shows one PNG, JPEG or WebP picture of at most 12 KiB per
+screen, from a file the app may read and has read. Home refuses a larger one,
+so a normal photo does not fit. The picture may measure at most 2048 by 2048
+pixels. Home reads that from the file's framing and unpacks nothing. A file
+that cannot be read so, that names two sizes, or that moves is refused. The
+picture disappears when the right to read the file ends.
+
 ## Addressing decision (8 December 2026)
 
 Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
@@ -44,7 +68,12 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
 - Agent ids are not Bus addresses in v3. An agent is reached through its
   Home's DID.
 
-The WIT details (`type did = string`, `identity-context.principal-did`, and the
+`identity-context.principal-did` is the public identity of the person the app
+runs for. An app asks for it like any other right: its manifest lists an ask to
+`read` `localhost://people/self/identity`, and the app requests exactly that
+name. The field says none until the person allows it in Inbox, again after they
+take it back, and always when they have no Profile. It is never this computer's
+identity, which is `device`. The other WIT details (`type did = string` and the
 refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## An app's own folder
@@ -72,10 +101,61 @@ name each imported interface and function; `types` supplies data types only,
 and lifecycle is a guest export.
 
 The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
-package. Its `types` interface supplies data only. The contract lets apps send
+package. An app gets it only by pinning it in `wit_interfaces`; the Bus v2
+contract does not bring it. Its `types` interface supplies data only. The contract lets apps send
 WebSpace references to a person and await inbox events. The `received` event
 contains the message ID, sender, body and list of WebSpace references, in that
-order. Runtime owns device selection. Host dispatch is pending.
+order. Runtime owns device selection.
+
+The Runtime names the sender: the person the app was launched for. It sends only
+to an accepted contact, at the one device that contact's signed Profile
+authorizes, and the receiving Home applies the same rule to the sender. Anything
+else is `rejected`. When the recipient's Home gives no answer in time, nobody knows
+whether the message arrived. `send` then answers `timeout` with the message ID as
+its text, and a later `delivered` or `read` event with that ID says that it did. An
+app should show such a message as unconfirmed, not as failed. Home waits 30
+seconds for a late answer. After that, a message that did arrive is confirmed when
+one of the recipient's apps is finished with it: `read` then brings `delivered`
+with it, also hours later. The sender's Home keeps the last 256 events for a
+person's apps until it restarts. A message that was read makes two of them, so
+this is enough for about 128 messages. A message that never arrived
+stays unconfirmed, and Home does not send it again. `unreachable` means
+that nothing was sent. A recipient's Home that is too old to know messages from
+apps answers `rejected`. A Home queues up to 64 messages per person in memory, and one
+of that person's apps holding a `next_event` grant takes each one; a restart
+of Home drops them.
+
+An event that an app gets is lent to it, and no other app gets it. Asking for
+the next event says that the app is finished with the last one, so an app does
+its work first and then asks again:
+
+```rust
+while let Ok(event) = next_event().await {
+    show_and_keep(event).await; // finished once next_event() is called again
+}
+```
+
+An app that ends before it asks again, or loses the right to read, leaves its
+last event as the next one, with the same message ID. So an app that takes one
+message and closes gets that message again when it is opened, and the sender
+does not hear `read`.
+
+The app that sent a message, and no other app, gets a `delivered` event
+once the recipient's Home holds the message, and a `read` event once one of the
+recipient's apps is finished with it. `read` does not mean that the person saw the message,
+and no screen may say so because of it. The app needs its own `next_event` grant
+for both. When it was closed in between, it gets them after it is opened again. A `read` event is believed only from the recipient's verified device.
+It is sent once: it is lost when the sender's Home cannot be reached at that
+moment.
+
+An app attaches only what it may read itself. The recipient gets the reference,
+and no file or right comes with it. In an installed Home, apps run in a process
+that has no contacts. It passes the two calls to Home through a private
+[door](../elastos/crates/elastos-server/src/api/home_door.rs), where Home checks
+the person, the app, the grant and the limits from its own record. Messages are
+available to apps that a person opens by their bundle, on macOS and Linux. No
+Home screen withdraws one of these grants from a running app. They end with the
+app, a sign-out or a Home lock.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
@@ -111,6 +191,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
 | wit | internal | Module loader; inputs returns the app's admitted bytes and instantiate runs one part the app's signature names, both local, not a transport | modules | - | inputs instantiate |
 | wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
+| mapped | carrier | Messaging service for a person; the Runtime names the sender and picks the verified device | messaging | Message | send next_event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |

@@ -4,9 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>System · ElastOS</title>
+<link rel="modulepreload" href="./model-management.js?v=download-progress-20261112">
+<link rel="modulepreload" href="./system.js?v=wallet-signin-2">
 <script src="./elastos-theme.js"></script>
 <script src="./elastos-drawer.js"></script>
-<script type="module" src="./model-management.js?v=download-progress-20261112"></script>
 <link rel="stylesheet" href="./model-management.css">
 <script src="./elastos-accent-picker.js"></script>
 <link rel="stylesheet" href="./transfer-progress.css">
@@ -392,7 +393,9 @@
             <div class="pc2-group"><div class="pc2-group-row">
                 <p id="agents-status" class="pc2-card-sublabel" role="status" aria-live="polite"></p>
                 <div id="agents-list" aria-live="polite"></div>
+                <p id="agent-allow-note" class="pc2-card-sublabel" hidden>Agents can then run on this Home and ask you to approve what they plan.</p>
                 <button id="agent-allow" class="pc2-btn" type="button" hidden>Allow agents on this Home</button>
+                <p id="agent-apps" class="pc2-card-sublabel" role="status" hidden>No agent app is installed yet.</p>
                 <div id="agent-form" hidden>
                 <label class="pc2-card-label" for="agent-name">Name</label>
                 <input id="agent-name" class="pc2-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" aria-label="Agent name">
@@ -533,7 +536,81 @@
       </div>
     </form>
   </dialog>
-  <script src="./system-tabs.js?v=download-progress-20261112"></script>
-  <script type="module" src="./system.js?v=wallet-signin-2"></script>
+  <!-- The update restart can refuse this document's modules once. Retry until the signed files load. -->
+  <script type="module" data-system-cutover-retry>
+if (!window.__elastosSystemCutover) {
+  window.__elastosSystemCutover = true;
+  const cutoverLoader = "./system-load.mjs?v=update-hop-1";
+  const cutoverAttempts = 2;
+  const cutoverReloadLimit = 2;
+  let cutoverFailure;
+  for (let attempt = 0; attempt < cutoverAttempts; attempt += 1) {
+    if (attempt > 0) {
+      const delay = Math.min(500 * attempt, 5000);
+      await new Promise((resolve) => {
+        setTimeout(resolve, delay);
+      });
+    }
+    try {
+      const loaderUrl = attempt === 0 ? cutoverLoader : `${cutoverLoader}&retry=${attempt}`;
+      const loader = await import(loaderUrl);
+      await loader.startSystemAfterCutover(attempt);
+      cutoverFailure = undefined;
+      break;
+    } catch (error) {
+      cutoverFailure = error;
+      console.error("System did not start. Trying again.", error);
+    }
+  }
+  if (cutoverFailure) {
+    const page = new URL(location.href);
+    const named = /^elastos-cutover:(\d+)$/.exec(window.name || "");
+    const reloads = Number(page.searchParams.get("cutover") || (named ? named[1] : "0"));
+    const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
+    let homeAnswers = false;
+    if (token && reloads < cutoverReloadLimit) {
+      const next = String(reloads + 1);
+      window.name = `elastos-cutover:${next}`;
+      page.searchParams.set("cutover", next);
+      try {
+        history.replaceState(null, "", page.href);
+      } catch {
+      }
+      // A reload while Home is down leaves a browser error page, and no script runs there.
+      // A refused token reads like a Home that is down, but then Home still serves this page's files.
+      const until = Date.now() + 300_000;
+      let refused = 0;
+      while (!homeAnswers && refused < 3 && Date.now() < until) {
+        try {
+          const answer = await fetch("/api/apps/system/summary", {
+            cache: "no-store",
+            headers: { "x-elastos-home-token": token },
+            signal: AbortSignal.timeout(10_000),
+          });
+          homeAnswers = answer.status < 500;
+          refused = 0;
+        } catch {
+          refused = await fetch(cutoverLoader, { cache: "no-store", signal: AbortSignal.timeout(10_000) })
+            .then((file) => file.ok, () => false) ? refused + 1 : 0;
+        }
+        if (!homeAnswers) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 1000);
+          });
+        }
+      }
+    }
+    if (homeAnswers) {
+      location.reload();
+    } else {
+      const node = document.querySelector(".system-error");
+      if (node) {
+        node.hidden = false;
+        node.textContent = "System did not start. Reload Home to try again.";
+      }
+    }
+  }
+}
+  </script>
 </body>
 </html>

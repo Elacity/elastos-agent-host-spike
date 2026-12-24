@@ -63,6 +63,9 @@ pub fn run_sign_bundle(folder: PathBuf, out: Option<PathBuf>) -> anyhow::Result<
         elastos_server::publisher_key::sign_bundle_json(&signed)?
     );
     eprintln!("{}", elastos_server::publisher_key::SIGN_BUNDLE_LINE);
+    if signed.record_inside {
+        eprintln!("{}", elastos_server::publisher_key::RECORD_INSIDE_LINE);
+    }
     Ok(())
 }
 

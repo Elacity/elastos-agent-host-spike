@@ -1006,7 +1006,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   top: calc(env(safe-area-inset-top, 0px) + 56px);
   z-index: 196000;
   width: min(760px, calc(100% - 24px));
-  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 168px);
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - max(env(safe-area-inset-bottom, 0px) + 112px, var(--home-keyboard-inset, 0px) + 12px) - 56px);
   overflow-y: auto;
   padding: 20px 24px;
   border: 1px solid var(--line);
@@ -1025,6 +1025,8 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 
 #home-v2-frame > h2 {
   margin: 0 0 12px;
+  /* Room for Close, which lies over the panel's corner. */
+  padding-inline-end: 96px;
   font-size: 14px;
   font-weight: 700;
   color: var(--muted);
@@ -1069,6 +1071,138 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 #home-v2-frame button:focus-visible {
   outline: 2px solid var(--brand-focus);
   outline-offset: 3px;
+}
+
+#home-v2-frame :is(p, li, label, blockquote, td, th, article, [role="tabpanel"]) {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+/* What an app shows lies apart, also when two boxes follow each other. */
+#home-v2-frame > [data-frame-part="body"] > :is(div, article, form, img) {
+  margin-block: 12px;
+}
+
+#home-v2-frame form,
+#home-v2-frame label:has(> select) {
+  display: block;
+  margin: 12px 0;
+}
+
+/* 16px keeps a phone from zooming into the field. */
+#home-v2-frame textarea,
+#home-v2-frame select {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+#home-v2-frame textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+
+#home-v2-frame select option {
+  background: #16181d;
+  color: var(--text);
+}
+
+#home-v2-frame label:has(> input[type="checkbox"]) {
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-width: 44px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+#home-v2-frame input[type="checkbox"] {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--brand);
+}
+
+#home-v2-frame :is(textarea, select, input, [role="tabpanel"], [role="region"]):focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 2px;
+}
+
+#home-v2-frame :is(textarea, select, input):disabled {
+  opacity: 0.45;
+}
+
+#home-v2-frame [role="tab"][aria-selected="true"] {
+  border-color: var(--brand-border);
+}
+
+#home-v2-frame [role="tabpanel"] {
+  padding: 12px 0;
+}
+
+#home-v2-frame dialog {
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: #16181d;
+  color: var(--text);
+}
+
+#home-v2-frame dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+#home-v2-frame pre {
+  overflow-x: auto;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--panel-soft);
+  font-size: 13px;
+}
+
+#home-v2-frame blockquote {
+  margin: 12px 0;
+  padding-inline-start: 14px;
+  border-inline-start: 3px solid var(--line-strong);
+}
+
+/* A picture of an app lies in a page of its own, without any rights. */
+#home-v2-frame iframe {
+  display: block;
+  margin: 12px 0;
+  border: 0;
+  background: #fff;
+}
+#home-v2-frame img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 12px;
+}
+
+/* The phone list of docs/HOME_MOBILE.md. */
+@media (max-width: 640px), (max-width: 1100px) and (max-height: 500px) and (pointer: coarse) {
+  #home-v2-frame {
+    top: calc(env(safe-area-inset-top, 0px) + 8px);
+    width: calc(100% - 16px);
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - max(env(safe-area-inset-bottom, 0px) + 72px, var(--home-keyboard-inset, 0px) + 8px) - 8px);
+    padding: 16px;
+  }
 }
 
 #home-v2-frame-status {

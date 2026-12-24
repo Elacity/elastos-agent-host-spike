@@ -142,6 +142,65 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   return card;
 }
 
+/// Give `node` the content of `next` without replacing the elements both have.
+/// A browser drops the click when the pressed button leaves the page before
+/// the release, so a refresh must not take a button away under a finger.
+export function updateInPlace(node, next) {
+  if (node.isEqualNode(next)) {
+    return;
+  }
+  for (const { name } of [...node.attributes]) {
+    if (!next.hasAttribute(name)) {
+      node.removeAttribute(name);
+    }
+  }
+  for (const { name, value } of next.attributes) {
+    if (node.getAttribute(name) !== value) {
+      node.setAttribute(name, value);
+    }
+  }
+  const wanted = [...next.childNodes];
+  for (const extra of [...node.childNodes].slice(wanted.length)) {
+    extra.remove();
+  }
+  wanted.forEach((child, index) => {
+    const current = node.childNodes[index];
+    if (!current) {
+      node.append(child);
+    } else if (current.nodeName !== child.nodeName) {
+      current.replaceWith(child);
+    } else if (child.nodeType === Node.ELEMENT_NODE) {
+      updateInPlace(current, child);
+    } else if (current.data !== child.data) {
+      current.data = child.data;
+    }
+  });
+}
+
+/// Show exactly `next` in `parent`. What is already in place is not touched.
+export function showChildren(parent, next) {
+  const current = [...parent.children];
+  if (current.length === next.length && current.every((node, index) => node === next[index])) {
+    return;
+  }
+  const kept = current.filter((node) => next.includes(node));
+  if (kept.length === 0) {
+    parent.replaceChildren();
+    parent.append(...next);
+    return;
+  }
+  for (const node of current) {
+    if (!kept.includes(node)) {
+      node.remove();
+    }
+  }
+  next.forEach((node, index) => {
+    if (parent.children[index] !== node) {
+      parent.insertBefore(node, parent.children[index] || null);
+    }
+  });
+}
+
 export function walletDisplayMark(key) {
   const mark = document.createElement("span");
   mark.className = "wallet-method-mark wallet-method-mark-icon";

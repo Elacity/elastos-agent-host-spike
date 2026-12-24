@@ -1,13 +1,106 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Do an app's call to its Home on this thread, for as long as the command
+/// runs. The command can end while a call is open, and nothing stops a thread
+/// that waits: it would go on with the command's clock taken away, and crash.
+/// So the command holds the sender of `running`, and a call ends with it.
+pub(crate) fn answer_while_running<T>(
+    clock: &tokio::runtime::Handle,
+    running: &tokio::sync::watch::Receiver<()>,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut running = running.clone();
+    clock.block_on(async {
+        tokio::select! {
+            biased;
+            _ = running.changed() => Err("the command has ended".to_string()),
+            answer = call => answer,
+        }
+    })
+}
+
+/// The calls that a command's app makes to its Home, and the session they use.
+pub(crate) struct AppCalls {
+    command: tokio::sync::watch::Sender<()>,
+    home: Arc<tokio::sync::OnceCell<(String, String)>>,
+}
+
+impl AppCalls {
+    /// `home` is the address of Home and this command's own client session,
+    /// once there is one.
+    pub(crate) fn new(
+        home: Arc<tokio::sync::OnceCell<(String, String)>>,
+    ) -> (Self, tokio::sync::watch::Receiver<()>) {
+        let (command, running) = tokio::sync::watch::channel(());
+        (Self { command, home }, running)
+    }
+
+    /// Runs the app. However it ends, its open calls end with it, and Home
+    /// takes its open questions out of the owner's Inbox. The app's future is
+    /// large, so it waits on the heap and not on the command's stack.
+    pub(crate) fn end_with<T>(
+        self,
+        app: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> impl std::future::Future<Output = anyhow::Result<T>> {
+        let app = Box::pin(app);
+        async move {
+            let ended = tokio::select! {
+                ended = app => ended,
+                () = told_to_end() => Err(anyhow::anyhow!("The command was told to end, so this app has ended.")),
+            };
+            drop(self.command);
+            if let Some((api_url, client_token)) = self.home.get() {
+                let told = crate::runtime_control::take_back_questions(api_url, client_token).await;
+                if let Err(error) = told {
+                    tracing::debug!(%error, "Home did not take back the app's open questions");
+                }
+            }
+            ended
+        }
+    }
+}
+
+/// Waits for Ctrl+C or a request to end. The command then has as long as every
+/// other command to finish.
+async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let streams = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        );
+        let (Ok(mut interrupt), Ok(mut terminate)) = streams else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        return std::future::pending().await;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(1);
+    });
+}
+
 /// Route an admitted Component's bus calls through the operator Runtime.
 /// The ceiling comes from the active instance, after bundle admission.
-fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, data_dir: &Path) {
+#[must_use]
+fn configure_component_bridge(
+    runtime: &Arc<elastos_server::runtime::Runtime>,
+    data_dir: &Path,
+) -> AppCalls {
+    let session = Arc::new(tokio::sync::OnceCell::<(String, String)>::new());
+    let (calls, running) = AppCalls::new(session.clone());
     let bridge_runtime = Arc::downgrade(runtime);
     let audit_data_dir = data_dir.to_path_buf();
     let hostcall_handle = tokio::runtime::Handle::current();
-    let session = tokio::sync::OnceCell::<(String, String)>::new();
     runtime.set_bridge_hostcall(Arc::new(move |line, capsule_id, principal_id| {
         let runtime = bridge_runtime
             .upgrade()
@@ -15,7 +108,7 @@ fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, d
         let manifest_capabilities = runtime
             .bridge_bounds_for_capsule(capsule_id)
             .ok_or_else(|| "Component has no admitted bridge ceiling".to_string())?;
-        let response = hostcall_handle.block_on(async {
+        let response = answer_while_running(&hostcall_handle, &running, async {
             let (api_url, client_token) = session
                 .get_or_try_init(|| async {
                     let coords = operator_runtime_coords()
@@ -41,6 +134,7 @@ fn configure_component_bridge(runtime: &Arc<elastos_server::runtime::Runtime>, d
         })?;
         serde_json::to_string(&response).map_err(|error| error.to_string())
     }));
+    calls
 }
 
 pub async fn run_capsule(
@@ -83,7 +177,20 @@ pub async fn run_capsule(
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
     // and verifies the complete manifest before anything runs.
-    if is_component_bundle(&capsule_dir).await? {
+    let component = is_component_bundle(&capsule_dir).await?;
+    let manifest = match component {
+        true => None,
+        false => load_valid_manifest_if_present(&capsule_dir).await?,
+    };
+    let data_dir = crate::default_data_dir();
+    let kind = manifest.as_ref().map(|manifest| manifest.execution_type());
+    if kind == Some(elastos_common::CapsuleType::Data) {
+        // It takes the place of the running Home, so it cannot ask that Home.
+        crate::runtime_control::refuse_with_a_passphrase(&data_dir).await?;
+    }
+    // After the fetch, which can take long, and before anything starts.
+    crate::runtime_control::refuse_start_while_home_is_locked(&data_dir).await?;
+    if component {
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
@@ -93,8 +200,6 @@ pub async fn run_capsule(
     if dev_unsigned_component {
         anyhow::bail!("--dev-unsigned-component requires a Component manifest");
     }
-    let manifest = load_valid_manifest_if_present(&capsule_dir).await?;
-
     if let Some(ref manifest) = manifest {
         match manifest.execution_type() {
             elastos_common::CapsuleType::WebProjection => {
@@ -135,7 +240,6 @@ pub async fn run_capsule(
                     .await;
             }
             elastos_common::CapsuleType::Data => {
-                let data_dir = crate::default_data_dir();
                 let host_lock = elastos_server::host_lock::acquire_host_process_lock(
                     &data_dir,
                     "run",
@@ -157,27 +261,29 @@ pub async fn run_capsule(
         }
     }
 
-    let runtime = crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
-    let handle = runtime
-        .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
-        .await?;
+    let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+    let app = async {
+        let handle = runtime
+            .run_signed_folder(&capsule_dir, capsule_args, expected_cid.as_ref())
+            .await?;
 
-    match handle.manifest.capsule_type {
-        elastos_common::CapsuleType::Wasm => {}
-        _ => {
-            println!(
-                "Capsule '{}' running (ID: {})",
-                handle.manifest.name, handle.id
-            );
-            println!("Press Ctrl+C to stop...");
-            tokio::signal::ctrl_c().await?;
-            println!("\nStopping capsule...");
-            runtime.stop(&handle).await?;
-            println!("Capsule stopped.");
+        match handle.manifest.capsule_type {
+            elastos_common::CapsuleType::Wasm => {}
+            _ => {
+                println!(
+                    "Capsule '{}' running (ID: {})",
+                    handle.manifest.name, handle.id
+                );
+                println!("Press Ctrl+C to stop...");
+                tokio::signal::ctrl_c().await?;
+                println!("\nStopping capsule...");
+                runtime.stop(&handle).await?;
+                println!("Capsule stopped.");
+            }
         }
-    }
-
-    Ok(())
+        Ok(())
+    };
+    crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app).await
 }
 
 /// `elastos run --bundle <cid>`: start a bundle from this Home's store of
@@ -221,6 +327,12 @@ pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `elastos run` would host this target as a native provider.
+pub fn names_a_provider(target: &Path) -> bool {
+    let name = target.to_str();
+    !target.is_dir() && name.is_some_and(crate::provider_host::names_a_provider)
 }
 
 /// Decide whether this `elastos run` invocation hosts a native provider.
@@ -306,6 +418,9 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
         serde_json::from_slice(&elastos_common::capsule_manifest_file::read(&manifest)?)?;
     if value.get("bus_contract").and_then(|item| item.as_str())
         == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        || value["wit_interfaces"]
+            .as_object()
+            .is_some_and(|pins| !pins.is_empty())
     {
         anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
@@ -323,23 +438,27 @@ async fn run_staged_component(
 ) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
-    configure_component_bridge(&runtime, &data_dir);
+    let calls = configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let (handle, _) = elastos_server::stage_cmd::run_staged_folder_expected(
-        &runtime,
-        &data_dir,
-        capsule_dir,
-        capsule_args,
-        expected_cid,
-    )
-    .await
-    .map_err(|error| match error {
-        elastos_server::bundle_admission::BundleRefusal::Missing(_) => anyhow::anyhow!(
-            "{error}; stage the signed folder with `elastos stage-bundle <folder> --signature <file>`"
-        ),
-        other => other.into(),
-    })?;
+    let app = async {
+        elastos_server::stage_cmd::run_staged_folder_expected(
+            &runtime,
+            &data_dir,
+            capsule_dir,
+            capsule_args,
+            expected_cid,
+        )
+        .await
+        .map_err(|error| match error {
+            elastos_server::bundle_admission::BundleRefusal::Missing(_) => anyhow::anyhow!(
+                "{error}; stage the signed folder with `elastos stage-bundle <folder> --signature <file>`"
+            ),
+            other => other.into(),
+        })
+    };
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    let (handle, _) = calls.end_with(app).await?;
     eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
     Ok(())
 }
@@ -353,13 +472,17 @@ async fn run_unsigned_development_component(
     operator_runtime_coords().await?;
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
-    configure_component_bridge(&runtime, &data_dir);
+    let calls = configure_component_bridge(&runtime, &data_dir);
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
-    let handle = runtime
-        .run_unsigned_development_component(capsule_dir, capsule_args)
-        .await
-        .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))?;
+    let app = async {
+        runtime
+            .run_unsigned_development_component(capsule_dir, capsule_args)
+            .await
+            .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))
+    };
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    let handle = calls.end_with(app).await?;
     eprintln!(
         "[run] Development Component capsule '{}' exited",
         handle.manifest.name
@@ -421,7 +544,11 @@ async fn run_microvm_via_operator_runtime(
     let handle = body["handle"].as_str().unwrap_or("?").to_string();
     eprintln!("[run] MicroVM '{}' launched: {}", manifest.name, handle);
     let saved = crate::runtime_control::enable_host_raw_mode_pub();
-    tokio::signal::ctrl_c().await?;
+    let data_dir = crate::default_data_dir();
+    let ended = tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+        ended = crate::runtime_control::home_locks_or_ends(&data_dir) => Err(ended),
+    };
     drop(saved);
     let _ = client
         .post(format!("{}/api/supervisor/stop-capsule", coords.api_url))
@@ -429,7 +556,7 @@ async fn run_microvm_via_operator_runtime(
         .json(&serde_json::json!({"handle": handle}))
         .send()
         .await;
-    Ok(())
+    ended
 }
 
 #[cfg(windows)]
@@ -444,6 +571,29 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app asks its person something, and the command ends meanwhile.
+    #[test]
+    fn a_call_that_is_open_when_the_command_ends_ends_too() {
+        let clock = tokio::runtime::Runtime::new().unwrap();
+        let (command, running) = tokio::sync::watch::channel(());
+        let (told, heard) = std::sync::mpsc::channel();
+        let (handle, waits) = (clock.handle().clone(), told.clone());
+        let call = std::thread::spawn(move || {
+            let ended = answer_while_running(&handle, &running, async {
+                waits.send(Ok(())).unwrap();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            });
+            told.send(ended).unwrap();
+        });
+        assert_eq!(heard.recv().unwrap(), Ok(()));
+        drop(command);
+        drop(clock);
+        call.join().expect("the open call crashed");
+        assert_eq!(heard.recv().unwrap(), Err("the command has ended".into()));
+    }
 
     #[tokio::test]
     async fn run_rejects_unverifiable_cid_before_fetch() {
@@ -697,5 +847,8 @@ mod tests {
         )
         .unwrap();
         assert!(is_component_bundle(dir.path()).await.unwrap());
+        crate::build_cmd::pin_core(dir.path());
+        let err = is_component_bundle(dir.path()).await.unwrap_err();
+        assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
     }
 }

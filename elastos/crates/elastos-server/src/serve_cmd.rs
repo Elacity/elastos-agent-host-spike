@@ -14,7 +14,7 @@ use elastos_runtime::{bootstrap, session};
 
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
-    if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
+    if manifest.uses_bounded_bus() { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
 }
 
 pub async fn run_serve(
@@ -38,6 +38,10 @@ pub async fn run_serve(
     // return without unlinking the image this process is running.
     let _private_exec = elastos_server::host_lock::hold_running_exec_copy()?;
     crate::runtime_control::watch_gateway_owner()?;
+    if subordinate_host {
+        #[cfg(unix)]
+        elastos_server::api::home_door::enter_from_home()?;
+    }
     // The child owns only its own data root. Recover abandoned slots under
     // that root's host lock. The gateway still owns agent healing.
     let _host_guard = if subordinate_host {
@@ -494,10 +498,10 @@ pub async fn run_serve(
             None
         };
 
-        let attach_secret = {
-            let mut buf = [0u8; 32];
-            getrandom::getrandom(&mut buf).expect("getrandom failed");
-            hex::encode(buf)
+        let mut attach_secret = {
+            let mut buf = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut *buf).expect("getrandom failed");
+            zeroize::Zeroizing::new(hex::encode(buf.as_slice()))
         };
         let runtime_kind = std::env::var("ELASTOS_RUNTIME_KIND")
             .ok()
@@ -517,7 +521,7 @@ pub async fn run_serve(
                 "http://127.0.0.1:{}",
                 addr.rsplit(':').next().unwrap_or("3000")
             ),
-            attach_secret: attach_secret.clone(),
+            attach_secret: attach_secret.to_string(),
             pid: std::process::id(),
             runtime_kind: runtime_kind.clone(),
             binary_sha256,
@@ -576,7 +580,7 @@ pub async fn run_serve(
                 tls_config: None,
                 supervisor: sup,
                 ready_tx: None,
-                attach_secret: Some(attach_secret),
+                attach_secret: Some(std::mem::take(&mut *attach_secret)),
                 host_helpers: infra.host_helpers,
                 agents_only: false,
                 listener: None,

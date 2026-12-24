@@ -39,6 +39,10 @@ async fn resident_route_child() {
     );
     let child = root.join("child");
     std::fs::create_dir_all(&child).unwrap();
+    // Home gives its open key to the Runtime that it starts.
+    if crate::home_key_custody::has_passphrase(&root) {
+        crate::auth::archive_custody::unlock_fixture(&root);
+    }
     let runtime = Arc::new(Runtime::with_providers_and_component(
         Arc::new(LocalFSProvider::new(child.join("storage")).await.unwrap()),
         vec![],
@@ -56,12 +60,18 @@ async fn resident_route_child() {
         Arc::new(MetricsManager::new()),
     ));
     let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+    // As the program does at its start: what an app asks reaches this Home.
+    let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+    let providers = Arc::new(ProviderRegistry::new());
+    runtime
+        .set_provider_registry(providers, manager.clone(), pending.clone(), child.clone())
+        .await;
     let app = crate::api::server::build_router(crate::api::server::ServerConfig {
         runtime,
         session_registry: sessions,
         capability_manager: manager,
         capability_store: store,
-        pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
+        pending_store: pending,
         audit_log: Some(audit),
         namespace_store: None,
         provider_registry: None,
@@ -98,7 +108,7 @@ async fn resident_route_child() {
     axum::serve(listener, app).await.unwrap();
 }
 
-fn approve(root: &Path, approved: bool) {
+pub(in crate::api) fn approve(root: &Path, approved: bool) {
     let publisher = key(139);
     let config = if approved {
         format!("dev_mode = true\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1700000000\n",
@@ -111,19 +121,46 @@ fn approve(root: &Path, approved: bool) {
     std::fs::write(root.join("config.toml"), config).unwrap();
 }
 
-async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
-    let source = tempfile::tempdir().unwrap();
+/// The Home's first person, signed in with a passkey.
+pub(in crate::api) fn signed_in_owner(root: &Path) -> HomeLaunchTokenContext {
+    let owner = passkey_authority(root);
+    HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    )
+}
+
+pub(in crate::api) async fn stager(root: &Path) -> Runtime {
+    let storage = LocalFSProvider::new(root.join("stage-storage")).await;
+    let stager = Runtime::with_providers_and_component(Arc::new(storage.unwrap()), vec![], None);
+    let publisher = hex::encode(key(139).verifying_key().to_bytes());
+    stager
+        .configure_capsule_admission(root, &[publisher], false)
+        .await
+        .unwrap();
+    stager
+}
+
+pub(in crate::api) async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
     let manifest = if v2 {
         v2_manifest(name, json!([]))
     } else {
         crate::runtime::tests::component_manifest_json(name)
     };
-    std::fs::write(source.path().join("capsule.json"), manifest).unwrap();
     let bytes = if v2 {
         v2_present_text_component()
     } else {
         crate::runtime::tests::quiet_component()
     };
+    stage_app(stager, root, manifest, bytes).await
+}
+
+async fn stage_app(stager: &Runtime, root: &Path, manifest: String, bytes: Vec<u8>) -> String {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("capsule.json"), manifest).unwrap();
     std::fs::write(source.path().join("app.component.wasm"), bytes).unwrap();
     let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
     // Keep the signature outside the walked tree, with a separate owned tempdir.
@@ -136,10 +173,14 @@ async fn stage(stager: &Runtime, root: &Path, name: &str, v2: bool) -> String {
     cid
 }
 
-// Exercise the curl headers printed by init against the real gateway admission path.
-fn printed_owner_request(token: &str) -> axum::http::request::Builder {
-    let instructions = crate::init::bus2_launch_instructions();
-    let launch = instructions
+// Exercise the documented curl headers against the real gateway admission path.
+fn documented_owner_request(token: &str) -> axum::http::request::Builder {
+    // Read at run time: product sources do not embed notes.
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/CAPSULE_AUTHORING.md"),
+    )
+    .unwrap();
+    let launch = guide
         .split("curl --fail-with-body -X POST ")
         .nth(1)
         .unwrap()
@@ -160,12 +201,12 @@ fn printed_owner_request(token: &str) -> axum::http::request::Builder {
 }
 
 #[tokio::test]
-async fn printed_init_owner_headers_pass_gateway_router() {
+async fn documented_owner_headers_pass_gateway_router() {
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     let app = gateway_router(test_state(root.path()));
     for page_context in [true, false] {
-        let mut request = printed_owner_request(&owner.home_token)
+        let mut request = documented_owner_request(&owner.home_token)
             .method("POST")
             .uri("/api/apps/home/launch/resident")
             .body(Body::from(r#"{"cid":"bafy-invalid"}"#))
@@ -200,7 +241,7 @@ async fn post_gateway(
             .header(HOST, "localhost:61180")
             .header(CONTENT_TYPE, "application/json")
     } else {
-        let mut request = printed_owner_request(token.unwrap_or_default());
+        let mut request = documented_owner_request(token.unwrap_or_default());
         request
             .headers_mut()
             .unwrap()
@@ -233,8 +274,163 @@ async fn post_gateway(
     (status, text)
 }
 
+/// A Home whose apps run in a second process, and a publisher it approved.
+async fn two_process_home(
+    root: &Path,
+) -> (ChildHome, crate::runtime_control::RuntimeCoords, Runtime) {
+    let signer = load_existing_gateway_runtime_did(root).unwrap();
+    let child = ChildHome(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--nocapture"])
+            .env("ELASTOS_RESIDENT_ROUTE_FIXTURE", root)
+            .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, root)
+            .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, &signer)
+            .spawn()
+            .unwrap(),
+    );
+    let coords = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(coords) = load_live_runtime_coords(root).await {
+                break coords;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("child ready before publisher approval and staging");
+    assert!(!root.join("capsules/by-cid").exists());
+    approve(root, true);
+    let stager = stager(root).await;
+    (child, coords, stager)
+}
+
+/// From the signed-in person who opens two apps, through the process that runs
+/// them, to the cards: each request carries the person's identity, and each
+/// card names its app. Nothing here sets that identity by hand.
+#[tokio::test]
+async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let owner = passkey_authority_with_profile(root, "Owner");
+    let (person, inbox) = signed_in_app(root, INBOX_CAPSULE_ID, &owner);
+    approve(root, false);
+    std::fs::write(
+        root.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+    let (_child, coords, stager) = two_process_home(root).await;
+    let right = elastos_common::localhost::PERSON_IDENTITY_URI;
+    let asks = wat::parse_str(
+        include_str!("../../../../../tests/fixtures/components/v2-grant.wat")
+            .replace(
+                "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
+                right,
+            )
+            .replace("i32.const 57", &format!("i32.const {}", right.len()))
+            // Home takes a program's own calls only by the interface's names.
+            .replace(
+                "(import \"host\" ",
+                "(import \"elastos:bus/capabilities@2.0.0\" ",
+            )
+            .replace(
+                "(with \"host\" ",
+                "(with \"elastos:bus/capabilities@2.0.0\" ",
+            ),
+    )
+    .unwrap();
+    let app = gateway_router(test_state(root));
+    let mut ids = Vec::new();
+    for name in ["first-app", "second-app"] {
+        let manifest = v2_manifest(name, json!([{"resource": right, "actions": ["read"]}]));
+        let cid = stage_app(&stager, root, manifest, asks.clone()).await;
+        let opened = "/api/apps/home/launch/resident";
+        let (status, launched) =
+            post_gateway(&app, opened, Some(&owner.home_token), &cid, false).await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        let launched: Value = serde_json::from_str(&launched).unwrap();
+        ids.push((launched["id"].as_str().unwrap().to_string(), name));
+    }
+    let shell = gateway_attach_runtime_token(
+        &reqwest::Client::new(),
+        &coords.api_url,
+        &coords.attach_secret,
+        "shell",
+    )
+    .await
+    .unwrap();
+    let rows = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let pending: Value = reqwest::Client::new()
+                .get(format!("{}/api/capability/pending", coords.api_url))
+                .bearer_auth(&shell)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let rows = pending["requests"].as_array().unwrap().clone();
+            if rows.len() == 2 {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both apps ask");
+    for row in &rows {
+        assert_eq!(row["principal_did"], person.as_str(), "{row}");
+        assert_eq!(row["resource"], right);
+    }
+    let summary = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", &inbox)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let summary = axum::body::to_bytes(summary.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_slice(&summary).unwrap();
+    let cards: Vec<_> = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "capability_request")
+        .collect();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    // From each app that was opened to its own request, and to the card that
+    // answers exactly that request.
+    let key = crate::publisher_key::fingerprint(&key(139).verifying_key());
+    for (id, name) in &ids {
+        let row = rows
+            .iter()
+            .find(|row| row["session_id"] == id.as_str())
+            .unwrap_or_else(|| panic!("{name} did not ask: {rows:?}"));
+        let answers = format!(
+            "capability-approve-request:{}",
+            row["request_id"].as_str().unwrap()
+        );
+        let card = cards
+            .iter()
+            .find(|card| card["action_ref"]["action_id"] == answers.as_str())
+            .unwrap_or_else(|| panic!("no card answers {name}: {cards:?}"));
+        let body = card["body"].as_str().unwrap();
+        let who = format!("{name:?} (publisher key {key}) wants to know your public identity.");
+        assert!(body.starts_with(&who), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn resident_owner_cid_route_two_process_journey_and_refusals() {
+    // It reads a frame from another Runtime, which empties the shared shells.
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let owner = passkey_authority(root.path());
     approve(root.path(), false);
@@ -243,45 +439,7 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
         r#"{"external":{},"capsules":{},"profiles":{}}"#,
     )
     .unwrap();
-    let signer = load_existing_gateway_runtime_did(root.path()).unwrap();
-    let _child = ChildHome(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CHILD, "--nocapture"])
-            .env("ELASTOS_RESIDENT_ROUTE_FIXTURE", root.path())
-            .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, root.path())
-            .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, &signer)
-            .spawn()
-            .unwrap(),
-    );
-    let coords = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(coords) = load_live_runtime_coords(root.path()).await {
-                break coords;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("child ready before publisher approval and staging");
-    assert!(!root.path().join("capsules/by-cid").exists());
-    approve(root.path(), true);
-    let stager = Runtime::with_providers_and_component(
-        Arc::new(
-            LocalFSProvider::new(root.path().join("stage-storage"))
-                .await
-                .unwrap(),
-        ),
-        vec![],
-        None,
-    );
-    stager
-        .configure_capsule_admission(
-            root.path(),
-            &[hex::encode(key(139).verifying_key().to_bytes())],
-            false,
-        )
-        .await
-        .unwrap();
+    let (_child, coords, stager) = two_process_home(root.path()).await;
     let cid = stage(&stager, root.path(), "owner-resident", true).await;
     let app = gateway_router(test_state(root.path()));
     // The front door rejects frame provenance before the JSON extractor.

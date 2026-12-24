@@ -354,6 +354,7 @@ function syncHomeBrowserState(summary) {
   const state = summary && summary.browser_state && typeof summary.browser_state === "object"
     ? summary.browser_state
     : {};
+  followHomeState(state);
   shellState.homeBrowserState = {
     principalId: normalizeText(state.principal_id),
     layout: state.layout && typeof state.layout === "object" ? state.layout : null,
@@ -362,17 +363,69 @@ function syncHomeBrowserState(summary) {
   };
 }
 
+// One save travels at a time. What changes meanwhile waits, the newest of each
+// part, and follows in one save. A page that closes, or that got no answer in
+// time, sends the next save while the last may still arrive. So each part says
+// which browser changed it and when, and Home does not put an earlier change of
+// a browser over a later one.
+const HOME_STATE_SAVE_LIMIT_MS = 30_000;
+let homeStateSaves = 0;
+let homeStateWaiting = null;
+let homeStateBrowser = "";
+let homeStateChangedAt = 0;
+
+// A computer's clock can be set back. A new change still counts as later than
+// what Home keeps.
+function followHomeState(state) {
+  for (const part of [state?.layout, state?.session, state?.recent_change]) {
+    homeStateChangedAt = Math.max(homeStateChangedAt, part?.saved?.at || 0);
+  }
+}
+
 function saveHomeBrowserState(patch) {
-  if (!shellState.homeBrowserState.principalId) {
+  const { principalId } = shellState.homeBrowserState;
+  if (!principalId) {
     return;
   }
-  const body = JSON.stringify(patch || {});
+  const parts = homeStateWaiting?.principalId === principalId ? homeStateWaiting.parts : {};
+  // The layout changes in place, so each part waits as it is now.
+  const change = JSON.parse(JSON.stringify(patch || {}));
+  homeStateBrowser ||= shellState.browserContextId || `page:${Math.random()}`;
+  homeStateChangedAt = Math.max(Date.now(), homeStateChangedAt + 1);
+  const saved = { by: homeStateBrowser, at: homeStateChangedAt };
+  for (const part of [change.layout, change.session]) {
+    if (part) part.saved = saved;
+  }
+  // A list of names holds it as one more text, which an earlier Home leaves out.
+  change.recent_targets?.push(JSON.stringify({ saved }));
+  homeStateWaiting = { principalId, parts: { ...parts, ...change } };
+  if (homeStateSaves === 0) {
+    sendWaitingHomeState();
+  }
+}
+
+// A page that closes calls this itself: nothing is left to send the rest later.
+export function sendWaitingHomeState() {
+  const waiting = homeStateWaiting;
+  homeStateWaiting = null;
+  // Another person signed in: this change is not theirs to save.
+  if (!waiting || waiting.principalId !== shellState.homeBrowserState.principalId) {
+    return;
+  }
+  const body = JSON.stringify(waiting.parts);
+  homeStateSaves += 1;
   fetchJson("/api/apps/home/state", {
     method: "POST",
     keepalive: body.length < 60_000,
     body,
-  }).catch((error) => {
+    signal: AbortSignal.timeout(HOME_STATE_SAVE_LIMIT_MS),
+  }).then(followHomeState).catch((error) => {
     console.warn("home state save failed", error);
+  }).finally(() => {
+    homeStateSaves -= 1;
+    if (homeStateSaves === 0) {
+      sendWaitingHomeState();
+    }
   });
 }
 

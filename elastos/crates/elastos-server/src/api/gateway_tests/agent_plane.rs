@@ -110,6 +110,24 @@ impl Home {
             .unwrap();
         let session = context.session_id().to_string();
         let proof = record.proof_binding_id.clone();
+        // A real sign-in stores an owner session for this proof. The idle
+        // lock keeps apps running only while that grant is live.
+        let now = crate::auth::now_ts();
+        crate::auth::store_session_grant(
+            &data,
+            elastos_runtime::auth::AuthSessionGrantV1 {
+                principal_did: None,
+                schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+                grant_id: format!("grant:{}", super::uuid_like_token()),
+                session_id: format!("auth:{}", super::uuid_like_token()),
+                principal_id: owner.clone(),
+                proof_binding_id: proof.clone(),
+                issued_at: now,
+                expires_at: now.saturating_add(crate::auth::AUTH_SESSION_TTL_SECS),
+                apps: vec![HOME_CAPSULE_ID.to_string()],
+            },
+        )
+        .unwrap();
         let home = Self {
             _temp: temp,
             _lock: crate::host_lock::acquire_host_process_lock(&data, "gateway", "127.0.0.1:0")
@@ -227,19 +245,18 @@ struct Gateway {
 
 impl Gateway {
     async fn start(data: &Path) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("127.0.0.1:{port}");
+        // The test owns the socket before the gateway starts: no other process
+        // can take the port between a probe and the bind.
+        let listeners = crate::api::gateway::bind_gateway("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listeners.addr.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let task_data = data.to_path_buf();
         std::fs::create_dir_all(task_data.join("cache")).unwrap();
-        let task = tokio::spawn(async move {
-            super::super::gateway_server::start_gateway_server_with_shutdown(
-                &task_addr,
+        let mut task = tokio::spawn(async move {
+            crate::api::gateway::serve_gateway(
+                listeners,
                 Some(Arc::new(elastos_runtime::provider::ProviderRegistry::new())),
                 super::super::gateway_server::GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -251,29 +268,25 @@ impl Gateway {
             )
             .await
         });
+        // The bound socket holds the request until the gateway serves it, so
+        // one request waits for the real event: the first answer, or the end of
+        // the gateway. The limit is the one the 200 probes had: 2 s each, 50 ms
+        // apart.
         let health_url = format!("http://{addr}/healthz");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let mut up = false;
-        for _ in 0..200 {
-            if task.is_finished() {
-                panic!("gateway exited before health: {:?}", task.await);
+        let answer = tokio::time::timeout(Duration::from_millis(200 * 2050), async {
+            tokio::select! {
+                // An ended gateway also resets the request; name the cause.
+                biased;
+                ended = &mut task => panic!("gateway exited before health: {ended:?}"),
+                answer = reqwest::Client::new().get(&health_url).send() => answer,
             }
-            if client
-                .get(&health_url)
-                .send()
-                .await
-                .ok()
-                .is_some_and(|response| response.status().is_success())
-            {
-                up = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(up, "did not answer {health_url}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not answer {health_url}"));
+        assert!(
+            answer.is_ok_and(|response| response.status().is_success()),
+            "did not answer {health_url}"
+        );
         if crate::agents::home_enabled(data) {
             let coords = wait_coords(data).await;
             Self {
@@ -1211,6 +1224,7 @@ async fn an_approved_plan_is_found_by_dispatch_in_this_process() {
         )),
         capsule_id: "capsule:s1".to_string(),
         session_id: "session:s1".to_string(),
+        principal_did: None,
         principal_id: Some("agent:s1".to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(home.data.clone()),
@@ -1694,6 +1708,7 @@ async fn a_stopped_plan_is_not_minted() {
         )),
         capsule_id: "capsule:stopped".to_string(),
         session_id: "session:stopped".to_string(),
+        principal_did: None,
         principal_id: Some("agent:stopped".to_string()),
         manifest_capabilities: Vec::new(),
         data_dir: Some(home.data.clone()),
@@ -1762,6 +1777,31 @@ async fn a_grant_with_no_live_session_is_refused_on_the_plane() {
     plane.shutdown().await;
 }
 
+/// An agent that a lock could not stop still gets no grant.
+#[cfg(feature = "passphrase-unlock")]
+#[tokio::test]
+async fn a_locked_home_grants_nothing_on_the_plane() {
+    let home = Home::open();
+    crate::HomeKeyVault::unlock_for_test(&home.data).unwrap();
+    let plane = home.plane().await;
+    let token = plane.token().await;
+    let client = reqwest::Client::new();
+    let grant = async || {
+        let response = client
+            .post(format!("{}/api/capability/grant", plane.url))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"request_id": "missing-ask"}))
+            .send()
+            .await
+            .unwrap();
+        response.status().as_u16()
+    };
+    assert_eq!(grant().await, 404);
+    crate::HomeKeyVault::lock(&home.data);
+    assert_eq!(grant().await, 423);
+    plane.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_used_storage_grant_is_refused_after_stop_on_the_plane() {
     let home = Home::open();
@@ -1819,6 +1859,7 @@ fn inbox_token(data: &Path, principal: &str, proof: &str) -> String {
         schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", super::uuid_like_token()),
         session_id: format!("auth:{}", super::uuid_like_token()),
+        principal_did: None,
         principal_id: principal.to_string(),
         proof_binding_id: proof.to_string(),
         issued_at: now,
@@ -2043,8 +2084,9 @@ async fn plant_pending(home: &Home, session: &str, agent_id: &str) -> String {
         .localhost_root;
     let (store, _, _) = runtime.instance_authority_plane().unwrap();
     let request = store
-        .create_request_with_reason(
+        .create_request_with_context(
             elastos_runtime::session::SessionId::from_string(session),
+            crate::agents::agent_did_for_principal(&home.data, agent_id).unwrap(),
             elastos_runtime::capability::ResourceId::new(format!("{root}/.AppData/journal")),
             elastos_runtime::capability::Action::Write,
             "write the journal".to_string(),
@@ -2140,6 +2182,68 @@ async fn a_plane_refusal_signs_that_the_grant_was_not_given() {
 }
 
 #[tokio::test]
+async fn ns1_agent_owner_approves_service_requests_in_inbox() {
+    use elastos_runtime::capability::{Action, ResourceId};
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let agent = home.create_agent("Notes", &sign_probe(&dir));
+    // The request of a running agent names it, as every real one does.
+    let asks_as = crate::agents::agent_did_for_principal(&home.data, &agent).unwrap();
+    assert!(asks_as.is_some());
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let (store, _, _) = crate::api::agent_plane::plane_runtime(&home.data)
+        .unwrap()
+        .instance_authority_plane()
+        .unwrap();
+    for (resource, action) in [
+        ("localhost://model/offers", Action::Read),
+        ("localhost://did/get_did", Action::Execute),
+    ] {
+        let req = store
+            .create_request_with_context(
+                elastos_runtime::session::SessionId::from_string(&session),
+                asks_as.clone(),
+                ResourceId::new(resource),
+                action,
+                "check service".into(),
+            )
+            .await;
+        let cards = super::super::gateway_inbox::inbox_request_entries_for_test(
+            &home.data,
+            &home.owner,
+            Some(&home.proof),
+            crate::auth::PrincipalKind::Human,
+        )
+        .await;
+        assert!(cards.iter().any(|(id, _, body)| id
+            == &format!("capability-request:agent:{}", req.id)
+            && body.contains(resource)));
+        let (status, body) = http_approve(&gateway.addr, &token, req.id.as_str()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(usable_grant(&home.data, req.id.as_str()).await);
+    }
+    let refused = store
+        .create_request_with_context(
+            elastos_runtime::session::SessionId::from_string(&session),
+            asks_as.clone(),
+            ResourceId::new("localhost://wallet/accounts"),
+            Action::Read,
+            "check refusal".into(),
+        )
+        .await;
+    let (status, body) = http_approve(&gateway.addr, &token, refused.id.as_str()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("Only read access to Wallet status can be granted here."),
+        "{body}"
+    );
+    assert!(!usable_grant(&home.data, refused.id.as_str()).await);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn two_inbox_approvals_mint_one_grant() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");
@@ -2179,6 +2283,20 @@ async fn two_inbox_approvals_mint_one_grant() {
     assert!(
         usable_grant(&home.data, &request_id).await,
         "the one grant is not usable"
+    );
+    let did = crate::agents::agent_did_for_principal(&home.data, &agent)
+        .unwrap()
+        .unwrap();
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    assert_eq!(
+        runtime.bridge_principal_did(&session).as_deref(),
+        Some(did.as_str())
+    );
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    let granted = store.get_request(&request_id).await.unwrap();
+    assert_eq!(
+        granted.granted_token().unwrap().principal_did(),
+        Some(did.as_str())
     );
     assert_eq!(
         rows.iter().filter(|row| row.1 == "minted").count(),
@@ -2393,6 +2511,44 @@ fn system_token(home: &Home) -> String {
     .unwrap()
 }
 
+/// System as the owner opens it after signing in with their passkey.
+fn passkey_system_token(home: &Home) -> String {
+    let mut state = crate::auth::load_auth_state(&home.data).unwrap();
+    let owner = state
+        .principals
+        .iter_mut()
+        .find(|principal| principal.principal_id == home.owner)
+        .expect("owner");
+    let proof = owner.proof_binding.id();
+    assert!(proof.starts_with("proof:passkey:"), "{proof}");
+    owner.proof_binding_id = proof.clone();
+    owner.role = crate::auth::RuntimePrincipalRole::Admin;
+    crate::auth::save_auth_state(&home.data, &state, None).unwrap();
+    let now = crate::auth::now_ts();
+    let session = elastos_runtime::auth::AuthSessionGrantV1 {
+        schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", crate::api::gateway::uuid_like_token()),
+        session_id: format!("auth:{}", crate::api::gateway::uuid_like_token()),
+        principal_did: None,
+        principal_id: home.owner.clone(),
+        proof_binding_id: proof,
+        issued_at: now,
+        expires_at: now + 3600,
+        // As at a real sign-in: a session without Home keeps no Home open.
+        apps: vec![
+            HOME_CAPSULE_ID.to_string(),
+            crate::api::gateway::SYSTEM_CAPSULE_ID.to_string(),
+        ],
+    };
+    crate::auth::store_session_grant(&home.data, session.clone()).unwrap();
+    crate::api::gateway::issue_home_launch_token_for_auth_grant(
+        &home.data,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        &session,
+    )
+    .unwrap()
+}
+
 async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str) -> (u16, String) {
     let mut request = reqwest::Client::new()
         .request(method.clone(), format!("http://{addr}{path}"))
@@ -2407,6 +2563,28 @@ async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str)
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.text().await.unwrap())
+}
+
+/// The owner turns agents on, with the passkey.
+async fn turn_agents_on(addr: &str, data: &Path, token: &str) -> (u16, String) {
+    let proof = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        data,
+        token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "agents.enable",
+        &json!({ "enabled": true }),
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/apps/system/agents/enable"))
+        .header("host", addr)
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .json(&json!({ "step_up_token": proof }))
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
 }
 
 /// The step-up token and body that remove the account behind `target`, asked
@@ -2720,7 +2898,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
         "step-held",
     )
     .expect("effect hold");
-    let token = system_token(&home);
+    let token = passkey_system_token(&home);
     let (off, off_body) = home_http(
         &gateway.addr,
         &token,
@@ -2732,13 +2910,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     let before_enable = std::fs::read(crate::agents::agent_file_path(&home.data).unwrap()).unwrap();
     let enable_ok_before = enable_ok_count(&home.data);
     assert!(!crate::agents::home_enabled(&home.data));
-    let (on, on_body) = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    )
-    .await;
+    let (on, on_body) = turn_agents_on(&gateway.addr, &home.data, &token).await;
     assert_eq!(on, 409, "{on_body}");
     assert!(
         on_body.contains("the previous agent runtime is still stopping"),
@@ -2779,13 +2951,7 @@ async fn off_then_on_waits_until_the_old_plane_is_idle() {
     }));
     assert_eq!(stopped_ok_count(&home.data, &session), 0);
     guard.release();
-    let (again, again_body) = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    )
-    .await;
+    let (again, again_body) = turn_agents_on(&gateway.addr, &home.data, &token).await;
     assert_eq!(again, 200, "{again_body}");
     assert!(crate::agents::home_enabled(&home.data));
     assert_eq!(enable_ok_count(&home.data), enable_ok_before + 1);
@@ -2885,7 +3051,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
 async fn two_enables_at_once_share_one_plane() {
     let home = Home::open();
     let gateway = Gateway::start(&home.data).await;
-    let token = system_token(&home);
+    let token = passkey_system_token(&home);
     let (off, off_body) = home_http(
         &gateway.addr,
         &token,
@@ -2894,18 +3060,8 @@ async fn two_enables_at_once_share_one_plane() {
     )
     .await;
     assert_eq!(off, 200, "{off_body}");
-    let first = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
-    let second = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
+    let first = turn_agents_on(&gateway.addr, &home.data, &token);
+    let second = turn_agents_on(&gateway.addr, &home.data, &token);
     let (left, right) = tokio::join!(first, second);
     assert_eq!(left.0, 200, "{left:?}");
     assert_eq!(right.0, 200, "{right:?}");
@@ -2934,13 +3090,8 @@ async fn enable_racing_startup_shares_one_plane() {
     stop_plane(&home.data).await;
     assert!(crate::agents::home_enabled(&home.data));
     assert!(crate::api::agent_plane::plane_runtime(&home.data).is_none());
-    let token = system_token(&home);
-    let enable = home_http(
-        &gateway.addr,
-        &token,
-        reqwest::Method::POST,
-        "/api/apps/system/agents/enable",
-    );
+    let token = passkey_system_token(&home);
+    let enable = turn_agents_on(&gateway.addr, &home.data, &token);
     let startup = crate::api::agent_plane::ensure_running(&home.data, None);
     let (http, started) = tokio::join!(enable, startup);
     assert_eq!(http.0, 200, "{http:?}");
@@ -7767,4 +7918,45 @@ async fn post_dispatch_already_stopped(retire: bool) {
     assert_eq!(status, 500, "{body}");
     assert!(denied, "the waiting ask is denied");
     assert!(kept, "the failed stop is recorded or retirement stays open");
+}
+
+/// Home's agent Runtime, started as Home starts it. A guest it runs is in a
+/// process of its own, below this one.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_started_agent_runtime_runs_a_guest_in_its_own_process() {
+    use crate::worker_load_installed_tests::{
+        children, install_worker, parked_guest, worker_binary,
+    };
+    use elastos_compute::ComputeProvider;
+    let name = "api::gateway::gateway_tests::agent_plane::the_started_agent_runtime_runs_a_guest_in_its_own_process";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    let home = Home::open();
+    install_worker(&home.data, worker_binary());
+    let plane = crate::api::agent_plane::start(&home.data, None)
+        .await
+        .unwrap();
+    let guests = plane.runtime.component_guests().unwrap();
+    let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
+        &crate::runtime::tests::component_manifest_json("agent-guest"),
+    )
+    .unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let before = children();
+    let handle = guests
+        .load_admitted(parked_guest(), manifest)
+        .await
+        .unwrap();
+    guests.start(&handle).await.unwrap();
+    assert_eq!(children().difference(&before).count(), 1);
+    guests.stop(&handle).await.unwrap();
+    assert_eq!(children(), before);
+    plane.shutdown().await;
 }

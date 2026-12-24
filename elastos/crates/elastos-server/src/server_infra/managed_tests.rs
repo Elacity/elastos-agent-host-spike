@@ -1070,7 +1070,7 @@ fn an_existing_root_preserves_a_foreign_or_malformed_marker() {
 #[test]
 fn pending_local_write_keeps_library_reads_available_without_publishing() {
     use crate::localhost_file_migration::MarkerPlan;
-    use elastos_server::library::handle_object_provider_raw_request;
+    use elastos_server::library::handle_owned_object_provider_request;
     use serde_json::json;
 
     let runtime = tempfile::tempdir().unwrap();
@@ -1084,17 +1084,17 @@ fn pending_local_write_keeps_library_reads_available_without_publishing() {
         .serve_identity()
         .unwrap();
     assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
-    let device = handle_object_provider_raw_request(
+    let device = handle_owned_object_provider_request(
         root,
-        &json!({"op": "roots", "principal_id": format!("device:{did}")}),
+        json!({"op": "roots", "principal_id": format!("device:{did}")}),
     );
     assert_eq!(device["status"], "ok", "{device}");
     assert!(device["data"]["roots"]
         .as_array()
         .is_some_and(|rows| !rows.is_empty()));
-    let unknown = handle_object_provider_raw_request(
+    let unknown = handle_owned_object_provider_request(
         root,
-        &json!({"op": "list", "principal_id": "person:local:missing"}),
+        json!({"op": "list", "principal_id": "person:local:missing"}),
     );
     assert!(
         unknown.to_string().contains("has no stored record"),

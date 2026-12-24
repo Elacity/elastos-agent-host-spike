@@ -1019,7 +1019,9 @@ async fn home_launch_requires_the_signed_viewer_to_match_the_content_pin() {
     assert_eq!(refusal["code"], "capsule_admission_refused");
     let error = refusal["error"].as_str().unwrap();
     assert!(
-        error.contains("bundle_cid_mismatch") && error.contains(CID_A),
+        error.contains("bundle_requirement_mismatch")
+            && error.contains(CID_A)
+            && error.contains("differs from the signed release CID"),
         "{error}"
     );
     assert_eq!(

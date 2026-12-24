@@ -11,6 +11,22 @@ use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = r#"{"schema":"elastos.capsule/v1","name":"cli-component","version":"0.1.0","role":"app","type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@v1","wit_world_sha256":"7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2","execution":"component","projections":["cli"],"entrypoint":"my-app.component.wasm"}"#;
 
+const COMPONENT: &str = r#"(component
+  (import "elastos:bus/types@1.0.0" (instance $types
+    (type $error (variant
+      (case "denied" string) (case "not-found" string) (case "invalid" string)
+      (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+    (export "bus-error" (type (eq $error)))))
+  (alias export $types "bus-error" (type $bus-error))
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "run") (result i32) (i32.const 0)))
+  (core instance $i (instantiate $m))
+  (func $run (result (result (error $bus-error)))
+    (canon lift (core func $i "run") (memory $i "memory")))
+  (instance $lifecycle (export "run" (func $run)))
+  (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#;
+
 fn command(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elastos"))
         .args(args)
@@ -44,24 +60,7 @@ fn folder(home: &Path, manifest: &str) -> std::path::PathBuf {
     fs::write(folder.join("capsule.json"), manifest).unwrap();
     fs::write(
         folder.join("my-app.component.wasm"),
-        wat::parse_str(
-            r#"(component
-              (import "elastos:bus/types@1.0.0" (instance $types
-                (type $error (variant
-                  (case "denied" string) (case "not-found" string) (case "invalid" string)
-                  (case "unavailable" string) (case "timeout" string) (case "internal" string)))
-                (export "bus-error" (type (eq $error)))))
-              (alias export $types "bus-error" (type $bus-error))
-              (core module $m
-                (memory (export "memory") 1)
-                (func (export "run") (result i32) (i32.const 0)))
-              (core instance $i (instantiate $m))
-              (func $run (result (result (error $bus-error)))
-                (canon lift (core func $i "run") (memory $i "memory")))
-              (instance $lifecycle (export "run" (func $run)))
-              (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
-        )
-        .unwrap(),
+        wat::parse_str(COMPONENT).unwrap(),
     )
     .unwrap();
     folder
@@ -74,6 +73,7 @@ mod app_catalog {
     use elastos_server::app_catalog::{
         publish_catalog_app, publish_catalog_revocation, verify_catalog_envelope, AppCatalogPayload,
     };
+    use elastos_server::publisher_key::sign_bundle;
     use elastos_server::stage_cmd::bundle_cid;
 
     #[test]
@@ -111,9 +111,10 @@ mod app_catalog {
         let home = home.path();
         assert_isolated_home(home);
         let app = folder(home, MANIFEST);
-        let cid = bundle_cid(&app)?;
         let published = command(home, &["catalog", "publish", app.to_str().unwrap()]);
         assert!(published.status.success(), "{}", text(&published));
+        // Publishing signs the folder, and the record that this adds counts.
+        let cid = bundle_cid(&app)?;
         let missing = command(home, &["catalog", "revoke", &cid]);
         assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
         assert!(text(&missing).contains("--reason"));
@@ -146,7 +147,9 @@ mod app_catalog {
         let home = tempfile::tempdir()?;
         let data = home.path();
         let app = folder(data, MANIFEST);
-        let cid = bundle_cid(&app)?;
+        // Publishing would add the same signed record to the folder.
+        let signed = data.join("signature.json");
+        let cid = sign_bundle(data, &app, Some(&signed))?.cid;
         // Withdraw before the first publish so this archive has never existed.
         publish_catalog_revocation(data, &cid, "Withdrawn")?;
         let artifacts = publisher_artifacts_path(data);
@@ -158,6 +161,128 @@ mod app_catalog {
         assert_eq!(verify_catalog_envelope(&fs::read(public)?)?.sequence, 1);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+#[cfg(unix)]
+use app_worker::{worker_binary, WORKER};
+
+#[cfg(unix)]
+fn raw_cid(bytes: &[u8]) -> String {
+    let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+    cid::Cid::new_v1(0x55, hash).to_string()
+}
+
+/// The owner's approval of this publisher, as Home writes it. A Home that has a
+/// signed release takes other apps only from a publisher its owner approved.
+fn approved(key: &[u8; 32]) -> String {
+    let did = [&[0xed, 0x01], &key[..]].concat();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key).unwrap();
+    format!(
+        "\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
+        format!("did:key:z{}", bs58::encode(did).into_string()),
+        elastos_server::publisher_key::fingerprint(&key)
+    )
+}
+
+/// Install the app worker as setup does. `signed` adds this Home's signed
+/// release, which names the worker's digest. A dev_mode Home has none.
+#[cfg(unix)]
+fn install_worker(data: &Path, signed: bool) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use elastos_server::crypto::{domain_separated_sign, encode_signing_key_did};
+
+    app_worker::install_binary(data);
+    if !signed {
+        return;
+    }
+    let template = include_str!("../../../../components.json");
+    let mut row: serde_json::Value = serde_json::from_str(template).unwrap();
+    let mut row = row["external"][WORKER].take();
+    let platform = elastos_server::setup::detect_platform();
+    let mut info = row["platforms"][&platform].take();
+    info["checksum"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(worker_binary())));
+    info["size"] = serde_json::json!(worker_binary().len());
+    info["cid"] = serde_json::json!(raw_cid(worker_binary()));
+    let worker = info.clone();
+    row["platforms"] = serde_json::json!({(&platform): info});
+    let components = serde_json::to_vec(&serde_json::json!({
+        "external": {(WORKER): row}, "capsules": {}, "profiles": {}
+    }))
+    .unwrap();
+    fs::write(data.join("components.json"), &components).unwrap();
+
+    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let cid = raw_cid;
+    let named = |bytes: &[u8]| {
+        serde_json::json!({"cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)),
+            "size": bytes.len()})
+    };
+    let sign = |payload: serde_json::Value, domain: &str| {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (signature, signer_did) = domain_separated_sign(&key, domain, &bytes);
+        serde_json::to_vec(&serde_json::json!({
+            "payload": payload, "signature": signature, "signer_did": signer_did
+        }))
+        .unwrap()
+    };
+    let record = |version: u8| {
+        let mut row = serde_json::json!({
+            "schema": format!("elastos.capsule.record/v{version}"), "name": WORKER,
+            "platform": platform, "capsule_version": null,
+            "signer_did": encode_signing_key_did(&key),
+            "release_path": worker["release_path"], "size": worker["size"], "cid": worker["cid"],
+            "sha256": hex::encode(Sha256::digest(worker_binary()))});
+        if version == 2 {
+            row["bundle_cid"] = worker["cid"].clone();
+        }
+        let domain = format!("elastos.capsule.record.v{version}");
+        serde_json::from_slice::<serde_json::Value>(&sign(row, &domain)).unwrap()
+    };
+    let runtime = data.join("installed-runtime");
+    fs::write(&runtime, b"installed runtime").unwrap();
+    let release = sign(
+        serde_json::json!({"schema": "elastos.release/v1", "version": "0.7.0",
+            "channel": "stable", "capsule_records": [record(1)],
+            "capsule_records_v2": [record(2)], "platforms": {
+            (elastos_server::update::detect_release_platform()): {
+                "binary": named(b"installed runtime"), "components": named(&components)}}}),
+        "elastos.release.v1",
+    );
+    let head = sign(
+        serde_json::json!({"schema": "elastos.release.head/v1", "version": "0.7.0",
+            "channel": "stable", "latest_release_cid": cid(&release),
+            "release_sha256": hex::encode(Sha256::digest(&release))}),
+        "elastos.release.head.v1",
+    );
+    fs::create_dir_all(publisher_release_head_path(data).parent().unwrap()).unwrap();
+    fs::write(publisher_release_head_path(data), &head).unwrap();
+    fs::write(publisher_release_manifest_path(data), &release).unwrap();
+    let sources = serde_json::json!({"schema": "elastos.trusted-sources/v1",
+        "default_source": "fixture", "sources": [{"name": "fixture",
+        "publisher_dids": [encode_signing_key_did(&key)], "channel": "stable",
+        "installed_version": "0.7.0", "install_path": runtime, "head_cid": cid(&head)}]});
+    fs::write(data.join("sources.json"), sources.to_string()).unwrap();
+}
+
+/// No installed worker, no run. The program has no other way to run an app.
+#[cfg(unix)]
+#[test]
+fn a_home_without_the_app_worker_refuses_the_run() {
+    let key = SigningKey::from_bytes(&[93; 32]);
+    let (home, data_dir) = trusted_home(&key);
+    let bundle = bundle_named(home.path(), "alone", &manifest_named("alone", None));
+    let staged = stage_signed(home.path(), &bundle, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    assert_ran(home.path(), cid, "alone");
+    fs::remove_file(data_dir.join("bin").join(WORKER)).unwrap();
+    let refused = command(home.path(), &["run", "--bundle", cid]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let refusal = text(&refused);
+    assert!(refusal.contains("app_worker_unavailable"), "{refusal}");
+    assert!(refusal.contains("is not installed"), "{refusal}");
 }
 
 #[test]
@@ -208,8 +333,16 @@ fn documented_stage_then_run_and_explicit_development_commands() {
         .append(true)
         .open(config_path)
         .unwrap()
-        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
+        .write_all(
+            format!(
+                "trusted_keys = [\"{key_hex}\"]\n{}",
+                approved(key.verifying_key().as_bytes())
+            )
+            .as_bytes(),
+        )
         .unwrap();
+    #[cfg(unix)]
+    install_worker(Path::new(config_path).parent().unwrap(), true);
 
     let path = bundle_folder.to_str().unwrap();
     let missing = command(signed_home.path(), &["run", path]);
@@ -257,8 +390,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     );
     assert!(staged.status.success(), "{}", text(&staged));
     let run = command(signed_home.path(), &["run", path]);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Component capsule 'cli-component' exited");
 
     let dev_home = tempfile::tempdir().unwrap();
     assert_isolated_home(dev_home.path());
@@ -289,9 +421,22 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     let config_path = configured.trim().strip_prefix("Set dev_mode in ").unwrap();
     let data_dir = Path::new(config_path).parent().unwrap();
     live_operator_coords(data_dir);
+    #[cfg(unix)]
+    install_worker(data_dir, false);
     let run = command(dev_home.path(), &dev_run);
-    assert!(run.status.success(), "{}", text(&run));
-    assert!(text(&run).contains("Development Component capsule 'cli-component' exited"));
+    assert_ran_or_refused(&run, "Development Component capsule 'cli-component' exited");
+}
+
+/// An app runs only in its own process. Windows has none yet, so there every
+/// run is refused with that reason.
+fn assert_ran_or_refused(run: &Output, exited: &str) {
+    assert_eq!(run.status.success(), cfg!(unix), "{}", text(run));
+    let expected = if cfg!(unix) {
+        exited
+    } else {
+        "app_worker_unavailable"
+    };
+    assert!(text(run).contains(expected), "{}", text(run));
 }
 
 /// Operator coordinates the CLI accepts as live: a loopback health answer and
@@ -315,6 +460,387 @@ fn live_operator_coords(data_dir: &Path) {
     fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
 }
 
+/// What `home_that_answers` says: open, locked, or `None` for a failure.
+#[cfg(unix)]
+type Says = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
+
+/// A running Home that answers whether it is open, and where `app` is. The
+/// switch changes the answer later.
+#[cfg(unix)]
+fn home_that_answers(data_dir: &Path, app: &Path, open: Option<bool>) -> Says {
+    home_that_listens(data_dir, app, open, std::sync::mpsc::channel().0)
+}
+
+/// The same Home, which also passes on the first line of every request, and
+/// after the line of a question whether it is open the session that asked. Every
+/// session that is opened here has a token of its own.
+#[cfg(unix)]
+fn home_that_listens(
+    data_dir: &Path,
+    app: &Path,
+    open: Option<bool>,
+    heard: std::sync::mpsc::Sender<String>,
+) -> Says {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let home_is_open = Says::new(open.into());
+    let switch = home_is_open.clone();
+    let name = app.file_name().unwrap().to_str().unwrap();
+    let locks_early = name == "late";
+    let mut said = serde_json::json!({"token": "shell", "status": "ok", "path": app,
+        "capsules": [name], "externals": [], "request_id": "question"});
+    std::thread::spawn(move || {
+        for (count, stream) in listener.incoming().flatten().enumerate() {
+            said["token"] = serde_json::json!(format!("shell-{count}"));
+            let mut session = String::new();
+            let mut request = BufReader::new(stream);
+            let (mut line, mut length, mut asked) = (String::new(), 0, false);
+            let mut first = String::new();
+            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                asked |= line.contains("/api/security/status");
+                if line.to_lowercase().starts_with("authorization:") {
+                    session = line.trim().to_string();
+                }
+                if first.is_empty() {
+                    first = line.trim().to_string();
+                }
+                if line.contains("/api/supervisor/ensure-capsule") && locks_early {
+                    *home_is_open.lock().unwrap() = Some(false);
+                }
+                line.clear();
+            }
+            let _ = request.read_exact(&mut vec![0; length]);
+            // An app's question, which nobody answers.
+            let question = first.contains("/api/capability/request");
+            said["status"] = serde_json::json!(if question { "pending" } else { "ok" });
+            if asked {
+                first = format!("{first} {session}");
+            }
+            let _ = heard.send(first);
+            let open = *home_is_open.lock().unwrap();
+            let status = match asked && open.is_none() {
+                true => "500 Internal Server Error",
+                false => "200 OK",
+            };
+            said["open"] = serde_json::json!(open);
+            let answer = said.to_string();
+            let _ = write!(
+                request.get_mut(),
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    let coords = serde_json::json!({"api_url": api_url, "attach_secret": "component-run-row",
+        "pid": std::process::id(), "runtime_kind": "operator"});
+    fs::write(data_dir.join("runtime-coords.json"), coords.to_string()).unwrap();
+    switch
+}
+
+/// A wrapped key that this process cannot open: this Home has a passphrase.
+#[cfg(unix)]
+fn give_it_a_passphrase(data_dir: &Path) {
+    let auth = data_dir.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+}
+
+#[cfg(unix)]
+mod with_a_passphrase {
+    include!("fixtures/commands_with_a_passphrase.rs");
+
+    /// Walks the table on a Home that is stopped, locked, silent and open. What
+    /// is refused starts nothing and names the way on; an app starts only while
+    /// Home is open.
+    #[test]
+    fn each_command_keeps_to_the_table() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        let key = SigningKey::from_bytes(&[94; 32]);
+        let (home, data_dir) = trusted_home(&key);
+        let bundle = bundle_named(home.path(), "app", &manifest_named("app", None));
+        let staged = stage_signed(home.path(), &bundle, &key);
+        let app_cid = staged["cid"].as_str().unwrap();
+        let provider = stored_provider(&data_dir);
+        let data = home.path().join("pages");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("index.html"), "<p>page</p>").unwrap();
+        let manifest = serde_json::json!({"schema": "elastos.capsule/v1", "version": "0.1.0",
+            "name": "pages", "role": "content", "type": "data", "entrypoint": "index.html"});
+        fs::write(data.join("capsule.json"), manifest.to_string()).unwrap();
+        let rows = COMMANDS.iter().filter(|(expect, _)| *expect != AsAlways);
+        let rows = rows.map(|(expect, row)| {
+            let word = |word: &&str| match *word {
+                "APP" => bundle.to_str().unwrap().to_string(),
+                "DATA" => data.to_str().unwrap().to_string(),
+                word => word
+                    .replace("APP-CID", app_cid)
+                    .replace("PROVIDER-CID", provider),
+            };
+            (*expect, row.iter().map(word).collect::<Vec<_>>())
+        });
+        let rows: Vec<_> = rows.collect();
+        let says = |row: &[String], ran: bool, says: &str| {
+            let args: Vec<_> = row.iter().map(String::as_str).collect();
+            let output = command(home.path(), &args);
+            assert_eq!(output.status.success(), ran, "{row:?} {}", text(&output));
+            assert!(text(&output).contains(says), "{row:?} {}", text(&output));
+        };
+        let apps = |row: &[String]| row[0] == "run";
+        // A signed release runs no unsigned app, whatever Home says.
+        let unsigned = |row: &[String]| row.iter().any(|word| word == "--dev-unsigned-component");
+        // Without a passphrase nothing is asked, and no Home has to run.
+        for (_, row) in rows
+            .iter()
+            .filter(|(e, r)| *e == WhileHomeIsOpen && apps(r) && !unsigned(r))
+        {
+            says(row, true, "");
+        }
+
+        give_it_a_passphrase(&data_dir);
+        let refused = |why: &str| {
+            for (_, row) in rows.iter().filter(|(e, _)| *e != WhileHomeIsOpen) {
+                says(row, false, why);
+            }
+            assert!(!data_dir.join("home-runtime-coords.json").exists());
+            assert!(!data_dir.join("host-process.lock").exists());
+        };
+        let starts = |ran: bool, why: &str| {
+            for (_, row) in rows.iter().filter(|(e, _)| *e == WhileHomeIsOpen) {
+                // An installed Home runs only the apps of its release as capsules.
+                if !ran || (apps(row) && !unsigned(row)) {
+                    says(row, ran, why);
+                }
+            }
+        };
+        // Stopped.
+        refused("Open Home with `elastos home --browser` and use its pages.");
+        for (_, row) in rows.iter().filter(|(e, _)| *e == WhileHomeIsOpen) {
+            let why = match apps(row) {
+                true => "Start it with `elastos home --browser` and unlock it.",
+                false => "This command requires a running runtime.",
+            };
+            says(row, false, why);
+        }
+        // Running without its pages, so that way on would end at a Home that is there already.
+        let stop_first = "Stop `elastos serve`, then open Home with `elastos home --browser`.";
+        home_that_answers(&data_dir, &bundle, Some(false));
+        refused(stop_first);
+        starts(false, "or run `elastos security unlock`.");
+        // A failure says nothing about a lock, so nobody is sent to unlock.
+        home_that_answers(&data_dir, &bundle, None);
+        refused(stop_first);
+        starts(
+            false,
+            "Home did not say whether it is open, so it starts no",
+        );
+        home_that_answers(&data_dir, &bundle, Some(true));
+        refused(stop_first);
+        starts(true, "");
+        // Running with its pages: the way on is the page, not a second start.
+        let served = data_dir.join("runtime-coords.json");
+        for (url, page) in [
+            ("http://localhost:1/home/", "http://localhost:1/home/"),
+            ("", "it"),
+        ] {
+            home_that_answers(&data_dir, &bundle, Some(true));
+            let mut coords: serde_json::Value =
+                serde_json::from_slice(&fs::read(&served).unwrap()).unwrap();
+            coords["runtime_kind"] = "gateway".into();
+            coords["home_url"] = url.into();
+            fs::remove_file(&served).unwrap();
+            let with_pages = data_dir.join("gateway-runtime-coords.json");
+            fs::write(&with_pages, coords.to_string()).unwrap();
+            fs::set_permissions(&with_pages, fs::Permissions::from_mode(0o600)).unwrap();
+            refused(&format!(
+                "Home already runs. Open {page} in your browser and use its pages."
+            ));
+        }
+    }
+
+    /// A provider in this Home's store. Its record is read before its signature.
+    fn stored_provider(data_dir: &std::path::Path) -> &'static str {
+        let cid = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
+        let slot = data_dir.join("capsules/by-cid").join(cid);
+        std::fs::create_dir_all(&slot).unwrap();
+        let manifest = r#"{"schema":"elastos.capsule/v1","name":"example-provider","version":"0.1.0","role":"provider","type":"native-provider","execution":"native-provider","runtime_abi":"elastos.provider-stdio/v1","entrypoint":"probe"}"#;
+        std::fs::write(slot.join("capsule.json"), manifest).unwrap();
+        cid
+    }
+}
+
+/// The owner can lock Home while a command still gets its app. Then the app does
+/// not start, not even for the moment until Home is asked again.
+#[cfg(unix)]
+#[test]
+fn a_capsule_does_not_start_when_home_locks_while_it_is_fetched() {
+    let (home, data_dir) = development_home();
+    let bundle = bundle_named(home.path(), "late", &manifest_named("late", None));
+    let form = ["capsule", "late"];
+    home_that_answers(&data_dir, &bundle, Some(true));
+    let run = command(home.path(), &form);
+    assert!(run.status.success(), "{}", text(&run));
+
+    give_it_a_passphrase(&data_dir);
+    home_that_answers(&data_dir, &bundle, Some(true));
+    let run = command(home.path(), &form);
+    assert!(!run.status.success(), "{}", text(&run));
+    assert!(text(&run).contains("Home is locked"), "{}", text(&run));
+}
+
+/// A command can end while its app asks the owner for a right. Home then takes
+/// the question back, so nobody says yes to an app that is gone.
+#[cfg(unix)]
+#[test]
+fn a_command_that_ends_takes_back_its_apps_open_question() {
+    use std::time::{Duration, Instant};
+    // A signed bundle names no rights, so only an app under development asks.
+    let (home, data_dir) = development_home();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&manifest_named("asking", None)).unwrap();
+    manifest["capabilities"] = serde_json::json!(["localhost://Local/a.md"]);
+    let bundle = bundle_named(home.path(), "asking", &manifest.to_string());
+    let asking = include_str!("../../../tests/fixtures/components/v1-asks-a-right.wat");
+    let program = wat::parse_str(asking).unwrap();
+    fs::write(bundle.join("my-app.component.wasm"), program).unwrap();
+    give_it_a_passphrase(&data_dir);
+    let folder = bundle.to_str().unwrap();
+    let forms: [&[&str]; 2] = [
+        &["run", "--dev-unsigned-component", folder],
+        &["capsule", "asking"],
+    ];
+    for form in forms {
+        for home_locks in [true, false] {
+            let (tell, heard) = std::sync::mpsc::channel();
+            let open = home_that_listens(&data_dir, &bundle, Some(true), tell);
+            let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
+                .args(form)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let hears = |line: &str| {
+                let limit = Instant::now() + Duration::from_secs(20);
+                while let Ok(said) = heard.recv_timeout(limit - Instant::now().min(limit)) {
+                    if said.starts_with(line) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let asked = hears("POST /api/capability/request ");
+            if home_locks {
+                *open.lock().unwrap() = Some(false);
+            } else {
+                let told = Command::new("kill").arg(app.id().to_string()).status();
+                assert!(told.unwrap().success());
+            }
+            let taken_back = asked && hears("DELETE /api/capability/request ");
+            let at = Instant::now();
+            while app.try_wait().unwrap().is_none() && at.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let ended = app.try_wait().unwrap().is_some();
+            let _ = app.kill();
+            let run = text(&app.wait_with_output().unwrap());
+            assert!(asked, "{form:?} {home_locks} did not ask {run}");
+            assert!(taken_back, "{form:?} {home_locks} left its question {run}");
+            assert!(ended, "{form:?} {home_locks} went on {run}");
+        }
+    }
+}
+
+/// An app that runs already ends too, soon after Home locks or goes away, and
+/// the command says why. While Home stays open it runs on.
+#[cfg(unix)]
+#[test]
+fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
+    use std::time::{Duration, Instant};
+    let key = SigningKey::from_bytes(&[95; 32]);
+    let (home, data_dir) = trusted_home(&key);
+    let bundle = bundle_named(home.path(), "busy", &manifest_named("busy", None));
+    let busy = include_str!("../../../tests/fixtures/components/v1-long-running.wat");
+    let program = wat::parse_str(busy).unwrap();
+    fs::write(bundle.join("my-app.component.wasm"), program).unwrap();
+    let staged = stage_signed(home.path(), &bundle, &key);
+    let cid = staged["cid"].as_str().unwrap();
+    give_it_a_passphrase(&data_dir);
+
+    let (other, other_data) = development_home();
+    give_it_a_passphrase(&other_data);
+    let folder = bundle.to_str().unwrap();
+    let forms: [(_, _, &[&str]); 3] = [
+        (&home, &data_dir, &["run", "--bundle", cid]),
+        (&home, &data_dir, &["run", folder]),
+        (&other, &other_data, &["capsule", "busy"]),
+    ];
+    for (home, data_dir, form) in forms {
+        let silent = "Home did not say whether it is open, so this app has ended.";
+        for (answer, says) in [
+            (Some(Some(false)), "Home is locked, so this app has ended."),
+            (Some(None), silent),
+            (None, "Home does not run any more, so this app has ended."),
+        ] {
+            let (tell, heard) = std::sync::mpsc::channel();
+            let open = home_that_listens(data_dir, &bundle, Some(true), tell);
+            let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
+                .args(form)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A start asks Home in a new session each time. While the app runs,
+            // one session asks again and again. So when a session asks for the
+            // second time, the app was started and Home was asked meanwhile.
+            let limit = Instant::now() + Duration::from_secs(60);
+            let mut sessions = std::collections::HashSet::new();
+            let runs = loop {
+                match heard.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                    Ok(said) if !said.starts_with("POST /api/security/status ") => {}
+                    Ok(said) if sessions.insert(said.clone()) => {}
+                    said => break said.is_ok(),
+                }
+                if app.try_wait().unwrap().is_some() {
+                    break false;
+                }
+            };
+            if !runs || app.try_wait().unwrap().is_some() {
+                let _ = app.kill();
+                let ended = text(&app.wait_with_output().unwrap());
+                panic!("{form:?} ended early {ended}");
+            }
+            match answer {
+                Some(answer) => *open.lock().unwrap() = answer,
+                None => fs::remove_file(data_dir.join("runtime-coords.json")).unwrap(),
+            }
+            let at = Instant::now();
+            while app.try_wait().unwrap().is_none() && at.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let took = at.elapsed();
+            let _ = app.kill();
+            let run = app.wait_with_output().unwrap();
+            assert!(!run.status.success(), "{form:?} {}", text(&run));
+            assert!(
+                text(&run).contains(says),
+                "{form:?} {took:?} {}",
+                text(&run)
+            );
+            assert!(took < Duration::from_secs(10), "{form:?} {took:?}");
+        }
+    }
+}
+
 #[test]
 fn pinned_component_cli_refuses_unstaged_folder() {
     let home = tempfile::tempdir().unwrap();
@@ -335,12 +861,41 @@ fn pinned_component_cli_refuses_unstaged_folder() {
     assert!(text(&result).contains("stage-bundle"), "{}", text(&result));
 }
 
+/// A Home that is no release: it runs any folder as a capsule.
+#[cfg(unix)]
+fn development_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    assert_isolated_home(home.path());
+    let made = command(home.path(), &["config", "set", "dev_mode", "true"]);
+    let made = String::from_utf8(made.stdout).unwrap();
+    let config = made.trim().strip_prefix("Set dev_mode in ").unwrap();
+    let data_dir = Path::new(config).parent().unwrap().to_path_buf();
+    install_worker(&data_dir, false);
+    (home, data_dir)
+}
+
 /// A Home that trusts `key`, and the data directory that Home's CLI uses.
 #[cfg(unix)]
 fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (home, data_dir) = home_without_release(key);
+    install_worker(&data_dir, true);
+    (home, data_dir)
+}
+
+/// Apps cannot start here. A provider from outside a release can be stored only
+/// in a Home that has none.
+#[cfg(unix)]
+fn home_without_release(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
     let home = tempfile::tempdir().unwrap();
-    assert_isolated_home(home.path());
-    let configured = command(home.path(), &["config", "set", "dev_mode", "false"]);
+    let data_dir = trust_key(home.path(), &key.verifying_key().to_bytes());
+    (home, data_dir)
+}
+
+/// Make `home` trust `key` and return the data directory its CLI uses.
+#[cfg(unix)]
+fn trust_key(home: &Path, key: &[u8; 32]) -> std::path::PathBuf {
+    assert_isolated_home(home);
+    let configured = command(home, &["config", "set", "dev_mode", "false"]);
     assert!(configured.status.success(), "{}", text(&configured));
     let configured = String::from_utf8(configured.stdout).unwrap();
     let config_path = configured
@@ -348,15 +903,116 @@ fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
         .strip_prefix("Set dev_mode in ")
         .unwrap()
         .to_owned();
-    let key_hex = hex::encode(key.verifying_key().to_bytes());
+    let key_hex = hex::encode(key);
     fs::OpenOptions::new()
         .append(true)
         .open(&config_path)
         .unwrap()
-        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
+        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n{}", approved(key)).as_bytes())
         .unwrap();
-    let data_dir = Path::new(&config_path).parent().unwrap().to_path_buf();
-    (home, data_dir)
+    Path::new(&config_path).parent().unwrap().to_path_buf()
+}
+
+/// WIRE-U17: `sign-bundle` gives a component bundle a signed
+/// `elastos.module.v1` `record.json` before it signs the CID. The record
+/// verifies for the publisher key, and a Home that trusts that key stages and
+/// runs the bundle. A second `sign-bundle` keeps the record and the CID.
+#[cfg(unix)]
+#[test]
+fn sign_bundle_writes_a_module_record_the_home_admits() {
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bundle = folder(home, MANIFEST);
+    let sign = |out: &Path| -> serde_json::Value {
+        let (source, out) = (bundle.to_str().unwrap(), out.to_str().unwrap());
+        let signed = command(home, &["sign-bundle", source, "--out", out]);
+        assert!(signed.status.success(), "{}", text(&signed));
+        serde_json::from_slice(&signed.stdout).unwrap()
+    };
+    let signature = home.join("my-app.sig.json");
+    let signed = sign(&signature);
+    let record = bundle.join("record.json");
+    assert!(record.is_file(), "sign-bundle wrote no record.json");
+    let did = signed["signer_did"].as_str().unwrap();
+    let written = fs::read_to_string(&record).unwrap();
+    let fields: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let module = fs::read(bundle.join("my-app.component.wasm")).unwrap();
+    let module_sha256 = hex::encode(Sha256::digest(&module));
+    assert_eq!(fields["schema"], "elastos.module.v1");
+    assert_eq!(fields["name"], "cli-component");
+    assert_eq!(fields["creator_did"], did);
+    assert_eq!(fields["module_sha256"], module_sha256);
+    assert_eq!(fields["dependencies"], serde_json::json!([]));
+    // The signed payload is the record without its last field, `signature`.
+    let (payload, _) = written.rsplit_once(",\"signature\":").unwrap();
+    let mut digest = Sha256::new();
+    digest.update(b"elastos.module.v1\0");
+    digest.update(format!("{payload}}}").as_bytes());
+    let multibase = did.strip_prefix("did:key:z").unwrap();
+    let did_bytes = bs58::decode(multibase).into_vec().unwrap();
+    let key: [u8; 32] = did_bytes[2..].try_into().unwrap();
+    let signature_hex = fields["signature"].as_str().unwrap();
+    let signature_bytes = hex::decode(signature_hex).unwrap();
+    let record_signature = Signature::from_slice(&signature_bytes).unwrap();
+    let verifying = VerifyingKey::from_bytes(&key).unwrap();
+    let checked = verifying.verify_strict(&digest.finalize(), &record_signature);
+    assert!(checked.is_ok(), "the record signature does not verify");
+    install_worker(&trust_key(home, &key), true);
+    let staged = command(
+        home,
+        &[
+            "stage-bundle",
+            bundle.to_str().unwrap(),
+            "--signature",
+            signature.to_str().unwrap(),
+        ],
+    );
+    assert!(staged.status.success(), "{}", text(&staged));
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    let cid = signed["cid"].as_str().unwrap();
+    assert_eq!(staged["cid"].as_str(), Some(cid));
+    assert_ran(home, cid, "cli-component");
+    let again = sign(&home.join("again.sig.json"));
+    assert_eq!(again["cid"].as_str(), Some(cid));
+
+    // The same app with that record inside it: no second record, and the Home
+    // still stages and runs it. Home takes the inside record out before it
+    // hashes the module, so what is left must be the module it was made for.
+    let mut inside = module.clone();
+    let name = b"elastos.module.v1";
+    let uleb = |mut value: usize| {
+        let mut bytes = Vec::new();
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    };
+    let section = [&uleb(name.len())[..], name, written.as_bytes()].concat();
+    inside.push(0);
+    inside.extend(uleb(section.len()));
+    inside.extend(section);
+    let checked = elastos_module_record::verify_signed_wasm(&inside, &[], &[did]);
+    assert!(checked.is_ok(), "{checked:?}");
+    fs::write(bundle.join("my-app.component.wasm"), &inside).unwrap();
+    fs::remove_file(&record).unwrap();
+    let signature = home.join("inside.sig.json");
+    let (source, out) = (bundle.to_str().unwrap(), signature.to_str().unwrap());
+    let signed = command(home, &["sign-bundle", source, "--out", out]);
+    assert!(signed.status.success(), "{}", text(&signed));
+    assert!(!record.exists(), "sign-bundle wrote a second record");
+    assert!(
+        text(&signed).contains("already carries its signed record inside"),
+        "{}",
+        text(&signed)
+    );
+    let staged = command(home, &["stage-bundle", source, "--signature", out]);
+    assert!(staged.status.success(), "{}", text(&staged));
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    assert_ran(home, staged["cid"].as_str().unwrap(), "cli-component");
 }
 
 #[cfg(unix)]
@@ -574,7 +1230,7 @@ fn installed_start_refuses_a_pinned_member_changed_between_stage_and_launch() {
 #[test]
 fn run_bundle_rechecks_an_older_stdio_provider_record() {
     let key = SigningKey::from_bytes(&[94; 32]);
-    let (home, data) = trusted_home(&key);
+    let (home, data) = home_without_release(&key);
     let source = home.path().join("provider");
     let manifest = serde_json::json!({
         "schema":"elastos.capsule/v1", "name":"example-provider", "version":"0.1.0",

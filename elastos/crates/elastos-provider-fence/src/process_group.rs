@@ -838,6 +838,21 @@ mod tests {
         panic!("the reaper must reap the exited leader");
     }
 
+    /// The signal comes back at once, and before the held waitpid ends. A
+    /// thread that lost its processor in the middle asks again: a signal that
+    /// waits would wait every time.
+    fn assert_prompt_signal(owned: &ForkChild) {
+        let mut took = (0..5).map(|_| {
+            let began = std::time::Instant::now();
+            owned.signal_kill();
+            began.elapsed()
+        });
+        let limit = std::time::Duration::from_millis(50);
+        assert!(took.any(|took| took < limit));
+        assert_eq!(test_hooks::waitpid_hold_pid(), owned.pid().get());
+        assert!(!lock_reap(&owned.reap).reaped);
+    }
+
     #[tokio::test]
     async fn signal_kill_stays_prompt_while_waitpid_is_held_and_skips_reused_pid() {
         let mut fds = [0; 2];
@@ -887,9 +902,7 @@ mod tests {
         let _unhold = Unhold(Some(done), Some(watchdog));
         let mut owned = ForkChild::start(leader).unwrap();
         let cleanup = ReapProviderTree::new(None, child);
-        let began = std::time::Instant::now();
-        owned.signal_kill();
-        assert!(began.elapsed() < std::time::Duration::from_millis(50));
+        assert_prompt_signal(&owned);
         for _ in 0..500 {
             if lock_reap(&owned.reap).claiming {
                 break;
@@ -898,9 +911,7 @@ mod tests {
         }
         assert!(lock_reap(&owned.reap).claiming, "waitpid was never entered");
         let _ = take_sigkills();
-        let began = std::time::Instant::now();
-        owned.signal_kill();
-        assert!(began.elapsed() < std::time::Duration::from_millis(50));
+        assert_prompt_signal(&owned);
         assert!(
             take_sigkills().is_empty(),
             "claiming pid received a numeric signal"

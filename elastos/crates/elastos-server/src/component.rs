@@ -26,8 +26,6 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
     "elastos:bus/modules@2.0.0",
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
 ];
 
 /// The proof interface is separate from the free Bus world. Its core module
@@ -166,19 +164,11 @@ pub(crate) async fn read_v2_frame_for_home(
 /// A legal stored frame fits under this. A larger answer is refused.
 pub const V2_FRAME_ANSWER_MAX: usize = elastos_compute::providers::bus2_ui::MAX_ANSWER_BYTES;
 
-/// JSON nodes for one principal's resident. No grant id and no image bytes.
-pub async fn v2_frame_answer(
-    provider: &elastos_compute::providers::HostState,
-    principal: &str,
-    app: &str,
+/// JSON nodes for one principal's resident. Media bytes omit grant IDs and paths.
+pub fn v2_frame_answer(
+    frame: &elastos_compute::providers::bus2_ui::Frame,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let frame = provider.read_v2_frame(Some(principal), app).unwrap_or(
-        elastos_compute::providers::bus2_ui::Frame {
-            revision: 0,
-            nodes: Vec::new(),
-        },
-    );
-    let bytes = elastos_compute::providers::bus2_ui::encode_frame(&frame);
+    let bytes = elastos_compute::providers::bus2_ui::encode_frame(frame);
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
     }
@@ -207,6 +197,31 @@ pub(crate) fn validate_component_imports_for_manifest(
         enforce_bus_v1_sunset_for_today()?;
     }
     validate_imports(bytes, contract, manifest.access.is_some())
+}
+
+/// The first interface the app itself imports that is not in `provided`. The
+/// imports of a component inside it are satisfied inside it.
+#[cfg(unix)]
+pub(crate) fn interface_outside(bytes: &[u8], provided: &[&str]) -> Option<String> {
+    let mut depth = 0usize;
+    for payload in Parser::new(0).parse_all(bytes).map_while(|part| part.ok()) {
+        match payload {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentImportSection(section) if depth == 0 => {
+                for import in section.into_iter().flatten() {
+                    let name = import.name.name;
+                    if matches!(import.ty, ComponentTypeRef::Instance(_))
+                        && !provided.contains(&name)
+                    {
+                        return Some(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn validate_modular_component_imports(
@@ -533,15 +548,13 @@ mod tests {
             }],
         );
         let host_state = provider.host_state();
-        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
-            .await
-            .unwrap();
+        let frame = host_state.read_v2_frame(Some("owner"), handle.id.as_str());
+        let answer = v2_frame_answer(&frame.unwrap()).unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["nodes"][0]["disabled"], false);
         host_state.revoke_grant(&handle.id, "write");
-        let answer = v2_frame_answer(host_state.as_ref(), "owner", handle.id.as_str())
-            .await
-            .unwrap();
+        let frame = host_state.read_v2_frame(Some("owner"), handle.id.as_str());
+        let answer = v2_frame_answer(&frame.unwrap()).unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["nodes"][0]["disabled"], true);
     }
@@ -822,6 +835,7 @@ mod tests {
                     pending_store: pending.clone(),
                     capsule_id: capsule.to_string(),
                     session_id: capsule.to_string(),
+                    principal_did: None,
                     principal_id: principal.map(str::to_string),
                     manifest_capabilities: vec![AuthorityBound::from(
                         "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -896,7 +910,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let encoded = token.to_base64().expect("token encodes");
+        let encoded = crate::app_grant_id::id_for_app(&token).expect("the app's id");
         pending
             .grant_request(request.id.as_str(), token, GrantDuration::Session)
             .await
@@ -942,6 +956,7 @@ mod tests {
                 pending_store: pending.clone(),
                 capsule_id: handle.id.0.clone(),
                 session_id: handle.id.0.clone(),
+                principal_did: None,
                 principal_id: None,
                 manifest_capabilities: vec![AuthorityBound::from(
                     "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -980,6 +995,7 @@ mod tests {
             pending_store: pending.clone(),
             capsule_id: handle.id.0.clone(),
             session_id: handle.id.0.clone(),
+            principal_did: None,
             principal_id: None,
             manifest_capabilities: vec![AuthorityBound::from(
                 "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -1024,6 +1040,25 @@ mod tests {
     /// present is denied.
     #[tokio::test(flavor = "multi_thread")]
     async fn v2_guest_presents_then_a_revoked_grant_denies_the_next_present() {
+        presents_until_the_grant_is_revoked(false).await;
+    }
+
+    /// The pinned UI stores the same frame and checks the same grants.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pinned_guest_presents_then_a_revoked_grant_denies_the_next_present() {
+        presents_until_the_grant_is_revoked(true).await;
+    }
+
+    /// The journey guest under the names of the pinned packages. The pinned
+    /// UI has no table, card or status badge.
+    fn pinned_journey(wat: &str) -> String {
+        // The pinned packages say the same as the bus until 3.0 is released.
+        wat.replace("elastos:bus/ui@2.0.0", "elastos:ui/ui@0.2.0")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0")
+    }
+
+    async fn presents_until_the_grant_is_revoked(pinned: bool) {
         use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::bus2_ui::Block;
@@ -1122,6 +1157,7 @@ mod tests {
                     pending_store: pending.clone(),
                     capsule_id: capsule.to_string(),
                     session_id: capsule.to_string(),
+                    principal_did: None,
                     principal_id: principal.map(str::to_string),
                     manifest_capabilities: vec![AuthorityBound::from(
                         "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -1150,16 +1186,28 @@ mod tests {
             }));
         }
 
-        let bytes = wat::parse_str(include_str!(
-            "../../../tests/fixtures/components/v2-journey.wat"
-        ))
-        .expect("v2-journey.wat parses");
+        let journey = include_str!("../../../tests/fixtures/components/v2-journey.wat");
+        let journey = if pinned {
+            pinned_journey(journey)
+        } else {
+            journey.to_string()
+        };
+        let bytes = wat::parse_str(journey).expect("v2-journey.wat parses");
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        if pinned {
+            manifest.bus_contract = None;
+            manifest.wit_world_sha256 = None;
+            for id in ["elastos:core@0.1", "elastos:ui@0.2"] {
+                let digest = elastos_common::wit_interface_sha256(id).unwrap();
+                manifest.wit_interfaces.insert(id.to_string(), digest);
+            }
+        } else {
+            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        }
         let handle = provider
             .load_admitted(bytes, manifest)
             .await
@@ -1191,7 +1239,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let encoded = token.to_base64().expect("token encodes");
+        let encoded = crate::app_grant_id::id_for_app(&token).expect("the app's id");
         pending
             .grant_request(request.id.as_str(), token, GrantDuration::Session)
             .await
@@ -1328,27 +1376,22 @@ mod tests {
             .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
     }
 
+    /// Messages have an interface of their own. The Bus v2 contract does not
+    /// pin it, so it does not bring it.
     #[test]
-    fn v2_admits_messaging_inbox_import() {
-        let bytes = wat_imports(&[
-            "elastos:bus/types@2.0.0",
+    fn v2_refuses_what_it_does_not_pin() {
+        for name in [
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
-        ]);
-        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap_or_else(
-            |err| {
-                panic!("Bus v2 must admit the messaging inbox import, got: {err}");
-            },
-        );
-        let err = validate_component_imports_for_contract(
-            &wat_imports(&["elastos:carrier/call@0.1.0"]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("elastos:carrier/call@0.1.0"),
-            "guests must not import the low-level call, got: {err}"
-        );
+            "elastos:carrier/call@0.1.0",
+        ] {
+            let err = validate_component_imports_for_contract(
+                &wat_imports(&["elastos:bus/types@2.0.0", name]),
+                ELASTOS_BUS_V2_CONTRACT,
+            )
+            .unwrap_err();
+            assert!(err.contains(name), "{name} was refused as: {err}");
+        }
     }
 
     #[test]
@@ -1382,8 +1425,6 @@ mod tests {
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
             "elastos:bus/modules@2.0.0",
-            "elastos:messaging/types@0.1.0",
-            "elastos:messaging/inbox@0.1.0",
         ];
         assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
         validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)

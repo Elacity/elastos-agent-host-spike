@@ -1,4 +1,7 @@
 // Modular core bus package. Digests are pinned in elastos-common wit_pins.
+// Its interfaces say the same as elastos/wit-bus-v2/elastos-bus-v2.wit until
+// ElastOS 3.0 is released. After that release it is frozen: a change gets a
+// new version beside it.
 
 package elastos:core@0.1.0;
 
@@ -23,6 +26,8 @@ interface types {
     confirmed(string), // declared confirmation action
     toggle-changed(tuple<string, bool>),
     select-changed(tuple<string, string>),
+    cancelled(string), // file-picker action
+    file-picked(tuple<string, grant-id>), // action, grant; read via elastos://picker/selection
   }
 }
 interface capabilities {
@@ -37,7 +42,7 @@ interface providers {
 interface clock { now-ms: func() -> u64; sleep-until-ms: async func(deadline: u64); }
 interface random { fill: func(len: u32) -> list<u8>; }
 interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
-interface identity { record identity-context { principal: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
+interface identity { record identity-context { principal: option<string>, principal-did: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
 interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
 world core {
   import runtime; import identity; import capabilities; import providers;

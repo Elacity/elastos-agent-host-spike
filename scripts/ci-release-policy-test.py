@@ -1777,7 +1777,8 @@ class ReleasePolicyTests(unittest.TestCase):
         def title(step):
             return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
         first, second = whole(main), whole(agents)
-        own = ["allow confined engine tests", "cargo test with prototype-agents", "cargo test custody without product-bundle",
+        own = ["allow confined engine tests", "build the programs of the two-Home test",
+               "cargo test with prototype-agents", "cargo test custody without product-bundle",
                "Agent Host real guest and joined planner rows"]
         self.assertEqual([title(step) for step in second if step not in first], own)
         for name in own:
@@ -1789,9 +1790,10 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
         # Both prepare in the same order, and the agents job ends as the other one does.
         self.assertEqual(second[:6], first[:6])
-        self.assertEqual([title(step) for step in second[10:]],
+        self.assertEqual([title(step) for step in second[11:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
-                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
+                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential",
+                          "save the list of repeated tests"])
         allow = second[6]
         self.assertEqual(field(allow, "if"), "runner.environment == 'github-hosted'")
         self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
@@ -1840,6 +1842,13 @@ class ReleasePolicyTests(unittest.TestCase):
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lint") if step.startswith("name: ")]
         self.assertEqual(order[order.index(cap):order.index(cap) + 5],
                          [cap, "cargo clippy", "unsupported operating system arm", report, remove])
+        # The run at dd70aff67 lost it in lab-standin, whose scaffold journey compiles the lib-test.
+        for name in (cap, report, remove):
+            self.assertEqual(named("lab-standin", name), named("musl-check-linux", name), name)
+        self.assertIn("        run: |\n" + join, named("lab-standin", "generated Bus v2 scaffold journey"))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
+        self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
+        self.assertEqual(order[-3:], [report, remove, "save the list of repeated tests"])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
@@ -2529,15 +2538,18 @@ class ReleasePolicyTests(unittest.TestCase):
 
             def check(daemon_env, step_env=()):
                 # macOS hides the environment of platform binaries such as sleep.
-                daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                          env={**base, **daemon_env}) if daemon_env is not None else None
+                daemon = subprocess.Popen([sys.executable, "-c", "import time; print(1, flush=True); time.sleep(30)"],
+                                          env={**base, **daemon_env}, stdout=subprocess.PIPE) if daemon_env is not None else None
                 try:
+                    if daemon:  # the system shows its environment once the program runs
+                        daemon.stdout.readline()
                     return subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, timeout=10,
                                           env={**base, **dict(step_env), "DAEMON": str(daemon.pid) if daemon else ""}).returncode
                 finally:
                     if daemon:
                         daemon.kill()
                         daemon.wait()
+                        daemon.stdout.close()
 
             daemon = {"SCCACHE_DIR": str(root / "objects")}
             self.assertEqual(check(daemon), 0)
@@ -2874,7 +2886,7 @@ class ReleasePolicyTests(unittest.TestCase):
         for entry in ("scripts/release-upstream-input.py", "scripts/release-upstream-recipes.json",
                       "scripts/browser-upstream-build.py", "scripts/build/licenses/libcap-LICENSE.txt",
                       "scripts/build/crosvm-lifecycle-fds.patch",
-                      "scripts/release-host-prerequisites.sh", ".github/workflows/ci.yml"):
+                      "scripts/release-host-prerequisites.sh", "scripts/repeat-download.py", ".github/workflows/ci.yml"):
             with self.subTest(removed=entry):
                 self.assertIn(entry, upstream)
                 with self.assertRaisesRegex(AssertionError, "release-upstream-assets filter misses inputs: .*" + re.escape(entry)):
@@ -2931,6 +2943,19 @@ class ReleasePolicyTests(unittest.TestCase):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
         job = jobs(source)["v3-installed-paths"]
         self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
+        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has.
+        platforms = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/release-platform-input.py"))["PLATFORMS"].values()
+        rows = [dict(re.findall(r"(\w+): (\S+)", row))
+                for row in job.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
+        self.assertEqual(rows, [
+            {"result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine, "arch": arch, "target": target}
+            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))
+            for name, target, _ in platforms if name == "linux-" + arch])
+        self.assertEqual((field(job, "fail-fast"), field(job, "runs-on")), ("false", "${{ matrix.os }}"))
+        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", job)
+        only_one = [step for step in steps("v3-installed-paths", jobs(source)) if "matrix.arch ==" in step]
+        self.assertEqual([field(step, "if") for step in only_one], ["matrix.arch == 'amd64'"])
+        self.assertIn("docker pull --platform=linux/amd64", only_one[0])
         self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
         # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
         # its own rows, never the table.
@@ -2942,7 +2967,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for step in (libraries, browser):
             self.assertEqual(field(step, "continue-on-error"), "true")
         engine = "elastos/tools/browser-playwright-engine"
-        for line in (f"npm ci --ignore-scripts --prefix {engine}", f"npx --prefix {engine} playwright install chromium"):
+        for line in (f"python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix {engine}",
+                     f"npx --prefix {engine} playwright install chromium"):
             self.assertIn(f"          {line}\n", browser)
             self.assertIn(line, SOURCE)
         self.assertIn(f'"ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/{engine}/node_modules/playwright/index.mjs"', browser)
@@ -3618,6 +3644,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(callers, "CALLERS_BASE"),
                          "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}")
         self.assertIn('        run: |\n          [[ -z "$CALLERS_BASE" ]] || '
+                      'python3 -I scripts/repeat-download.py --limit 120 --total 400 '
                       'git fetch --no-tags --depth=1 origin "$CALLERS_BASE"\n', callers)
         self.assertIn('scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}\n', SOURCE_GATE)
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
@@ -3740,8 +3767,12 @@ class ReleasePolicyTests(unittest.TestCase):
             root = Path(directory)
             pin = root / "tools/capsule-builder/builder-pin.json"
             pin.parent.mkdir(parents=True)
-            # Only jq and recording shims are on PATH, even on a host with Docker.
+            # Only jq, the script that repeats a broken pull and recording shims are on PATH, even on a host with Docker.
             (root / "jq").symlink_to(shutil.which("jq"))
+            (root / "python3").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+            (root / "python3").chmod(0o700)
+            (root / "scripts").mkdir()
+            shutil.copyfile(REPO / "scripts/repeat-download.py", root / "scripts/repeat-download.py")
             for engine in ("podman", "docker"):
                 shim = root / engine
                 shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')
@@ -3886,6 +3917,15 @@ class ReleasePolicyTests(unittest.TestCase):
         ]
         for name, context, results, upstream, expected in cases:
             self.assertEqual(self.run_required(context, results, upstream), expected, name)
+        # The other jobs finish beside a red one, so one red job alone must be a red run: each of
+        # them, on a pull request and in the merge queue.
+        queue = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
+        for name, context, skips in (("pull request", pr, {**mac, **assets}),
+                                     ("merge queue", queue, {**mac, **assets, "pr-substance": "skipped",
+                                                             "engine-box-static": "skipped"})):
+            self.assertEqual(self.run_required(context, skips), 0, name)
+            for job in REQUIRED_NEEDS:
+                self.assertEqual(self.run_required(context, {**skips, job: "failure"}), 1, f"{job} red, {name}")
         # The installed-app jobs may be skipped only when installed-app-paths said so on a pull request.
         base = {**mac, **assets}
         installed = {job: "skipped" for job in INSTALLED_APP_JOBS}
@@ -4208,7 +4248,7 @@ class ReleasePolicyTests(unittest.TestCase):
             _, built = seen(texts={"scripts/setup-source-home.sh": (REPO / "scripts/setup-source-home.sh").read_text() + planted + "\n"})
             self.assertEqual(built - test_targets, {("scripts/setup-source-home.sh", line or planted)})
 
-    def test_pull_request_runs_cancel_at_the_first_failed_job(self):
+    def test_pull_request_runs_cancel_only_when_the_source_gate_fails(self):
         watcher = JOBS["cancel-on-failure"]
         self.assertNotIn("actions/checkout@", watcher)
         self.assertEqual(watcher.split("    permissions:\n", 1)[1].split("    steps:\n", 1)[0], "      actions: write\n")
@@ -4220,49 +4260,71 @@ class ReleasePolicyTests(unittest.TestCase):
                        "github.event.pull_request.head.repo.full_name": head})
                 self.assertEqual(job_runs("cancel-on-failure", context),
                                  event == "pull_request" and head == "elastos/elastos-runtime", (event, head))
+        cancelled = ["repos/elastos/elastos-runtime/actions/runs/7/cancel"]
         watch = ("cancel-on-failure", "in_progress", None)
-        gate = ("source-gate", "completed", "success")
-        macos = ("source-home-macos", "in_progress", None)
-        for conclusion in ("failure", "timed_out"):
-            status, cancels, used = self.run_cancel_watcher(
-                [[watch, gate, macos], [watch, gate, ("lint", "completed", conclusion), macos]])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 2))
-        # A failed source-gate cancels the compile jobs that start beside it; a watcher that
-        # ignored it would see them finish and exit after two quiet polls, cancelling nothing.
-        for name, conclusion in ((name, conclusion) for name in GATES
-                                 for conclusion in ("failure", "timed_out")):
-            gate_failed = (name, "completed", conclusion)
-            finished = [watch, gate_failed, ("lint", "completed", "success")]
-            status, cancels, used = self.run_cancel_watcher(
-                [[watch, gate_failed, ("lint", "in_progress", None),
-                  ("source-home-linux (ubuntu-24.04)", "in_progress", None)], finished, finished])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1),
-                             f"a {name} {conclusion} must cancel the pull request run")
-        # A completed gate before dependent jobs appear is not the end of the run.
-        done = [watch, gate, ("source-home-macos", "completed", "success"), ("lint", "completed", "cancelled")]
-        status, cancels, used = self.run_cancel_watcher([[watch, gate], [watch, gate, macos], done, done])
-        self.assertEqual((status, cancels, used), (0, [], 4))
-        # cargo-audit, and core-size's budget verdict alone, report in their own red job without cancelling.
+        lint = ("lint", "in_progress", None)
+        journey = ("source-home-linux (ubuntu-24.04)", "in_progress", None)
+
+        def gates(state, one=None, its=None):
+            """The three gate jobs in one state, but for the job named one."""
+            return [(name, *(its if name == one else state)) for name in GATES]
+
+        running, passed = ("in_progress", None), ("completed", "success")
+        # A red source-gate, or a red part of it, cancels at the poll that shows it, whatever the
+        # two others do. A watcher that ignored it would read on and cancel nothing.
+        for name in GATES:
+            for conclusion in ("failure", "timed_out"):
+                for rest in (running, passed):
+                    red = gates(rest, name, ("completed", conclusion))
+                    settled = [watch, *gates(passed, name, ("completed", conclusion)), ("lint", *passed)]
+                    self.assertEqual(
+                        self.run_cancel_watcher([[watch, *gates(running), lint, journey],
+                                                 [watch, *red, lint, journey], settled, settled]),
+                        (0, cancelled, 2), f"a {name} {conclusion} must cancel the pull request run")
+        # Every other job may be red while the gate still runs and after it has passed: nothing is
+        # cancelled, and the watch ends with the gate while the other jobs run on.
+        later = sorted(set(JOBS) - {*GATES, "cancel-on-failure"})
+        self.assertEqual(len(later), len(REQUIRED_NEEDS) - len(GATES) + 1)  # and required itself
         verdict = "core size against elastos/CORE-BUDGET"
-        tests = [("core-size tests", "success"), ("measure the core", "success"), (verdict, "failure")]
-        for job in (("cargo-audit", "completed", "failure"), ("core-size", "completed", "failure", tests),
-                    ("required", "completed", "failure")):
-            red = [watch, gate, job, ("source-home-macos", "completed", "success")]
-            self.assertEqual(self.run_cancel_watcher([red, red]), (0, [], 2), job)
-        # Any other core-size failure cancels: its counter tests, a refusal while measuring, a timeout.
-        for job in (("core-size", "completed", "failure", [("core-size tests", "failure")]),
-                    ("core-size", "completed", "failure", [("measure the core", "failure"), (verdict, "skipped")]),
-                    ("core-size", "completed", "timed_out", [(verdict, "cancelled")])):
-            settled = [watch, gate, job, ("source-home-macos", "completed", "success")]
-            status, cancels, used = self.run_cancel_watcher([[watch, gate, job, macos], settled, settled])
-            self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1))
-        # The budget mode is the job's: enforce, so a failed verdict is the verdict-only failure above.
+        for conclusion in ("failure", "timed_out"):
+            reds = [(name, "completed", conclusion) for name in later]
+            reds += [("core-size", "completed", conclusion, [(step, "failure")])
+                     for step in ("core-size tests", "measure the core", verdict)]
+            self.assertEqual(
+                self.run_cancel_watcher([[watch, *gates(running), *reds, journey],
+                                         [watch, *gates(passed), *reds, journey],
+                                         [watch, *gates(passed), *reds]]),
+                (0, [], 2), f"a later {conclusion} must let the other jobs finish")
+            # A red job before it does not hide a red gate.
+            for name in GATES:
+                red = gates(running, name, ("completed", conclusion))
+                self.assertEqual(self.run_cancel_watcher([[watch, *gates(running), *reds, journey],
+                                                          [watch, *red, *reds, journey]]),
+                                 (0, cancelled, 2), name)
+        # Two ended gate jobs are not the whole gate: the watch goes on until the third has ended.
+        for name in GATES:
+            waiting = [watch, *gates(passed, name, running), lint]
+            red = [watch, *gates(passed, name, ("completed", "failure")), lint]
+            self.assertEqual(self.run_cancel_watcher([waiting, waiting, red]), (0, cancelled, 3), name)
+            self.assertEqual(self.run_cancel_watcher([waiting, waiting, [watch, *gates(passed), lint]]),
+                             (0, [], 3), name)
+        # A listing without the whole gate ends after two polls in a row with no unfinished job; a
+        # completed job before dependent jobs appear is not the end of the run.
+        part = ("source-gate", *passed)
+        done = [watch, part, ("source-home-macos", *passed), ("lint", "completed", "cancelled")]
+        self.assertEqual(self.run_cancel_watcher([[watch, part], [watch, part, lint], done, done]), (0, [], 4))
+        # No matrix stops its other rows at the first red one, and no job but the watcher can cancel the run.
+        self.assertEqual({job: field(block, "fail-fast") for job, block in JOBS.items() if "\n    strategy:\n" in block},
+                         dict.fromkeys(("release-upstream-assets", "source-home-linux", "source-home-linux-arm64",
+                                        "engine-box-static"), "false"))
+        self.assertEqual([job for job, block in JOBS.items() if "actions: write" in block], ["cancel-on-failure"])
+        # The budget mode is the job's: enforce, so a failed verdict is a red job.
         # Refusals and an unknown mode fail the measure step in both modes.
         self.assertIn("    env:\n      # enforced since 25 Nov 2026 (Sash); it was advisory before\n"
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step. On a pull request that step passes --base into --check.
+        # The verdict is the last step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
         verdict_run = (
@@ -4272,7 +4334,6 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(steps("core-size")[-1], "run"), verdict_run)
         planted = SOURCE.replace(verdict_run, verdict_run + " || true")
         self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
-        self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
 
     def test_upg1_requires_all_three_native_update_results(self):
         arm = "update-hop-linux-arm64"
@@ -4640,7 +4701,19 @@ class ReleasePolicyTests(unittest.TestCase):
         workflow_jobs = jobs(source)
         self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
         # A failed engine job must not take the other rows of the table with it.
-        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "engine-llama-amd64")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64]")
+        # The ARM64 engine: the machine, the container and the recipe of ci.yml, whose cache this job reads but never writes.
+        def recipe(source_jobs):
+            job = source_jobs["engine-llama-arm64"]
+            named = {step.splitlines()[0]: step for step in steps("engine-llama-arm64", source_jobs)}
+            restore = named["name: restore pinned ARM64 engine"]
+            return ([field(job, name) for name in ("runs-on", "image", "BUILD_CONTAINER_IMAGE", "ENGINE_BUILD_TOOLS")],
+                    [run_script(named[f"name: {name}"]) for name in (
+                        "install engine build tools", "bind engine cache to build recipe",
+                        "build and validate pinned ARM64 engine")],
+                    [field(restore, name) for name in ("uses", "path", "key")])
+        self.assertEqual(recipe(workflow_jobs), recipe(JOBS))
+        self.assertNotIn("actions/cache/save@", source)
         self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
         all_steps = steps("v3-installed-paths", workflow_jobs)
         download, = [step for step in all_steps if "actions/download-artifact@" in step]
@@ -4652,21 +4725,24 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(field(step, "continue-on-error"), "true")
         self.assertNotIn("V3_ENGINE", install)
         script, repo = run_script(check), WORKFLOW.parents[2]
-        for engine, model, given in ((0, 0, True), (1, 0, False), (0, 1, False)):
-            with self.subTest(engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
+        for arch, engine, model, given in ((arch, *case) for arch in ("amd64", "arm64")
+                                           for case in ((0, 0, True), (1, 0, False), (0, 1, False))):
+            with self.subTest(arch=arch, engine=engine, model=model), tempfile.TemporaryDirectory() as directory:
                 root, env_file = Path(directory), Path(directory) / "env"
                 (root / "scripts/build").mkdir(parents=True)
                 shutil.copy2(repo / "scripts/release-upstream-recipes.json", root / "scripts")
                 (root / "scripts/build/build-llama-server-bundle.sh").write_text(
-                    f'[[ "$CI_LLAMA_AMD64_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || exit 9\nexit {engine}\n')
+                    f'[[ "$CI_LLAMA_{arch.upper()}_SHA256" =~ ^[0-9a-f]{{64}}$ && "$*" == '
+                    f'"--platform linux-{arch} --verify-archive $RUNNER_TEMP/llama-{arch}-bundle" ]] || exit 9\nexit {engine}\n')
                 for path, status in ((root / "scripts/pinned-model-consumer-proof.sh", model), (root / "sudo", 0)):
                     path.write_text(f"#!/bin/sh\nexit {status}\n")
                     path.chmod(0o700)
                 env_file.write_text("")
                 done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=30, env={
                     **os.environ, "PATH": directory + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": directory,
-                    "GITHUB_ENV": str(env_file)})
+                    "GITHUB_ENV": str(env_file), "ENGINE_ARCH": arch})
                 self.assertEqual(done.returncode == 0, given, done.stderr)
+                self.assertEqual(f"ubuntu22.04-{arch}-cpu" in env_file.read_text(), given)
                 names = [line.split("=")[0] for line in env_file.read_text().splitlines()]
                 self.assertEqual(names, ["V3_ENGINE_ARCHIVE", "V3_ENGINE_MODEL"] if given else [])
 
@@ -5142,7 +5218,7 @@ class InstalledJourneyTests(unittest.TestCase):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
                 home, data, evidence, _ = self.fixture(Path(temp), platform)
                 child = self.execute(home, data, evidence)
-                self.sign.assert_called_once_with(home, data)
+                self.sign.assert_called_once_with(home, data, package_documents=True)
                 self.assertEqual(self.gateway.call_args.args[0][:2],
                                  [str(data / "bin/elastos"), "gateway"])
                 self.assertEqual(self.node.call_args.args[0][:2],
@@ -6680,6 +6756,292 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                             continue
                     with self.assertRaises(RuntimeError):
                         owner.observe_once()
+
+    def test_finite_census_accepts_a_private_copy_only_in_its_place_with_installed_bytes(self):
+        # The second Runtime, which runs the apps, keeps its private copies in its own data folder.
+        second = "managed-runtimes/home/home/.local/share/elastos"
+        rules = {"bytes": "its bytes are not those of the installed program", "gone": "its file or the installed one is gone",
+                 "folder": "in another place or under another name", "name": "in another place or under another name",
+                 "program": "in another place or under another name", "runtime": "in another place or under another name"}
+        cases = [*itertools.product((("ipfs-provider", "provider"), ("kubo", "kubo")), ("", second), (None, "ended", *rules)),
+                 *itertools.product((("tunnel-provider", "provider"), ("cloudflared", "cloudflared"), ("media-provider", "provider")),
+                                    ("", second), (None,))]
+        for (name, copy), runtime, fault in cases:
+            with self.subTest(name=name, runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                if fault == "runtime":
+                    runtime = "managed-runtimes/other/home/.local/share/elastos"
+                # Three of them share the file name of their copy, so all are installed.
+                for program in self.journey["COPIED_PROGRAMS"]:
+                    (owner.data / "bin" / program).write_bytes(program.encode())
+                installed = owner.data / "bin" / ("unlisted-tool" if fault == "program" else name)
+                installed.write_bytes(name.encode())
+                folder = owner.data / runtime / "provider-copies" / ("elastos-other-aB3dE6" if fault == "folder" else "elastos-provider-aB3dE6")
+                folder.mkdir(parents=True)
+                executable = folder / ("other" if fault == "name" else installed.name if fault == "program" else copy)
+                executable.write_bytes(b"changed" if fault == "bytes" else name.encode())
+                rows = self.process_rows(owner)
+                rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                 device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                if fault in ("ended", "gone"):
+                    executable.unlink()
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if fault == "ended":
+                        # Quiet when it is bound, gone within the wait that follows.
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104 and timeout == 250
+                        with mock.patch.object(owner, "exiting_outside_census", return_value=True):
+                            self.assertNotIn(104, owner.observe_once())
+                        self.assertNotIn(104, owner.known)
+                    elif fault:
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: .*, started by bin/elastos: .*" + rules[fault]):
+                            owner.observe_once()
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["role"], "other")
+                        self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(name.encode()).hexdigest())
+
+    def test_finite_census_refuses_other_programs_in_the_second_runtimes_folder(self):
+        for place in ("bin/localhost-provider", "bin/stranger", "libexec/engine/llama-server"):
+            with self.subTest(place=place), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                executable = owner.data / "managed-runtimes/home/home/.local/share/elastos" / place
+                executable.parent.mkdir(parents=True)
+                # The bytes are installed ones: the place alone refuses it.
+                executable.write_bytes((owner.data / "bin/elastos").read_bytes())
+                rows = self.process_rows(owner)
+                rows[104] = dict(rows[102], pid=104, start_ticks=804, executable=str(executable),
+                                 device=executable.stat().st_dev, inode=executable.stat().st_ino)
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    with self.assertRaisesRegex(RuntimeError, re.escape(place) + ", started by bin/elastos: not a place Home starts programs from"):
+                        owner.observe_once()
+
+    def test_finite_census_checks_every_program_it_saw_before_it_leaves_an_ended_process_out(self):
+        # Each way out: the process ends before its handle, at it, at the second look,
+        # after an earlier census, before its command line, or with its copy.
+        ways = ("no_handle", "ended_at_handle", "ended_at_second_look", "known", "command", "first_copy_gone")
+        for way, stranger in itertools.product(ways, (False, True)):
+            with self.subTest(way=way, stranger=stranger), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                copy = owner.data / "provider-copies/elastos-provider-aB3dE6/provider"
+                copy.parent.mkdir(parents=True)
+                for path in (owner.data / "bin/ipfs-provider", owner.data / "stranger", copy):
+                    path.write_bytes(b"fixture provider")
+                rows = self.process_rows(owner)
+
+                def program(path):
+                    return dict(rows[102], pid=104, start_ticks=804, executable=str(path),
+                                device=path.stat().st_dev, inode=path.stat().st_ino)
+
+                seen = program(owner.data / ("stranger" if stranger else "bin/ipfs-provider"))
+                looks = [seen]
+                if way == "first_copy_gone":
+                    looks = [program(copy), seen]
+                    copy.unlink()
+                elif way == "ended_at_second_look":
+                    looks = [seen, None]
+                elif way == "known":
+                    owner.known[104] = dict(program(copy), exe_sha256="earlier", role="other")
+                    owner.fds[104] = 1104
+
+                def identity(pid, **_):
+                    if pid != 104:
+                        return dict(rows[pid])
+                    look = looks.pop(0) if len(looks) > 1 else looks[0]
+                    if look is None:
+                        raise FileNotFoundError("fixture process ended")
+                    return dict(look)
+
+                def handle(pid, flags):
+                    if pid == 104 and way == "no_handle":
+                        raise ProcessLookupError("fixture process ended")
+                    return pid + 1000
+
+                asked = []
+
+                def exited(fd, timeout=0):
+                    if fd != 1104:
+                        return False
+                    asked.append(timeout)
+                    # In these ways it still runs when its handle is opened.
+                    return len(asked) > 1 or way in ("ended_at_handle", "known")
+
+                with self.observations(owner, {**rows, 104: seen}):
+                    read = self.globals["bounded_text"]
+
+                    def text(path, *limits):
+                        if way == "command" and Path(path) == Path("/proc/104/cmdline"):
+                            raise FileNotFoundError("fixture process ended")
+                        return read(path, *limits)
+
+                    with mock.patch.dict(self.globals, {"linux_process_identity": identity, "pidfd_exited": exited, "bounded_text": text}), \
+                            mock.patch.object(os, "getuid", return_value=1001), mock.patch.object(os, "close"), \
+                            mock.patch.object(os, "pidfd_open", side_effect=handle, create=True):
+                        if stranger:
+                            with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: stranger, started by bin/elastos: not a place"):
+                                owner.observe_once()
+                        else:
+                            self.assertNotIn(104, owner.observe_once())
+
+    def test_finite_census_names_the_program_it_refuses_and_nothing_private(self):
+        fixed = "finite journey child executable is outside installed artifacts"
+        key = "Ab1" * 12
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp).resolve() / "ci-person/elastos"
+            for program, parent, seen in (
+                    (data / "managed-runtimes/home/home/.local/share/elastos/provider-copies/elastos-provider-aB3dE6/provider", data / "bin/elastos",
+                     "managed-runtimes/home/home/.local/share/elastos/provider-copies/elastos-provider-*/provider, started by bin/elastos"),
+                    ("/usr/bin/hostname", None, "outside Home: hostname, started by an unknown program"),
+                    (f"{data}/bin/kubo (deleted)", data / "bin/kubo", "bin/kubo (deleted), started by bin/kubo"),
+                    (data.parent / "tool", f"/home/ci-person/{key}", "outside Home: tool, started by outside Home: <name>"),
+                    (data / key / "did:key:z6MkPrivate/tool", data / "a\nb", "<name>/<name>/tool, started by <name>")):
+                with self.subTest(seen=seen):
+                    error = self.journey["UnknownProgram"](data, program, parent, "a rule")
+                    failure = self.journey["finite_observer_failure"]("census", error, (data.parent, data))
+                    self.assertEqual(failure, {"phase": "census", "type": "RuntimeError", "message": f"{fixed}: {seen}: a rule"})
+                    self.assertEqual(self.globals["failure_suffix"](failure), f" (census: RuntimeError: {fixed}: {seen}: a rule)")
+                    for private in ("ci-person", key, "z6Mk", str(data)):
+                        self.assertNotIn(private, str(error))
+        # The same words from anywhere else are still redacted.
+        other = self.journey["finite_observer_failure"]("census", RuntimeError(f"{fixed}: /home/ci-person/tool"))
+        self.assertEqual(other["message"], "observer detail redacted")
+
+    def test_finite_census_asks_root_which_program_hides_and_accepts_only_the_app_worker(self):
+        second = "managed-runtimes/home/home/.local/share/elastos"
+        for runtime, fault in itertools.product(("", second, "managed-runtimes/other/home/.local/share/elastos"), (
+                None, "path", "file", "checksum", "ended", "gone", "path_then_ended", "refused", "missing", "sudo", "uid", "replaced", "replaced_binding")):
+            if "other" in runtime and fault:
+                continue
+            with self.subTest(runtime=runtime, fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                worker = owner.data / runtime / "bin/elastos-component-worker"
+                worker.parent.mkdir(parents=True, exist_ok=True)
+                worker.write_bytes(b"fixture app worker")
+                checksum = "sha256:" + hashlib.sha256(b"other" if fault == "checksum" else worker.read_bytes()).hexdigest()
+                manifest = json.loads((owner.data / "components.json").read_text())
+                manifest["external"][worker.name] = {"platforms": {"linux-amd64": {"checksum": checksum}}}
+                (owner.data / "components.json").write_text(json.dumps(manifest))
+                file = worker.stat()
+
+                def command(*arguments):
+                    asked.append(arguments)
+                    self.assertEqual(arguments, (sys.executable, "-I", "-c", self.journey["ROOT_LOOK"], "/proc/104/exe"))
+                    if fault == "sudo":
+                        raise subprocess.CalledProcessError(1, "sudo")
+                    # The first sighting asks twice: once before and once after the pidfd.
+                    replaced = len(asked) > {"replaced": 2, "replaced_binding": 1}.get(fault, 99)
+                    other = replaced or fault in ("path", "path_then_ended")
+                    seen = {"path": "/usr/bin/other" if other else str(worker), "file": [file.st_dev, file.st_ino + (fault == "file")]}
+                    if fault == "path_then_ended":
+                        seen = {"path": seen["path"], "errno": errno.ENOENT}
+                    elif fault in ("ended", "gone", "refused"):
+                        seen = {"errno": {"ended": errno.ENOENT, "gone": errno.ESRCH, "refused": errno.EACCES}[fault]}
+                    return json.dumps(seen) + "\n"
+
+                asked = []
+                owner.command = mock.Mock(side_effect=command)
+                rows = self.process_rows(owner)
+                if fault == "missing":
+                    worker.unlink()
+                hidden = {key: value for key, value in dict(rows[102], pid=104, start_ticks=804).items()
+                          if key not in ("executable", "device", "inode")}
+                if fault == "uid":
+                    hidden["uid"] = 9999
+
+                def identity(pid, protected=None, **_):
+                    return dict(hidden, **protected(hidden)) if pid == 104 else dict(rows[pid])
+
+                with self.observations(owner, {**rows, 104: hidden}), \
+                        mock.patch.dict(self.globals, {"linux_process_identity": identity}), \
+                        mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "close"), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if fault in ("ended", "gone", "path_then_ended", "refused", "sudo"):
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == 1104
+                    if fault in ("ended", "gone"):
+                        self.assertNotIn(104, owner.observe_once())
+                    elif fault in ("refused", "sudo"):
+                        # The process ends meanwhile, but a failed look is no answer.
+                        with self.assertRaises(PermissionError if fault == "refused" else subprocess.CalledProcessError):
+                            owner.observe_once()
+                    elif fault == "uid":
+                        with self.assertRaisesRegex(RuntimeError, "UID differs"):
+                            owner.observe_once()
+                        self.assertEqual(asked, [])
+                    elif fault == "replaced":
+                        # Same PID, UID and start tick, another program: a later look sees it.
+                        self.assertIn(104, owner.observe_once())
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                            owner.observe_once()
+                    elif fault or "other" in runtime:
+                        rule = {"file": "it is not the app worker's installed file", "missing": "the app worker is not installed there",
+                                "checksum": "its bytes are not those of the installed program"}.get(fault, "it hides its file and is not the app worker")
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts: .*, started by bin/elastos: " + rule):
+                            owner.observe_once()
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["executable"], str(worker.resolve()))
+                        self.assertIn(104, owner.observe_once())
+                        self.assertEqual(len(asked), 3)
+
+    def test_the_look_as_root_says_what_it_saw_or_the_system_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            program, link = Path(temp) / "program", Path(temp) / "exe"
+            program.write_bytes(b"fixture; never executed")
+            link.symlink_to(program)
+            look = lambda: json.loads(subprocess.run([sys.executable, "-I", "-c", self.journey["ROOT_LOOK"], str(link)],
+                                                     capture_output=True, text=True, check=True, timeout=20).stdout)
+            self.assertEqual(look(), {"path": str(program), "file": [program.stat().st_dev, program.stat().st_ino]})
+            program.unlink()
+            self.assertEqual(look(), {"path": str(program), "errno": errno.ENOENT})
+            link.unlink()
+            self.assertEqual(look(), {"errno": errno.ENOENT})
+
+    def test_finite_census_checks_both_programs_when_one_starts_during_binding(self):
+        for before, after in (("bin/elastos", "bin/ipfs-provider"), ("bin/elastos", "stranger"), ("stranger", "bin/ipfs-provider")):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                (owner.data / "bin/ipfs-provider").write_bytes(b"fixture provider")
+                (owner.data / "stranger").write_bytes(b"unowned fixture")
+                rows = self.process_rows(owner)
+
+                def program(name):
+                    path = owner.data / name
+                    return dict(rows[102], pid=104, start_ticks=804, executable=str(path),
+                                device=path.stat().st_dev, inode=path.stat().st_ino)
+
+                looks = [program(before), program(after)]
+                with self.observations(owner, {**rows, 104: looks[1]}), \
+                        mock.patch.dict(self.globals, {"linux_process_identity": lambda pid, **_: dict(
+                            rows[pid] if pid != 104 else looks.pop(0) if len(looks) > 1 else looks[0])}), \
+                        mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "close"), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    if "stranger" in (before, after):
+                        with self.assertRaisesRegex(RuntimeError, "outside installed artifacts"):
+                            owner.observe_once()
+                        self.assertNotIn(104, owner.known)
+                    else:
+                        self.assertEqual(owner.observe_once()[104]["executable"], str(owner.data / after))
+                        self.assertEqual(owner.known[104]["exe_sha256"], hashlib.sha256(b"fixture provider").hexdigest())
+
+    def test_finite_identity_keeps_a_removed_copy_and_needs_a_name_for_a_hidden_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc, executable = Path(temp) / "proc", Path(temp) / "copy"
+            executable.write_bytes(b"fixture; never executed")
+            self.proc_process(proc, executable=executable)
+            read = self.journey["linux_process_identity"]
+            identity = read(100, proc)
+            with mock.patch.object(Path, "resolve", side_effect=FileNotFoundError("removed")):
+                self.assertTrue(self.journey["same_process"](identity, read(100, proc, retained=identity)))
+                for retained in (None, dict(identity, inode=identity["inode"] + 1), dict(identity, start_ticks=1)):
+                    with self.assertRaises(FileNotFoundError):
+                        read(100, proc, retained=retained)
+            with mock.patch.object(Path, "resolve", side_effect=PermissionError("hidden")):
+                with self.assertRaises(PermissionError):
+                    read(100, proc, retained=identity)
+                named = {"executable": "/fixture/worker", "device": 1, "inode": 2}
+                hidden = read(100, proc, protected=lambda row: named)
+                self.assertEqual({key: hidden[key] for key in named}, named)
 
     def test_finite_census_omitted_child_accepts_only_same_birth_zombie(self):
         for state, ticks in (("Z", 803), ("S", 803), ("Z", 804)):
@@ -8339,6 +8701,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
     "installed Documents typed frame and removed web paths": "core",
+    "installed app worker": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "local AI engine box on an installed Home": "core",
@@ -8355,7 +8718,7 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths", "installed app worker",
                      "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "local AI engine box on an installed Home",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}

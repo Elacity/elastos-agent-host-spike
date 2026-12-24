@@ -643,15 +643,7 @@ impl CapabilityManager {
     /// grant it lists is one the record's session can still use the token
     /// for; it is not one that covers the record's own action or resource. No
     /// use is counted and nothing is audited.
-    pub async fn can_still_validate_for_caller(
-        &self,
-        token: &CapabilityToken,
-        caller_capsule_id: &str,
-    ) -> bool {
-        self.can_still_validate_for_principal(token, caller_capsule_id, None)
-            .await
-    }
-
+    ///
     /// Read-only form of `validate_for_principal`. `None` matches only an unbound token.
     pub async fn can_still_validate_for_principal(
         &self,
@@ -1146,7 +1138,7 @@ mod tests {
         let live = mint();
         assert!(
             manager
-                .can_still_validate_for_caller(&live, "test-capsule")
+                .can_still_validate_for_principal(&live, "test-capsule", None)
                 .await,
             "a token this runtime minted for this caller is live"
         );
@@ -1193,7 +1185,7 @@ mod tests {
         for (token, message) in cases {
             assert!(
                 !manager
-                    .can_still_validate_for_caller(&token, "test-capsule")
+                    .can_still_validate_for_principal(&token, "test-capsule", None)
                     .await,
                 "{message}"
             );
@@ -2355,7 +2347,7 @@ mod tests {
         );
         assert!(
             !manager
-                .can_still_validate_for_caller(&token, "test-capsule")
+                .can_still_validate_for_principal(&token, "test-capsule", None)
                 .await
         );
         let audited = manager.audit_log().recent_events(100).iter().any(|event| {
@@ -2455,7 +2447,11 @@ mod tests {
             expected
         );
         assert!(!manager.can_still_validate(&stored).await);
-        assert!(!manager.can_still_validate_for_caller(&stored, caller).await);
+        assert!(
+            !manager
+                .can_still_validate_for_principal(&stored, caller, None)
+                .await
+        );
         assert_eq!(manager.store.get_use_count(stored.id()).await, 0);
 
         assert_eq!(

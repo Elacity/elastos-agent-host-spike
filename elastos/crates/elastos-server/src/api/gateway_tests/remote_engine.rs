@@ -272,7 +272,7 @@ async fn remote_engine_launch_response(
         .store(missing_launch_status, SeqCst);
     let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
         "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
-    let result = tokio::time::timeout(Duration::from_secs(2), call(launch))
+    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
         .await
         .expect("invoke must wake after the detached launch worker completes");
     assert_eq!(
@@ -610,14 +610,14 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     let race_base = json!({"op":"launch","principal_id":grant.requester_principal_id,"grant_id":grant.grant_id,"page_id":race_page,"lifecycle_generation":generation});
     let before = provider.calls.lock().await.len();
     let mut launching = tokio::spawn(call(race_base.clone()));
-    tokio::time::timeout(Duration::from_secs(2), launch_pause.entered.notified())
+    timeout_in_home_time(Duration::from_secs(2), launch_pause.entered.notified())
         .await
         .unwrap();
     let mut cancel = race_base;
     cancel["op"] = json!("close_page");
     cancel["cancel_preparation"] = json!(true);
     let cancelling = tokio::spawn(call(cancel));
-    tokio::time::timeout(Duration::from_secs(2), cancel_pause.entered.notified())
+    timeout_in_home_time(Duration::from_secs(2), cancel_pause.entered.notified())
         .await
         .unwrap();
     launch_pause.resume.notify_one();
@@ -626,7 +626,7 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         .iter()
         .any(|r| r["op"] == "launch");
     cancel_pause.resume.notify_one();
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), cancelling)
+    let cancelled = timeout_in_home_time(Duration::from_secs(2), cancelling)
         .await
         .unwrap()
         .unwrap()
@@ -1366,4 +1366,95 @@ async fn remote_engine_status_after_restart_uses_settlement_authority() {
             .contains("Engine retained owner unavailable"),
         "status without settlement authority stays unavailable"
     );
+}
+
+/// Prepare holds the selection the Engine was asked with. A selection changed
+/// before launch is refused, and the Engine never receives the launch message.
+#[tokio::test]
+async fn remote_launch_refuses_a_selection_changed_after_prepare() {
+    let root = tempfile::tempdir().unwrap();
+    config(root.path());
+    install_browser_home_fixture(root.path());
+    let provider = Arc::new(RemoteEngineFixture::default());
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider("browser-engine", provider.clone())
+        .await
+        .unwrap();
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
+        .await
+        .unwrap();
+    let (trusted, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted, "remote-engine-binding");
+    let now = now_ts();
+    let grant = crate::carrier::BrowserEngineGrant {
+        provider_principal_id: "provider".into(),
+        requester_principal_id: "consumer".into(),
+        requester_endpoint: iroh::SecretKey::from_bytes(&[45; 32]).public(),
+        grant_id: "grant:remote-engine".into(),
+        revision: now,
+        expires_at: now.saturating_add(3600),
+        execution_allowed: true,
+    };
+    let generation = format!("sha256:{}", "d".repeat(64));
+    let page_id = format!(
+        "page:vz-{}",
+        hex::encode(Sha256::digest(format!("{generation}\npage")))
+    );
+    let prepare = json!({"op":"prepare_launch","principal_id":grant.requester_principal_id,"grant_id":grant.grant_id,
+        "lifecycle_generation":generation,"page_id":page_id,
+        "vm_id":format!("browser-vm-{}",hex::encode(Sha256::digest(format!("{generation}\nvm")))),
+        "profile_key":elastos_common::browser_profile_key_from_value(&grant.requester_principal_id),"adapter_id":"mock-browser-engine",
+        "stream_id":"stream:remote-engine-changed-selection","target":"tls://example.com:443","url":"https://example.com/",
+        "viewport":{"width":1280,"height":720},"display_mode":"webrtc_remote_display","guarantee_level":"mechanism_microvm"});
+    let call = |request: Value| {
+        let root = root.path().to_owned();
+        let registry = registry.clone();
+        let endpoint = endpoint.clone();
+        let network = network.clone();
+        let grant = grant.clone();
+        async move {
+            gateway_browser_remote::invoke(
+                &root,
+                registry,
+                endpoint,
+                grant.requester_endpoint,
+                network,
+                Some(grant),
+                &request,
+            )
+            .await
+        }
+    };
+    assert_eq!(call(prepare).await.unwrap()["status"], "ok");
+    std::fs::write(
+        root.path().join("config/browser-engine-adapter.json"),
+        b"{\"adapters\": []}",
+    )
+    .unwrap();
+    let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
+        "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
+    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
+        .await
+        .expect("invoke must wake after the detached launch worker completes");
+    let value = result.expect("remote launch returns the Engine refusal");
+    assert_eq!(value["status"], "error", "{value}");
+    assert_eq!(value["code"], "browser_engine_unavailable", "{value}");
+    assert_eq!(
+        value["message"], "Remote Engine launch requires reconciliation",
+        "{value}"
+    );
+    assert_eq!(
+        provider
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request["op"] == "launch")
+            .count(),
+        0,
+        "the Engine received the launch message"
+    );
+    endpoint.close().await;
 }

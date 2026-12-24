@@ -1,0 +1,2 @@
+delta = 22
+reason = "Reclaim expired and settled picker records at capacity while keeping live grants in both indexes"

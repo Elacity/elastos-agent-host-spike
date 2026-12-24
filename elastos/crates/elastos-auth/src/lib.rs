@@ -224,6 +224,9 @@ pub struct AuthSessionGrantV1 {
     pub grant_id: String,
     pub session_id: String,
     pub principal_id: String,
+    /// The public identity of this session's person, once they have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub proof_binding_id: String,
     pub issued_at: u64,
     pub expires_at: u64,
@@ -231,6 +234,11 @@ pub struct AuthSessionGrantV1 {
 }
 
 impl AuthSessionGrantV1 {
+    pub fn with_principal_did(mut self, did: Option<String>) -> Self {
+        self.principal_did = did;
+        self
+    }
+
     pub const SCHEMA: &'static str = "elastos.auth.session-grant/v1";
 }
 
@@ -454,6 +462,43 @@ pub struct RecoveryKitV1 {
     pub crypto: PrincipalRootCryptoProfileV1,
     pub created_at: u64,
     pub instructions: Vec<String>,
+}
+
+impl RecoveryKitV1 {
+    fn wipe_secrets(&mut self) {
+        wipe_secret_string(&mut self.recovery_phrase);
+        wipe_secret_string(&mut self.wrapped_data_key);
+    }
+}
+
+impl Drop for RecoveryKitV1 {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+        #[cfg(test)]
+        RECOVERY_KIT_DROPS.with(|count| count.set(count.get() + 1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_KIT_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECOVERY_KIT_WIPED_BYTES: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn wipe_secret_string(value: &mut String) {
+    // SAFETY: we overwrite the UTF-8 bytes in place and then clear the length.
+    // The buffer remains allocated until `String` drops. Volatile writes keep
+    // the compiler from dropping the wipe as a dead store.
+    unsafe {
+        for byte in value.as_mut_vec() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    RECOVERY_KIT_WIPED_BYTES.with(|bytes| bytes.borrow_mut().extend_from_slice(value.as_bytes()));
+    value.clear();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1775,5 +1820,37 @@ mod tests {
             serde_json::to_value(binding.kind).unwrap(),
             "agent_admission"
         );
+    }
+
+    #[test]
+    fn recovery_kit_erases_phrase_and_wrapped_key_on_drop() {
+        RECOVERY_KIT_DROPS.with(|count| count.set(0));
+        let kit = RecoveryKitV1 {
+            schema: "kit".into(),
+            kit_id: "id".into(),
+            protector_id: "p".into(),
+            principal_id: "person:local:owner".into(),
+            localhost_root: "localhost://Users/owner".into(),
+            data_key_id: "pdek:00".into(),
+            recovery_phrase: "secret phrase".into(),
+            salt: "salt".into(),
+            nonce: "nonce".into(),
+            wrapped_data_key: "wrapped".into(),
+            encrypted_root_descriptor: "desc".into(),
+            crypto: PrincipalRootCryptoProfileV1::default(),
+            created_at: 1,
+            instructions: Vec::new(),
+        };
+        RECOVERY_KIT_WIPED_BYTES.with(|bytes| bytes.borrow_mut().clear());
+        drop(kit);
+        assert_eq!(RECOVERY_KIT_DROPS.with(|count| count.get()), 1);
+        RECOVERY_KIT_WIPED_BYTES.with(|bytes| {
+            let wiped = bytes.borrow();
+            assert_eq!(wiped.len(), "secret phrase".len() + "wrapped".len());
+            assert!(
+                wiped.iter().all(|byte| *byte == 0),
+                "Drop left recovery-kit secret bytes in memory"
+            );
+        });
     }
 }

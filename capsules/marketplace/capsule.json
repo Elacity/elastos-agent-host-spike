@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://marketplace/catalog",
+          "resource": "localhost://marketplace/catalog",
           "operation": "browse"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://marketplace/capsule",
+          "resource": "localhost://marketplace/capsule",
           "operation": "inspect"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://marketplace/install",
+          "resource": "localhost://marketplace/install",
           "operation": "install"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "use"
         },
         {
@@ -61,7 +61,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "status"
         },
         {
@@ -70,7 +70,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "cancel"
         },
         {
@@ -79,7 +79,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "retention"
         },
         {
@@ -88,7 +88,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "reclaim"
         }
       ]
@@ -104,7 +104,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "buy"
         },
         {
@@ -113,7 +113,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "import_runtime_custody"
         },
         {
@@ -122,7 +122,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "list_runtime_custody"
         }
       ]

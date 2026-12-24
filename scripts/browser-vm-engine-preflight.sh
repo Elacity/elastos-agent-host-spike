@@ -26,7 +26,10 @@ kernel="${ELASTOS_BROWSER_VM_KERNEL:-${data_dir}/bin/vmlinux}"
 vz_supervisor="${ELASTOS_BROWSER_VM_VZ_SUPERVISOR:-${data_dir}/bin/browser-vz-engine-supervisor}"
 
 node="${data_dir}/bin/node"
-if [[ ! -x "$node" ]]; then node="$(command -v node)"; fi
+if [[ ! -x "$node" ]]; then
+  echo "Browser needs its managed Node component. Use Runtime Repair to restore it." >&2
+  exit 1
+fi
 "$node" "$(dirname "${BASH_SOURCE[0]}")/browser-python.mjs" "$data_dir" "${ELASTOS_BROWSER_VM_PYTHON:-python3}" - "$platform" "$data_dir" "$control_socket" "$rootfs" "$crosvm" "$kernel" "$vz_supervisor" <<'PY'
 import json
 import os

@@ -37,11 +37,12 @@ pub(in crate::api::gateway) fn browser_provider_resource_call(
             format!("invalid Browser provider resource: {err}"),
         )
     })?;
-    if resource != expected_resource {
+    let expected = elastos_common::localhost::canonicalize_resource_uri(&expected_resource);
+    if resource != expected.as_ref() {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
-                "Browser provider resource mismatch for {scheme}/{operation}: expected {expected_resource}, got {resource}"
+                "Browser provider resource mismatch for {scheme}/{operation}: expected {expected}, got {resource}"
             ),
         ));
     }

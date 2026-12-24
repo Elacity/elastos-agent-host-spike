@@ -3,7 +3,7 @@
 //! HTTP handlers for the namespace system - browse, read, write, delete operations.
 //! All operations require authentication and capability tokens.
 //! Shell sessions are exempt (orchestrator privilege).
-//! Resource format: `elastos://namespace/<path>`
+//! Resource format: `localhost://namespace/<path>`
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
 
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, ResourceId};
 use elastos_runtime::namespace::{ContentId, NamespaceEntry, NamespaceStore};
 use elastos_runtime::session::Session;
 
@@ -35,7 +35,7 @@ pub struct NamespaceState {
 ///
 /// Shell sessions are exempt (orchestrator privilege).
 /// Capsule sessions must provide a valid `X-Capability-Token` header.
-/// Resource format: `elastos://namespace/<path>`
+/// Resource format: `localhost://namespace/<path>`
 async fn enforce_capability(
     state: &NamespaceState,
     session: &Session,
@@ -69,14 +69,14 @@ async fn enforce_capability(
             )
         })?;
 
-    let token = CapabilityToken::from_base64(token_b64).map_err(|e| {
+    let token = crate::app_grant_id::grant_behind(token_b64).map_err(|e| {
         (
             StatusCode::FORBIDDEN,
             format!("invalid capability token: {}", e),
         )
     })?;
 
-    let resource = ResourceId::new(format!("elastos://namespace/{}", path));
+    let resource = ResourceId::new(namespace_uri(path));
 
     cap_mgr
         .validate(&token, session.id.as_str(), action, &resource, None)
@@ -97,7 +97,7 @@ pub struct ListQuery {
 pub struct EntryOutput {
     /// Entry name
     pub name: String,
-    /// Full path (elastos://namespace/...)
+    /// Full path (localhost://namespace/...)
     pub path: String,
     /// Type: "file" or "directory"
     #[serde(rename = "type")]
@@ -144,11 +144,12 @@ pub async fn list_path(
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
+    let path = namespace_uri(&path);
     let entries: Vec<EntryOutput> = entries
         .into_iter()
         .map(|e| EntryOutput {
+            path: format!("{path}/{}", e.name),
             name: e.name,
-            path: e.path,
             entry_type: e.entry_type,
             cid: e.cid.map(|c| c.to_string()),
             size: e.size,
@@ -158,10 +159,7 @@ pub async fn list_path(
         })
         .collect();
 
-    Ok(Json(ListOutput {
-        path: namespace_uri(&path),
-        entries,
-    }))
+    Ok(Json(ListOutput { path, entries }))
 }
 
 // === Resolve Path ===
@@ -553,7 +551,11 @@ fn session_owner(session: &Session) -> Result<String, (StatusCode, String)> {
 /// Rejects path traversal (`..`, `.`) and collapses duplicate slashes.
 fn normalize_query_path(path: &str) -> Result<String, (StatusCode, String)> {
     let path = path.trim();
-    let path = path.strip_prefix("elastos://namespace/").unwrap_or(path);
+    let canonical = elastos_common::localhost::canonicalize_resource_uri(path);
+    let path = match canonical.as_ref() {
+        "localhost://namespace" => "",
+        name => name.strip_prefix("localhost://namespace/").unwrap_or(path),
+    };
     // Split on '/', filter empty segments (collapses duplicate slashes)
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     // Reject path traversal
@@ -568,9 +570,9 @@ fn normalize_query_path(path: &str) -> Result<String, (StatusCode, String)> {
 
 fn namespace_uri(path: &str) -> String {
     if path.is_empty() {
-        "elastos://namespace".to_string()
+        "localhost://namespace".to_string()
     } else {
-        format!("elastos://namespace/{}", path)
+        format!("localhost://namespace/{}", path)
     }
 }
 
@@ -686,12 +688,66 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
 
         let result =
             enforce_capability(&state, &session, &headers, "photos/test.jpg", Action::Read).await;
         assert!(result.is_ok(), "valid token should pass: {:?}", result);
+        let bare = token.to_base64().unwrap().parse().unwrap();
+        headers.insert("X-Capability-Token", bare);
+        let result =
+            enforce_capability(&state, &session, &headers, "photos/test.jpg", Action::Read).await;
+        assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ns1_namespace_round_trip_keeps_grants_scoped() {
+        let (state, _dir) = test_namespace_state();
+        let session = Session::new(SessionType::Capsule, None);
+        let manager = state.capability_manager.as_ref().unwrap();
+        for path in ["", "photos/test.jpg", "photos/Family: 🦀?#"] {
+            let uri = if path.is_empty() {
+                "localhost://namespace".into()
+            } else {
+                format!("localhost://namespace/{path}")
+            };
+            assert_eq!(namespace_uri(path), uri);
+            for name in [uri.clone(), uri.replace("localhost:", "elastos:")] {
+                assert_eq!(normalize_query_path(&name).unwrap(), path);
+                let token = manager.grant(
+                    session.id.as_str(),
+                    ResourceId::new(name),
+                    Action::Read,
+                    TokenConstraints::default(),
+                    None,
+                );
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "X-Capability-Token",
+                    crate::app_grant_id::id_for_app(&token)
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                );
+                enforce_capability(&state, &session, &headers, path, Action::Read)
+                    .await
+                    .unwrap();
+                let denial = enforce_capability(&state, &session, &headers, "other", Action::Read)
+                    .await
+                    .unwrap_err();
+                assert_eq!(denial.0, StatusCode::FORBIDDEN);
+            }
+        }
+        for path in ["localhost://namespace/./x", "elastos://namespace//../x"] {
+            assert_eq!(
+                normalize_query_path(path),
+                Err((StatusCode::BAD_REQUEST, "path traversal not allowed".into()))
+            );
+        }
     }
 
     #[tokio::test]
@@ -712,7 +768,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Capability-Token",
-            token.to_base64().unwrap().parse().unwrap(),
+            crate::app_grant_id::id_for_app(&token)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
 
         let result =
@@ -937,7 +996,7 @@ mod tests {
         let resolved: serde_json::Value = serde_json::from_slice(&x_resolve_body).unwrap();
         assert_eq!(
             resolved["path"],
-            format!("elastos://namespace/{COLLAPSED}"),
+            format!("localhost://namespace/{COLLAPSED}"),
             "resolve names the collapsed spelling"
         );
         assert_eq!(resolved["size"], 9, "resolve sizes X's own bytes");
@@ -953,6 +1012,11 @@ mod tests {
 
         // No response to X carries Y's bytes: a read as well as a write.
         let (_, x_listing_body) = send(x.clone(), listing()).await;
+        let listed: serde_json::Value = serde_json::from_slice(&x_listing_body).unwrap();
+        assert_eq!(listed["path"], "localhost://namespace");
+        let first = listed["entries"][0]["path"].as_str().unwrap();
+        assert_eq!(first, "localhost://namespace/localhost:");
+        assert_eq!(normalize_query_path(first).unwrap(), "localhost:");
         let carries_y = |body: &[u8]| {
             body.windows(Y_PAYLOAD.len())
                 .any(|window| window == Y_PAYLOAD)

@@ -143,6 +143,7 @@ export function inertSystemApiResponse(pathname) {
     return { schema: "elastos.community-presence/v1", configured: false, joined: false, community_presence: null };
   }
   if (pathname === "/api/apps/system/agents") return { agents: [] };
+  if (pathname === "/api/apps/system/agents/apps") return { apps: [] };
   if (pathname === "/api/apps/system/ai-provider") {
     return {
       can_change: true,

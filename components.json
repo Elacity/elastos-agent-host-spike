@@ -186,6 +186,33 @@
         }
       }
     },
+    "elastos-component-worker": {
+      "install_path": "bin/elastos-component-worker",
+      "description": "Runs an app in a separate process",
+      "platforms": {
+        "linux-amd64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-amd64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "linux-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-arm64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "darwin-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-darwin-arm64",
+          "install_path": "bin/elastos-component-worker"
+        }
+      }
+    },
     "localhost-provider": {
       "install_path": "bin/localhost-provider",
       "description": "Host localhost provider binary required for runtime storage access",
@@ -228,7 +255,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://did/*"
+        "provides": "localhost://did/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -296,7 +323,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://net/*"
+        "provides": "localhost://net/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -330,7 +357,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://exit/*"
+        "provides": "localhost://exit/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -364,7 +391,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://browser-engine/*"
+        "provides": "localhost://browser-engine/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -425,7 +452,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://wallet/meta/status"
+        "provides": "localhost://wallet/meta/status"
       },
       "platforms": {
         "linux-amd64": {
@@ -459,7 +486,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://object/*"
+        "provides": "localhost://object/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -493,7 +520,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://block-graph/*"
+        "provides": "localhost://block-graph/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -731,7 +758,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://model/*"
+        "provides": "localhost://model/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -969,7 +996,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://ipfs/*"
+        "provides": "localhost://ipfs/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -1561,6 +1588,7 @@
       "description": "Managed Home",
       "components": [
         "shell",
+        "elastos-component-worker",
         "localhost-provider",
         "did-provider",
         "chain-provider",

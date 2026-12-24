@@ -5,27 +5,35 @@ pub mod bus2_ui;
 mod component;
 mod fuel_bucket;
 mod module_instantiate;
-pub use module_instantiate::ModuleBundle;
+pub use module_instantiate::{check_part, ModuleBundle};
 
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub use component::worker::{run_v1, run_v2_guest};
+pub use component::app_bus::{AppPort, HomeJob, HomeReply, WorkerBus};
+pub use component::worker::{
+    compile_app, pack_source, run_v1, run_v1_app, run_v2_app, run_v2_guest, AppCode, WorkerStop,
+    LINKED_INTERFACES, PAID_INTERFACE,
+};
 #[cfg(feature = "test-hooks")]
 pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
-    ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
-    STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
+    ActivationOrder, ActivationOutcome, AppPreparer, ComponentProvider, DriverCause, HostState,
+    LaunchRead, PickerInput, ResidentActivation, WorkerJob, WorkerLauncher, WorkerStart,
+    COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    V2_FRAME_ROUTE_DEADLINE,
 };
 
 /// Synchronous request/response bridge from a Component into the Runtime Bus.
 pub type BridgeHostcall =
     Arc<dyn Fn(&str, &str, Option<&str>) -> std::result::Result<String, String> + Send + Sync>;
+
+/// Ends, in the Runtime, the rights to shared files that an app's book let go.
+pub type EndLetGo = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// v2 awaits this on the guest runtime. Dropping the future is the timeout.
 pub type BridgeHostcallAsync = Arc<

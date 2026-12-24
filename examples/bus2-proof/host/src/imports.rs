@@ -32,6 +32,7 @@ impl runtime::Host for HostState {
 impl identity::Host for HostState {
     fn context(&mut self) -> identity::IdentityContext {
         identity::IdentityContext {
+            principal_did: None,
             principal: None,
             capsule: "bus2-proof-guest".into(),
             session: "stub".into(),

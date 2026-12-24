@@ -97,9 +97,20 @@ export function observeModelRequests(page, currentCheck, print = console.log) {
   };
 }
 
+// Where a failure arose: the failed line, then the lines that called it. Only
+// the names of the journey's own files and line numbers leave the stack.
+export function journeyFailurePlace(error) {
+  const places = [];
+  for (const line of String(error?.stack ?? "").split("\n")) {
+    const place = /^\s+at .*\/(ci-installed-home-(?:journey|navigation|model-stop)\.mjs:[1-9][0-9]{0,4}):[0-9]+\)?$/.exec(line);
+    if (place) places.push(place[1]);
+  }
+  return places.length ? { failure_at: places.slice(0, 3) } : {};
+}
+
 // Public proof uses fixed failure codes. Detailed browser errors belong to Home.
 export function publicJourneyFailure(error, stage, subcheck) {
-  const failure_stage = ["sign_in", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "engine_box_observation", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
+  const failure_stage = ["sign_in", "home_lock", "model_package_admission", "engine_absent_refusal", "installed_runtime_reply", "engine_box_observation", "memory_refusal", "finite_resource_lifecycle", "finite_home_recovery", "model_stop_get_different", "model_interrupted_get_retry"].includes(stage) ? stage : "journey";
   const failure = error instanceof ModelUnavailable ? "model_unavailable" :
     error?.message?.includes("ERR_BLOCKED_BY_RESPONSE") ? "frame_blocked" :
     error?.name === "TimeoutError" ? "timeout" :

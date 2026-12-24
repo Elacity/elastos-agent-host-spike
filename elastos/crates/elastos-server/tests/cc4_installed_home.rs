@@ -16,13 +16,17 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader},
-    net::TcpListener,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 fn isolated(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home)
@@ -62,14 +66,6 @@ fn run(cmd: &mut Command) -> Result<Value> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 struct Held {
@@ -169,6 +165,8 @@ fn stamp_providers(dir: &Path) -> Result<()> {
     fs::write(&path, &shell)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     external.insert("shell".into(), provider_row("shell", &shell, None));
+    let worker = app_worker::install_binary(dir);
+    external.insert(app_worker::WORKER.into(), worker);
     fs::write(
         dir.join("components.json"),
         serde_json::to_vec_pretty(&json!({
@@ -241,9 +239,9 @@ fn app_folder(dir: &Path, name: &str, version: &str, extra: Value) -> Result<Pat
 }
 
 fn start_gateway(home: &Path, dir: &Path) -> Result<Held> {
-    let port = free_port();
+    // Home takes a free port and says which.
     let mut cmd = elastos(home);
-    cmd.args(["gateway", "--addr", &format!("127.0.0.1:{port}")])
+    cmd.args(["gateway", "--addr", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -449,6 +447,7 @@ fn owner_token(dir: &Path, app: &str) -> Result<String> {
     elastos_server::auth::store_session_grant(
         dir,
         elastos_runtime::auth::AuthSessionGrantV1 {
+            principal_did: None,
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: grant_id.clone(),
             session_id: session_id.clone(),
@@ -486,11 +485,14 @@ fn owner_only_directories(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn save_protected_draft(origin: &str, lab: &Lab) -> Result<impl Fn(&Path) -> Result<()>> {
+async fn save_protected_draft(origin: &str, lab: &Lab) -> Result<impl Fn() -> Result<()>> {
     let dir = &lab.dir;
     // Profile protection refuses a data root other accounts can read.
     // create_dir_all follows umask, so the fixture makes the tree owner-only.
     owner_only_directories(dir)?;
+    // Setup ends with a passphrase. It protects what people save from then on.
+    passphrase(origin, dir, "wrap-keys").await?;
+    passphrase(origin, dir, "unlock").await?;
     // The owner's first Profile save activates root protection in the gateway.
     let response = elastos_server::tls_provider::reqwest_client_builder()
         .no_proxy()
@@ -508,26 +510,66 @@ async fn save_protected_draft(origin: &str, lab: &Lab) -> Result<impl Fn(&Path) 
         response.status()
     );
     let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
-    let owner = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
-    ensure!(owner.principal_id == session.principal_id);
-    let user = owner.principal_id;
-    let root = owner.localhost_root;
+    let person = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
+    ensure!(person.principal_id == session.principal_id);
+    let user = person.principal_id;
+    let root = person.localhost_root;
+    ensure!(auth::load_principal_root_protection(dir, &user, &root)?.is_some());
+    // Home saves for the owner, and only a Home that they opened reads it.
+    let draft = json!({"layout": {"note": DRAFT}});
+    let (status, body) = owner(origin, dir, "home", "/api/apps/home/state", Some(draft)).await?;
+    ensure!(status == 200, "{status} {body}");
+    reads_draft(origin, dir).await?;
+    let folder = elastos_common::localhost::rooted_localhost_fs_path(dir, &root).context("root")?;
+    let kept = find(&folder, "browser-state.json").context("the owner's file")?;
+    let sealed = fs::read(&kept)?;
+    ensure!(!sealed
+        .windows(DRAFT.len())
+        .any(|bytes| bytes == DRAFT.as_bytes()));
+    // The app's folder holds such a file too. No update may touch either.
     let uri = format!("{root}/.AppData/{}/state.json", app_folder_name(&lab.did));
     let path =
         elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("notes path")?;
-    let draft = br#"{"draft":"first note"}"#;
-    ensure!(auth::load_principal_root_protection(dir, &user, &root)?.is_some());
-    auth::write_principal_root_object(dir, &user, &root, &uri, &path, draft)?;
-    let sealed = fs::read(&path)?;
-    ensure!(!sealed.windows(draft.len()).any(|bytes| bytes == draft));
-    Ok(move |dir: &Path| {
+    fs::create_dir_all(path.parent().context("folder")?)?;
+    fs::write(&path, &sealed)?;
+    Ok(move || {
         ensure!(fs::read(&path)? == sealed, "protected draft changed");
-        ensure!(
-            auth::read_principal_root_object(dir, &user, &root, &uri, &path)? == draft,
-            "the owner could not recover the original draft"
-        );
+        ensure!(fs::read(&kept)? == sealed, "the owner's file changed");
         Ok(())
     })
+}
+
+const DRAFT: &str = "first note";
+
+/// The owner recovers the draft through Home.
+async fn reads_draft(origin: &str, dir: &Path) -> Result<()> {
+    let (status, body) = owner(origin, dir, "home", "/api/apps/home/state", None).await?;
+    ensure!(
+        status == 200 && body.to_string().contains(DRAFT),
+        "the owner could not recover the original draft: {status} {body}"
+    );
+    Ok(())
+}
+
+fn find(folder: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(folder).ok()?.filter_map(Result::ok);
+    entries.map(|entry| entry.path()).find_map(|path| {
+        if path.is_dir() {
+            find(&path, name)
+        } else {
+            path.ends_with(name).then_some(path)
+        }
+    })
+}
+
+/// What the owner does on Home's pages: choose the passphrase, or type it again
+/// after a restart.
+async fn passphrase(origin: &str, dir: &Path, action: &str) -> Result<()> {
+    let path = format!("/api/auth/home/{action}");
+    let body = json!({"passphrase": "the Home of this test", "without_recovery_kit": true});
+    let (status, body) = owner(origin, dir, "home", &path, Some(body)).await?;
+    ensure!(status == 200, "{action}: {status} {body}");
+    Ok(())
 }
 
 /// The folder of this publisher's notes app, worked out here and not asked from
@@ -850,6 +892,7 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     let lab = lab().await?;
     let mut gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
+    let check_draft = save_protected_draft(&origin, &lab).await?;
     install_ok(&origin, &lab.dir, &lab.cid).await?;
     let installed = list_installed_apps(&lab.dir)?.remove(0);
     ensure!(installed.active_version == "0.1.0", "{installed:?}");
@@ -861,8 +904,8 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     );
     let id = runtime_capsule(&lab.dir, &lab.cid, "running").await?;
     shows_text(&origin, &lab.dir, &id).await?;
-    let check_draft = save_protected_draft(&origin, &lab).await?;
-    check_draft(&lab.dir)?;
+    check_draft()?;
+    reads_draft(&origin, &lab.dir).await?;
     let folder = notes_folder(&lab.remote, "0.2.0")?;
     let published = run(elastos(lab.publisher_home.path())
         .args(["catalog", "publish"])
@@ -898,7 +941,8 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
         old.is_some_and(|row| row["cause"] == "stopped: replaced"),
         "the old version kept running beside the new one: {old:?}"
     );
-    check_draft(&lab.dir)?;
+    check_draft()?;
+    reads_draft(&origin, &lab.dir).await?;
     // A second app shows below that the restarted Home starts a new Runtime.
     let other = lab.stage(&app_folder(&lab.remote, "tasks-app", "0.1.0", json!({}))?)?;
     install_ok(&origin, &lab.dir, &other).await?;
@@ -934,11 +978,13 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     fs::remove_file(home_runtime_coord_path(&lab.dir))?;
     gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
+    passphrase(&origin, &lab.dir, "unlock").await?;
     is_revoked(&launch(&origin, &lab.dir, "notes-app").await?)?;
     launch_ok(&origin, &lab.dir, "tasks-app", &other).await?;
     ensure!(runtime_pid(&lab.dir)? != before, "the old Runtime answered");
     is_revoked(&runtime_start(&lab.dir, &updated.active_cid).await?)?;
-    check_draft(&lab.dir)?;
+    check_draft()?;
+    reads_draft(&origin, &lab.dir).await?;
     Ok(())
 }
 
@@ -959,7 +1005,8 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     let check_draft = save_protected_draft(&origin, &lab).await?;
     let reason = lab.refresh_fails()?;
     ensure!(reason.contains("catalog_download_failed"), "{reason}");
-    check_draft(dir)?;
+    check_draft()?;
+    reads_draft(&origin, dir).await?;
     ensure!(
         lab.active()? == lab.cid,
         "a failed download replaced the app"
@@ -1068,10 +1115,12 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     );
     lab.refresh(4)?;
     ensure!(lab.active().is_err(), "a refresh brought the app back");
-    check_draft(dir)?;
+    check_draft()?;
+    reads_draft(&origin, dir).await?;
     install_ok(&origin, dir, &wide).await?;
     launch_ok(&origin, dir, "notes-app", &wide).await?;
-    check_draft(dir)?;
+    check_draft()?;
+    reads_draft(&origin, dir).await?;
 
     // Withdrawing a pinned helper blocks the app that pins it. An older
     // catalog cannot bring either back.
@@ -1251,7 +1300,19 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     ));
     fs::write(dir.join("config.toml"), config)?;
     let signature = dir.join("other.sig.json");
-    elastos_server::publisher_key::sign_bundle(dir, &files, Some(&signature))?;
+    let sign = || elastos_server::publisher_key::sign_bundle(dir, &files, Some(&signature));
+    // The app names its publisher, so nobody else can sign it as it is.
+    let own = sign().err().context("signed over another's record")?;
+    ensure!(own.to_string().contains("untrusted creator"), "{own}");
+    let cid = elastos_server::stage_cmd::bundle_cid(&files)?;
+    let (proof, signer_did) = elastos_server::crypto::domain_separated_sign(
+        other.signing_key(),
+        elastos_server::bundle_admission::BUNDLE_SIGNATURE_DOMAIN,
+        cid.as_bytes(),
+    );
+    let signed = json!({"schema": elastos_server::bundle_admission::BUNDLE_SIGNATURE_SCHEMA, "cid": cid,
+        "signer_did": signer_did, "signature": proof});
+    fs::write(&signature, signed.to_string())?;
     let refused = elastos(lab.consumer_home.path())
         .args(["stage-bundle", "--signature"])
         .arg(&signature)
@@ -1259,7 +1320,7 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
         .output()?;
     let told = String::from_utf8(refused.stderr)?;
     ensure!(
-        !refused.status.success() && told.contains("Remove that app first."),
+        !refused.status.success() && told.contains("creator_did is not the bundle signer"),
         "{told}"
     );
 
@@ -1267,6 +1328,7 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     drop(gateway);
     let gateway = start_gateway(lab.consumer_home.path(), dir)?;
     let origin = bind_url(&gateway);
+    passphrase(&origin, dir, "unlock").await?;
     let id = launch_ok(&origin, dir, "notes-app", &next).await?;
     allow(&origin, &lab, "read").await?;
     shows(&origin, dir, &id, "first note").await?;
@@ -1306,16 +1368,15 @@ async fn installed_app_launches_through_the_gateway_runtime_http_path() -> Resul
         gateway.log.lock().unwrap()
     );
     let id = body["capsule_id"].as_str().unwrap_or("");
-    ensure!(!id.is_empty(), "{body}");
+    let log = gateway.log.lock().unwrap().clone();
+    ensure!(!id.is_empty(), "{body}\n{log}");
     ensure!(runtime_capsule(&lab.dir, &lab.cid, "running").await? == id);
     Ok(())
 }
 
 #[tokio::test]
-async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> Result<()> {
-    use elastos_server::runtime_control::{
-        read_runtime_coords, RuntimeCoords, RUNTIME_KIND_MANAGED_HOME,
-    };
+async fn gateway_restart_ends_a_revoked_bundle_left_by_an_earlier_gateway() -> Result<()> {
+    use elastos_server::runtime_control::{read_runtime_coords, RUNTIME_KIND_MANAGED_HOME};
     let lab = lab().await?;
     let home = lab.consumer_home.path();
     let dir = &lab.dir;
@@ -1336,8 +1397,10 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     for name in ["components.json", "config.toml"] {
         fs::copy(dir.join(name), child_data.join(name))?;
     }
+    app_worker::install_binary(&child_data);
+    let port = held_port::HeldPort::new();
     let mut child = elastos(&child_home)
-        .args(["serve", "--addr", &format!("127.0.0.1:{}", free_port())])
+        .args(["serve", "--addr", &port.addr().to_string()])
         .env("XDG_DATA_HOME", &child_share)
         .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
         .env("ELASTOS_CAPSULE_BIN_DIR", dir.join("bin"))
@@ -1403,10 +1466,19 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     ensure!(refreshed["sequence"] == 2);
     fs::rename(&offline, &path)?;
     ensure!(runtime_capsule(dir, &lab.cid, "running").await? == id);
-    let _restarted = start_gateway(home, dir)?;
-    ensure!(runtime_capsule(dir, &lab.cid, "stopped").await? == id);
-    runtime.still_running()?;
-    let after: RuntimeCoords = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(after == coords, "gateway replaced the surviving Runtime");
+    // A new gateway ends the apps' Runtime that an earlier one left, because
+    // that Runtime has no way to reach it. The withdrawn app ends with it.
+    let restarted = start_gateway(home, dir)?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.child.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the earlier Runtime is still running")??;
+    ensure!(read_runtime_coords(&path).await.as_ref() != Some(&coords));
+    // The Runtime that takes its place does not open the withdrawn app.
+    is_revoked(&launch(&bind_url(&restarted), dir, "notes-app").await?)?;
     Ok(())
 }

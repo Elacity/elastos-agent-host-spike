@@ -136,7 +136,9 @@ pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
 #[cfg(unix)]
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
+#[cfg(test)]
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
+pub(crate) use gateway_inspect_actions::submit_signed_agent_plan;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::{
     clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
@@ -145,6 +147,9 @@ pub(in crate::api) use gateway_inspect_actions::{
 pub(crate) use gateway_tests::seams;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
+#[path = "gateway_marketplace_capsules.rs"]
+mod gateway_marketplace_capsules;
+use gateway_marketplace_capsules::capsules;
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
@@ -260,6 +265,8 @@ pub(super) use gateway_home_token::bind_device_session_grant;
 pub(crate) use gateway_home_token::home_launch_auth_data_dir;
 #[cfg(test)]
 pub(super) use gateway_home_token::home_session_cookie_name;
+#[cfg(unix)]
+pub(super) use gateway_home_token::home_session_expiry;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
@@ -377,6 +384,7 @@ pub use gateway_server::GatewayCollaborationContext;
 pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
 #[cfg(unix)]
 pub(crate) use gateway_server::{bind_gateway, serve_gateway};
+pub(crate) use gateway_server::{port_retry_wait, PORT_TRIES};
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;
@@ -407,7 +415,7 @@ pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
     name != SERVICES_CAPSULE_ID && ensure_wallet_connector_configured(data_dir, name).is_ok()
 }
-pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
+pub(super) use gateway_wallet_adapter::{RuntimeWalletAdapter, WalletLockedError};
 
 /// Largest single file the gateway serves or Library accepts (100 MiB). Gateway
 /// reads ask the local store for at most this, below the transfer ceiling.
@@ -871,12 +879,30 @@ impl GatewayState {
     }
 }
 
+/// Opens an app once before its install, in a worker of its own. Without one no
+/// app is installed.
+fn app_checker(dir: &FsPath) -> Option<Arc<elastos_compute::providers::ComponentProvider>> {
+    #[cfg(test)]
+    return Some(Arc::new({
+        let _ = dir;
+        elastos_compute::providers::ComponentProvider::new()
+    }));
+    #[cfg(all(unix, not(test)))]
+    return Some(Arc::new(crate::worker_load_home::app_provider(dir)));
+    #[cfg(all(not(unix), not(test)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
     use crate::runtime::Runtime;
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
     let storage = elastos_storage::providers::LocalFSProvider::new(dir).await?;
-    let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+    let runtime =
+        Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), app_checker(dir));
     runtime
         .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
         .await?;
@@ -902,8 +928,14 @@ async fn refresh_home_catalog(
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let sources = crate::sources::load_trusted_sources(&dir)?;
-        let source = sources
-            .source_named(request.source.as_deref())
+        let named = request.source.as_deref();
+        let known = match named {
+            None => crate::app_install::publisher_source(&dir, &request.publisher_did)?,
+            Some(_) => None,
+        };
+        let source = known
+            .as_ref()
+            .or_else(|| sources.source_named(named))
             .ok_or_else(|| anyhow::anyhow!("Unknown catalog source"))?;
         let runtime = app_admission_runtime(&dir).await?;
         refresh_publisher_catalog(&runtime, &dir, &request.publisher_did, source).await
@@ -922,6 +954,9 @@ async fn refresh_home_catalog(
                         StatusCode::SERVICE_UNAVAILABLE,
                         RefreshError::Unavailable.to_string(),
                     )
+                }
+                None if error.to_string() == crate::app_install::NEEDS_HELPER => {
+                    (StatusCode::CONFLICT, error.to_string())
                 }
                 None => {
                     tracing::warn!("catalog refresh refused: {error:#}");
@@ -980,14 +1015,19 @@ async fn install_home_app(
             })),
         )
             .into_response(),
-        Err(error) if error.to_string() == app_install::SAME_NAME => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "app_name_taken",
-                "error": app_install::SAME_NAME
-            })),
-        )
-            .into_response(),
+        Err(error)
+            if [app_install::SAME_NAME, app_install::NAME_TAKEN]
+                .contains(&error.to_string().as_str()) =>
+        {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "app_name_taken",
+                    "error": error.to_string()
+                })),
+            )
+                .into_response()
+        }
         Err(error) => {
             tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let refusal = error.downcast_ref::<crate::bundle_admission::BundleRefusal>();
@@ -1011,6 +1051,16 @@ struct AppRemoveRequest {
     app_name: String,
     /// The installation the owner means. A newer one is left alone.
     install_number: u64,
+}
+
+/// What the owner reads after a removal. `ended` says that every copy stopped.
+fn removed_app_answer(name: &str, ended: bool) -> serde_json::Value {
+    let running = "A copy of it may still run. Home stops it when it starts next. ";
+    let message = format!(
+        "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
+        if ended { "" } else { running }
+    );
+    serde_json::json!({"removed": name, "saved_data": "kept", "message": message})
 }
 
 async fn remove_home_app(
@@ -1047,15 +1097,7 @@ async fn remove_home_app(
             .into_response()
     };
     match removed {
-        Ok(ended) => {
-            let running = "A copy of it may still run. Home stops it when it starts next. ";
-            let message = format!(
-                "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
-                if ended { "" } else { running }
-            );
-            Json(serde_json::json!({"removed": name, "saved_data": "kept", "message": message}))
-                .into_response()
-        }
+        Ok(ended) => Json(removed_app_answer(&name, ended)).into_response(),
         Err(error) => match error.to_string().as_str() {
             NOT_INSTALLED => refuse(
                 StatusCode::NOT_FOUND,
@@ -1232,6 +1274,10 @@ fn gateway_routes(
         .route(
             "/api/auth/home/wrap-keys",
             post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/auth/home/later",
+            post(super::home_lock_gateway::later),
         )
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
     #[cfg(unix)]
@@ -1543,6 +1589,7 @@ fn gateway_routes(
             post(system_guest_registration_update),
         )
         .route("/api/apps/system/agents", get(agents_list))
+        .route("/api/apps/system/agents/apps", get(agents_apps))
         .route("/api/apps/system/agents/enable", post(agents_enable))
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
@@ -1872,6 +1919,10 @@ fn gateway_routes(
             )),
         )
         .route(
+            "/api/apps/home/frame/picker",
+            post(home_v2_frame_picker).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
@@ -1947,6 +1998,9 @@ fn gateway_routes(
                 gateway_capsule_catalog::ModelPreparationOwner::default(),
             )),
         )
+        .route("/api/apps/marketplace/capsules", get(capsules))
+        .route("/api/apps/marketplace/capsules/install", post(capsules))
+        .route("/api/apps/marketplace/capsules/remove", post(capsules))
         .route("/api/apps/marketplace/channels", get(marketplace_channels))
         .route(
             "/api/apps/marketplace/items",
@@ -2315,14 +2369,19 @@ async fn landing_page() -> Html<String> {
 
 include!("gateway_models.rs");
 
-pub(in crate::api::gateway) fn load_existing_gateway_runtime_did(
-    data_dir: &std::path::Path,
-) -> Option<String> {
-    if let Some(did) = std::env::var_os(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV)
+/// This Home's identity, as Home gave it to a Runtime that it started. `None`
+/// in the process that holds the identity itself.
+pub(crate) fn identity_home_gave() -> Option<String> {
+    std::env::var_os(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV)
         .and_then(|value| value.into_string().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-    {
+}
+
+pub(in crate::api::gateway) fn load_existing_gateway_runtime_did(
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    if let Some(did) = identity_home_gave() {
         return Some(did);
     }
 
@@ -2459,7 +2518,22 @@ fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
     Some((status, message).into_response())
 }
 
+fn wallet_locked_conflict() -> (StatusCode, String) {
+    (
+        StatusCode::CONFLICT,
+        "Wallet is closed. Open Home keys to see why.".into(),
+    )
+}
+
+pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
+    err.is::<WalletLockedError>()
+        .then(|| wallet_locked_conflict().into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
@@ -2483,6 +2557,9 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("auth session not found")
         || text.contains("belongs to a different principal")
         || text.contains("agent plan is approved by its owner")
+        || text.contains("not signed by its agent")
+        || text.contains("only the person who opened this app")
+        || text.contains("only the person whose files or identity this is")
     {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()
@@ -2522,6 +2599,9 @@ pub(super) fn protected_record_kept_elsewhere_response(err: &anyhow::Error) -> O
 }
 
 fn system_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
@@ -2654,3 +2734,368 @@ pub(crate) use gateway_tests::provider_install::{
     approve_bundle_for_start_test, bundle_card_for_start_test, decide_bundle_for_start_test,
     provider_lifecycle_for_start_test,
 };
+
+#[cfg(test)]
+#[cfg(unix)]
+#[tokio::test]
+async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result<()> {
+    use crate::carrier::{self, CarrierGossipProvider, CarrierNode};
+    use elastos_runtime::provider::Provider;
+    use serde_json::{json, Value};
+    use std::fs;
+    use tower::ServiceExt;
+    type Home = (tempfile::TempDir, CarrierNode, Router, String);
+    async fn home() -> anyhow::Result<Home> {
+        let app = MARKETPLACE_CAPSULE_ID;
+        let person = gateway_tests::r8d_passkey_rows::passkey_person(app);
+        let dir = person.parent.path();
+        let (key, did) = elastos_identity::load_existing_did(dir)?;
+        let peer = carrier::start_isolated_carrier_node_with_registry(&key, &did, dir.into(), None)
+            .await?;
+        let state = GatewayState {
+            data_dir: dir.into(),
+            cache_dir: dir.into(),
+            carrier_endpoint: Some(peer.endpoint.clone()),
+            ..person.child_state()
+        };
+        let token = issue_home_projection_launch_token_with_context(dir, app, app, &person.ctx)?;
+        Ok((person.parent, peer, gateway_router(state), token))
+    }
+    async fn call(home: &Home, path: &str, body: Value, status: u16) -> anyhow::Result<Value> {
+        let request = axum::http::Request::builder()
+            .method(if path.is_empty() { "GET" } else { "POST" })
+            .uri(format!("/api/apps/marketplace/capsules{path}"))
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", home.3.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let response = home.2.clone().oneshot(request).await?;
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 131072).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    let (publisher, buyer) = (home().await?, home().await?);
+    let (a, b, first, second) = (publisher.0.path(), buyer.0.path(), &publisher.1, &buyer.1);
+    let components = br#"{"external":{},"profiles":{}}"#;
+    fs::write(b.join("components.json"), components)?;
+    let port = first.endpoint.bound_sockets()[0].port();
+    second.memory_lookup.add_endpoint_info(
+        iroh::EndpointAddr::new(first.endpoint.id()).with_ip_addr(([127, 0, 0, 1], port).into()),
+    );
+    let gossip = CarrierGossipProvider::new(second.gossip_state.clone());
+    let topic = "__elastos_internal/marketplace-capsules-v1";
+    gossip.send_raw(&json!({"op":"gossip_join_peers","topic":topic,"peers":[first.endpoint.id().to_string()]})).await?;
+    let empty = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(empty["capsules"], json!([]));
+    for op in "gossip_leave gossip_join gossip_join_exact gossip_rejoin".split_whitespace() {
+        let result = gossip.send_raw(&json!({"op":op,"topic":topic})).await?;
+        assert_eq!(result["code"], "reserved_topic");
+    }
+    let drafts = a.join("marketplace-drafts");
+    let (app, provider) = (drafts.join("app"), drafts.join("provider"));
+    for folder in [&provider, &app] {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(provider.join("tool"), b"fixture")?;
+    fs::write(provider.join("capsule.json"), json!({"schema": "elastos.capsule/v1","version": "0.1.0","name": "notes-service",
+        "role":"provider","type":"native-provider","execution":"native-provider","runtime_abi":"elastos.provider-stdio/v1",
+        "entrypoint":"tool","provides":"elastos://acme-notes/*","authority":{"reason":"Read notes","audit_events":["notes.read"],
+        "capabilities":[{"resource":"elastos://acme-notes/*","actions":["read"],"operations":["get"]}],
+        "rights": [{"id": "storage","rules": ["Store notes"]}]}}).to_string())?;
+    let pin = crate::stage_cmd::bundle_cid(&provider)?;
+    let mut m: Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes"))?;
+    m["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+    m["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
+    m["asks"] = json!([{"resource":"elastos://acme-notes/*","actions":["read"]}]);
+    let plain = m.to_string();
+    m["requires"] = json!([{"name":"notes-service","kind":"capsule","cid":pin}]);
+    fs::write(app.join("capsule.json"), m.to_string())?;
+    let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+    fs::write(app.join("app.component.wasm"), wat::parse_str(wat)?)?;
+    let publish = |app: &FsPath| {
+        let holder = crate::carrier::public_key_to_did(&first.endpoint.id())?;
+        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, app)
+    };
+    let refused = publish(&app).err().unwrap().to_string();
+    assert_eq!(refused, crate::app_install::NEEDS_HELPER);
+    assert!(!app.join("record.json").exists());
+    assert!(!a.join("marketplace-published-capsules.json").exists());
+    // A publisher's Home without this rule offers it all the same.
+    let key = crate::publisher_key::open_publisher_key(a)?;
+    let signed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    let with_helper = signed.cid;
+    let slots = a.join("marketplace-published");
+    fs::create_dir_all(slots.join(&with_helper))?;
+    for file in ["capsule.json", "app.component.wasm", "record.json"] {
+        fs::copy(app.join(file), slots.join(&with_helper).join(file))?;
+    }
+    let seal = slots.join(format!("{with_helper}.sig.json"));
+    fs::copy(signed.signature_file, &seal)?;
+    fs::write(app.join("capsule.json"), plain)?;
+    // A developer publishes what the build made, or an app that they signed
+    // before. Both are the same offer, and the folder stays as it is.
+    fs::remove_file(app.join("record.json"))?;
+    // A publish that was killed left its private copy here.
+    let left = slots.join(".publish-killed/app");
+    fs::create_dir_all(&left)?;
+    fs::copy(
+        app.join("app.component.wasm"),
+        left.join("app.component.wasm"),
+    )?;
+    // Two at once do not take each other's copy away.
+    let (unsigned, twin) = std::thread::scope(|both| {
+        let twin = both.spawn(|| publish(&app));
+        (publish(&app), twin.join().unwrap())
+    });
+    let unsigned = unsigned?;
+    assert_eq!(unsigned.bundle_cid(), twin?.bundle_cid());
+    assert!(!app.join("record.json").exists());
+    let sealed = crate::publisher_key::sign_bundle(a, &app, None)?;
+    assert_eq!(unsigned.bundle_cid(), sealed.cid);
+    let published = json!(publish(&app)?);
+    assert_eq!(published["payload"]["bundle_cid"], sealed.cid);
+    // Another app under the same version is refused, and its folder stays too.
+    let changed = drafts.join("changed");
+    fs::create_dir_all(&changed)?;
+    fs::copy(
+        app.join("app.component.wasm"),
+        changed.join("app.component.wasm"),
+    )?;
+    let mut other: Value = serde_json::from_slice(&fs::read(app.join("capsule.json"))?)?;
+    other["description"] = json!("Changed under the same version");
+    fs::write(changed.join("capsule.json"), other.to_string())?;
+    let stored = || -> anyhow::Result<_> {
+        let names = fs::read_dir(&slots)?.map(|entry| Ok(entry?.file_name()));
+        let mut names: Vec<_> = names.collect::<anyhow::Result<_>>()?;
+        names.sort_unstable();
+        let offers = fs::read(a.join("marketplace-published-capsules.json"))?;
+        Ok((names, offers))
+    };
+    let before = stored()?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert_eq!(refused, "Publish a newer app version");
+    assert!(!changed.join("record.json").exists());
+    // Home neither keeps nor offers what it refused. A name that some computers
+    // cannot store is refused before the catalog has the app.
+    assert_eq!(stored()?, before);
+    other["version"] = json!("0.2.0");
+    fs::write(changed.join("capsule.json"), other.to_string())?;
+    fs::write(changed.join("a:b"), b"x")?;
+    let catalog =
+        || fs::read(elastos_common::localhost::publisher_root_path(a).join("app-catalog.json"));
+    let listed_before = catalog()?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert_eq!(refused, "published bundle path is not allowed");
+    assert_eq!(stored()?, before);
+    assert_eq!(catalog()?, listed_before);
+    fs::remove_file(changed.join("a:b"))?;
+    // A link is refused, and so is an app that another publisher has signed.
+    // Its record stays as it is.
+    std::os::unix::fs::symlink("capsule.json", changed.join("link"))?;
+    assert!(publish(&changed).is_err());
+    fs::remove_file(changed.join("link"))?;
+    crate::publisher_key::sign_bundle(b, &changed, None)?;
+    let theirs = fs::read(changed.join("record.json"))?;
+    let refused = publish(&changed).err().unwrap().to_string();
+    assert!(
+        refused.starts_with("bundle_record_creator_mismatch"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(changed.join("record.json"))?, theirs);
+    // Neither an offer nor a refusal leaves a private copy behind.
+    for left in fs::read_dir(&slots)? {
+        let left = left?.file_name().into_string().unwrap();
+        assert!(!left.starts_with('.'), "{left}");
+    }
+    crate::carrier::record_published_bundle(a, &with_helper)?;
+    let cid = crate::stage_cmd::bundle_cid(&app)?;
+    assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
+    let sender = CarrierGossipProvider::new(first.gossip_state.clone());
+    let mut forged = published.clone();
+    forged["payload"]["name"] = json!("fake");
+    let frame = json!({"op":"gossip_send","topic":topic,"message":forged.to_string()});
+    assert_eq!(sender.send_raw(&frame).await?["status"], "ok");
+    let frame = json!({"op":"gossip_send","topic":topic,"message":published.to_string()});
+    assert_eq!(sender.send_raw(&frame).await?["status"], "ok");
+    let bad = call(&buyer, "/install", forged, 400).await?;
+    assert_eq!(bad["code"], "invalid_announcement");
+    let mut rows = json!([]);
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        rows = call(&buyer, "", Value::Null, 200).await?["capsules"].take();
+        if rows[0]["bundle_cid"] == cid {
+            break;
+        }
+    }
+    // The publisher's Home repeats its offer now and then, signed again with the
+    // time of that moment. Everything else in it stays as published.
+    let mut offered = rows[0]["announcement"].clone();
+    crate::marketplace_capsule_discovery::verify_capsule_announcement(&serde_json::from_value(
+        offered.clone(),
+    )?)?;
+    let first_time = &published["payload"]["published_at"];
+    assert!(offered["payload"]["published_at"].as_u64() >= first_time.as_u64());
+    offered["payload"]["published_at"] = first_time.clone();
+    assert_eq!(offered["payload"], published["payload"]);
+    assert_eq!(rows[0]["trust_state"], "untrusted");
+    assert_eq!(rows[0]["human_asks"], "Read all of the acme-notes service.");
+    let refusal = call(&buyer, "/install", published.clone(), 409).await?;
+    assert_eq!(refusal["code"], "publisher_trust_required");
+    let asked = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(asked["capsules"][0]["trust_state"], "asked");
+    let auth = b.join("ElastOS/System/Auth");
+    let ledger = auth.join("installed-apps.json");
+    assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
+    let (did, fp) = (key.did(), key.fingerprint());
+    let trust =
+        format!("[[trusted_publishers]]\ndid = '{did}'\nfingerprint = '{fp}'\napproved_at = 1\n");
+    fs::write(b.join("config.toml"), trust)?;
+    let mismatch = "announcement_manifest_mismatch";
+    let invalid = "invalid_announcement";
+    let domain = "elastos.marketplace.capsule-announcement.v1";
+    let signed = |mut bait: Value| -> anyhow::Result<Value> {
+        let bytes = serde_json::to_vec(&bait["payload"])?;
+        let sig = crate::crypto::domain_separated_sign(key.signing_key(), domain, &bytes);
+        bait["signature"] = json!(sig.0);
+        Ok(bait)
+    };
+    let mut helped = published.clone();
+    helped["payload"]["bundle_cid"] = json!(with_helper);
+    let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
+    helped["payload"]["detached_signature"] = seal["signature"].clone();
+    let refused = call(&buyer, "/install", signed(helped)?, 400).await?;
+    assert_eq!(
+        refused["message"],
+        crate::app_install::NEEDS_HELPER,
+        "{refused}"
+    );
+    // The publisher answers that this one is not offered any more.
+    let mut ended = published.clone();
+    ended["payload"]["bundle_cid"] = json!(pin);
+    let refused = call(&buyer, "/install", signed(ended)?, 400).await?;
+    assert_eq!(refused["code"], "offer_ended");
+    for (field, value, code) in [
+        ("/asks", json!([]), mismatch),
+        ("/detached_signature", json!("wrong"), mismatch),
+        ("/name", json!("WaLLetApp"), "resident_name_reserved"),
+        ("/name", json!("HOMES"), "resident_name_reserved"),
+        ("/name", json!("MaRketPlace"), "resident_name_reserved"),
+        ("/holder_did", json!("[::1]?#"), invalid),
+        ("/bundle_cid", json!("../bundle"), invalid),
+        ("/name", json!(""), invalid),
+        ("/version", json!("v".repeat(65)), invalid),
+        ("/description", json!("d".repeat(4097)), invalid),
+        ("/published_at", json!(u64::MAX), invalid),
+        ("/name", json!("x".repeat(129)), invalid),
+        ("/published_at", json!(1), "offer_ended"),
+    ] {
+        let mut bait = published.clone();
+        *bait["payload"].pointer_mut(field).unwrap() = value;
+        let refused = call(&buyer, "/install", signed(bait)?, 400).await?;
+        assert_eq!(refused["code"], code);
+    }
+    // Everything about these offers is true, and the app itself is refused: one is
+    // no program, and one has nothing to open. Neither gets as far as the store.
+    for (bytes, code) in [
+        (b"no program".to_vec(), "capsule_request_refused"),
+        (wat::parse_str("(component)")?, "app_cannot_open"),
+    ] {
+        let odd = drafts.join(code);
+        fs::create_dir_all(&odd)?;
+        fs::copy(app.join("capsule.json"), odd.join("capsule.json"))?;
+        fs::write(odd.join("app.component.wasm"), bytes)?;
+        let signed_odd = crate::publisher_key::sign_bundle(a, &odd, None)?;
+        let odd_cid = signed_odd.cid;
+        let seal = slots.join(format!("{odd_cid}.sig.json"));
+        fs::copy(signed_odd.signature_file, &seal)?;
+        fs::rename(&odd, slots.join(&odd_cid))?;
+        crate::carrier::record_published_bundle(a, &odd_cid)?;
+        let mut offer = published.clone();
+        offer["payload"]["bundle_cid"] = json!(odd_cid);
+        let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
+        offer["payload"]["detached_signature"] = seal["signature"].clone();
+        let refused = call(&buyer, "/install", signed(offer)?, 400).await?;
+        assert_eq!(refused["code"], code, "{refused}");
+        assert!(!b.join("capsules/by-cid").exists(), "{code}: it was stored");
+    }
+    assert!(!b.join("capsules/by-cid").exists());
+    assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
+    let listed = |name: String| {
+        serde_json::from_value::<crate::app_install::InstalledAppRecord>(json!({
+            "publisher_did":did, "app_name":name, "active_cid":cid, "active_version":"0.0.1",
+            "approved_asks":[], "previous_cid":null, "pending_update":null, "updated_at":1}))
+    };
+    // The very same files, installed as the app of somebody else.
+    let mut anothers = listed("notes".into())?;
+    anothers.publisher_did = crate::publisher_key::open_publisher_key(b)?.did().into();
+    crate::app_install::list_app_for_test(b, anothers)?;
+    let taken = call(&buyer, "/install", published.clone(), 400).await?;
+    assert_eq!(taken["code"], "installed_from_another_publisher");
+    assert!(!b.join("capsules/by-cid").exists());
+    fs::remove_file(&ledger)?;
+    for i in 0..128 {
+        crate::app_install::list_app_for_test(b, listed(format!("app-{i}"))?)?;
+    }
+    let over = call(&buyer, "/install", published.clone(), 400).await?;
+    assert_eq!(over["code"], "install_store_full");
+    assert!(!b.join("capsules/by-cid").exists());
+    fs::remove_file(&ledger)?;
+    // What the list refuses is refused before anything is stored.
+    let mut namesake = listed("notes".into())?;
+    namesake.publisher_did = crate::publisher_key::open_publisher_key(b)?.did().into();
+    namesake.active_cid = pin.clone();
+    for (app, told) in [
+        (listed("NOTES".into())?, crate::app_install::SAME_NAME),
+        (namesake, crate::app_install::NAME_TAKEN),
+    ] {
+        crate::app_install::list_app_for_test(b, app)?;
+        let refused = call(&buyer, "/install", published.clone(), 400).await?;
+        assert_eq!(refused["message"], told);
+        assert!(!b.join("capsules/by-cid").exists());
+        fs::remove_file(&ledger)?;
+    }
+    // The list is written, and a later step of writing it fails: the app is
+    // installed, and the page says so.
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    let fail: crate::auth_state_files::AuthStateWriteHook =
+        Box::new(|_| anyhow::bail!("the folder was not saved"));
+    hooks.lock().unwrap().insert(ledger.clone(), fail);
+    let row = call(&buyer, "/install", published, 200).await?;
+    assert!(!hooks.lock().unwrap().contains_key(&ledger));
+    assert_eq!(row["active_cid"], cid);
+    assert!(b.join("capsules/by-cid").join(&cid).is_dir());
+    // An installed app is no part of the release, so its list stays as it was.
+    assert_eq!(fs::read(b.join("components.json"))?, components);
+    // One list holds the app, the one Home launches, updates and removes from.
+    assert!(!auth.join("installed-capsules.json").exists());
+    let apps = crate::app_install::list_installed_apps(b)?;
+    assert_eq!((apps.len(), &apps[0].active_cid), (1, &cid));
+    let mine = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(mine["capsules"][0]["install_state"], "installed");
+    // The page showed an earlier installation, so this one stays.
+    let number = apps[0].install_number;
+    let mut app =
+        json!({"publisher_did":did, "app_name":apps[0].app_name, "install_number":number + 1});
+    let stale = call(&buyer, "/remove", app.clone(), 400).await?;
+    assert!(stale["message"]
+        .as_str()
+        .unwrap()
+        .contains("installed again"));
+    assert_eq!(crate::app_install::list_installed_apps(b)?.len(), 1);
+    app["install_number"] = json!(number);
+    let gone = call(&buyer, "/remove", app, 200).await?;
+    assert_eq!(gone["saved_data"], "kept");
+    assert!(crate::app_install::list_installed_apps(b)?.is_empty());
+    let final_rows = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(final_rows["capsules"].as_array().unwrap().len(), 1);
+    assert_eq!(final_rows["capsules"][0]["trust_state"], "trusted");
+    // A withdrawn app is not announced again: the kept announcement is gone.
+    let notice = a.join(format!("marketplace-published/{cid}.notice"));
+    assert!(notice.is_file());
+    crate::app_catalog::publish_catalog_revocation(a, &cid, "A fault")?;
+    assert!(!notice.exists());
+    tokio::join!(publisher.1.shutdown(), buyer.1.shutdown());
+    Ok(())
+}

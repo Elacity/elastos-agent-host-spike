@@ -10,7 +10,9 @@ mod probe;
 use agent_conformance::build::{copy_agent_host, lane, offline_build, repository};
 use agent_conformance::harness::{Launch, RunningInstances, ThrowawayHome};
 use agent_conformance::identity::{stage_probe, Observation};
-use agent_conformance::runtime::{localhost_provider_under_test, runtime_under_test};
+use agent_conformance::runtime::{
+    app_worker_under_test, localhost_provider_under_test, runtime_under_test, APP_WORKER,
+};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -89,11 +91,7 @@ fn real_agent_host_gets_no_ungranted_authority() {
     let (bytes, manifest) = build_agent_host(&home);
     let client = ThrowawayHome::new().unwrap_or_else(|reason| probe::skipped(reason));
     client.guard(client.home(), client.data()).unwrap();
-    fs::write(
-        client.data().join("config.toml"),
-        include_bytes!("../fixtures/operator-config.toml"),
-    )
-    .unwrap();
+    common::write_client_home(&client).expect("install the client's app worker");
     let capsule = stage_probe(&client, &bytes, &manifest, "agent-host")
         .expect("name the real capsule through the shared bundle stager");
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
@@ -192,6 +190,11 @@ fn real_agent_host_gets_no_ungranted_authority() {
         Observation::Native {
             role: "localhost-provider".into(),
             sha256: localhost_provider_under_test().unwrap().sha256.clone(),
+            path: None,
+        },
+        Observation::Native {
+            role: APP_WORKER.into(),
+            sha256: app_worker_under_test().unwrap().sha256.clone(),
             path: None,
         },
         observation,

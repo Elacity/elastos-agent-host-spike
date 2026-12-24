@@ -23,10 +23,8 @@ fn approved_execution_policy() -> Value {
 fn provided_scheme(manifest: &CapsuleManifest) -> Option<String> {
     manifest
         .provides
-        .as_ref()?
-        .strip_prefix("elastos://")
-        .and_then(|rest| rest.split('/').next())
-        .filter(|value| !value.is_empty())
+        .as_deref()
+        .and_then(elastos_common::localhost::service_name)
         .map(str::to_string)
 }
 

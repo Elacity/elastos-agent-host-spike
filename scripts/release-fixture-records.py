@@ -159,6 +159,7 @@ def installed(data, platform, helper, *, write_manifest=True):
     artifacts = {}
     folders = []
     companions = []
+    extracted_files = []
     for name, component in manifest["external"].items():
         metadata = component.get("capsule_metadata")
         contract_path = f"capsules/{name}"
@@ -219,8 +220,12 @@ def installed(data, platform, helper, *, write_manifest=True):
                         info["bundle_cid"] = info["cid"] if walked is module.PAST_WALK_BUDGET or walked is None else walked
                         continue
                     elif not (info.get("cid") and info.get("size") and info.get("checksum")):
-                        # An unbuilt source component is absent from this fixture release.
-                        info.pop("release_path", None)
+                        # Keep the original path until metadata can match an
+                        # extracted executable (Kubo) to its fixture archive.
+                        if folder is not None and folder.is_file() and not folder.is_symlink():
+                            extracted_files.append(info)
+                        else:
+                            info.pop("release_path", None)
                         continue
                     info["bundle_cid"] = info["cid"]
     if not write_manifest and folders:
@@ -256,6 +261,9 @@ def installed(data, platform, helper, *, write_manifest=True):
         cache = data / "capsules/.archives" / info["checksum"][7:]
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(artifacts[info["release_path"]])
+    # Only matched executables get the archive's signed path below.
+    for info in extracted_files:
+        info.pop("release_path", None)
     for binary, metadata, extracted in companions:
         for field in ("release_path", "checksum", "size", "cid", "bundle_cid"):
             binary[field] = metadata[field]

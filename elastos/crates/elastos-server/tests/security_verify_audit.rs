@@ -155,7 +155,7 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         "Custodian-signed internal AI security review",
         fx.custodian_did.as_str(),
         SCHEMA,
-        "  sign-in-and-updates: 75 files",
+        "  sign-in-and-updates: 78 files",
         "    codex judged it (wrote 0 %)",
         COMMIT,
         "Not covered: messages between Homes.",

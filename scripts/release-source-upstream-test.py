@@ -52,6 +52,11 @@ case "$2" in
 esac
 ''')
         gh.chmod(0o700)
+        # The step asks again after a pause. The pause is a stand-in here, the limit of one try
+        # is GNU's own program, which not every system has.
+        for name, text in (('sleep', 'exit 0'), ('timeout', 'shift; exec "$@"')):
+            (self.bin / name).write_text('#!/bin/sh\n' + text + '\n')
+            (self.bin / name).chmod(0o700)
 
     def workflow_script(self, job, name, workflow='release-package.yml'):
         source = (ROOT / '.github/workflows' / workflow).read_text()
@@ -100,9 +105,14 @@ esac
     def test_release_rejects_api_errors_before_output(self):
         for endpoint in ('tree', 'compare'):
             with self.subTest(endpoint=endpoint):
+                self.calls.unlink(missing_ok=True)
                 result = self.admit(GH_ERROR=endpoint)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.output.exists())
+                # Asked five times, and then refused.
+                failing = '/git/commits/' if endpoint == 'tree' else '...develop'
+                asked = [call for call in self.calls.read_text().splitlines() if failing in call]
+                self.assertEqual(len(asked), 5, asked)
 
     def test_release_rejects_invalid_api_tree(self):
         result = self.admit(GH_TREE='null')

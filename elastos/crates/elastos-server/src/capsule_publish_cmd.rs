@@ -68,3 +68,24 @@ pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string(&catalog)?);
     Ok(())
 }
+
+pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use elastos_server::{
+        marketplace_capsule_publish::publish_signed_third_party_bundle, publisher_key,
+    };
+    let home = publisher_key::publisher_key_data_dir()?;
+    anyhow::ensure!(
+        key == publisher_key::publisher_key_path(&home) && key.is_file(),
+        "Choose this Home's publisher key."
+    );
+    let (_, did) = elastos_identity::load_existing_did(&home)
+        .context("Start Home once before you publish an app")?;
+    let notice = publish_signed_third_party_bundle(&home, did, &app)?;
+    println!("{}", serde_json::to_string(&notice)?);
+    eprintln!("Signed a copy of your app with your own key. Your folder is unchanged.");
+    eprintln!("  bundle_cid:     {}", notice.bundle_cid());
+    eprintln!("  signer_did:     {}", notice.publisher_did());
+    eprintln!("Published. Other people see it while this Home is running.");
+    Ok(())
+}

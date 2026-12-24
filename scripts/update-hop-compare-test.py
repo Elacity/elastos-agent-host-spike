@@ -22,7 +22,7 @@ import urllib.error
 import subprocess
 import shutil
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("observer", Path(__file__).with_name("update-hop-compare.py"))
@@ -1290,6 +1290,32 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertTrue(any(item["pid"] == 31000 for item in result["ended"]))
 
     @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
+    def test_failed_cleanup_drains_only_matching_gateway_groups(self):
+        manager = observer.CliProcesses(self.root)
+        home = self.root / "homes/initial-home"
+        data = home / observer.CLI_DATA
+        records = data / "gateway-owned-runtimes/generation"
+        records.mkdir(parents=True)
+        rows = [{"pid": pid, "parent": 1, "group": group, "command": "/proc/self/fd/9"}
+                for pid, group in ((31000, 31000), (31001, 31000), (32000, 32000), (33000, 33001))]
+        for pid, start in ((31000, "fixture:31000"), (32000, "old"), (33000, "fixture:33000")):
+            self.write_private(records / f"{pid}.json", {
+                "pid": pid, "process_start": start, "coords_path": str(data / f"child-{pid}.json")})
+
+        def kill(pid, sig):
+            if sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["pid"] != pid]
+
+        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+             patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill", side_effect=kill) as pids, \
+             patch.object(observer.time, "sleep"):
+            result = manager.cleanup(failed_homes=[home])
+        self.assertEqual(groups.call_args_list, [unittest.mock.call(31000, sig)
+                                                for sig in (observer.signal.SIGTERM, observer.signal.SIGKILL)])
+        self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
+        self.assertEqual(result["remaining_pids"], [])
+
+    @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -1480,18 +1506,20 @@ class CliFixtureTests(unittest.TestCase):
                 "entrypoint_size": document.stat().st_size, "platforms": ["darwin-arm64"],
                 "browser_assets": [{"path": path.relative_to(capsule).as_posix(), "sha256": "sha256:" + observer.digest(path),
                                     "size": path.stat().st_size} for path in sorted((capsule / "browser").rglob("*")) if path.is_file()]}
-        for name, provides in (("ipfs-provider", "elastos://ipfs/*"), ("localhost-provider", "localhost://*"),
-                               ("object-provider", "elastos://object/*"), ("wallet-provider", "elastos://wallet/meta/status")):
+        # Release 2.0.2 names its services elastos://; this tree names them localhost://.
+        local = "elastos" if marker else "localhost"
+        for name, provides in (("ipfs-provider", local + "://ipfs/*"), ("localhost-provider", "localhost://*"),
+                               ("object-provider", local + "://object/*"), ("wallet-provider", local + "://wallet/meta/status")):
             registry["external"][name]["provider_runtime"] = {"role": "provider", "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider", "provides": provides}
         if observer.CLI_DID_SETUP:
             did = support / "capsules/did-provider/capsule.json"
             did.parent.mkdir(parents=True, exist_ok=True)
             observer.write(did, {"schema": "elastos.capsule/v1", "name": "did-provider", "role": "provider",
-                                 "provides": "elastos://did/*", "authority": {"capabilities": []}})
+                                 "provides": local + "://did/*", "authority": {"capabilities": []}})
             registry["external"]["did-provider"]["provider_runtime"] = {
                 "role": "provider", "substrate": "native", "runtime_abi": "elastos.provider-stdio/v1",
-                "execution": "native-provider", "provides": "elastos://did/*"}
+                "execution": "native-provider", "provides": local + "://did/*"}
         registry["external"]["home"] = {"install_path": "capsules/home", "description": "Qualified source Home",
             "platforms": {"*": {"release_path": "home.tar.gz", "extract_path": "home", "install_path": "capsules/home"}}}
         registry["external"]["custody-provider"] = {"install_path": "bin/custody-provider", "platforms": {
@@ -2037,7 +2065,7 @@ class CliFixtureTests(unittest.TestCase):
     def test_initial_home_matches_signed_controller_live_generation_and_private_attach(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture("http://[::1]:8090/home/")
         observer.cli_admit_home_support(self.root, self.manifest)
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
@@ -2073,6 +2101,45 @@ class CliFixtureTests(unittest.TestCase):
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
 
+    def test_initial_home_cleanup_tracks_orphan_gateway_by_birth(self):
+        home, _, process, status, identities, executables, response = self.initial_home_fixture()
+        host = identities[status["host_pid"]]
+        pid = host["pid"]
+        for image in ("/proc/self/fd/9", "/tmp/elastos-exec-AbC123/executable"):
+            for outcome in ("exited", "survived", "reused"):
+                manager = observer.CliProcesses(self.root)
+                rows = []
+                with self.subTest(image=image, outcome=outcome), \
+                     patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+                     patch.object(observer, "cli_process_executable", side_effect=executables.get), \
+                     patch.object(observer, "cli_home_response", side_effect=response), \
+                     patch.object(observer, "lock_state", return_value="held"), \
+                     patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+                     patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill") as signals, \
+                     patch.object(observer.time, "sleep"):
+                    observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+                    rows.append({"pid": pid, "parent": 1, "group": pid, "command": image + " home --browser"})
+                    orphan = dict(host, parent=1)
+                    if outcome == "reused":
+                        orphan["start"] = "different"
+                    if outcome == "exited":
+                        groups.side_effect = lambda *args: rows.clear()
+                    with patch.dict(identities, {pid: orphan}):
+                        result = manager.cleanup()
+                    if outcome == "reused":
+                        groups.assert_not_called()
+                        signals.assert_not_called()
+                        self.assertIn({"pid": pid, "reason": "process identity changed"}, result["ended"])
+                    else:
+                        groups.assert_any_call(pid, observer.signal.SIGTERM)
+                    if outcome == "survived":
+                        groups.assert_called_with(pid, observer.signal.SIGKILL)
+                        self.assertEqual(result["remaining_pids"], [pid])
+                        self.assertEqual(result["errors"], ["owned fixture process remains"])
+                    else:
+                        self.assertEqual(result["remaining_pids"], [])
+                        self.assertEqual(result["errors"], [])
+
     def test_initial_home_probe_binds_the_no_open_choice(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture()
         path = directory / "update-controller/receipt.json"
@@ -2086,8 +2153,8 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             # The option stays in the existing args field and is bound by the launch hash.
-            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock()), self.manifest,
-                                                      home, process, status, no_open=True)
+            manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
+            proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status, no_open=True)
             self.assertTrue(proof["authenticated_health"])
             with self.assertRaisesRegex(ValueError, "launch receipt differs"):
                 observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
@@ -2163,6 +2230,83 @@ class CliFixtureTests(unittest.TestCase):
             path.write_bytes(original)
         observer.cli_admit_home_support(self.root, self.manifest)
 
+    def test_v3_update_preserves_keys_records_and_staged_bundles(self):
+        home, directory, *_ = self.initial_home_fixture()
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        for relative in ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.hex",
+                         "ElastOS/SystemServices/Wallet/wallet-key.enc",
+                         "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json",
+                         "capsules/by-cid/example/nested/note: 🐚"):
+            with self.subTest(relative=relative):
+                path = directory / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+                before = observer.cli_home_snapshot(self.manifest, home)
+                path.write_bytes(b"changed")
+                self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+                path.write_bytes(b"original")
+                self.assertEqual(observer.cli_home_snapshot(self.manifest, home), before)
+                path.unlink()
+                self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+
+    def test_signed_worker_is_required_only_on_the_new_side(self):
+        worker = "elastos-component-worker"
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn(worker, observer.cli_json(root / "elastos/trusted-code.json")["host_programs"])
+        self.assertIn(worker, observer.CLI_NATIVE_SETUP)
+        old = {"external": {name: {} for name in observer.CLI_PREVIOUS_COMPONENTS if name != worker}}
+        self.assertNotIn(worker, observer.cli_previous_components(old))
+        old["external"][worker] = {}
+        self.assertIn(worker, observer.cli_previous_components(old))
+
+    def test_live_hop_requires_all_five_v3_paths_before_crash(self):
+        home, directory, *_ = self.initial_home_fixture()
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        paths = [directory / name for name in observer.CLI_V3_DATA]
+        paths[-1] /= "example/browser/note: 🐚"
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        def snapshot():
+            return observer.cli_home_snapshot(self.manifest, home)["preserved"]["data"]
+        before = snapshot()
+        for key in observer.CLI_V3_DATA[:2]:
+            before.pop(key)
+        # The passphrase replaces the open wallet key, exactly once.
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(dict(before), snapshot(), cutover=True)
+        opened = directory / observer.CLI_OPEN_WALLET_KEY
+        opened.write_bytes(b"fixture")
+        before[observer.CLI_OPEN_WALLET_KEY] = snapshot()[observer.CLI_OPEN_WALLET_KEY]
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(dict(before), snapshot(), cutover=True)
+        opened.unlink()
+        with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+            observer.cli_check_v3_data(dict(before), snapshot())
+        observer.cli_check_v3_data(before, snapshot(), cutover=True)
+        self.assertEqual(before, snapshot())
+        opened.write_bytes(b"fixture")
+        with self.assertRaisesRegex(ValueError, "open wallet key"):
+            observer.cli_check_v3_data(before, snapshot())
+        opened.unlink()
+        for path in paths:
+            for fault in ("changed", "empty", "absent"):
+                with self.subTest(path=path, fault=fault):
+                    if fault == "absent":
+                        path.unlink()
+                    else:
+                        path.write_bytes(b"changed" if fault == "changed" else b"")
+                    with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+                        observer.cli_check_v3_data(before if fault == "changed" else snapshot(), snapshot())
+                    path.write_bytes(b"fixture")
+        self.assertEqual(observer.cli_check_v3_data(before, snapshot()), list(observer.CLI_V3_DATA))
+        incomplete = dict(before)
+        incomplete.pop(observer.CLI_ARCHIVE_KEY)
+        incomplete.pop(observer.CLI_V3_DATA[2])
+        with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+            observer.cli_check_v3_data(incomplete, snapshot(), cutover=True)
+        self.assertNotIn(observer.CLI_ARCHIVE_KEY, incomplete)
+
     def test_initial_home_snapshot_preserves_ipfs_provider_and_kubo_bytes(self):
         home, directory, _, _, _, _, _ = self.initial_home_fixture()
         before = observer.cli_home_snapshot(self.manifest, home)
@@ -2190,7 +2334,7 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_initial_home_accepts_held_macos_controller_and_host_copies(self):
         home, _, process, status, identities, _, response = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         root = self.root / "Temp space: 🍎"
         alias = self.root / "alias"
         alias.symlink_to(root)
@@ -2203,11 +2347,12 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_home_response", side_effect=response):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
         self.assertTrue(proof["authenticated_health"])
+        self.assertEqual(manager.providers, {45002: identities[45002]["start"]})
         manager.observe_providers.assert_called_once_with(45002)
 
     def test_initial_home_refuses_invalid_private_copy_before_attach(self):
         home, _, process, status, identities, installed, _ = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         paths = dict(installed)
 
         def refused(pid, path):
@@ -2297,6 +2442,7 @@ class CliFixtureTests(unittest.TestCase):
                 refused(45002, image)
             attach.assert_not_called()
             manager.observe_providers.assert_not_called()
+            self.assertEqual(manager.providers, {})
             self.assertEqual(manager.roots, {})
 
     def test_system_restarts_match_each_macos_copy_to_its_release(self):
@@ -2307,26 +2453,49 @@ class CliFixtureTests(unittest.TestCase):
         runtime_log = directory / "update-controller/runtime.log"
         runtime_log.touch()
         stage = self.root / "home-system"
-        browser = SimpleNamespace(poll=lambda: None)
+        def browser_poll():
+            for marker, name in (("controller-updated", "updated"), ("controller-next-updated", "post-update-item")):
+                if (stage / (marker + ".json")).exists() and not (stage / (name + ".json")).exists():
+                    observer.write(stage / (name + ".json"), {})
+        browser = SimpleNamespace(poll=browser_poll)
+        crashes = unittest.mock.Mock()
         def spawn(*args):
-            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "updated", "data-cutover",
-                         "refused", "installer-required", "post-update-item", "tampered-offer", "installer-offer",
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "data-cutover",
+                         "updater-offer", "updater-from-before",
+                         "refused", "installer-required", "tampered-offer", "installer-offer",
                          "next-offer", "next-updated"):
                 observer.write(stage / (name + ".json"), {})
             return browser
-        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
+                                  command=unittest.mock.Mock(return_value={"exit": 0}),
+                                  text=unittest.mock.Mock(return_value="elastos " + self.manifest["new"]["version"] + "\n"))
         def observe(release):
             if release in ("cutover", "next"):
                 binary.write_bytes(b"new" if release == "cutover" else b"next")
                 runtime_log.write_text("did-provider capsule from fixture")
+        keys = directory / "ElastOS/System/Auth"
+        keys.mkdir(parents=True, exist_ok=True)
+        (keys / "recovery-archive.key.enc").write_text("{}")
+        updaters = [self.manifest["files"][self.manifest["publications"]["old"]["binary"]]["sha256"]]
+        def fresh_start():
+            updaters.append(self.manifest["files"][self.manifest["publications"]["new"]["binary"]]["sha256"])
         def record(path):
+            if path.name == "receipt.json":
+                return {"controller_sha256": updaters[-1]}
             if path.name != "status.json":
                 return {"pid": 45002, "generation": "same"}
             return next(records)
-        records = iter([{"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002},
+        first = {"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002}
+        second = {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}
+        records = iter([dict(first, phase="restarting"), dict(first, current_version="old"), first, first, first,
                         {"phase": "failed"}, {"phase": "failed", "message": observer.CLI_INSTALL_COMMAND},
-                        {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}])
+                        first, second, second])
+        ticks = []
+        def advance(_):
+            ticks.append(None)
+            self.assertLessEqual(len(ticks), 5, "browser never received the controller result")
         with self.private_exec_copy(self.root, "new123", b"new") as (new, _), \
+             patch.object(observer.time, "sleep", side_effect=advance), \
              self.private_exec_copy(self.root, "nxt123", b"next") as (following, _), \
              patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
              patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), patch.object(shutil, "which", return_value="node"), \
@@ -2337,9 +2506,64 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_install_gateway"), patch.object(observer, "source_for_home", side_effect=lambda home:
                  {"installed_version": self.manifest[binary.read_text()]["version"]}):
             proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
-                                                        self.root, observe, lambda: None)
+                                                        self.root, observe, lambda: None, crashes, fresh_start=fresh_start)
+        self.assertEqual(len(updaters), 2)
+        self.assertEqual(proof["updater_from_before"],
+                         {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True})
+        crashes.assert_called_once_with(unittest.mock.ANY)
+        manager.command.assert_called_once_with([str(binary), "--version"], unittest.mock.ANY, home, "cutover-version")
+        manager.text.assert_called_once_with("cutover-version")
         self.assertEqual(proof["host"], identities[45002])
+        self.assertEqual(len(ticks), 5)
         self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
+
+    def test_system_controller_deadline_reports_both_versions_before_cutover(self):
+        self.check_controller_deadline(f"ready {self.manifest['old']['version']}")
+
+    def test_system_controller_deadline_reports_missing_status_before_cutover(self):
+        self.check_controller_deadline("status absent", missing=True)
+
+    def test_system_controller_rejects_invalid_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid="{")
+
+    def test_system_controller_rejects_incomplete_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid='{"phase":"updated"}')
+
+    def test_system_controller_rejects_non_object_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid="[]")
+
+    def check_controller_deadline(self, expected, *, missing=False, invalid=None):
+        home, data, *_ = self.initial_home_fixture()
+        if missing:
+            (data / "update-controller/status.json").unlink()
+        if invalid is not None:
+            (data / "update-controller/status.json").write_text(invalid)
+        self.manifest["next"] = {"version": "3.0.1"}
+        self.manifest["publications"]["next"] = {"binary": self.add("next-bin", b"next")}
+        (data / "update-controller/runtime.log").touch()
+        stage = self.root / "home-system"
+        now = 0
+        def spawn(*args):
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer"):
+                observer.write(stage / (name + ".json"), {})
+            return SimpleNamespace(poll=lambda: None)
+        def expire(_):
+            nonlocal now
+            self.assertEqual(now, 0)
+            now = 481
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn)
+        observations = []
+        with patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), \
+             patch.object(shutil, "which", return_value="node"), \
+             patch.object(observer.time, "monotonic", side_effect=lambda: now), \
+             patch.object(observer.time, "sleep", side_effect=expire), self.assertRaises(ValueError) as error:
+            observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
+                                             self.root, observations.append, lambda: None, lambda reached: None)
+        self.assertIn(f"expected controller updated {self.manifest['new']['version']}, observed "
+                      f"{expected}, browser stage updated absent or stopped", str(error.exception))
+        self.assertEqual(now, 0 if invalid is not None else 481)
+        self.assertEqual(observations, ["before", "rollback"])
+        self.assertFalse((stage / "controller-updated.json").exists())
 
     def test_initial_home_reports_wrong_parent_before_stop(self):
         home, directory, process, _, identities, _, _ = self.initial_home_fixture()
@@ -2500,7 +2724,7 @@ class CliFixtureTests(unittest.TestCase):
             captured.append((argv, env, cwd, label))
             self.installed_metadata_fixture(home)
             return process
-        manager = SimpleNamespace(roots={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
+        manager = SimpleNamespace(roots={}, providers={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
                                   signal_process=lambda pid, sig, group=False: observer.os.killpg(pid, sig))
         real_observe = observer.cli_observe_initial_home
         def observe(*args):
@@ -2628,6 +2852,63 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertIn("CI controller diagnostic is unavailable", str(raised.exception))
                 killed.assert_called_once()
 
+    def test_private_json_reopens_replaced_checkpoints_at_most_three_times(self):
+        real_fstat = os.fstat
+        replacement = self.root / "next.tmp"
+        for relative in ("update-controller/status.json", ".elastos.update-journal.json"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            for changes, mode in ((2, 0o600), (3, 0o600), (1, 0o644)):
+                self.write_private(path, {"version": 0})
+
+                def publish(fd):
+                    if checked.call_count <= changes:
+                        self.write_private(replacement, {"version": checked.call_count})
+                        replacement.chmod(mode)
+                        replacement.replace(path)
+                    return real_fstat(fd)
+
+                with self.subTest(path=relative, changes=changes, mode=mode), patch.object(os, "fstat", side_effect=publish) as checked:
+                    if changes == 2:
+                        self.assertEqual(observer.cli_private_json(path), {"version": 2})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(checked.call_count, min(changes + 1, 3))
+
+    def test_a_replaced_record_is_read_as_soon_as_its_name_leads_to_the_new_file(self):
+        directory = self.root / "update-controller"
+        directory.mkdir()
+        path, replacement = directory / "status.json", directory / "next.tmp"
+        self.write_private(path, {"version": 1})
+        self.write_private(replacement, {"version": 2})
+        retired = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, retired)
+        replacement.replace(path)
+        old, real_open, real_lstat = os.fstat(retired), os.open, os.lstat
+        self.assertEqual(old.st_nlink, 0)
+        # What Linux does for a moment after a rename: the name still leads to the retired file.
+        for moment in (1, 5, None):
+            looks = []
+
+            def over():
+                return moment is not None and len(looks) >= moment
+
+            def look(name):
+                looks.append(name)
+                return real_lstat(name) if over() else old
+
+            clock = iter(range(1000)) if moment is None else None
+            with self.subTest(moment=moment), patch.object(observer.os, "lstat", side_effect=look), \
+                    patch.object(observer.os, "open", side_effect=lambda *args: real_open(*args) if over() else os.dup(retired)) as opened, \
+                    patch.object(observer.time, "monotonic", side_effect=clock.__next__ if clock else observer.time.monotonic):
+                if moment is None:
+                    with self.assertRaisesRegex(ValueError, "ownership"):
+                        observer.cli_private_json(path)
+                else:
+                    self.assertEqual(observer.cli_private_json(path), {"version": 2})
+                self.assertEqual(opened.call_count, 3 if moment is None else 2)
+
     def test_controller_replaces_status_between_open_and_fstat(self):
         directory = self.root / "update-controller"
         directory.mkdir()
@@ -2656,6 +2937,113 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_private_json(path)
                     self.assertEqual(opened.call_count, 2)
 
+    def test_private_json_refuses_replaced_non_checkpoint_without_retry(self):
+        real_fstat = os.fstat
+        for relative in ("status.json", "update-controller/active-request.json", "host-process.lock",
+                         "update-controller/STATUS.JSON", "update-controller/Status.json",
+                         "update-controllers/status.json", "updateController/status.json",
+                         ".elastos.update-journals.json", ".elastos.updateJournal.json",
+                         ".elastos.update-journal.json?", ".elastos.update-journal.json#"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            self.write_private(path, {"version": 0})
+            replacement = self.root / "next.tmp"
+            self.write_private(replacement, {"version": 1})
+
+            def publish(fd):
+                if replacement.exists():
+                    replacement.replace(path)
+                return real_fstat(fd)
+
+            with self.subTest(path=relative), patch.object(os, "fstat", side_effect=publish) as checked:
+                with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                    observer.cli_private_json(path, private=relative != "host-process.lock")
+                self.assertEqual(checked.call_count, 1)
+
+    def test_crash_poll_reopens_a_replaced_journal_twice_and_skips_retirement(self):
+        path = self.root / ".elastos.update-journal.json"
+        real_open = os.open
+        def replace(*args):
+            fd = real_open(*args)
+            if not replacements:
+                return fd
+            mode = replacements.pop()
+            if mode:
+                temp = path.with_suffix(".tmp")
+                temp.write_text('{"restart":{"phase":"candidate_running"}}')
+                temp.chmod(mode)
+                temp.replace(path)
+            else:
+                path.unlink()
+            return fd
+        for modes in ([0o600], [0o644], [0o600] * 3, [None]):
+            replacements = modes.copy()
+            path.write_text('{"restart":{"phase":"stale"}}')
+            path.chmod(0o600)
+            with self.subTest(modes=modes), patch.object(observer.os, "open", side_effect=replace) as opened:
+                if modes == [None]:
+                    self.assertEqual(observer.cli_restart_record(path), {})
+                elif modes == [0o600]:
+                    self.assertEqual(observer.cli_private_json(path)["restart"], {"phase": "candidate_running"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                        observer.cli_private_json(path)
+                self.assertEqual(opened.call_count, 3 if len(modes) == 3 else 2)
+        self.assertEqual(observer.cli_restart_record(path), {})
+        path.write_text('{"restart":{"phase":"candidate_running"}}')
+        path.chmod(0o600)
+        self.assertEqual(observer.cli_restart_record(path), {"phase": "candidate_running"})
+        path.write_bytes(b" " * 65537)
+        with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+            observer.cli_restart_record(path)
+        path.unlink()
+        path.symlink_to(self.root / "missing")
+        with self.assertRaises(OSError):
+            observer.cli_restart_record(path)
+        path.unlink()
+        for name in (".ELASTOS.UPDATE-JOURNAL.JSON", ".elastos.update-Journal.json", ".elastos.update-journals.json",
+                     "updateJournal.json", ".elastos.update-journal.json?", ".elastos.update-journal.json#",
+                     "last-rollback.json", "receipt.json"):
+            path = self.root / name
+            path.write_text("{}")
+            path.chmod(0o600)
+            replacements = [0o600]
+            with self.subTest(name=name), patch.object(observer.os, "open", side_effect=replace) as opened:
+                with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                    observer.cli_private_json(path)
+                self.assertEqual(opened.call_count, 1)
+            path.unlink()
+
+    def test_crash_signal_requires_the_same_live_journal_until_deadline(self):
+        binary = self.root / "elastos"
+        binary.write_bytes(b"fixture")
+        phase = observer.CLI_SYSTEM_PHASE
+        manifest = {phase: {"version": "3.0.1"}, "new": {"version": "3.0.0"},
+                    "publications": {phase: {"binary": "runtime"}}, "files": {"runtime": {"sha256": observer.digest(binary)}}}
+        plan = {"candidate_version": "3.0.1", "previous_version": "3.0.0"}
+        record = {"phase": "candidate_running", "plan": plan, "pid": 43, "process_start": "born"}
+        owner = SimpleNamespace(pid=42, poll=lambda: None)
+        child = {"pid": 43, "parent": 42, "group": 43, "start": "born"}
+        for case in ("missing", "replaced", "late", "wrong child", "gone", "running"):
+            last = {"missing": {}, "replaced": dict(record, phase="candidate_ready")}.get(case, record)
+            times = [0, 1, 2, 421 if case == "late" else 3, 421]
+            identity = dict(child, parent=99) if case == "wrong child" else child
+            with self.subTest(case=case), patch.object(observer, "cli_restart_record", side_effect=[{}, record, last]), \
+                    patch.object(observer, "cli_process_identity", return_value=identity), \
+                    patch.object(observer, "cli_executable_matches", return_value=True), \
+                    patch.object(observer.time, "sleep"), patch.object(observer.time, "monotonic", side_effect=times), \
+                    patch.object(observer.CliProcesses, "signal_process", return_value=case != "gone") as signal:
+                args = observer.CliProcesses(self.root), manifest, binary, owner, owner
+                if case == "running":
+                    self.assertEqual(observer.cli_crash_candidate(*args)[0], plan)
+                    signal.assert_called_once_with(43, observer.signal.SIGKILL, start="born", group=True)
+                else:
+                    error = {"wrong child": "candidate differs from the signed update",
+                             "gone": "candidate ended or changed before the crash test"}.get(case, "signed update did not start a candidate")
+                    with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                        observer.cli_crash_candidate(*args)
+                    self.assertEqual(signal.call_count, int(case == "gone"))
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value
@@ -2664,6 +3052,17 @@ class CliFixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds its bound"):
                 observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
             reply.read.assert_called_once_with(3)
+            # The failure names the request that Home left without an answer.
+            # Python before 3.10 ends such a request with its socket's own error.
+            timed_out = [TimeoutError("timed out"), observer.socket.timeout("timed out")]
+            for late in timed_out + [observer.urllib.error.URLError(error) for error in timed_out]:
+                opener.return_value.open.side_effect = late
+                with self.assertRaisesRegex(ValueError, "^Home did not answer /home/ within 2 s$"):
+                    observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
+            opener.return_value.open.side_effect = ConnectionRefusedError("refused")
+            with self.assertRaises(ConnectionRefusedError):
+                observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
+            self.assertEqual({call.kwargs["timeout"] for call in opener.return_value.open.call_args_list}, {2})
         path = self.root / "private-home-record"
         path.write_bytes(b'{"pid":1,"pid":2}')
         path.chmod(0o600)
@@ -2713,6 +3112,18 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_v3_generation_and_admission_bind_the_target_to_the_build(self):
         generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
+        old = observer.cli_support_view(manifest, "old")["consumer"]["files"]
+        for path in observer.CLI_V3_DATA[:2]:  # Home locks its own keys after cutover.
+            self.assertNotIn(path, old)
+        self.assertRegex((generated / old[observer.CLI_OPEN_WALLET_KEY]).read_text(), r"\A[0-9a-f]{64}\n\Z")
+        for path in (observer.CLI_OPEN_WALLET_KEY, *observer.CLI_V3_DATA[2:4]):
+            self.assertIn(path, old)
+            self.assertGreater((generated / old[path]).stat().st_size, 0)
+        bundle = "capsules/by-cid/bafyearlierapp"
+        for file in ("capsule.json", "asks-nothing.component.wasm"):
+            self.assertIn(bundle + "/" + file, old)
+        self.assertEqual(observer.cli_json(generated / old[bundle + "/capsule.json"])["name"], "earlier-app")
+        self.assertEqual(observer.cli_json(generated / old[bundle + ".sig.json"])["signer_did"], manifest["signer_did"])
         self.assertEqual(manifest["target_version"], "3.0.0")
         self.assertEqual(manifest["next"]["version"], "3.0.1")
         config = observer.cli_json(generated / "fixture.json")
@@ -2790,11 +3201,20 @@ class CliFixtureTests(unittest.TestCase):
             if Path(argv[0]).name in versions:
                 if argv[1] == "--version":
                     return subprocess.CompletedProcess(argv, 0, versions[Path(argv[0]).name], b"")
+                if argv[1] == "stage-bundle":
+                    self.assertEqual(sorted(path.name for path in Path(argv[2]).iterdir()), ["asks-nothing.component.wasm", "capsule.json"])
+                    return subprocess.CompletedProcess(argv, 0, b'{"cid":"bafyearlierapp"}', b"")
                 self.assertEqual(argv[1], "sign-payload")
                 key = Path(argv[argv.index("--key") + 1])
                 key_paths.append(key)
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-                signed = signing_fixture.sign_envelope(json.loads(kwargs["input"]), argv[argv.index("--domain") + 1], bytes.fromhex(key.read_text()))
+                domain = argv[argv.index("--domain") + 1]
+                if domain == "elastos.capsule.bundle.v1":
+                    self.assertEqual(kwargs["input"], b"bafyearlierapp")
+                    payload = kwargs["input"].decode()  # Only the mock signer accepts JSON here.
+                else:
+                    payload = json.loads(kwargs["input"])
+                signed = signing_fixture.sign_envelope(payload, domain, bytes.fromhex(key.read_text()))
                 return subprocess.CompletedProcess(argv, 0, json.dumps({field: signed[field] for field in ("signature", "signer_did")}).encode(), b"")
             if Path(argv[0]).name == "kubo":
                 repo = Path(kwargs["env"]["IPFS_PATH"])
@@ -3231,6 +3651,7 @@ class CliFixtureTests(unittest.TestCase):
             with patch.object(observer, "CLI_PREVIOUS_ORIGIN", origin), \
                  patch.object(observer, "CLI_PREVIOUS_ASSETS_ORIGIN", origin + "/releases/download"), \
                  patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer.time, "sleep"), \
                  patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
                 for fault in ("ok", "hash", "length", "chunked", "truncated", "github-404", "github-404-stale", "ipfs-error", "github-error"):
                     with self.subTest(fault=fault):
@@ -3260,6 +3681,11 @@ class CliFixtureTests(unittest.TestCase):
                             self.assertIn(github, reads)
                         if fault == "ok":
                             self.assertIn("/asset", reads)
+                        # Only a busy server and an answer that ends early are read again.
+                        for path, repeated in (("/ipfs/" + binary["cid"], "ipfs-error"), (github, "github-error"), ("/asset", "truncated")):
+                            if path in reads:
+                                self.assertEqual(reads.count(path), 5 if fault in (repeated, "truncated") and path != "/ipfs/" + binary["cid"]
+                                                 or fault == repeated else 1, (fault, path))
         finally:
             server.shutdown()
             server.server_close()
@@ -3319,6 +3745,7 @@ class CliFixtureTests(unittest.TestCase):
                  patch.object(observer, "cli_url_bytes", side_effect=effect if isinstance(effect, Exception) else None,
                               return_value=effect) as github, \
                  patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer.time, "sleep"), \
                  patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
                 if fault == "ok":
                     observer.cli_fetch_previous_release(cache, output)
@@ -3334,10 +3761,45 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_fetch_previous_release(cache, output)
                     self.assertFalse((cache / artifacts["binary"]["sha256"]).exists())
                     self.assertFalse(list(cache.glob("*.partial")))
-                github.assert_called_once_with(
+                # A busy server is asked five times. Wrong bytes and every other fault end it at once.
+                self.assertEqual(github.call_args_list, [call(
                     observer.CLI_PREVIOUS_ASSETS_ORIGIN + "/v" + release["version"] + "/elastos-aarch64-darwin",
-                    len(signed), item="elastos-aarch64-darwin")
+                    len(signed), item="elastos-aarch64-darwin")] * (5 if fault == "http-error" else 1))
                 self.assertFalse(any(path.startswith("/artifacts/") for path in reads))
+
+    def test_previous_release_download_is_read_again_only_after_a_broken_connection(self):
+        def answer(body, length=None):
+            response = io.BytesIO(body)
+            response.status, response.headers = 200, {"Content-Length": str(len(body) if length is None else length)}
+            return response
+
+        def status(code):
+            return urllib.error.HTTPError("https://example.com", code, "answer", {}, io.BytesIO())
+
+        # A reset while the body is read, a body that ends early, a reset at the start, a timeout, a busy server.
+        torn = answer(b"signed")
+        torn.read = Mock(side_effect=ConnectionResetError("reset by peer"))
+        for name, broken in (("reset", torn), ("early end", answer(b"sig", 6)), ("incomplete", http.client.IncompleteRead(b"s", 5)),
+                             ("refused", urllib.error.URLError(ConnectionResetError("reset by peer"))),
+                             ("timeout", TimeoutError("timed out")), ("busy", status(503))):
+            with self.subTest(broken=name), patch.object(observer.urllib.request, "build_opener") as build, \
+                 patch.object(observer.time, "sleep") as sleep:
+                build.return_value.open.side_effect = [broken, answer(b"signed")]
+                self.assertEqual(observer.cli_origin_bytes("/asset", 6), b"signed")
+                self.assertEqual((build.return_value.open.call_count, sleep.call_args_list), (2, [call(5)]))
+        with patch.object(observer.urllib.request, "build_opener") as build, patch.object(observer.time, "sleep") as sleep:
+            build.return_value.open.side_effect = ConnectionResetError("reset by peer")
+            with self.assertRaises(ConnectionResetError):
+                observer.cli_origin_bytes("/asset", 6)
+            self.assertEqual((build.return_value.open.call_count, sleep.call_count), (5, 4))
+        for name, refused in (("missing", status(404)), ("forbidden", status(403)), ("too long", answer(b"too long")),
+                              ("certificate", urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED]"))):
+            with self.subTest(refused=name), patch.object(observer.urllib.request, "build_opener") as build, \
+                 patch.object(observer.time, "sleep") as sleep:
+                build.return_value.open.side_effect = [refused, answer(b"signed")]
+                with self.assertRaises((OSError, ValueError)):
+                    observer.cli_origin_bytes("/asset", 6)
+                self.assertEqual((build.return_value.open.call_count, sleep.call_count), (1, 0))
 
     def test_previous_release_url_checks_response_bounds_and_closes_streams(self):
         for fault, body, headers, status, message in (
@@ -3416,43 +3878,898 @@ class CliFixtureTests(unittest.TestCase):
             journal.unlink()
             self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
-    def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10"):
-        installer_status = (f"ElastOS {following} needs the install command once; this Home cannot apply it itself. "
-                            "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
-        refusals = {case: {"status": "passed"} for case in observer.CLI_REFUSALS}
-        data = {name: {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True,
-                       "root_encrypted": True, "sentinels_match": True, "localhost_file_sha256": hashlib.sha256(
-                           b"My Home upgrade document.\n").hexdigest(), "theme": "auto", "revision": 1}
-                for name in ("before", "rollback", "cutover", "next", "undo")}
+    # What the pretend Home's one account comes to; its fields are in the page test below.
+    WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
+
+    def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
+                   rehearsal=False):
+        """A good result with every record a run writes, spelled out here and not taken
+        from the checker's description. Shapes and texts follow real passing receipts."""
+        # Only the default increment has no recorded target; it starts from its own pin.
+        target = {} if new == observer.cli_advance_version(pinned) else {"target_version": new}
+        pin = observer.cli_previous_pin()
+        if not target:
+            pin["version"] = pinned
+            path = self.root / "hop-pin.json"
+            path.write_text(json.dumps(pin))
+            override = patch.object(observer, "CLI_PREVIOUS_PIN", path)
+            override.start()
+            self.addCleanup(override.stop)
+        refused = ("wrong-signer-head", "wrong-signer-release", "tampered-binary", "wrong-platform", "wrong-version")
+        seeds, linux = (*refused, "unknown-kind"), platform.endswith("-linux")
+        setups = {"m1-setup": "old", "crash-setup": "old", "initial-home-setup": "old",
+                  **{"seed-setup-" + case: "new" for case in seeds}, **({"ubuntu-setup": "new"} if linux else {})}
+        locked = [*setups, "m1-install", "m1-version", "main-identity", "crash-install", "crash-version", "crash-identity",
+                  "initial-home-install", "initial-home-version", "initial-home-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat",
+                  "m2-repeat-noop", "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", *("m2-" + case for case in seeds),
+                  *("seed-" + case for case in seeds), *("seed-version-" + case for case in seeds), *("seed-" + case + "-identity" for case in seeds),
+                  *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())]
+        ones = [*("m1-" + case for case in refused), *("m2-" + case for case in seeds), "m2-check-wrong-signer-head", "m2-check-wrong-signer-release",
+                "undo-plain-update", "undo-closed-home", "undo-pre-records", "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed", "cli-pending", "cli-offline",
+                *(("staging-pending", "staging-offline") if staging == "offline" else ())]
+        killed = ["rollback-home-start", "staging-restored", "cli-interrupt"]
+        others = ["holder-kubo-init", "holder-identity", "holder-2", "holder-9", "cli-crash-home", "cli-system", "cli-restored", "previous-did",
+                  "initial-home-start", "fresh-home-start", "home-system", "cold-restored", "cutover-version", "undo-rollback", "undo-version", "undo-home-start",
+                  "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage", "v3-bundle-run", "v3-lock-status", *(("ubuntu-home",) if linux else ())]
+        labels = list(dict.fromkeys((*locked, *ones, *killed, *others)))
+        pids = {label: 1000 + index for index, label in enumerate(labels)}
+
+        def owned(names, first=None):
+            return [{"label": label, "pid": pids[label] if first is None else first + index,
+                     "exit": 1 if label in ones else -9 if label in killed else 0} for index, label in enumerate(names)]
+
+        def reply(label, **fields):
+            return {"exit": 1 if label in ones else 0, "timed_out": False, "pid": pids[label], "elapsed_ms": 5,
+                    "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64, **fields}
+
+        def refusal(label, case):
+            boundary = {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version", "unknown-kind": "installer"}
+            return reply(label, status="passed", preserved=True, boundary=boundary.get(case, "sign"))
+
+        def process(pid, parent):
+            return {"pid": pid, "group": pid, "parent": parent,
+                    "start": ("linux:c6077142-e9b7-4fa1-9665-5bb0eca05245:26" if linux else "macos:1797854639:26") + str(pid)}
+        # Which process each Home's lock names: the installer's child, then the update of that Home.
+        holders = {label: 66 for label in ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check")}
+        for index, home in enumerate(("crash", "initial-home", "ubuntu")):
+            holders.update({home + "-" + step: 70 + index for step in ("install", "setup", "version", "identity")})
+        for index, case in enumerate(seeds):
+            holders.update(dict.fromkeys(("seed-" + case, "seed-setup-" + case, "seed-version-" + case, "seed-" + case + "-identity",
+                                          "m2-" + case, "m2-check-" + case), 80 + index))
+        holders.update(dict.fromkeys(("m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop"), pids["m2-apply"]))
+        if linux:
+            holders.update(dict.fromkeys(("ubuntu-update", "ubuntu-updated-version"), pids["ubuntu-update"]))
+        reference = "local-rehearsal:" + "a" * 40 + ":evening" if rehearsal else "ci-rehearsal:50967319788:1"
+        work = "/Users/runner/work/_temp/source-home-macos-"
+
+        def stage(current, offer="", changes="", status="An update is available. Home will restart after your approval.", same=False):
+            return {"shown": True, "frame": True, "offer": bool(offer), "can_apply": bool(offer), "changes": changes, "current_version": current,
+                    "installed_version": current, "new_version": offer, "same_window": same, "status": status}
+        installer = (f"ElastOS {following} needs the install command once; this Home cannot apply it itself. "
+                     "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
+        mismatch = ("The downloaded update did not match what the publisher signed. Your current version is unchanged. Select Update again.")
+        warning = "elastos::server_infra: webspace-provider binary is not installed; WebSpace roots will fail closed"
+        source, earlier = {"commit": "a" * 40, "tree": "b" * 40}, {"commit": "c" * 40, "tree": "d" * 40}
+        gone = [{"pid": 77, "reason": "gone, zombie or not owned"}]
+        command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
+        flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "sentinels_match": True}
+        document = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
+        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
-        return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
-                "old": {"version": pinned}, "new": {"version": new},
-                "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
-                "previous_release": {"version": pinned},
-                "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
-                    "user_data_zero_loss": data,
-                    "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
-                    "system": {"did_provider_started": True, "provider_warnings": {"new": []},
-                               "published_system": {"phase": "updated", "from": pinned, "to": new},
-                               "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
-                               "stages": {"refused": {"current_version": new},
-                                          "retry-offer": {"current_version": pinned, "new_version": new},
-                                          "post-update-item": {"theme": "light", "revision": 2},
-                                          "installer-offer": {"current_version": new, "changes": "Fixture unknown-kind"},
-                                          "installer-required": {"current_version": new, "status": installer_status},
-                                          "next-updated": {"current_version": following}}},
-                    "undo": {"status": "passed", "version": new, "from": following,
-                             "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
-                             "refused_unsigned_rollback": {"exit": 1, "timed_out": False, "version": pinned,
-                                 "boundary": "Missing signer_did in envelope",
-                                 "release_files_unchanged": True, "home_kept": True},
-                             "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
-                                 "boundary": "update required: this Home's release predates signed capsule records",
-                                 "release_files_unchanged": True, "home_kept": True}}}}},
-                          "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
-                                                      observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
-                                                                                 "update": {"from": new, "to": following}}}}}}
+        crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
+                 "cutover": {"version": new, "user_data_preserved": True, "clean_teardown": True}}
+        for case, phase, group, recovery in (("staging", "downloading", "controller-group", staging),
+                                             ("automatic", "candidate_running", "candidate", "restored"),
+                                             ("cold", "candidate_running", "controller-group", "retained-controller"),
+                                             ("cli", "staging", "cli-group", "offline")):
+            crash[case] = {"phase": phase, "sigkill": group, "recovery": recovery, "version": pinned, "snapshot_sha256": "a" * 64,
+                           "restored_sha256": "a" * 64, "snapshot_sha256_matches": True, "user_data_preserved": True}
+        crash["cli"].update(pending_hint=True, clean_teardown=True)
+        if staging == "offline":
+            crash["staging"].update(pending_hint=True)
+        older = {"version": pinned, "release_files_unchanged": True, "home_kept": True}
+        app, v3_data = "bafybeifixture", ["ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
+                                          "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", "capsules/by-cid"]
+        kept_keys = ("This Home cannot go back from {} to {} with Undo. That version cannot open keys protected by a Home passphrase, "
+                     "so your private files and wallet would not open. Nothing was changed. "
+                     "(update required: this Home's release predates signed capsule records)")
+        controller = pids["cold-restored"]
+        home = {
+            "status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home", "authenticated_health": True,
+            "home_url": "http://localhost:8090/home/", "api_url": "http://127.0.0.1:35139", "generation": "f" * 32,
+            "controller": process(pids["initial-home-start"], 1), "host": process(5001, pids["initial-home-start"]), "controller_sha256": "a" * 64,
+            "controller_receipt_sha256": "3" * 64, "gateway_coords_sha256": "4" * 64, "home_sha256": "5" * 64, "controller_stdout_sha256": "6" * 64,
+            "controller_stderr_sha256": "7" * 64, "controller_exit": 0,
+            "desktop_opener": {"suppressed": True, "sha256": "8" * 64, "manual_ux": "requires operator acceptance"},
+            "cleanup": {"controller_exit": 0, "reaped": True, "groups_absent": True, "ports_released": True, "locks_released": True,
+                        "coordinates_removed": True, "data_preserved": True},
+            "user_data_zero_loss": data, "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
+            "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new, "elapsed_ms": 1000,
+                                     "authenticated_health": True, "preserved": True, "v3_paths": v3_data},
+            "v3_migration": {
+                "admission": {"cid": app, "untrusted_refused": "bundle_trust_set_empty", "changed_refused": "bundle_signature_names_another_cid",
+                              "accepted": True, "kept_after_rollback": True},
+                "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": "passphrase-argon2id"},
+                "workers": {"did_provider_started": True, "component_worker_installed": True, "component_worker_ready": True},
+                "app_kit": {"signed_app_ended": "ok", "library_document_stages": ["before", "cutover", "next", "rollback", "undo"]}},
+            "system": {
+                "did_provider_started": True, "host": process(5003, pids["fresh-home-start"]), "provider_warnings": {"before": [warning], "after": [warning], "new": []},
+                "published_system": {"phase": "updated", "from": pinned, "to": new, "host": process(5002, controller)},
+                "updater_from_before": {"update_kept_back": True, "keys_unchanged": True, "replaced_by_fresh_start": True},
+                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True, "message": installer},
+                "stages": {
+                    "up-to-date": stage(pinned, status="Home is up to date."), "new-offer": stage(pinned, new, "Fixture new"),
+                    "retry-offer": stage(pinned, new, "Fixture new", "The previous Runtime is ready. Check the update and approve it again."),
+                    "updated": stage(new, status=f"Updated to {new}. Reload Home to finish."),
+                    "updater-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
+                    "updater-from-before": stage(new, following, "Fixture tampered-binary", "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.", True),
+                    "tampered-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
+                    "refused": stage(new, following, "Fixture tampered-binary", mismatch, True),
+                    "installer-offer": stage(new, following, "Fixture unknown-kind", mismatch, True),
+                    "installer-required": stage(new, following, "Fixture unknown-kind", installer, True),
+                    "next-offer": stage(new, following, "Fixture next", installer, True),
+                    "next-updated": stage(following, status=f"Updated to {following}. Reload Home to finish."),
+                    "post-update-item": {"theme": "light", "revision": 2}}},
+            "undo": {
+                "status": "passed", "version": new, "from": following, "head_cid": "bafybeinew", "rollback": reply("undo-rollback"),
+                "refused_plain_update": reply("undo-plain-update", boundary="older than installed release"),
+                "refused_closed_home": reply("undo-closed-home", version=pinned, head_cid="bafybeipublished", home_files_unchanged=True,
+                                             boundary=kept_keys.format(following, pinned)),
+                "refused_pre_records": reply("undo-pre-records", **older, head_cid="bafybeipublished", boundary=kept_keys.format(new, pinned)),
+                "refused_unsigned_rollback": reply("undo-unsigned-rollback", **older, head_cid="bafybeiunsigned", boundary="Missing signer_did in envelope"),
+                "readiness": {"generation": "9" * 32, "controller_sha256": "b" * 64, "authenticated_health": True},
+                "user_data": {"before_update": sorted(["capsules/sentinel", "config", "fixture-tools", "state", *v3_data]),
+                              "after_update": ["state/written-after-update", "capsules/by-cid/" + app]},
+                "account": {"written": {"theme": "light", "revision": 2}, "after_undo": {"theme": "light", "revision": 2, "same_account": True}}}}
+        return {
+            "schema": "elastos.update-hop.result/v1", "status": "passed", "platform": platform, **target, "mode": "cli-install-update",
+            "proof_kind": "real-runtime", "proof_scope": "local-rehearsal" if rehearsal else "ci-rehearsal", "signer_did": "did:key:z6MksYrZzad7EnByyws8hXBqPEvE3apwtqpj15dwebAymbZd",
+            "approval": "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202", "channel": "canary", "source": source,
+            "reference": reference, "retrieval_reference": "", "started_at": "2026-12-22T04:39:26.303533+00:00",
+            "manifest_sha256": "e" * 64, "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
+            "previous_release": {"version": pinned, "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]},
+            "old": {"version": pinned, "source": earlier, "binary_sha256": "a" * 64, "version_environment": None},
+            "new": {"version": new, "source": source, "binary_sha256": "b" * 64, "version_environment": new},
+            "build": {"schema": "elastos.update-hop.build/v1", "source": source, "command": command, "status": "passed", **target,
+                      **({"proof_scope": "local-rehearsal", "reference": reference} if rehearsal else {}),
+                      **({} if linux or rehearsal else {"intermediates": {"directory": work + "build", "initially_absent": True,
+                                                                          "target_directory": work + "target", "source": source}}),
+                      "cleanup": {"passed": True, "errors": [], "remaining_pids": [], "ended": gone, "owned_processes": owned(
+                          ("old-version", "build-next", "new-version", "build-system", "next-version"), 500)},
+                      "old": {"version": pinned, "sha256": "a" * 64, "source": earlier, "release_sha256": pin["release_sha256"], "version_environment": None},
+                      "new": {"version": new, "sha256": "b" * 64, "source": source, "version_environment": new},
+                      "next": {"version": following, "sha256": "c" * 64, "source": source, "version_environment": following}},
+            "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
+            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released"} for label in locked},
+                             **{"m1-" + case: {"status": "absent"} for case in refused}},
+            "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
+            "holder_output": [{"label": label, "clean": True, "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64} for label in ("holder-2", "holder-9")],
+            "crash_rollback": crash, "cleanup": {"passed": True, "errors": [], "remaining_pids": [], "ended": gone, "owned_processes": owned(labels)},
+            "paths": {
+                "m1-install": {"status": "passed", "checks": {"positive": reply("m1-install", status="passed"), "initial-home": home,
+                                                               **{case: refusal("m1-" + case, case) for case in refused}}},
+                "m2-discovery": {"status": "passed", "checks": {
+                    "check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
+                    "repeat": reply("m2-repeat", status="passed", custody_additions=[
+                        "capsules/.archives/" + "7" * 64, "capsules/.install-cids.lock", "capsules/.library.elastos-install-cid",
+                        "capsules/install-cids.json"]),
+                    "repeat-noop": reply("m2-repeat-noop", status="passed"), **{case: refusal("m2-" + case, case) for case in seeds},
+                    "wrong-signer-head-check": refusal("m2-check-wrong-signer-head", "wrong-signer-head"),
+                    "wrong-signer-release-check": refusal("m2-check-wrong-signer-release", "wrong-signer-release"),
+                    **({"ubuntu-umask-002": {"status": "passed", "umask": "002", "group_writable": [".local", ".local/bin", ".local/share"],
+                                             "home": {"generation": "8" * 32, "authenticated_health": True, "no_open": True}, "home_exit": 0,
+                                             "update": {"from": new, "to": following}}} if linux else {})}}}}
+
+    def test_check_result_requires_the_build_record_and_the_command_line_update(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for build in (None, {}, {**result["build"], "status": "failed"}):
+            with self.subTest(build=build), self.assertRaises(ValueError):
+                observer.cli_check_result({**result, "build": build}, "x86_64-linux")
+        checks = result["paths"]["m2-discovery"]["checks"]
+        for case in ("apply", "repeat", "repeat-noop"):
+            for row in (None, {"status": "failed", "exit": 0}, {"status": "passed", "exit": 1}):
+                with self.subTest(case=case, row=row), patch.dict(checks, {case: row}), \
+                        self.assertRaisesRegex(ValueError, "command-line update did not"):
+                    observer.cli_check_result(result, "x86_64-linux")
+
+    # All that may differ between good runs without the checker seeing it. These texts only have
+    # to say something, and Home itself may restore these two windows.
+    FREE_LEAVES = {("system", "stages", stage, "status") for stage in ("new-offer", "retry-offer", "updater-offer", "tampered-offer", "refused", "installer-offer", "next-offer")} | {
+        ("system", "stages", stage, "same_window") for stage in ("updated", "next-updated")}
+    # These lists are as long as the run or the release makes them; each row is still checked.
+    FREE_ROWS = {("cleanup.ended", "[]"), ("cleanup.ended.0", "left out"),
+                 ("build.cleanup.ended", "[]"), ("build.cleanup.ended.0", "left out"),
+                 *(("paths.m1-install.checks.initial-home.system.provider_warnings." + row, what) for row, what in (
+                     ("before", "unknown row"), ("after", "[]"), ("after.0", "left out")))}
+
+    def test_check_result_refuses_a_change_of_any_single_leaf(self):
+        """Every leaf of a good result, changed once and by itself, makes it a bad result. So
+        does every record or field that is missing, and one that nobody described."""
+        for writer in ({"platform": "aarch64-linux"}, {"platform": "aarch64-darwin"}, {"staging": "offline"}, {"rehearsal": True},
+                       {"platform": "aarch64-darwin", "rehearsal": True}):
+            other = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", **writer)
+            with self.subTest(writer=writer):
+                self.assertEqual(observer.cli_check_result(other, other["platform"])["status"], "passed")
+                other["build"]["note"] = "nobody described this"
+                with self.assertRaisesRegex(ValueError, "build.note is unknown"):
+                    observer.cli_check_result(other, other["platform"])
+        good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        self.assertEqual(observer.cli_check_result(good, "x86_64-linux")["status"], "passed")
+        text = json.dumps(good)
+
+        def nodes(value, path=()):
+            yield path, value
+            for key, child in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+                yield from nodes(child, (*path, key))
+
+        def refused(path, change, what):
+            changed = json.loads(text)
+            parent = changed
+            for key in path[:-1]:
+                parent = parent[key]
+            change(parent, path[-1])
+            try:
+                observer.cli_check_result(changed, "x86_64-linux")
+            except ValueError:
+                return True
+            accepted.append((".".join(map(str, path)), what))
+            return False
+
+        def put(value):
+            return lambda parent, key: parent.__setitem__(key, value)
+
+        accepted, leaves, free = [], 0, set()
+        for path, value in list(nodes(good)):
+            if not path:
+                continue
+            refused(path, lambda parent, key: parent.__delitem__(key), "left out")
+            for other in (None, [], {}, "", -1):
+                if type(other) is not type(value) or other != value:
+                    refused(path, put(other), other)
+            if isinstance(value, dict):
+                refused((*path, "note"), put("nobody described this"), "unknown field")
+                continue
+            if isinstance(value, list):
+                refused(path, lambda parent, key: parent[key].append("nobody described this"), "unknown row")
+                continue
+            leaves += 1
+            # The same kind with another value, and Python's equal value of another kind.
+            similar = {bool: [lambda: not value, lambda: int(value)], int: [lambda: value + 0.0, lambda: str(value), lambda: -value - 7],
+                       str: [lambda: value + "?", lambda: value.upper() + "!"], type(None): [lambda: False, lambda: "None"]}[type(value)]
+            for index, other in enumerate(similar):
+                if path[-4:] in self.FREE_LEAVES and index == 0 or path[-4:] in self.FREE_LEAVES and isinstance(value, str):
+                    free.add(path[-4:])
+                    continue
+                refused(path, put(other()), other())
+        self.assertGreater(leaves, 1000)
+        self.assertEqual(free, self.FREE_LEAVES)
+        self.assertEqual({(path, str(what)) for path, what in accepted}, self.FREE_ROWS)
+
+    def test_check_result_ties_the_records_of_one_run_together(self):
+        """Walk the checker's own table. A field that must equal others gets another value that is
+        valid by itself; a field that must differ gets the value of another record. The table
+        alone catches each one, and the verdict is a refusal."""
+        for platform in ("x86_64-linux", "aarch64-darwin"):
+            good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", platform=platform)
+            text = json.dumps(good)
+
+            def refused(path, value, name):
+                changed = json.loads(text)
+                folder, _, key = path.rpartition(".")
+                row = observer.cli_at(changed, folder) if folder else changed
+                self.assertNotEqual(row[key], value)
+                row[key] = value
+                described = observer.cli_good_result(changed, "3.0.0", "3.0.1")
+                with self.subTest(platform=platform, path=path, tie=name):
+                    # Valid by itself, but for the rules that compare two fields in place.
+                    self.assertLessEqual({entry.split(" is not ")[1] for entry in observer.cli_differences(changed, described)}, {"a later revision"})
+                    self.assertTrue(any(broken.startswith(name + " ") for broken in observer.cli_broken_ties(changed)))
+                    with self.assertRaises(ValueError):
+                        observer.cli_check_result(changed, platform)
+            equal, different = observer.cli_ties(good)
+            self.assertGreater(len(equal), 40)
+            for name, paths in equal:
+                self.assertGreater(len(paths), 1, name)
+                for path in paths:
+                    value = observer.cli_at(good, path)
+                    refused(path, value + 100000 if isinstance(value, int) else {"commit": "f" * 40, "tree": "f" * 40} if isinstance(value, dict)
+                            else "f" * 64 if len(value) == 64 else value + ("other" if value.startswith("baf") else "-other"), name)
+            for name, paths in different:
+                self.assertGreater(len(paths), 1, name)
+                for path in paths:
+                    for other in paths:
+                        if other != path:
+                            refused(path, observer.cli_at(good, other), name)
+
+    def test_check_result_refuses_values_that_only_their_own_record_can_judge(self):
+        good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        text = json.dumps(good)
+        stages, repeat = "~.system.stages.", "paths.m2-discovery.checks.repeat"
+        additions = good["paths"]["m2-discovery"]["checks"]["repeat"]["custody_additions"]
+        for changes in (
+                {repeat: {"custody_additions": sorted([*additions, "capsules/sentinel/data"])}},
+                {repeat: {"custody_additions": [entry.replace(".library.", ".sentinel.") for entry in additions]}},
+                {repeat: {"custody_additions": additions[1:]}},
+                {stages + "updated": {"status": "Home is up to date.", "same_window": True}},
+                {stages + "next-updated": {"status": "Home is up to date.", "same_window": True}},
+                {stages + "updated": {"status": "Updated to 3.0.1. Reload Home to finish."}},
+                {"~.undo.user_data": {"after_update": ["state/written-after-update", "capsules/by-cid/bafybeiother"]}},
+                {"~.interruption": {"staged": "bin/other"}}, {"~.system.provider_warnings": {"after": ["a new warning"]}},
+                {"cleanup.owned_processes.@m2-wrong-version": {"exit": 101}, "paths.m2-discovery.checks.wrong-version": {"exit": 101}},
+                {"cleanup.owned_processes.@cli-interrupt": {"exit": 0}}, {"cleanup.owned_processes.@ubuntu-home": {"exit": -9}},
+                {"cleanup.owned_processes.@home-system": {"label": "another"}}, {"setup.m1-setup": {"timed_out": True}},
+                {"previous_release": {"release_cid": "bafyother"}}, {"build.old": {"release_sha256": "9" * 64}}):
+            changed = json.loads(text)
+            for path, fields in changes.items():
+                row = observer.cli_at(changed, path)
+                self.assertLessEqual(set(fields), set(row))
+                row.update(fields)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "x86_64-linux")
+        # A new System window may say only that Home is up to date.
+        changed = json.loads(text)
+        observer.cli_at(changed, stages + "updated")["status"] = "Home is up to date."
+        self.assertEqual(observer.cli_check_result(changed, "x86_64-linux")["status"], "passed")
+
+    def test_check_result_requires_crash_rollback(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+
+        def check():
+            return observer.cli_check_result(result, "x86_64-linux")
+
+        def require_field(row, key, path):
+            value = row[key]
+            with self.subTest(missing=path), patch.dict(row), self.assertRaises(ValueError):
+                del row[key]
+                check()
+            with self.subTest(false=path), patch.dict(row, {key: False}), self.assertRaises(ValueError):
+                check()
+            if isinstance(value, dict):
+                for child in list(value):
+                    require_field(value, child, path + "." + child)
+
+        self.assertEqual(check()["status"], "passed")
+        for key in ("crash_rollback", "cleanup"):
+            require_field(result, key, key)
+        with patch.dict(result["cleanup"], remaining_pids=[51]), self.assertRaisesRegex(ValueError, "processes"):
+            check()
+        proof = result["crash_rollback"]
+        for name in ("staging", "automatic", "cold", "cli"):
+            for field in ("snapshot_sha256", "restored_sha256"):
+                with self.subTest(case=name, field=field), patch.dict(proof[name], {field: "b" * 64}), \
+                     self.assertRaisesRegex(ValueError, "invalid crash rollback"):
+                    check()
+            if name != "cli":
+                with self.subTest(baseline=name), patch.dict(proof[name], snapshot_sha256="b" * 64,
+                        restored_sha256="b" * 64), self.assertRaisesRegex(ValueError, "System rollback baseline"):
+                    check()
+        for staging in ("retained-controller", "offline"):
+            result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", staging=staging)
+            self.assertEqual(check()["status"], "passed")
+        require_field(result["crash_rollback"]["staging"], "pending_hint", "staging.pending_hint")
+
+    def crash_fixture(self, home):
+        data, binary = home / observer.CLI_DATA, home / ".local/bin/elastos"
+        paths = dict(runtime_binary=binary, components=data / "components.json", sources=data / "sources.json",
+                     release_head=data / "installation/release-head.json", release_manifest=data / "installation/release.json")
+        support = data / "capsules/library/document"
+        for path in (*paths.values(), support):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+        old = observer.digest(binary)
+        new = self.manifest["files"][self.manifest["publications"]["new"]["binary"]]["sha256"]
+        manifest = {"proof_kind": "harness-self-test", "old": {"version": "2.0.2", "binary_sha256": old},
+                    "new": {"version": "3.0.0", "binary_sha256": new},
+                    "files": self.manifest["files"], "publications": self.manifest["publications"]}
+        record = {"schema": "elastos.install-transaction/v3", "transaction_id": "a" * 32,
+                  "data_dir": str(data), "binary_basename": "elastos", "phase": "staging",
+                  "entries": [{"id": key, "original_sha256": old, "staged_sha256": new} for key in paths]}
+        return manifest, paths, support, binary.parent / ".elastos.update-journal.json", record
+
+    def write_private(self, path, value):
+        observer.write(path, value)
+        path.chmod(0o600)
+
+    def cli_crash_fixture(self):
+        home, manager, session = self.root, unittest.mock.Mock(), unittest.mock.Mock(cli_only=True)
+        manifest, paths, support, journal, record = self.crash_fixture(home)
+
+        def spawn(argv, *args):
+            self.assertEqual(argv, [str(paths["runtime_binary"]), "update", "--yes"])
+            self.write_private(journal, record)
+            return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
+        def command(label, args):
+            if args == ["update"]:
+                journal.unlink()
+                if session.damaged:
+                    session.damaged.write_bytes(b"changed")
+            return {"exit": 1, "timed_out": False}
+
+        session.damaged = None
+        manager.spawn.side_effect = spawn
+        manager.text.side_effect = lambda label, *args: ("An interrupted command-line update requires recovery. "
+            "Run `elastos update` again before starting Home." if label.endswith("pending") else "Checking for updates...")
+        session.stop.return_value, session.command.side_effect = 0, command
+        session.stages, session.start.return_value = home, {"generation": "restored"}
+        return manager, manifest, session, (*paths.values(), support), journal, record
+
+    def test_cli_crash_compares_restored_bytes_before_reopening_home(self):
+        manager, manifest, session, paths, _, _ = self.cli_crash_fixture()
+        with patch.object(observer, "cli_home_snapshot", return_value={}):
+            for damaged in paths:
+                session.damaged = damaged
+                with self.subTest(file=damaged.name), self.assertRaisesRegex(ValueError, "release or support checksums"):
+                    observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)
+                manager.signal_process.assert_called_with(51, observer.signal.SIGKILL, group=True)
+                session.start.assert_not_called()
+                damaged.write_bytes(b"old")
+            session.damaged = None
+            row = observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)["cli"]
+            self.assertEqual(row["snapshot_sha256"], row["restored_sha256"])
+            session.start.assert_called_once_with("cli-restored", "old")
+            session.observe_data.assert_called_once_with("cli")
+
+    def test_cli_crash_allows_progress_only_within_the_same_transaction(self):
+        manager, manifest, session, _, journal, record = self.cli_crash_fixture()
+
+        def kill(*args, **kwargs):
+            if stopped is None:
+                journal.unlink()
+            else:
+                self.write_private(journal, stopped)
+            return True
+
+        manager.signal_process.side_effect = kill
+        with patch.object(observer, "cli_home_snapshot", return_value={}):
+            for phase in ("staging", "prepared", "committing"):
+                stopped = dict(record, phase=phase, support=[{"path": "capsules/library"}])
+                with self.subTest(advance=phase):
+                    row = observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)["cli"]
+                    self.assertEqual(row["phase"], phase)
+            session.command.reset_mock()
+            record["support"] = [{"path": "capsules/library"}]
+            changed = copy.deepcopy(record["entries"])
+            changed[1]["staged_sha256"] = "c" * 64
+            for change in ({"transaction_id": "c" * 32}, {"entries": changed}, {"data_dir": "other"},
+                           {"binary_basename": "other"}, {"schema": "other"}, {"phase": "committed"},
+                           {"restart": {"phase": "candidate_pending"}}, {"support": []}, None):
+                stopped = dict(record, **change) if change else None
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "CLI"):
+                    observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)
+                journal.unlink(missing_ok=True)
+                session.command.assert_not_called()
+
+    def run_system_crashes(self, staging=None, fault=None, check_providers=False, *,
+                           versions=("2.0.2", "3.0.0"), handoff=False, executable=None, census=None,
+                           check_staging=False):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            home = Path(directory)
+            manifest, paths, support, journal, record = self.crash_fixture(home)
+            manifest["old"]["version"], manifest["new"]["version"] = versions
+            data = home / observer.CLI_DATA
+            controller = data / "update-controller"
+            controller.mkdir()
+            active = controller / "active-request.json"
+            manager = unittest.mock.Mock(providers={51: "controller"})
+            gateway = {"pid": 52, "group": 52, "start": "gateway"}
+            session = unittest.mock.Mock(cli_only=False, stages=home, identities=[gateway.copy()])
+            binary = paths["runtime_binary"]
+            original = binary.read_bytes()
+            child = {"pid": 53, "group": 53, "parent": 51, "start": "candidate"}
+            if fault == "automatic birth":
+                child["start"] = "other"
+            cases = iter(("staging", "automatic", "cold"))
+            backups = set()
+            plan = {"previous_version": versions[0], "candidate_version": versions[1],
+                    "controller_sha256": manifest["old"]["binary_sha256"]}
+            entries = [{"path": "capsules/library", "original": {}}, {"path": "tools", "original": None}]
+
+            def restart_journal(phase, restart):
+                self.write_private(journal, dict(record, schema="elastos.install-transaction/v4",
+                                                 phase=phase, restart=restart, support=entries))
+
+            def current():
+                name = next(cases)
+                plan["request_id"] = name
+                self.write_private(active, {"id": name})
+                if name == "staging":
+                    self.write_private(controller / "status.json", {
+                        "phase": "downloading", "id": name, "controller_pid": 51, "controller_start": "controller",
+                        "current_version": versions[0], "new_version": versions[1], "host_pid": 52})
+                else:
+                    if name == "cold":
+                        for key, path in paths.items():
+                            backup = path.parent / ".elastos.update-rollback" / key
+                            backup.parent.mkdir(exist_ok=True)
+                            backups.add(backup.parent)
+                            shutil.copy2(path, backup)
+                            if fault == "cold release" and key == "runtime_binary":
+                                backup.write_bytes(b"wrong")
+                    if fault != name + " old binary":
+                        shutil.copyfile(self.root / manifest["publications"]["new"]["binary"], binary)
+                    restart = {"phase": "candidate_running", "pid": 53, "process_start": "candidate", "plan": plan}
+                    restart_journal("committed", restart)
+                return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
+
+            def kill(pid, sig, start=None, group=False):
+                name = plan["request_id"]
+                self.assertEqual(sig, observer.signal.SIGKILL)
+                if check_providers and name in ("automatic", "cold"):
+                    manager.observe_providers.assert_called_once_with(child["pid"])
+                    manager.observe_providers.reset_mock()
+                if name == "automatic":
+                    self.assertEqual((pid, start, group), (53, "candidate", False))
+                    return fault != "automatic kill"
+                self.assertEqual((pid, group), (51, True))
+                if name == "staging":
+                    if check_staging:
+                        self.assertEqual(manager.providers.get(gateway["pid"]), gateway["start"])
+                    if staging in ("staging", "prepared"):
+                        self.write_private(journal, dict(record, phase=staging))
+                    elif staging:
+                        restart_plan = dict(plan, request_id="other") if fault == "restart request" else plan
+                        restart_journal("prepared", {"phase": staging, "plan": restart_plan})
+                    if fault == "staging request":
+                        status = observer.cli_private_json(controller / "status.json")
+                        self.write_private(controller / "status.json", dict(status, id="other"))
+                else:
+                    saved = data / ".elastos.update-support"
+                    backups.add(saved)
+                    shutil.copytree(support.parent, saved / "rollback-0")
+                    if fault == "cold support":
+                        (saved / "rollback-0/document").write_bytes(b"wrong")
+                return True
+
+            def command(label, args):
+                self.assertIn(staging, ("staging", "prepared"))
+                self.assertEqual(plan["request_id"], "staging")
+                if args == ["update"]:
+                    journal.unlink()
+                return {"exit": 1, "timed_out": False}
+
+            def ready(release, request):
+                self.assertEqual((release, request), ("old", plan["request_id"]))
+                if request == "staging":
+                    self.assertEqual(journal.exists(), staging == "candidate_pending" or handoff)
+                elif request == "cold":
+                    shutil.copy2(binary.parent / ".elastos.update-rollback/runtime_binary", binary)
+                else:
+                    binary.write_bytes(original)
+                if request != "automatic" or fault not in ("late unlink", "stuck request"):
+                    active.unlink()
+                journal.unlink(missing_ok=True)
+                for path in backups:
+                    shutil.rmtree(path)
+                return {"generation": request}
+
+            def text(label, *args):
+                if label == "staging-pending":
+                    return "An interrupted command-line update requires recovery. Run `elastos update` again."
+                if label == "staging-offline":
+                    return "Checking for updates..."
+                return "" if fault == label else "Finishing the interrupted Home restart."
+
+            manager.signal_process.side_effect, manager.text.side_effect = kill, text
+            session.current.side_effect, session.command.side_effect = current, command
+            session.wait_ready.side_effect = ready
+            session.start.side_effect = lambda label, *args: ready(*args)
+            elapsed = 0
+
+            def sleep(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                if fault == "group timeout":
+                    self.assertLessEqual(elapsed, 35)
+                else:
+                    self.assertLessEqual(elapsed, 5.01)
+                if fault == "late unlink" and elapsed >= .1:
+                    active.unlink()
+
+            with patch.object(observer, "cli_home_snapshot", return_value={}), \
+                 patch.object(observer.time, "monotonic", side_effect=lambda: elapsed), \
+                 patch.object(observer.time, "sleep", side_effect=sleep) as pauses, \
+                 patch.object(observer, "cli_census", side_effect=census, return_value=[]), \
+                 patch.object(observer, "cli_process_identity", return_value=child), \
+                 patch.object(observer, "cli_process_executable", side_effect=executable,
+                              return_value=str(paths["runtime_binary"])):
+                try:
+                    proof = observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)
+                except ValueError:
+                    if executable is not None:
+                        manager.observe_providers.assert_not_called()
+                        manager.signal_process.assert_called_once_with(51, observer.signal.SIGKILL, group=True)
+                        self.assertEqual(session.identities, [gateway])
+                    if fault in ("automatic old binary", "cold old binary"):
+                        prior = int(fault == "cold old binary")
+                        self.assertEqual(manager.signal_process.call_count, 1 + prior)
+                        self.assertEqual(manager.observe_providers.call_count, prior)
+                        self.assertEqual(session.identities, [gateway] + [child] * prior)
+                    if fault == "group timeout":
+                        self.assertEqual(elapsed, 35)
+                        session.start.assert_not_called()
+                    raise
+            call = unittest.mock.call
+            if census is not None:
+                self.assertEqual(pauses.call_args_list, [call(.05), call(.05)])
+            self.assertEqual(session.start.call_args_list, [call("staging-restored", "old", "staging"),
+                                                           call("cold-restored", "old", "cold")])
+            session.wait_ready.assert_called_once_with("old", "automatic")
+            self.assertEqual(session.observe_data.call_args_list, [call("staging"), call("automatic"), call("cold")])
+            self.assertEqual(session.command.call_args_list, [
+                call("staging-pending", ["home", "--browser"]), call("staging-offline", ["update"])
+            ] if staging in ("staging", "prepared") and not handoff else [])
+            return proof
+
+    def test_system_crash_registers_staging_gateway_before_kill(self):
+        self.run_system_crashes(check_staging=True)
+
+    def test_system_crash_refuses_old_installed_candidate_before_signal(self):
+        for platform in ("linux", "darwin"):
+            with patch.object(sys, "platform", platform):
+                self.run_system_crashes()
+                for name in ("automatic", "cold"):
+                    with self.subTest(platform=platform, name=name), \
+                         self.assertRaisesRegex(ValueError, "^installed candidate Runtime hash differs$"):
+                        self.run_system_crashes(fault=name + " old binary")
+
+    def test_system_crash_verifies_macos_candidate_copy(self):
+        with patch.object(sys, "platform", "darwin"), patch.object(observer, "cli_home_temp_dir", return_value=self.root), \
+             self.private_exec_copy(self.root, "AbC123", b"new") as (image, _), \
+             self.private_exec_copy(self.root, "XyZ456", b"old") as (wrong, _):
+            sample = unittest.mock.Mock(return_value=str(image))
+            self.run_system_crashes(executable=sample)
+            self.assertEqual(sample.call_args_list, [unittest.mock.call(53), unittest.mock.call(53)])
+            with self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=[str(wrong)])
+
+    def test_system_crash_refuses_vanished_candidate_before_signal(self):
+        for error in (FileNotFoundError(), ValueError("fixture executable kernel path is incomplete")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=error)
+
+    def test_system_crash_routes_pre_restart_by_previous_version(self):
+        for phase in ("staging", "prepared"):
+            with self.subTest(phase=phase):
+                legacy = self.run_system_crashes(phase, versions=("2.0.2+build.1", "3.0.0"))
+                self.assertEqual(legacy["staging"]["recovery"], "offline")
+                newer = self.run_system_crashes(phase, versions=("3.0.0", "3.0.1"), handoff=True)
+                self.assertEqual(newer["staging"]["recovery"], "retained-controller")
+                self.assertNotIn("pending_hint", newer["staging"])
+        with self.assertRaisesRegex(ValueError, "^Home skipped retained controller handoff$"):
+            self.run_system_crashes("prepared", "staging-restored", versions=("3.0.0", "3.0.1"), handoff=True)
+
+    def test_system_crash_spaces_group_exit_polls(self):
+        self.run_system_crashes(census=[[{"group": 52}], [], [{"group": 53}], []])
+
+    def test_system_crash_bounds_group_exit_wait(self):
+        with self.assertRaisesRegex(ValueError, "^owned Home child survived controller death$"):
+            self.run_system_crashes(fault="group timeout", census=[[{"group": 52}]] * 701)
+
+    def test_system_crash_observes_candidate_providers_before_each_kill(self):
+        self.run_system_crashes(check_providers=True)
+
+    def test_automatic_recovery_waits_for_request_removal_with_a_deadline(self):
+        self.run_system_crashes(fault="late unlink")
+        with self.assertRaisesRegex(ValueError, "pending work"):
+            self.run_system_crashes(fault="stuck request")
+
+    def test_system_crash_routes_by_journal_after_kill(self):
+        for phase, route in ((None, "restored"), ("staging", "offline"), ("prepared", "offline"),
+                             ("candidate_pending", "retained-controller")):
+            with self.subTest(phase=phase):
+                proof = self.run_system_crashes(phase)
+                self.assertEqual(proof["staging"]["recovery"], route)
+                self.assertEqual(proof["staging"].get("pending_hint"), True if route == "offline" else None)
+                self.assertEqual(proof["automatic"]["recovery"], "restored")
+                self.assertEqual(proof["cold"]["recovery"], "retained-controller")
+
+    def test_system_crash_rejects_invalid_recovery(self):
+        for fault, message in (("staging request", "missed download"), ("automatic birth", "candidate birth"),
+                               ("automatic kill", "candidate exited"), ("cold release", "rollback hash"),
+                               ("cold support", "staged support"), ("cold-restored", "retained controller")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, message):
+                self.run_system_crashes(fault=fault)
+        with self.assertRaisesRegex(ValueError, "retained controller"):
+            self.run_system_crashes("candidate_pending", "staging-restored")
+        with self.assertRaisesRegex(ValueError, "staging restart plan"):
+            self.run_system_crashes("candidate_pending", "restart request")
+        with self.assertRaisesRegex(ValueError, "staging"):
+            self.run_system_crashes("candidate_running")
+
+    def test_post_update_rollback_requires_health_preservation_and_a_prompt_return(self):
+        for key, wrong in (("event", "manual"), ("from", "wrong"), ("to", "wrong"), ("elapsed_ms", 60001),
+                           ("elapsed_ms", -1), ("elapsed_ms", True), ("authenticated_health", False), ("preserved", False),
+                           ("v3_paths", list(observer.CLI_V3_DATA[:-1]))):
+            result = self.hop_result()
+            row = result["paths"]["m1-install"]["checks"]["initial-home"]["post_update_rollback"]
+            row["elapsed_ms"] = 60000
+            self.assertEqual(observer.cli_check_result(result, result["platform"])["status"], "passed")
+            row[key] = wrong
+            with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, "automatic rollback proof differs"):
+                observer.cli_check_result(result, result["platform"])
+
+    def test_check_result_requires_v3_protections_after_the_upgrade(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+
+        def check():
+            return observer.cli_check_result(result, "x86_64-linux")
+
+        self.assertEqual(check()["status"], "passed")
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        proof = home["v3_migration"]
+        with patch.dict(home), self.assertRaisesRegex(ValueError, "v3 protections"):
+            del home["v3_migration"]
+            check()
+        for group, fields in proof.items():
+            with self.subTest(missing=group), patch.dict(proof), self.assertRaisesRegex(ValueError, "v3 protections"):
+                del proof[group]
+                check()
+            for field, value in list(fields.items()):
+                wrong = not value if isinstance(value, bool) else None
+                with self.subTest(wrong=group + "." + field), patch.dict(fields, {field: wrong}), \
+                     self.assertRaisesRegex(ValueError, "v3 protections"):
+                    check()
+
+    def v3_protection_fixture(self, answers):
+        """The commands an upgraded Home answers, with one answer replaced per test."""
+        home, directory, *_ = self.initial_home_fixture()
+        worker = directory / "bin/elastos-component-worker"
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        config, store = directory / "config.toml", directory / observer.CLI_BUNDLE_STORE
+        (store / "earlier").mkdir(parents=True)
+        (store / "earlier/capsule.json").write_text("staged before the update")
+        did = "did:key:z" + observer.cli_base58(b"\xed\x01" + b"k" * 32)
+        (directory / "identity/device.key").chmod(0o600)
+        worker.write_text("""#!/bin/sh
+read line; [ "$line" = '{"op":"launch_verified"}' ] || exit 1
+echo '{"ready":true}'
+""")
+        worker.chmod(0o755)
+        calls = []
+
+        def command(label, args):
+            calls.append((label, args, config.read_text() if config.exists() else ""))
+            reply = {"exit": 0, "timed_out": False}
+            if label == "v3-bundle-sign":
+                Path(args[-1]).write_text("{}")
+                out = json.dumps({"cid": "bafyfixture", "signer_did": did, "fingerprint": "87cb-1b77"})
+            elif label == "v3-trust-mode":
+                config.write_text("dev_mode = false\n")
+                out = "Set dev_mode in " + str(config)
+            elif label == "v3-bundle-stage":
+                (store / "bafyfixture").mkdir(parents=True)
+                (store / "bafyfixture/capsule.json").write_text("{}")
+                (store / "bafyfixture.sig.json").write_text("{}")
+                out = json.dumps({"cid": "bafyfixture", "signer_did": did, "files_written": True})
+            elif label == "v3-bundle-run":
+                out = json.dumps({"cid": "bafyfixture", "ended": "ok"})
+            elif label == "v3-bundle-untrusted":
+                reply["exit"], out = 1, "Error: bundle_trust_set_empty: no publisher"
+            elif label == "v3-bundle-changed":
+                reply["exit"], out = 1, "Error: bundle_signature_names_another_cid: changed"
+            else:
+                out = {"v3-did": "did:key:zowner"}[label]
+            if label in answers:
+                reply["exit"], out = answers[label]
+            texts[label] = out
+            return reply
+        texts = {}
+        manager = SimpleNamespace(output=self.root, text=lambda label, stream="stdout": texts[label])
+        return home, directory, worker, manager, command, calls
+
+    def v3_protections(self, manager, home, command, before):
+        """The journey's order: signed and refused, approved, taken while Home is stopped, run while it is open."""
+        manager.output = Path(tempfile.mkdtemp(dir=self.root))
+        signed = observer.cli_sign_app(manager, self.manifest, home, command)
+        proof = observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner", signed)
+        proof["app_kit"]["signed_app_ended"] = observer.cli_run_signed_app(manager, self.manifest, command, signed.named)
+        return proof
+
+    def test_v3_protections_stage_one_signed_app_and_refuse_the_others(self):
+        home, directory, _, manager, command, calls = self.v3_protection_fixture({})
+        before = observer.cli_home_snapshot(self.manifest, home)
+        proof = self.v3_protections(manager, home, command, before)
+        self.assertEqual(proof["admission"], {"cid": "bafyfixture", "untrusted_refused": "bundle_trust_set_empty",
+                                              "changed_refused": "bundle_signature_names_another_cid", "accepted": True})
+        self.assertEqual(proof["app_kit"], {"signed_app_ended": "ok"})
+        # The next rollback must keep the staged app: the baseline now names its files.
+        self.assertIn(observer.CLI_BUNDLE_STORE, before["preserved"]["data"])
+        self.assertEqual(observer.cli_home_snapshot(self.manifest, home), before)
+        (directory / observer.CLI_BUNDLE_STORE / "bafyfixture/capsule.json").write_text("changed")
+        self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+        labels = [label for label, *_ in calls]
+        self.assertLess(labels.index("v3-bundle-untrusted"), labels.index("v3-trust-mode"))
+        # No line in the settings lets the app in: that is the owner's approval alone.
+        self.assertFalse([text for *_, text in calls if "trusted_keys" in text])
+
+    def test_the_owner_approves_the_publisher_of_the_signed_app(self):
+        """The runner asks a running Home, the owner approves on the page, and Home confirms it to the asker."""
+        named, asked = {"signer_did": "did:key:zpublisher", "fingerprint": "87cb-1b77"}, []
+
+        class Home(observer.http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                asked.append((self.path.rsplit("/", 1)[1], body, self.headers["Origin"]))
+                answer = {"request_id": "one"} if self.path.endswith("/request") else {"approved": approves}
+                raw = json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        server = observer.http.server.HTTPServer(("127.0.0.1", 0), Home)
+        observer.threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = "http://127.0.0.1:" + str(server.server_address[1])
+
+        def ask(answers=True):
+            stages = Path(tempfile.mkdtemp(dir=self.root))
+
+            def poll():
+                if answers and (stages / "publisher-request.json").exists():
+                    self.assertEqual(observer.cli_json(stages / "publisher-request.json"), {"fingerprint": "87cb-1b77"})
+                    (stages / "publisher-approved.json").write_text("{}")
+                return None if answers else 1
+            observer.cli_publisher_approval(origin + "/home/", stages, SimpleNamespace(poll=poll), named)
+
+        approves = True
+        ask()
+        (first, request, sent), (then, claim, _) = asked
+        self.assertEqual((first, then, sent), ("request", "claim", origin))
+        self.assertEqual((request["did"], request["app_name"]), ("did:key:zpublisher", "asks-nothing"))
+        self.assertEqual(claim, {"request_id": "one", "requester_secret": request["requester_secret"]})
+        approves = False
+        with self.assertRaisesRegex(ValueError, "did not confirm the owner's approval"):
+            ask()
+        with self.assertRaisesRegex(ValueError, "could not approve the publisher"):
+            ask(answers=False)
+
+    def test_v3_protections_refuse_a_home_without_them(self):
+        for label, answer, message in (
+                ("v3-bundle-untrusted", (0, "{}"), "untrusted"),
+                ("v3-bundle-untrusted", (1, "Error: disk full"), "untrusted"),
+                ("v3-bundle-changed", (0, "{}"), "changed"),
+                ("v3-bundle-stage", (1, "Error: refused"), "accept the signed app"),
+                ("v3-bundle-run", (1, "Error: refused"), "run the signed app"),
+                ("v3-bundle-run", (0, '{"cid":"bafyfixture","ended":"failed"}'), "end well"),
+                ("v3-did", (0, "did:key:zother"), "identity"),
+                ("earlier app", None, "changed another app")):
+            with self.subTest(label=label, answer=answer):
+                self.setUp()
+                home, _, _, manager, command, _ = self.v3_protection_fixture({label: answer} if answer else {})
+                before = observer.cli_home_snapshot(self.manifest, home)
+                if answer is None:
+                    earlier, run = home / observer.CLI_DATA / observer.CLI_BUNDLE_STORE / "earlier/capsule.json", command
+                    def command(name, args):
+                        if name == "v3-bundle-stage":
+                            earlier.write_text("changed")
+                        return run(name, args)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.v3_protections(manager, home, command, before)
+
+    def test_v3_protections_require_a_private_device_key_and_the_signed_worker(self):
+        home, directory, worker, manager, command, _ = self.v3_protection_fixture({})
+        before = observer.cli_home_snapshot(self.manifest, home)
+        (directory / "identity/device.key").chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "device key"):
+            self.v3_protections(manager, home, command, before)
+        (directory / "identity/device.key").chmod(0o600)
+        # A worker that is installed but cannot start is not a worker.
+        for broken in ("#!/bin/sh\nexit 0\n", "#!/bin/sh\necho '{\"ready\":false}'\n", "#!/bin/sh\necho '{\"ready\":true}'; exit 1\n"):
+            worker.write_text(broken)
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "component worker did not start"):
+                self.v3_protections(manager, home, command, before)
+        worker.unlink()
+        with self.assertRaisesRegex(ValueError, "component worker"):
+            self.v3_protections(manager, home, command, before)
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -3538,29 +4855,181 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_system_reads_the_original_document_after_each_restart(self):
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
+        # The smoke helper keeps details on the error. Node 26 appends extra arguments to the message.
+        smoke_assert, = re.findall(r"^function assert\(.*?^}", source, re.M | re.S)
         functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
         script = r"""
-import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import check from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+const request_id = "a".repeat(32);
+const HOME_PASSPHRASE = "the phrase of the page test";
+// Like the real one: the owner of an updated Home answers "Later" once, on a page that asks.
+const openHomeKeys = async () => { if (newPage && !phrase) later++; };
+const openInstalledHomeKeys = async (_, action, timeout, passphrase) => {
+  check.deepEqual([action, passphrase], ["Unlock Home", phrase]);
+  check(locked && newPage, "no passphrase question on this page");
+  check(reloaded, "the owner did not load the page after the restart");
+  if (corrupt === "unlock") throw new Error("the passphrase question stayed");
+  unlocks++;
+  locked = false;
+};
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
-const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
-const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
-const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
-const page = { screenshot: async () => {}, reload: async () => {} };
+let now, approvals, opens, verified, readyAt, dropAt, stage, nextFrom = 4;
+const missing = () => states[0] === null && approvals === dropAt;
+const performance = {now: () => now};
+Date.now = performance.now;
+const delay = async ms => { now += ms; };
+const currentPasskey = () => {
+  check(!locked, "asked a locked Home for its passkeys");
+  if (missing()) {
+    verified = true;
+    if (corrupt === "changed_owner") return {...passkey, principal_id: "other"};
+    if (corrupt === "changed_key") return {...passkey, proof_binding_id: "other"};
+  }
+  if (opens && corrupt === "after_open") return {...passkey, proof_binding_id: "other"};
+  return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
+};
+// Two pages that never let a question end: one loads itself again each time, one gives no answer.
+const endless = () => ["reloads", "never_answers"].includes(corrupt);
+const endedByLoad = () =>
+  new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
+// The page loads itself again under the look. This load is not counted yet.
+const loadUnderTheLook = () => { [cutLook, loading, uncounted] = [false, true, 2]; };
+const refreshCurrentHomeToken = () => {
+  if (cutOff) {
+    loadUnderTheLook();
+    cutOff = corrupt === "reloads";
+    throw endedByLoad();
+  }
+  check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
+  return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
+};
+const markers = [], waitForJourneyEvidence = async (read, predicate) => check(predicate(await read()));
+const existsSync = name => {
+  // Home has restarted when the runner says so, and is locked if it has a passphrase.
+  if (name.startsWith("restart-") && phrase) [locked, reloaded] = [corrupt !== "stays_open", false];
+  if (!name.startsWith("controller-")) return Boolean(markers.push(name));
+  if (name === "controller-next-updated.json" && approvals >= nextFrom && phrase && !nextLocked) {
+    [nextLocked, locked, reloaded] = [true, true, false];
+    // The page finds Home locked and loads itself again, at any moment.
+    [loading, cutLook, cutOff, aborted] = [true, true, true, true];
+  }
+  return name === (approvals >= nextFrom ? "controller-next-updated.json" : "controller-updated.json")
+    && (approvals !== dropAt || now >= readyAt);
+};
+const waitForSignedHome = async (_, timeout) => {
+  if (locked) throw new Error("a locked Home shows no desktop");
+  if (missing() && ["signed_out", "locked"].includes(corrupt)) {
+    throw new Error(`page.waitForFunction: Timeout ${timeout}ms exceeded.`);
+  }
+  if (corrupt === "slow_verify" && approvals === dropAt && !files[stage]) now += 1001;
+};
+const location = {hash: "#home_token=library"};
+const moved = () => (missing() && corrupt === "moved") || (opens && corrupt === "moved_after_open") ||
+  (approvals === dropAt && (corrupt === "moved_reload" || corrupt === "moved_restored"));
+const homeUrl = "http://localhost:8090/home/#home_token=fixture";
+const otherUrl = "http://localhost:8090/home/#home_token=changed";
+const page = { url: () => moved() ? otherUrl : homeUrl,
+  screenshot: async () => {}, reload: async () => {
+    reloaded = true; newPage ||= "updated.json" in files;
+    if (!aborted) return;
+    aborted = false;
+    throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
+  },
+  on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
+  mainFrame: () => page, evaluate: async ask => {
+    const question = String(ask).includes("#home-keys");
+    if (question && cutLook) {
+      loadUnderTheLook();
+      throw endedByLoad();
+    }
+    // The same load ends the first question about it too. The new page answers the next one.
+    if (corrupt === "never_answers") check((now += 1000) < 100_000, "asked without end");
+    if (uncounted && (corrupt === "never_answers" || --uncounted)) throw endedByLoad();
+    // Each load of a page that never stands still takes a second.
+    if (loading && corrupt === "reloads") check((now += 1000) < 100_000, "loaded without end");
+    if (loading) navigated(page);
+    return question ? newPage && !loading : homeUrl;
+  },
+  waitForLoadState: async state => { check.equal(state, "domcontentloaded"); loading = false; },
+  locator(selector) {
+    if (selector === "#home-keys") return {count: async () => {
+      // Playwright's count() gives no error when a load ends it. It says 0.
+      if (cutLook) loadUnderTheLook();
+      return newPage && !loading ? 1 : 0;
+    }};
+    if (selector === "#home-publisher-trust-dismiss") return {click: async () => { trusted.push("closed"); }};
+    if (selector === "#home-publisher-trust-prompt") return {
+      getByText: text => ({waitFor: async () => {
+        check(!locked, "a locked Home shows no publisher");
+        if (text.startsWith("Fingerprint: ")) check.equal(text, `Fingerprint: ${corrupt === "publisher" ? "other" : "87cb-1b77"}`);
+        else check.deepEqual([text, trusted], ["Publisher approved.", ["asked"]]);
+      }}),
+      getByRole: (role, {name}) => ({click: async () => {
+        check.deepEqual([role, name], ["button", "Trust publisher"]);
+        trusted = ["asked"];
+      }})};
+    check.equal(selector, `#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`);
+    return {click: async () => { approved = true; }};
+  },
+  waitForResponse: async predicate => {
+    check(predicate({url: () => "http://localhost:8090/api/home/cli-mint/approve"}));
+    return {ok: () => corrupt !== "approval"};
+  } };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
-const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
+const updated = installed_version => ({ shown: true, installed_version, current_version: installed_version,
+  same_window: false, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
-let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports;
-const readSystemUpdateState = () => states.shift();
-const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
+function journeyStates() {
+  const first = offer("new", "2.0.2", "3.0.0");
+  return [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
+    offer("next"), updated("3.0.1"), offer("next")];
+}
+// Home keeps the update from the published updater once it has a passphrase.
+const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
+let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
+let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
+let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
+const readSystemUpdateState = () => {
+  check(!locked, "read System of a locked Home");
+  return states.length === 1 ? states[0] : states.shift();
+};
+// A page that loads again has lost its windows before its load is counted.
+const capsuleFrameForTarget = () => missing() || loading ? null : ({locator: selector => ({evaluate: async () => {
+  if (selector === "#runtime-update-apply") approvals++;
+}}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
-const openDesktopAppWindow = async () => ({evaluate: (fn, args) => fn(args)});
+const openDesktopAppWindow = async (_, target) => {
+  if (target === "system" && approvals === dropAt && !files[stage]) {
+    check(missing(), "opened System while its frame was already present");
+    check(verified && now >= readyAt, "opened System before the controller and account were ready");
+    check.equal(++opens, 1);
+    if (corrupt === "slow_open") now = dropAt === 5 ? 150001 : 300001;
+    if (corrupt !== "absent") states.shift();
+  }
+  return {evaluate: (fn, args) => fn(args)};
+};
+let trusted = [];
+const readFileSync = name => {
+  check.equal(name, "publisher-request.json");
+  return JSON.stringify({fingerprint: "87cb-1b77"});
+};
 const files = {}, writeFileSync = (name, text) => { files[name] = text; };
-const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
+const renameSync = (tmp, name) => {
+  if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]);
+  if (name === "updated.json" || name === "next-updated.json") files[name] = files[tmp];
+};
 function browserApi(_, token, path, opts) {
+  if (path === "/api/auth/home/lock-status") return {ok: true, status: 200, body: {locked}};
+  if (locked) {
+    check.equal(path, "/api/apps/home/summary");
+    refusals++;
+    return corrupt === "summary_open" ? {ok: true, status: 200, body: {}} : {ok: false, status: 423, body: {code: "home_locked"}};
+  }
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
   // A status read after that export no longer shows the planted loss.
@@ -3597,45 +5066,193 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
   return {download_deleted: true, virtual_step_up_checked: true};
 }
 async function fetch(path, options) {
-  assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
+  if (path === "http://localhost:8090/api/apps/system/wallet/managed") {
+    check.deepEqual([options.method, options.redirect, options.headers.origin, options.headers["sec-fetch-site"]],
+      ["POST", "error", "null", "cross-site"]);
+    check.equal(options.headers["x-elastos-home-token"], "library");
+    check.deepEqual(JSON.parse(options.body), {chain_namespace: "eip155:20"});
+    if (locked && corrupt !== "wallet_open") return Response.json({code: "home_locked"}, {status: 423});
+    wallets++;
+    if (rows.before && corrupt === "wallet_closed") return Response.json({available: false, accounts: []});
+    const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
+    if (rows.before && corrupt === "wallet_changed") account.address = "0xother";
+    const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
+    return Response.json({available: true, accounts: [account, ...second]});
+  }
+  if (String(path).startsWith("http://localhost:8090/api/")) {
+    check.equal(options.redirect, "error");
+    const body = JSON.parse(options.body);
+    if (path.endsWith("/request")) {
+      if (corrupt === "request") return new Response("", {status: 403});
+      return Response.json({request_id: corrupt === "id" ? "A".repeat(32) : request_id,
+        status: corrupt === "pending" ? "cancelled" : "pending"});
+    }
+    check(approved);
+    if (path.endsWith("/claim")) {
+      check.equal(body.request_id, request_id);
+      return Response.json({request_id: corrupt === "claim" ? "b".repeat(32) : request_id,
+        status: corrupt === "delivery" ? "pending" : "delivered", grant: corrupt === "grant" ? "" : "fixture-grant"});
+    }
+    check(path.endsWith("/wrap-keys"));
+    check.equal(options.headers["x-elastos-home-token"], "fixture-grant");
+    check.equal(body.recovery_kit_saved, true);
+    [phrase, locked] = [body.passphrase, true];
+    return Response.json({locked: corrupt !== "wrap", kek_backend: "passphrase-argon2id"});
+  }
+  check.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
   if (options.method === "PUT") {
     [doc, writes] = [options.body, writes + 1];
     return Response.json({status: "ok"});
   }
-  assert(path.startsWith("/api/provider/object/download/raw?"));
+  check(path.startsWith("/api/provider/object/download/raw?"));
   return new Response(++reads === corrupt ? "changed" : doc);
 }
-const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
+const registration = /^Home did not register the terminal request$/;
+const delivery = /^Home did not deliver the approved terminal grant$/;
+const failures = {wallet_changed: /^Home changed the wallet account at rollback$/,
+  wallet_closed: /^Home did not show its one wallet account at rollback$/,
+  wallet_second: /^Home did not show its one wallet account at rollback$/,
+  wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
+  stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
+  reloads: /^the page of a locked Home loaded itself again and again for 60s$/,
+  never_answers: /^page\.evaluate: Execution context was destroyed/,
+  publisher: /87cb-1b77/,
+  summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
+  request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
+  id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
+  profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
   encryption: /lost protected storage/, profile_coverage: /Profile coverage/, phrase: /recovery phrase/,
   phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
   encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
-for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
+for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
+  [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
+  process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
+  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [newPage, reloaded, nextLocked, later, refusals, trusted] = [false, false, false, 0, 0, []];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
-  const first = offer("new", "2.0.2", "3.0.0");
-  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
-    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
-    offer("next"), updated("3.0.1")];
+  [loading, cutOff, uncounted, aborted] = [false, false, 0, false];
+  states = journeyStates();
   if (!retry) states.splice(2, 1);
+  else states.splice(4, 0, ...updaterStates());
+  delete files["updated.json"];
   const run = checkSystemUpdate(page, passkey);
-  if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
+  if (corrupt) {
+    await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
+    check(!endless() || now < 100_000, "the journey asked a page without end");
+  }
   else {
     await run;
-    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
+    check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
+    // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
+    check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
+    check.equal(wallets, retry ? 12 : 8);
+    check.deepEqual([loading, cutLook, cutOff, uncounted, aborted], [false, false, false, 0, false]);
+    if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
+    check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
+process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "0";
+// System may reload, be restored by the shell, or disappear before the first sample.
+for (const next of [false, true]) {
+  dropAt = next ? 5 : 2;
+  stage = next ? "next-updated.json" : "updated.json";
+  const version = next ? "3.0.1" : "3.0.0";
+  const timeout = next ? 150000 : 300000;
+  const movedError = {message: "Home moved away during the update", details: {
+    expected_url_sha256: createHash("sha256").update(homeUrl).digest("hex"),
+    observed_url_sha256: createHash("sha256").update(otherUrl).digest("hex"),
+  }};
+  const unsigned = {message: "page.waitForFunction: Timeout 60000ms exceeded."};
+  const beforeOpen = {
+    changed_owner: /binding match true, principal match false/,
+    changed_key: /binding match false, principal match true/,
+    signed_out: unsigned,
+    locked: unsigned,
+    refresh_failed: next ? /Home session did not survive the System update/ : /Home lost the account after cutover/,
+    moved: movedError,
+    moved_reload: movedError,
+    moved_restored: movedError,
+  };
+  const afterOpen = {after_open: /binding match false, principal match true/, moved_after_open: movedError};
+  for (corrupt of ["ok", "restored", "slow_verify", ...Object.keys(beforeOpen), ...Object.keys(afterOpen), "late", "slow_open", "absent",
+                   "old_runtime", "old_install", "old_window", "bad_status", "still_offered", "hidden"]) {
+    [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, corrupt === "late" ? timeout + 1 : 2000];
+    // System matches one poll before expiry. Signed Home finishes 1 ms after it.
+    if (corrupt === "slow_verify") readyAt = timeout - 1000;
+    [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
+    const fresh = {...updated(version), status:"Home is up to date.", offer:false};
+    if (corrupt === "old_runtime") fresh.current_version = "2.0.2";
+    if (corrupt === "old_install") fresh.installed_version = "2.0.2";
+    if (corrupt === "old_window") fresh.same_window = true;
+    if (corrupt === "bad_status") fresh.status = "Update failed";
+    if (corrupt === "still_offered") fresh.offer = true;
+    if (corrupt === "hidden") fresh.shown = false;
+    states = journeyStates();
+    delete files[stage];
+    delete files[stage + ".tmp"];
+    const index = next ? 9 : 3;
+    const restored = ["restored", "moved_restored", "slow_verify"].includes(corrupt);
+    if (restored) states[index] = fresh;
+    else if (corrupt !== "moved_reload") states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
+    const run = checkSystemUpdate(page, passkey);
+    if (corrupt === "ok" || corrupt === "restored" || corrupt === "slow_verify") {
+      await check.doesNotReject(run);
+      check.equal((await run).same_account, true);
+      check.deepEqual(JSON.parse(files[stage]), fresh);
+      check.equal(now, corrupt === "slow_verify" ? timeout + 1 : readyAt);
+      check.deepEqual([opens, approvals, reads], [restored ? 0 : 1, 5, 5]);
+    } else {
+      const rejected = beforeOpen[corrupt] ?? afterOpen[corrupt];
+      const observed = corrupt === "late" ? {controller:"pending"} : corrupt === "absent" ? {frame:false} : fresh;
+      await check.rejects(run, rejected ?? {details: observed, message:
+        `System did not reconnect, expected ${version} within ${timeout / 1000}s, observed ${JSON.stringify(observed)}`});
+      check.equal(opens, beforeOpen[corrupt] || corrupt === "late" ? 0 : 1);
+      check.equal(approvals, next ? 5 : 2);
+      check.equal(next ? rows.next : rows.cutover, undefined);
+      check.equal(files[stage + ".tmp"], undefined);
+      check.equal(files[stage], undefined);
+      if (!rejected) check.equal(now, corrupt === "slow_open" ? timeout + 1 : timeout);
+    }
+  }
+}
+for (const mode of ["cli", "system"]) {
+  markers.length = 0;
+  // Three crash retries come before the first cutover.
+  [nextFrom, dropAt] = [7, null];
+  [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
+  process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
+  process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "1";
+  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [newPage, reloaded, nextLocked, later, refusals] = [false, false, false, 0, 0];
+  [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
+  const first = offer("new", "2.0.2", "3.0.0");
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
+    updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
+    {...kept, status:"install"}, offer("next"), updated("3.0.1"), offer("next")];
+  await checkSystemUpdate(page, passkey);
+  check.deepEqual(Object.keys(rows), mode === "cli" ? ["before", "cli"]
+    : ["before", "rollback", "staging", "automatic", "cold", "cutover", "next", "undo", "crash"]);
+  check.equal(writes, 1);
+  check.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
+    ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
+      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-fresh-start.json", "publisher-request.json", "restart-undo.json", "restart-crash.json"]);
+}
 """
-        raw = subprocess.check_output(
-            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10)
+        result = subprocess.run(["node", "--input-type=module"], input=smoke_assert + functions + script,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        raw = result.stdout
         self.assertNotIn("phrase-kept-in-memory", raw)
         self.assertNotIn("phrase-removed", raw)
         self.assertNotIn("wrapped-key-kept-in-memory", raw)
         self.assertNotIn("protector:recovery:owner", raw)
         rows = json.loads(raw)
         self.assertIn("rollback", rows)
+        self.assertEqual(rows.pop("crash"), rows["undo"])
         home = self.hop_result()["paths"]["m1-install"]["checks"]["initial-home"]
         proof = {k: dict(v, sentinels_match=True) for k, v in rows.items()} | {"localhost_file_sha256_matches": True}
         self.assertEqual(proof, home["user_data_zero_loss"])
@@ -3658,8 +5275,6 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
 
     def test_legacy_result_requires_the_default_increments(self):
         result = self.hop_result()
-        result["build"] = {name: {"version": version, "version_environment": version}
-                           for name, version in (("new", "0.8.0-alpha.9"), ("next", "0.8.0-alpha.10"))}
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "0.8.0-alpha.10")
         result["build"]["next"]["version_environment"] = "3.0.1"
         with self.assertRaisesRegex(ValueError, "compiled version"):
@@ -3667,9 +5282,6 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
 
     def test_result_checks_the_recorded_target_without_the_build_environment(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
-        result["target_version"] = "3.0.0"
-        result["build"] = {"target_version": "3.0.0", "new": {"version": "3.0.0", "version_environment": "3.0.0"},
-                           "next": {"version": "3.0.1", "version_environment": "3.0.1"}}
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "3.0.1")
         path = self.root / "result.json"
         observer.write(path, result)
@@ -3712,9 +5324,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
         # Only a Linux hop installs the default Ubuntu account layout.
         home = lambda value: value["paths"]["m1-install"]["checks"]["initial-home"]  # noqa: E731
         installer_status = home(result())["system"]["stages"]["installer-required"]["status"]
-        mac = result()
-        mac.update(platform="aarch64-darwin")
-        mac["paths"]["m2-discovery"]["checks"].pop(observer.CLI_UBUNTU_CASE)
+        mac = result(platform="aarch64-darwin")
         self.assertEqual(observer.cli_check_result(mac, "aarch64-darwin")["next"], "0.8.0-alpha.10")
         mac_skipped = json.loads(json.dumps(mac))
         home(mac_skipped)["system"]["did_provider_started"] = False
@@ -3741,6 +5351,12 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
                   "published System installed another release": lambda value: home(value)["system"]["published_system"].update(to="0.8.0-alpha.10"),
                   "Undo to another release": lambda value: home(value)["undo"].update(version="0.8.0-alpha.7"),
                   "Undo from another release": lambda value: home(value)["undo"].update(**{"from": "0.8.0-alpha.9"}),
+                  "closed Home's refusal skipped": lambda value: home(value)["undo"].pop("refused_closed_home"),
+                  "closed Home's rollback applied": lambda value: home(value)["undo"]["refused_closed_home"].update(exit=0),
+                  "closed Home's files changed": lambda value: home(value)["undo"]["refused_closed_home"].update(home_files_unchanged=False),
+                  "closed Home's refusal says something else": lambda value: home(value)["undo"]["refused_closed_home"].update(boundary="busy"),
+                  "another wallet account after the update": lambda value: home(value)["user_data_zero_loss"]["next"].update(
+                      wallet_account_sha256="c" * 64),
                   "pre-records rollback skipped": lambda value: home(value)["undo"].pop("refused_pre_records"),
                   "pre-records rollback applied": lambda value: home(value)["undo"]["refused_pre_records"].update(exit=0),
                   "pre-records rollback timed out": lambda value: home(value)["undo"]["refused_pre_records"].update(timed_out=True),

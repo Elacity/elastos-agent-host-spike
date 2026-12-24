@@ -21,7 +21,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ComponentState>) -> wasmtime::Re
 }
 
 impl ComponentState {
-    fn begin_access_check(&self, nonce: &[u8]) -> std::result::Result<OpenBridge, AccessError> {
+    pub(super) fn begin_access_check(
+        &self,
+        nonce: &[u8],
+    ) -> std::result::Result<OpenBridge, AccessError> {
         use elastos_common::access_proof::{
             MAX_ACCESS_PROOF_NONCE_BYTES as MAX, MIN_ACCESS_PROOF_NONCE_BYTES as MIN,
         };
@@ -41,10 +44,11 @@ impl ComponentState {
         Ok(self.open_bridge(line))
     }
 
-    fn finish_access_check(
+    /// Home's answer, once it is known to hold a whole proof.
+    pub(super) fn access_answer(
         &self,
         raw: HostAnswer,
-    ) -> std::result::Result<AccessProof, AccessError> {
+    ) -> std::result::Result<serde_json::Value, AccessError> {
         if self.book_closed() {
             return Err(AccessError::Denied(BOOK_CLOSED.into()));
         }
@@ -60,13 +64,25 @@ impl ComponentState {
             }
             _ => return Err(unusable()),
         };
-        proof_of(data).ok_or_else(unusable)
+        match proof_of(data.clone()) {
+            Some(_) => Ok(data),
+            None => Err(unusable()),
+        }
+    }
+
+    fn finish_access_check(
+        &self,
+        raw: HostAnswer,
+    ) -> std::result::Result<AccessProof, AccessError> {
+        let data = self.access_answer(raw)?;
+        proof_of(data)
+            .ok_or_else(|| AccessError::Unavailable("Home did not answer the check".into()))
     }
 }
 
 /// Home's answer: the signed fields, the signature over them, and the Unix
 /// second of the ownership check.
-fn proof_of(mut data: serde_json::Value) -> Option<AccessProof> {
+pub(super) fn proof_of(mut data: serde_json::Value) -> Option<AccessProof> {
     let checked_at = data["checked_at"].as_u64()?;
     let signature = serde_json::from_value(data["signature"].take()).ok()?;
     let proof: elastos_common::AccessProof = serde_json::from_value(data["proof"].take()).ok()?;
@@ -93,6 +109,10 @@ impl proof::HostWithStore<ComponentState> for HasSelf<ComponentState> {
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         nonce: Vec<u8>,
     ) -> std::result::Result<AccessProof, AccessError> {
+        // In a worker, Home answers this like every other call.
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            return port.access_proof(accessor, nonce).await;
+        }
         let (opened, bucket, bridge) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
@@ -145,7 +165,7 @@ mod tests {
             .set_bridge_principal(&handle.id, Some("person:a".into()))
             .await;
         provider
-            .set_launch_context(&handle.id, None, Some("did:key:home".into()))
+            .set_launch_context(&handle.id, None, Some("did:key:home".into()), None, false)
             .await
             .unwrap();
         let start = provider.start(&handle).await;

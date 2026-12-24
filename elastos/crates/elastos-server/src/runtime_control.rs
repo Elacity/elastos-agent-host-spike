@@ -47,6 +47,20 @@ pub const RUNTIME_KIND_GATEWAY: &str = "gateway";
 pub const RUNTIME_KIND_MANAGED_IDENTITY: &str = "managed-identity";
 pub const RUNTIME_KIND_MANAGED_CHAT: &str = "managed-chat";
 pub const RUNTIME_KIND_MANAGED_HOME: &str = "managed-home";
+pub fn serve_is_subordinate_runtime() -> bool {
+    std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+        .ok()
+        .as_deref()
+        == Some("1")
+        || std::env::var("ELASTOS_RUNTIME_KIND")
+            .ok()
+            .is_some_and(|kind| {
+                matches!(
+                    kind.as_str(),
+                    RUNTIME_KIND_MANAGED_IDENTITY | RUNTIME_KIND_MANAGED_CHAT
+                )
+            })
+}
 pub const OPERATOR_RUNTIME_REQUIRED_MESSAGE: &str =
     "This command requires a running runtime.\n\n  elastos serve\n\nThen run this command again.";
 pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TERMINAL";
@@ -54,6 +68,10 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
+/// Runs each app in its own process. The child Runtime starts it, so the child
+/// needs its own copy. Without one the rest of Home still starts.
+#[cfg(any(unix, test))]
+const APP_WORKER: &str = "elastos-component-worker";
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -685,6 +703,29 @@ pub(crate) fn managed_child_data_dirs(parent: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Managed runtimes copy the signed release and the executables they require.
+/// The owning Home keeps every capsule folder and the archive cache. A child
+/// with no local folder admits any signed capsule member from that Home.
+#[cfg(unix)]
+pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Option<&'a Path> {
+    // An empty name is not a capsule member. The path check below is the
+    // whole gate: the signed release still has to name this component.
+    if name.is_empty() {
+        return None;
+    }
+    let owner = data.ancestors().nth(6)?;
+    [
+        RUNTIME_KIND_MANAGED_HOME,
+        RUNTIME_KIND_MANAGED_CHAT,
+        RUNTIME_KIND_MANAGED_IDENTITY,
+    ]
+    .into_iter()
+    .any(|kind| {
+        data == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(owner, kind))
+    })
+    .then_some(owner)
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
@@ -765,6 +806,27 @@ fn sync_managed_runtime_child_components_manifest(
     for (name, parent_binary) in verified_binaries {
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
     }
+    let parent_worker = parent_data_dir.join("bin").join(APP_WORKER);
+    let child_worker = child_bin_dir.join(APP_WORKER);
+    match crate::binaries::verify_component_binary_with_data_dir(
+        parent_data_dir,
+        APP_WORKER,
+        &parent_worker,
+    ) {
+        Ok(()) => {
+            std::fs::copy(parent_worker, child_worker)?;
+        }
+        Err(error) => {
+            // No earlier copy outlives the parent's. Each app launch is refused.
+            match std::fs::remove_file(child_worker) {
+                Err(remove) if remove.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(remove.into())
+                }
+                _ => {}
+            }
+            eprintln!("Apps cannot start: {error:#}");
+        }
+    }
     match crate::setup::installed_release_source(parent_data_dir)? {
         Some(source) => {
             crate::installed_release::project_verified_release(
@@ -843,7 +905,7 @@ pub fn preview_coords(data: &Path) -> Option<RuntimeCoords> {
     let path = data.join("preview-coords.json");
     let judged = read_private_runtime_coord_bytes(&path)?;
     let coords: RuntimeCoords = serde_json::from_slice(&judged).ok()?;
-    // A dead pid is the same stale file validate_runtime_coords removes. Drop
+    // A dead pid is the same stale file read_runtime_coords removes. Drop
     // it only while the bytes just read are still the file on disk.
     if !pid_is_alive(coords.pid) {
         if read_private_runtime_coord_bytes(&path).as_deref() == Some(judged.as_slice()) {
@@ -1050,30 +1112,28 @@ fn arm_coords_before_remove(path: &Path) -> CoordsRemovePause {
 pub async fn read_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let data = std::fs::read(path).ok()?;
     let coords: RuntimeCoords = serde_json::from_slice(&data).ok()?;
-    validate_runtime_coords(path, &data, coords).await
-}
-
-/// Removes the file only when it still holds the bytes this call judged.
-async fn validate_runtime_coords(
-    path: &Path,
-    judged: &[u8],
-    coords: RuntimeCoords,
-) -> Option<RuntimeCoords> {
-    if !pid_is_alive(coords.pid) {
+    if names_no_runtime(&coords) {
         #[cfg(test)]
         pause_before_coords_remove(path).await;
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
+        // Only while the file still holds the bytes this call judged, and never
+        // Home's own file, however the caller came by its path.
+        if !coords.is_gateway_runtime() && std::fs::read(path).ok() == Some(data) {
             let _ = std::fs::remove_file(path);
         }
         return None;
     }
-    // A blank attach secret never proves a runtime (upstream 2.0.2). Unlike a
-    // failed health or attach read it is not transient, so the file goes, and
-    // still only while it holds the bytes this call judged.
-    if coords.attach_secret.is_empty() {
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
-            let _ = std::fs::remove_file(path);
-        }
+    validate_runtime_coords(coords).await
+}
+
+/// A dead process, or a blank attach secret, which never proves a runtime
+/// (upstream 2.0.2). Unlike a failed health or attach read neither is transient.
+fn names_no_runtime(coords: &RuntimeCoords) -> bool {
+    !pid_is_alive(coords.pid) || coords.attach_secret.is_empty()
+}
+
+/// Leaves the file alone, whatever it says.
+async fn validate_runtime_coords(coords: RuntimeCoords) -> Option<RuntimeCoords> {
+    if names_no_runtime(&coords) {
         return None;
     }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
@@ -1170,6 +1230,24 @@ async fn terminate_managed_chat_runtime(
     Ok(())
 }
 
+/// Ends the apps' Runtime of an earlier gateway. It has no door to this one,
+/// so its apps could not use messages. Called once, before Home is ready:
+/// later on, ending it would end the apps a person is using.
+#[cfg(unix)]
+pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) -> anyhow::Result<()> {
+    let path = home_runtime_coord_path(data_dir);
+    match read_runtime_coords(&path).await {
+        Some(coords) if coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME => {
+            tracing::info!(
+                pid = coords.pid,
+                "ending the apps' Runtime of an earlier Home"
+            );
+            terminate_managed_chat_runtime(&coords, &path).await
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn read_operator_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let coords = read_runtime_coords(path).await?;
     if coords.is_operator_runtime() {
@@ -1188,8 +1266,9 @@ pub async fn read_attachable_runtime_coords(
         AttachableRuntimeKind::Operator => read_runtime_coords(&path).await?,
         AttachableRuntimeKind::Gateway => {
             let data = read_private_runtime_coord_bytes(&path)?;
-            let coords = serde_json::from_slice(&data).ok()?;
-            validate_runtime_coords(&path, &data, coords).await?
+            // Home's file stays also when its process is gone: another Home may
+            // write its own at any moment. The next one replaces it.
+            validate_runtime_coords(serde_json::from_slice(&data).ok()?).await?
         }
     };
     runtime_kind.matches(&coords).then_some(coords)
@@ -1227,6 +1306,169 @@ pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<S
     let api_base = require_attach_target(coords)?;
     let client = attach_http_client()?;
     call_attach(&client, &api_base, &coords.attach_secret, "shell").await
+}
+
+const UNLOCK_FIRST: &str = "Home is locked, so it starts no app. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
+const START_HOME_FIRST: &str = "This Home has a passphrase, so an app starts only while Home runs and is open. Start it with `elastos home --browser` and unlock it. Then run this command again.";
+const HOME_LOCKED_NOW: &str = "Home is locked, so this app has ended. Open Home and type your passphrase, or run `elastos security unlock`. Then run this command again.";
+const HOME_ENDED_NOW: &str = "Home does not run any more, so this app has ended. Start Home and unlock it. Then run this command again.";
+const HOME_SILENT: &str = "Home did not say whether it is open, so it starts no app. Run this command again in a moment. If this goes on, restart Home.";
+const HOME_SILENT_NOW: &str = "Home did not say whether it is open, so this app has ended. Run this command again in a moment. If this goes on, restart Home.";
+const HOME_HAS_A_PASSPHRASE: &str =
+    "This Home has a passphrase, so this command starts nothing there.";
+const START_ITS_PAGES: &str = "Open Home with `elastos home --browser` and use its pages.";
+const SERVED_WITHOUT_PAGES: &str = "Home runs without its pages now. Stop `elastos serve`, then open Home with `elastos home --browser`.";
+const ASK_HOME_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A command starts an app in its own process, where Home's keys are never
+/// open. So it asks the running Home before the start. A Home without a
+/// passphrase has no lock to ask about.
+pub async fn refuse_start_while_home_is_locked(data_dir: &Path) -> anyhow::Result<()> {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    if !only_home_knows_whether_it_is_open(&home).await {
+        return Ok(());
+    }
+    let coords = running_home(&home).await;
+    let coords = coords.ok_or_else(|| anyhow::anyhow!(START_HOME_FIRST))?;
+    let open = home_says_it_is_open(&coords, &mut None)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "Home did not say whether it is open"));
+    anyhow::ensure!(
+        open.map_err(|_| anyhow::anyhow!(HOME_SILENT))?,
+        UNLOCK_FIRST
+    );
+    Ok(())
+}
+
+/// For a command that works in the place of Home. Only Home itself takes the
+/// passphrase, so nobody could unlock what this command starts, and no lock
+/// would reach it.
+pub async fn refuse_with_a_passphrase(data_dir: &Path) -> anyhow::Result<()> {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    if !only_home_knows_whether_it_is_open(&home).await {
+        return Ok(());
+    }
+    let way_on = match running_home(&home).await {
+        None => START_ITS_PAGES.to_string(),
+        Some(home) if home.is_operator_runtime() => SERVED_WITHOUT_PAGES.to_string(),
+        Some(home) => {
+            let page = match home.home_url.as_str() {
+                "" => "it",
+                url => url,
+            };
+            format!("Home already runs. Open {page} in your browser and use its pages.")
+        }
+    };
+    anyhow::bail!("{HOME_HAS_A_PASSPHRASE} {way_on}")
+}
+
+/// Runs an app of the command line only if Home is open now, and for as long as
+/// it stays open. A Home lock does not reach this process, so this asks Home every few seconds
+/// and ends the app when Home is locked or gone.
+pub async fn while_home_stays_open<T>(
+    data_dir: &Path,
+    runtime: &crate::runtime::Runtime,
+    app: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    refuse_start_while_home_is_locked(data_dir).await?;
+    tokio::pin!(app);
+    let ended = tokio::select! {
+        done = &mut app => return done,
+        ended = home_locks_or_ends(data_dir) => ended,
+    };
+    // The app's own start goes on meanwhile: its entry on that list ends with it.
+    let limit = std::time::Duration::from_secs(5);
+    let stopped = tokio::select! {
+        stopped = tokio::time::timeout(limit, runtime.stop_unlisted_apps()) => stopped,
+        _ = &mut app => Ok(true),
+    };
+    if !stopped.unwrap_or(false) {
+        tracing::warn!("the app did not end in time; it ends with this command");
+    }
+    Err(ended)
+}
+
+/// Waits until Home is locked or gone, and says which. A Home that gives no
+/// answer is asked once more, as a new one may just have started.
+pub async fn home_locks_or_ends(data_dir: &Path) -> anyhow::Error {
+    let home = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    // One session for all questions: Home keeps every session it opens.
+    let (mut token, mut unanswered) = (None, false);
+    loop {
+        tokio::time::sleep(ASK_HOME_EVERY).await;
+        if !only_home_knows_whether_it_is_open(&home).await {
+            continue;
+        }
+        let (open, why) = match running_home(&home).await {
+            Some(coords) => (
+                home_says_it_is_open(&coords, &mut token).await,
+                HOME_SILENT_NOW,
+            ),
+            None => (Err(anyhow::anyhow!("no Home runs")), HOME_ENDED_NOW),
+        };
+        match open {
+            Ok(true) => unanswered = false,
+            Ok(false) => return anyhow::anyhow!(HOME_LOCKED_NOW),
+            Err(_) if unanswered => return anyhow::anyhow!(why),
+            Err(error) => {
+                tracing::debug!(%error, "Home did not say whether it is open");
+                (token, unanswered) = (None, true);
+            }
+        }
+    }
+}
+
+/// Whether this Home has a passphrase. This process never opens its keys, so
+/// they look locked here for as long as the passphrase exists. A computer that
+/// has no Home yet has no passphrase either.
+async fn only_home_knows_whether_it_is_open(home: &Path) -> bool {
+    let home = home.to_path_buf();
+    let locked =
+        move || home.try_exists().unwrap_or(true) && crate::shared_files::home_is_locked(&home);
+    tokio::task::spawn_blocking(locked).await.unwrap_or(true)
+}
+
+/// The Home that a command asks, the same one for all of them: the one with
+/// pages, or the one that runs without. Only these two take a passphrase.
+pub async fn running_home(home: &Path) -> Option<RuntimeCoords> {
+    match read_attachable_runtime_coords(home, AttachableRuntimeKind::Gateway).await {
+        Some(coords) => Some(coords),
+        None => read_attachable_runtime_coords(home, AttachableRuntimeKind::Operator).await,
+    }
+}
+
+async fn home_says_it_is_open(
+    coords: &RuntimeCoords,
+    session: &mut Option<String>,
+) -> anyhow::Result<bool> {
+    let token = match session {
+        Some(token) => token.clone(),
+        None => session
+            .insert(attach_shell_to_runtime(coords).await?)
+            .clone(),
+    };
+    let state = attach_http_client()?
+        .post(require_attach_target(coords)?.join("/api/security/status")?)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    let open = state["open"].as_bool();
+    open.ok_or_else(|| anyhow::anyhow!("the answer does not say whether Home is open"))
+}
+
+/// Tells Home that the program of this client session ends, so that its open
+/// questions leave the owner's Inbox.
+pub async fn take_back_questions(api_url: &str, client_token: &str) -> anyhow::Result<()> {
+    attach_http_client()?
+        .delete(LoopbackHttpBaseUrl::parse(api_url)?.join("/api/capability/request")?)
+        .bearer_auth(client_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
 /// Exchange the attach secret for short-lived session tokens.
@@ -1364,13 +1606,16 @@ async fn reuse_home_runtime_for_chat(data_dir: &Path) -> Option<RuntimeCoords> {
 /// this is a managed one-terminal bootstrap that hides runtime plumbing from
 /// the user-facing home surface.
 pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeCoords> {
-    ensure_managed_runtime(
+    let coords = ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_HOME,
         managed_home_allow_resources(),
         "home",
     )
-    .await
+    .await?;
+    #[cfg(unix)]
+    crate::api::home_lock_gateway::open_started_runtime(data_dir, &coords).await?;
+    Ok(coords)
 }
 
 // Retain the resource lists only as inputs to the managed Runtime reuse
@@ -1455,6 +1700,21 @@ fn runtime_notices_enabled() -> bool {
         .ok()
         .as_deref()
         != Some("1")
+}
+
+/// A managed child has its own Home and shares the gateway's provider binaries.
+#[cfg(unix)]
+pub fn configure_subordinate_runtime(
+    child: &mut std::process::Command,
+    data_dir: &Path,
+    child_home: &Path,
+) {
+    child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+    child.env("HOME", child_home).env(
+        "XDG_DATA_HOME",
+        managed_runtime_child_xdg_data_home(child_home),
+    );
 }
 
 #[cfg(unix)]
@@ -1554,6 +1814,10 @@ async fn ensure_managed_runtime(
                                 && coords.policy_sha256 == policy_sha256
                                 && coords.dependency_sha256 == dependency_sha256
                             {
+                                let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
+                                if let Err(error) = repair_child_app_worker(data_dir, &child) {
+                                    eprintln!("Apps may not start: {error:#}");
+                                }
                                 terminate_sibling_managed_runtime_children(
                                     runtime_kind,
                                     coords.pid,
@@ -1687,14 +1951,23 @@ async fn ensure_managed_runtime(
         &policy_sha256,
         &dependency_sha256,
     );
+    // Only the process that owns this Home opens the door, and only for the
+    // Runtime that runs its apps.
+    let mut door = match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => crate::api::home_door::open(data_dir)?,
+        _ => None,
+    };
     child
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
-        .stdin(std::process::Stdio::null());
-    if subordinate_gateway_host {
-        child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+        .stdin(match door.as_mut() {
+            Some(door) => door.childs_end(),
+            None => std::process::Stdio::null(),
+        });
+    if let Some(child_home_dir) = child_home_dir.as_ref() {
+        sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
+        configure_subordinate_runtime(&mut child, data_dir, child_home_dir);
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
-        child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
         child.env(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
             &home_launch_signer_did,
@@ -1703,13 +1976,6 @@ async fn ensure_managed_runtime(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
             data_dir,
         );
-        if let Some(child_home_dir) = child_home_dir.as_ref() {
-            sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
-            child.env("HOME", child_home_dir).env(
-                "XDG_DATA_HOME",
-                managed_runtime_child_xdg_data_home(child_home_dir),
-            );
-        }
     }
     if let Some(owner) = gateway_owner.as_ref() {
         owner.configure(&mut child)?;
@@ -1732,6 +1998,9 @@ async fn ensure_managed_runtime(
     let mut child =
         gateway_children::StartingChild::new(child, gateway_owner.as_ref(), &coords_path)?;
     drop(ownership_lock);
+    if let Some(door) = door {
+        door.serve(child.child.id())?;
+    }
 
     if runtime_notices_enabled() {
         eprintln!(
@@ -2052,6 +2321,28 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(sha256_bytes(&bytes))
+}
+
+/// After `elastos setup` repaired the app worker, give the running child
+/// Runtime its copy again. The child checks its own manifest at every launch, so
+/// no restart is needed, and the apps that run in it keep running.
+#[cfg(unix)]
+fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result<()> {
+    let child = managed_runtime_child_data_dir(child_home);
+    let named_by_child =
+        |path: &Path| crate::setup::verify_replacement_binary(&child, APP_WORKER, path).is_ok();
+    let (from, to) = (
+        data_dir.join("bin").join(APP_WORKER),
+        child.join("bin").join(APP_WORKER),
+    );
+    if !child.join("components.json").is_file() || named_by_child(&to) || !named_by_child(&from) {
+        return Ok(());
+    }
+    // A launch sees the old file or the whole new one.
+    let whole = to.with_extension("new");
+    std::fs::copy(from, &whole)?;
+    std::fs::rename(whole, to)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2722,6 +3013,76 @@ mod tests {
         );
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
+
+    /// Home opens apps in the child Runtime, so that one needs the app worker.
+    /// A changed parent copy is not passed on, and an earlier copy goes.
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_managed_runtime_gets_only_a_verified_app_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        let bytes = write_managed_runtime_parent_support_artifacts(tmp.path());
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut row = manifest["external"]["shell"].clone();
+        row["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        for info in row["platforms"].as_object_mut().unwrap().values_mut() {
+            info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(b"worker")));
+            info["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        }
+        manifest["external"][APP_WORKER] = row;
+        std::fs::write(tmp.path().join("components.json"), manifest.to_string()).unwrap();
+        let parent = tmp.path().join("bin").join(APP_WORKER);
+        let child = managed_runtime_child_data_dir(&home)
+            .join("bin")
+            .join(APP_WORKER);
+
+        std::fs::write(&parent, b"worker").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&parent, b"changed").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+        std::fs::remove_file(&parent).unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+
+        // The child runs on. Only a copy that its own manifest names repairs it.
+        let repair = || repair_child_app_worker(tmp.path(), &home).unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"changed").unwrap();
+        repair();
+        assert!(!child.exists());
+        std::fs::write(&parent, b"worker").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&child, b"spoiled").unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // Setup installed another worker. The child would refuse it at every
+        // launch, so its own copy stays as it is until the child starts anew.
+        let update = |bytes: &[u8]| {
+            std::fs::write(&parent, bytes).unwrap();
+            let mut updated = manifest.clone();
+            let rows = &mut updated["external"][APP_WORKER]["platforms"];
+            for info in rows.as_object_mut().unwrap().values_mut() {
+                info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(bytes)));
+            }
+            std::fs::write(tmp.path().join("components.json"), updated.to_string()).unwrap();
+        };
+        update(b"next worker");
+        std::fs::remove_file(&child).unwrap();
+        repair();
+        assert!(!child.exists());
+        update(b"worker");
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // A good copy stays, whatever becomes of the parent's.
+        std::fs::remove_file(&parent).unwrap();
+        repair();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+    }
+
     #[cfg(unix)]
     #[test]
     fn subordinate_managed_runtime_copies_signed_model_catalog_into_child_data_dir() {
@@ -2779,6 +3140,13 @@ mod tests {
 
     #[cfg(unix)]
     fn sign_managed_provider_home() -> crate::installed_release::tests::Fixture {
+        sign_managed_provider_home_with(&[])
+    }
+
+    #[cfg(unix)]
+    fn sign_managed_provider_home_with(
+        extra: &[(&str, &str)],
+    ) -> crate::installed_release::tests::Fixture {
         use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
@@ -2789,16 +3157,51 @@ mod tests {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
-        ] {
+            ("object-provider", "elastos://object/*"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
             // fexecve refuses a script with no execute bit.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let folder = fixture.data.join("capsules").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(match name {
+                "localhost-provider" => {
+                    include_str!("../../../capsules/localhost-provider/capsule.json")
+                }
+                "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
+                "object-provider" => {
+                    include_str!("../../../../capsules/object-provider/capsule.json")
+                }
+                "model-provider" => {
+                    include_str!("../../../../capsules/model-provider/capsule.json")
+                }
+                "wallet-provider" => {
+                    include_str!("../../../../capsules/wallet-provider/capsule.json")
+                }
+                _ => unreachable!(),
+            })
+            .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
+            let metadata = crate::installed_release::tests::cache_native_capsule(
+                &fixture.data,
+                &folder,
+                &archive,
+            );
             external.insert(
                 name.to_string(),
                 serde_json::json!({
                     "install_path": format!("bin/{name}"),
+                    "capsule_metadata": {"install_path": format!("capsules/{name}"), "platforms": {"*": metadata}},
                     "provider_runtime": {
                         "role": "provider",
                         "substrate": "native",
@@ -2809,6 +3212,8 @@ mod tests {
                     "platforms": {
                         platform.as_str(): {
                             "checksum": format!("sha256:{}", sha256_bytes(script)),
+                            "release_path": name, "size": script.len(),
+                            "cid": crate::installed_release::tests::raw_cid(script),
                             "install_path": format!("bin/{name}")
                         }
                     }
@@ -2825,6 +3230,8 @@ mod tests {
                 "platforms": {
                     platform.as_str(): {
                         "checksum": format!("sha256:{}", sha256_bytes(script)),
+                        "release_path": "shell", "size": script.len(),
+                        "cid": crate::installed_release::tests::raw_cid(script),
                         "install_path": "bin/shell"
                     }
                 }
@@ -2841,7 +3248,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fixture.bind_components();
+        fixture.bind_native_records();
         // A signed Home can also carry the parent opt-in. The child must not
         // inherit it: admission stays on the publisher signature.
         std::fs::write(fixture.data.join("config.toml"), "dev_mode = true\n").unwrap();
@@ -2856,6 +3263,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
+        // The Home under test may have written this program a moment ago.
+        let mut child =
+            crate::install_transaction::retry_text_file_busy(|| command.spawn()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("signed Home command timed out: {command:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
@@ -2865,7 +3291,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         crate::binaries::checked_native_provider_with_data_dir(data, &path)
             .verify_at_spawn()
@@ -2951,6 +3380,106 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn signed_home_child_leaves_model_repair_to_the_gateway() {
+        use crate::binaries::{resolve_verified_native_provider_binary, AdmittedProvider};
+
+        const NAME: &str = "model-provider";
+        const PROBE: &str = "ELASTOS_TEST_MODEL_REPAIR_CHILD";
+        if let Some(child) = std::env::var_os(PROBE) {
+            let data = crate::sources::default_data_dir();
+            assert_eq!(data, PathBuf::from(child));
+            // The signed capsule is visible through the shared bin directory.
+            // Starting it here would give the repair journey a second provider.
+            assert!(AdmittedProvider::admit(&data, NAME).unwrap().is_some());
+            assert!(
+                resolve_verified_native_provider_binary(NAME)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+            assert!(
+                resolve_verified_native_provider_binary("localhost-provider")
+                    .unwrap()
+                    .is_some()
+            );
+            start_signed_provider(&data, "localhost-provider");
+            return;
+        }
+
+        let parent = sign_managed_provider_home_with(&[(NAME, "elastos://model/*")]);
+        let child = sync_managed_child(&parent.data);
+        let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
+        start_signed_provider(&parent.data, NAME);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        configure_subordinate_runtime(&mut command, &parent.data, &home);
+        let status = run_signed_home_command(
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, &child),
+        );
+        assert!(
+            status.success() && child.join(".localhost-provider.started").is_file(),
+            "managed child failed: {status}"
+        );
+    }
+
+    /// `object-provider` is a native provider the primary Runtime starts. The
+    /// managed child does not copy its binary or its capsule folder. Admission
+    /// uses the owning Home's folder and still refuses a changed manifest.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_starts_object_provider_that_main_starts() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "object-provider";
+        let binary = parent.data.join("bin").join(name);
+        assert!(
+            !child.join("bin").join(name).exists(),
+            "the child does not copy a non-core provider binary"
+        );
+        assert!(
+            !child.join("capsules").join(name).exists(),
+            "the child does not copy the capsule folder"
+        );
+        let parent_sum = start_signed_provider(&parent.data, name);
+        let prepared = crate::setup::verify_installed_component_start(&child, name, &binary)
+            .expect("child admits the owning Home capsule");
+        assert_eq!(prepared.signed_checksum().unwrap().to_string(), parent_sum);
+        let marker = child.join(format!(".{name}.started"));
+        let mut command = std::process::Command::new(prepared.exec_path());
+        command.arg(&marker);
+        prepared.attach_std(&mut command, false).unwrap();
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"started");
+        let admitted = crate::binaries::AdmittedProvider::admit_path(&child, name, &binary)
+            .expect("object-provider admission")
+            .expect("object-provider has authority");
+        assert_eq!(admitted.key(), name);
+        assert_eq!(admitted.path(), binary.as_path());
+        admitted
+            .checked_executable(&child)
+            .expect("allow-listed start admits the same folder");
+
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(&manifest, changed).unwrap();
+        let error =
+            crate::setup::verify_installed_component_start(&child, name, &binary).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn signed_home_child_follows_the_consumed_release_not_a_stale_publisher_copy() {
         let parent = sign_managed_provider_home();
         parent.publish_consumed();
@@ -2986,6 +3515,62 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(&child.join("sources.json")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_refuses_a_changed_provider_capsule_at_the_owner() {
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let name = "localhost-provider";
+        let exe = child.join("bin").join(name);
+        let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+        let mut changed = std::fs::read(&manifest).unwrap();
+        changed.push(b' ');
+        std::fs::write(manifest, changed).unwrap();
+        let error = crate::setup::verify_installed_component_start(&child, name, &exe).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::bundle_admission::BundleRefusal>(),
+                Some(error) if error.code() == "bundle_cid_mismatch"
+            ),
+            "{error:#}"
+        );
+    }
+
+    /// Home projects the release into the child and copies no wallet program
+    /// and no capsule folder. The child admits both from the owning Home.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_admits_did_and_wallet_from_the_owner() {
+        let wallet = ("wallet-provider", "elastos://wallet/meta/status");
+        let parent = sign_managed_provider_home_with(&[wallet]);
+        let child = sync_managed_child(&parent.data);
+        assert!(!child.join("bin/wallet-provider").exists());
+        for name in ["did-provider", "wallet-provider"] {
+            assert!(!child.join("capsules").join(name).exists());
+            let program = parent.data.join("bin").join(name);
+            let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+            let admit = || {
+                crate::setup::verify_installed_component_start(&child, name, &program)
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"))
+            };
+            admit().unwrap();
+            for (path, reason) in [
+                (&manifest, "bundle_cid_mismatch"),
+                (&program, "Installed component binary verification failed"),
+            ] {
+                let kept = std::fs::read(path).unwrap();
+                let mut changed = kept.clone();
+                changed.push(b' ');
+                std::fs::write(path, changed).unwrap();
+                let error = admit().unwrap_err();
+                assert!(error.contains(reason), "{name}: {error}");
+                std::fs::write(path, kept).unwrap();
+            }
+            admit().unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -3707,8 +4292,8 @@ mod tests {
     }
 
     /// A validating read must not delete a live owner's file when health,
-    /// attach, or the URL fails. A dead pid is still removed, and that removal
-    /// plus a leftover live file both allow a later start.
+    /// attach, or the URL fails, nor a dead owner's: another Home may have
+    /// written its own by then. Both leftover files allow a later start.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_health_read_keeps_a_live_owner_and_a_stale_file_does_not_block_start() {
@@ -3716,19 +4301,25 @@ mod tests {
         let dead_path = gateway_runtime_coord_path(dead.path());
         let mut dead_coords = live_gateway_coords("http://127.0.0.1:9", "secret");
         dead_coords.pid = u32::MAX;
-        write_runtime_coords(&dead_path, &dead_coords).unwrap();
-        assert!(
-            read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway)
-                .await
-                .is_none()
-        );
-        assert!(!dead_path.exists(), "a dead pid left its coordinates file");
+        for secret in ["", "secret"] {
+            dead_coords.attach_secret = secret.into();
+            write_runtime_coords(&dead_path, &dead_coords).unwrap();
+            let left = std::fs::read(&dead_path).unwrap();
+            assert!(
+                read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway)
+                    .await
+                    .is_none()
+            );
+            // As when ELASTOS_RUNTIME_COORDS_FILE names Home's file.
+            assert!(read_runtime_coords(&dead_path).await.is_none());
+            assert_eq!(std::fs::read(&dead_path).unwrap(), left);
+        }
         let restarted = crate::api::gateway_local_control::start_gateway_local_control(
             dead.path(),
             std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
         )
         .await
-        .expect("a later start after a dead pid was cleaned");
+        .expect("a later start over a dead owner's file");
         let restarted_coords =
             read_attachable_runtime_coords(dead.path(), AttachableRuntimeKind::Gateway).await;
         assert_eq!(

@@ -126,9 +126,12 @@ pub(super) fn run_supervisor_launch(
     }
     let serialized = request.to_string();
     ensure_bounded_supervisor_request(&serialized)?;
+    // Node and bash would load another file named here before their own script.
     let mut command = Command::new(&supervisor.program);
     command
         .args(&supervisor.args)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("BASH_ENV")
         .envs(&supervisor.env)
         .env_remove("ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE")
         .env_remove("ELASTOS_BROWSER_ENGINE_REQUEST")
@@ -232,9 +235,12 @@ fn kill_and_reap(child: &mut std::process::Child) {
 }
 
 pub(super) fn run_supervisor_prewarm(supervisor: &EngineSupervisorConfig) -> Result<Value, String> {
+    // Node and bash would load another file named here before their own script.
     let mut command = Command::new(&supervisor.program);
     command
         .args(&supervisor.args)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("BASH_ENV")
         .envs(&supervisor.env)
         .env("ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE", "1")
         .stdin(Stdio::null())

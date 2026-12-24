@@ -107,23 +107,23 @@ fn request_approval_uses_the_runtime_request_identity_and_replays_exactly() {
     }
     assert_eq!(provider.store.approval_requests.len(), 1);
 
-    let mut substituted = match operation {
+    let mut substituted = match &operation {
         WalletProviderOperationV2::RequestApproval {
             account_id,
             chain_namespace,
             intent,
             resource,
-            reason: _,
             payload,
             expires_at,
+            ..
         } => WalletProviderOperationV2::RequestApproval {
-            account_id,
-            chain_namespace,
-            intent,
-            resource,
+            account_id: account_id.clone(),
+            chain_namespace: chain_namespace.clone(),
+            intent: intent.clone(),
+            resource: resource.clone(),
             reason: "Substituted approval".into(),
-            payload,
-            expires_at,
+            payload: payload.clone(),
+            expires_at: *expires_at,
         },
         _ => unreachable!(),
     };
@@ -321,8 +321,8 @@ fn wallet_contract_requires_the_exact_runtime_local_json_envelope() {
     assert!(matches!(response, Response::Error { ref code, .. } if code == "invalid_request"));
 }
 
-/// Runs one request through the provider's own `wallet_contract` entry point (`src/main.rs:106`),
-/// so the answer proves what `WalletProviderRequestV2::decode_at` reports at `src/main.rs:121`. The
+/// Runs one request through the provider's own `wallet_contract` entry point,
+/// so the answer proves what `WalletProviderRequestV2::decode_value_at` reports. The
 /// whole refusal `message` is returned for the caller to compare with `assert_eq!`, so a swapped,
 /// reworded or dropped reason fails the test.
 fn request_envelope_refusal(provider: &mut WalletProvider, outer: Value) -> String {
@@ -897,7 +897,10 @@ fn manifest_is_consistently_versioned_and_status_only() {
     let manifest: Value = serde_json::from_str(include_str!("../../capsule.json")).unwrap();
     assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
     assert_eq!(manifest["version"], "0.3.0");
-    assert_eq!(manifest["provides"], "elastos://wallet/meta/status");
+    let status = "localhost://wallet/meta/status";
+    assert_eq!(manifest["provides"], status);
+    assert_eq!(manifest["authority"]["capabilities"][0]["resource"], status);
+    assert_eq!(manifest["interfaces"][0]["methods"][0]["resource"], status);
     assert_eq!(manifest["interfaces"][0]["version"], "0.6.0");
     assert_eq!(
         manifest["interfaces"][0]["methods"]

@@ -400,6 +400,7 @@ impl Supervisor {
                 pending_store: pending.clone(),
                 capsule_id: format!("vm-{name}"),
                 session_id: format!("vm-{name}"),
+                principal_did: principal_id.as_ref().and_then(|p| p.public_did()),
                 principal_id: principal_id
                     .map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
                 manifest_capabilities: manifest.resource_authority_bounds(),
@@ -1269,6 +1270,23 @@ impl Supervisor {
         binary.is_file().then_some(binary)
     }
 
+    /// Home was locked: every app in a virtual machine ends. A machine that
+    /// serves Home itself, through a provider route, stays.
+    pub(crate) async fn stop_apps(&self) -> bool {
+        let apps: Vec<_> = (self.running.read().await.values())
+            .filter(|it| matches!(it.backend, CapsuleBackend::Vm(_)) && it.provider_route.is_none())
+            .map(|it| it.handle.clone())
+            .collect();
+        let mut stopped = true;
+        for handle in apps {
+            if let Err(error) = self.stop_capsule(&handle).await {
+                tracing::warn!(%error, %handle, "an app did not stop when Home was locked");
+                stopped = false;
+            }
+        }
+        stopped
+    }
+
     /// Stop a running capsule.
     async fn stop_capsule(&self, handle: &str) -> Result<()> {
         let capsule = {
@@ -1314,6 +1332,17 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Ends when this supervisor's Home is locked.
+    async fn home_locked(&self) {
+        let home = crate::runtime::shared_home_bundle_and_trust_dir(&self.data_dir);
+        let mut closings = crate::home_key_custody::CLOSINGS.subscribe();
+        while !crate::shared_files::home_is_locked(&home) {
+            if closings.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     /// Wait for a running capsule's VM process to exit.
     /// Returns Ok(exit_code) on clean exit, Err on wait failure or non-zero exit.
     pub async fn wait_for_exit(&self, handle: &str) -> Result<i32> {
@@ -1338,7 +1367,16 @@ impl Supervisor {
 
         let exit_code = match capsule.backend {
             CapsuleBackend::Vm(mut vm) => {
-                let code = match vm.wait_for_exit().await {
+                // This wait holds the machine, so it also ends it at a lock.
+                let ended = tokio::select! {
+                    ended = vm.wait_for_exit() => Some(ended),
+                    () = self.home_locked(), if capsule.provider_route.is_none() => None,
+                };
+                let Some(ended) = ended else {
+                    vm.stop().await?;
+                    bail!("Home was locked");
+                };
+                let code = match ended {
                     Ok(status) => {
                         let code = status.code().unwrap_or(-1);
                         eprintln!(
@@ -3030,6 +3068,23 @@ mod tests {
         }
     }
 
+    /// A lock ends the apps in virtual machines. A machine that serves Home
+    /// through a provider route is no app.
+    #[tokio::test]
+    async fn a_home_lock_ends_the_apps_in_virtual_machines() {
+        let supervisor = make_test_supervisor();
+        let service = ProviderRoute::SubProvider("storage".into());
+        let mut app = dead_vm_capsule("app-1", service.clone());
+        app.provider_route = None;
+        let service = dead_vm_capsule("service-1", service);
+        for it in [app, service] {
+            (supervisor.running.write().await).insert(it.handle.clone(), it);
+        }
+        assert!(supervisor.stop_apps().await);
+        let left: Vec<_> = (supervisor.running.read().await.keys().cloned()).collect();
+        assert_eq!(left, ["service-1"]);
+    }
+
     fn host_process_capsule(handle: &str, route: ProviderRoute) -> RunningCapsule {
         RunningCapsule {
             name: "storage-provider".to_string(),
@@ -3875,7 +3930,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod claim_lifecycle_tests {
+pub(crate) mod claim_lifecycle_tests {
     use super::*;
     use crate::setup::release_closure_tests::{
         install_supervisor_capsules, supervisor_carrier_manifest,
@@ -3933,8 +3988,44 @@ mod claim_lifecycle_tests {
         assert_eq!(handles.len(), 1000);
     }
 
+    /// What a test needs to start gateways and to take their port again.
+    pub(crate) struct OwnGateway {
+        pub(crate) addr: String,
+        _claim: std::net::TcpListener,
+        _turn: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl OwnGateway {
+        /// One gateway runs in a process: the next one that starts takes over
+        /// the repair signal, and the one before it stops. So the tests that
+        /// start one take turns.
+        ///
+        /// Nobody else takes `addr` while the test gives it up and takes it
+        /// again. The system hands out no port this low by itself, and the
+        /// listener on the port below keeps other test programs off.
+        pub(crate) async fn new() -> Self {
+            static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _turn = TURN.lock().await;
+            let (addr, _claim) = (20_000..28_000u16)
+                .step_by(2)
+                .find_map(|port| {
+                    let claim = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+                    let addr = format!("127.0.0.1:{}", port + 1);
+                    let free = std::net::TcpStream::connect(&addr).is_err();
+                    free.then_some((addr, claim))
+                })
+                .expect("a pair of free ports");
+            Self {
+                addr,
+                _claim,
+                _turn,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_gateway_starts_reuse_one_listener_and_queued_stop_drains_it() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3947,7 +4038,7 @@ mod claim_lifecycle_tests {
                 cache_dir: None,
             })
         };
-        let first = start("127.0.0.1:0".into());
+        let first = start(own.addr.clone());
         // A second bind would return addr_in_use, even though this supervisor
         // already owns the gateway it should return.
         let second = start(busy.local_addr().unwrap().to_string());
@@ -3977,9 +4068,11 @@ mod claim_lifecycle_tests {
 
     #[tokio::test]
     async fn gateway_restart_waits_for_a_cancelled_stop_to_finish_draining() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
-        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        let addr = sup.start_gateway(&own.addr, None).await.unwrap();
+        assert_eq!(addr, own.addr);
         // On this current-thread runtime the spawned server cannot drain until
         // we yield. Cancel the stop after it signals but before it can join.
         {
@@ -4002,9 +4095,11 @@ mod claim_lifecycle_tests {
 
     #[tokio::test]
     async fn dropping_gateway_stop_sender_drains_the_listener() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
-        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        let addr = sup.start_gateway(&own.addr, None).await.unwrap();
+        assert_eq!(addr, own.addr);
         let running = sup.gateway.write().await.take().unwrap();
         drop(running.stop);
         // Allow 20 s for startup and cleanup, including the 2 s HTTP drain.

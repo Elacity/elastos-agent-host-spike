@@ -49,6 +49,7 @@ import { catalogCardControl, formatBadge } from "./src/market-card.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
+import { foundAction, installFoundApp, readFoundApps, removeInstalledApp } from "./src/found-apps.js";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 import { createWebAccess, notAllowedText } from "./web-access.js";
 
@@ -72,6 +73,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     webAccess: null,
     webAccessSaves: 0,
     apps: [],
+    // Apps other people published. `foundBusy` is the one being installed.
+    foundApps: [],
+    foundBusy: "",
     mediaListings: [],
     destination: "discover",
     // Which of Media's three surfaces is showing. Held here and nowhere else:
@@ -282,6 +286,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   // Every model row and detail, local or shared, uses the content icon.
   const MODEL_ICON = { icon: "document", gradient: "gradient-green", iconRoute: "" };
+  const FOUND_ICON = { icon: "package", gradient: appGradient("app"), iconRoute: "" };
 
   const icons = {
     package: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16.5 9.4l-9-5.19M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>',
@@ -365,6 +370,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     await loadData();
     render();
     applyModelsLaunch(modelsQueryFromLocation());
+    window.setInterval(() => {
+      if (document.visibilityState === "visible" && !state.foundBusy) loadFoundApps();
+    }, 20_000);
   }
 
   function announceHomeChrome() {
@@ -628,6 +636,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     state.mediaLoadError = null;
     renderSurfaceState();
     await Promise.all([
+      loadFoundApps(),
       loadCatalogData().then(() => {
         render();
         if (!state.protectedContent) {
@@ -640,6 +649,71 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       loadPayTokens().then(render),
       readWebAccess().then(render),
     ]);
+  }
+
+  // Published apps arrive while Home runs, so this list is read again now and
+  // then. A Home that cannot look for them shows no section, not an error.
+  async function loadFoundApps() {
+    let found = [];
+    try {
+      found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken });
+    } catch {
+      found = [];
+    }
+    const changed = JSON.stringify(found) !== JSON.stringify(state.foundApps);
+    state.foundApps = found;
+    if (changed && !state.appLoading) render();
+  }
+
+  async function installFound(appId) {
+    if (state.foundBusy) return;
+    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    if (!app) return;
+    closeDetail();
+    state.foundBusy = app.id;
+    render();
+    const ask = { fetch: (...args) => fetch(...args), token: homeToken };
+    // Home's card for a new publisher stays open for five minutes.
+    const giveUpAt = Date.now() + 300_000;
+    let answer = await attempt(() => installFoundApp({ ...ask, app }));
+    if (answer.waiting) showToast(answer.message);
+    while (answer.waiting && Date.now() < giveUpAt) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      const rows = await readFoundApps(ask).catch(() => []);
+      const row = rows.find((candidate) => candidate.id === app.id);
+      if (!row || row.asked) continue;
+      // The owner has answered. Only an approval goes on.
+      if (!row.trusted) break;
+      answer = await attempt(() => installFoundApp({ ...ask, app }));
+    }
+    if (answer.waiting) answer = { failed: true, message: "The publisher was not approved. The app was not installed." };
+    state.foundBusy = "";
+    await Promise.all([loadCatalogData(), loadFoundApps()]);
+    render();
+    showToast(answer.message, Boolean(answer.failed));
+  }
+
+  // The installation the open details show. A refresh behind them can bring a
+  // newer one, and that one is not what the person is asked about.
+  let shownInstallation = null;
+
+  async function removeInstalled() {
+    const removable = shownInstallation;
+    if (!removable) return;
+    closeDetail();
+    const answer = await attempt(() => removeInstalledApp({
+      fetch: (...args) => fetch(...args), token: homeToken, app: removable }));
+    await Promise.all([loadCatalogData(), loadFoundApps()]);
+    render();
+    showToast(answer.message, Boolean(answer.failed));
+  }
+
+  async function attempt(work) {
+    try {
+      return await work();
+    } catch {
+      return { failed: true, message: "Home did not answer. Try again." };
+    }
   }
 
   async function loadSharedModels() {
@@ -1051,7 +1125,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // content Home can open, and signed models. Home views, services and helpers
   // Home cannot open are not listed.
   function listedInMarketplace(capsule) {
-    if (capsule.source === "signed-model-catalog") return true;
+    // An app the owner installed stays listed when it cannot open, so it can be removed.
+    if (capsule.source === "signed-model-catalog" || capsule.source === "installed-app") return true;
     return capsule.launchable === true && Boolean(capsule.launch_target) && String(capsule.role || "").toLowerCase() !== "shell";
   }
 
@@ -1069,7 +1144,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       })
       .filter(Boolean);
     return {
-      id: model ? `model:${capsule.cid}` : String(capsule.name || ""),
+      // Two publishers may use one name, so an installed app is named by both.
+      id: model ? `model:${capsule.cid}`
+        : capsule.source === "installed-app" ? `installed:${capsule.publisher_did}:${capsule.name}` : String(capsule.name || ""),
       modelCid: model ? capsule.cid : null,
       contentBytes: model ? capsule.content_size_bytes : null,
       modelFit: model ? String(capsule.model_memory_fit || "") : "",
@@ -1077,10 +1154,16 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       // Runtime names a publisher only for a signed model or an installed item
       // whose package matches a record signed by a release key it trusts.
       developer: typeof capsule.publisher_did === "string" && capsule.publisher_did.startsWith("did:") ? capsule.publisher_did : "",
+      publisherKey: String(capsule.publisher_key || ""),
+      publisherApproved: capsule.publisher_approved === true,
       category: appCategory(capsule, role),
       description: model ? modelDescription(capsule) : publicDescription(capsule),
       version: String(capsule.version || ""),
       installed,
+      // Only an app from another publisher can be removed here.
+      removable: capsule.active_cid && capsule.publisher_did
+        ? { publisher_did: capsule.publisher_did, app_name: String(capsule.name || ""), install_number: capsule.install_number }
+        : null,
       walletConnector,
       launchable,
       launchTarget: model ? "" : String(capsule.launch_target || ""),
@@ -1575,6 +1658,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       parts.push(renderSection("Installed", installed.slice(0, 9), {
         seeAllDestination: "installed",
       }));
+    }
+    const found = state.foundApps.filter((app) => foundAction(app)
+      && (!state.search || `${app.name} ${app.description}`.toLowerCase().includes(state.search)));
+    if (found.length) {
+      parts.push(`
+      <section class="store-section" id="found-apps">
+        <div class="store-section-head"><h2 class="store-section-title">Published by other people</h2></div>
+        <div class="store-row-grid">${found.map(renderFoundRow).join("")}</div>
+      </section>`);
     }
     for (const category of categories) {
       const apps = state.apps.filter((app) => app.category === category.id && matchesSearch(app));
@@ -2877,6 +2969,41 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return `${value.slice(0, 8)}...${value.slice(-6)}`;
   }
 
+  function foundButton(app, className) {
+    const busy = state.foundBusy === app.id;
+    return `<button class="${className}" type="button" data-action="install-found" data-app="${escapeAttr(app.id)}"${state.foundBusy ? " disabled" : ""}>${busy ? "Installing…" : foundAction(app)}</button>`;
+  }
+
+  function renderFoundRow(app) {
+    return `
+      <article class="store-row" data-action="found-detail" data-app="${escapeAttr(app.id)}" tabindex="0">
+        ${appIconHtml(FOUND_ICON, "store-row-icon")}
+        <div class="store-row-text">
+          <div class="store-row-title">${escapeHtml(app.name)}</div>
+          <div class="store-row-sub">${escapeHtml(app.description)}</div>
+        </div>
+        ${foundButton(app, "store-pill")}
+      </article>
+    `;
+  }
+
+  // Everything a person needs before Install: who published it, whether they
+  // approved that publisher, and what the app asks for.
+  function showFoundDetail(appId) {
+    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    if (!app) return;
+    renderDetail({
+      icon: appIconHtml(FOUND_ICON, "modal-icon-size"), title: app.name, version: app.version, badges: "",
+      developer: `Publisher key ${app.fingerprint}`, developerTitle: app.publisher,
+      footerNote: app.trusted ? "You approved this publisher" : "New publisher",
+      body: `${aboutSection(app.description)}
+        ${requestSection("What it asks for", app.asks)}
+        ${app.trusted ? "" : requestSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
+      actions: foundAction(app) ? foundButton(app, "modal-btn primary") : "",
+    });
+    activateDetail();
+  }
+
   function actionButton(app) {
     if (!app.launchable) {
       return "";
@@ -2950,6 +3077,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (!app) {
       return;
     }
+    shownInstallation = app.removable;
     renderDetail({
       icon: appIconHtml(app, "modal-icon-size"), title: app.name, developer: detailPublisher(app),
       developerTitle: app.developer, version: app.version,
@@ -2962,9 +3090,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         ${listSection("Available actions", availableActionItems(app))}
         ${technicalDetails(app)}`,
       actions: app.modelCid ? '<span class="model-actions" data-model-actions></span>'
-        : app.launchable
+        : `${app.removable
+          ? `<button class="modal-btn secondary" type="button" data-action="remove-installed" data-app="${escapeAttr(app.id)}">Remove</button>` : ""}
+          ${app.launchable
           ? `<button class="modal-btn primary" type="button" data-action="open" data-app="${escapeAttr(app.id)}">Open</button>`
-          : "",
+          : ""}`,
     });
     if (app.modelCid) {
       // Runtime owns the model's state: the shared controller fills Status and
@@ -3011,6 +3141,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           <div class="modal-section-title">About</div>
           <div class="modal-description">${escapeHtml(description)}</div>
         </section>`;
+  }
+
+  // A check says something is so. A request that nobody answered yet gets a dot.
+  function requestSection(title, items) {
+    return listSection(title, items).replaceAll(icons.check, '<span class="permission-dot" aria-hidden="true">•</span>');
   }
 
   function listSection(title, items, listAttributes = "") {
@@ -3924,12 +4059,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   function packageLabel(app) {
+    if (app.publisherKey) return "Signed by its publisher";
     if (app.modelCid) return "Catalog signature verified";
     return app.developer ? "Release signature verified" : "Publisher verification unavailable";
   }
 
   function trustLabel(stateValue) {
     const labels = {
+      "verified-at-install": "Signature checked when it was installed",
+      revoked: "Withdrawn by its publisher",
       "cid-with-manifest-signature": "Published content and manifest signature declared",
       "local-manifest-signature": "Local manifest signature declared",
       "cid-without-manifest-signature": "Published content declared",
@@ -3940,6 +4078,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   function signatureLabel(app) {
     const labels = {
+      "verified-at-install": "Signature checked when it was installed",
       "manifest-signature-declared": "Manifest signature declared",
       "no-manifest-signature": "Manifest signature not declared",
     };
@@ -4238,6 +4377,22 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           closeDetail();
           openApp(appId);
         }
+        if (action === "found-detail") {
+          target.focus();
+          showFoundDetail(appId);
+        }
+        if (action === "install-found") {
+          installFound(appId);
+        }
+        if (action === "remove-installed") {
+          // The first press asks. The second one, on the same button, removes.
+          if (target.dataset.sure === "true") {
+            removeInstalled();
+          } else {
+            target.dataset.sure = "true";
+            target.textContent = "Remove this app?";
+          }
+        }
         if (action === "retry") {
           state.appLoading = true;
           state.appLoadError = null;
@@ -4418,9 +4573,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       });
       node.addEventListener("keydown", (event) => {
         if (event.target === node && (event.key === "Enter" || event.key === " ")
-            && ["detail", "model-detail", "shared-detail"].includes(node.dataset.action)) {
+            && ["detail", "model-detail", "shared-detail", "found-detail"].includes(node.dataset.action)) {
           event.preventDefault();
           if (node.dataset.action === "shared-detail") showSharedModelDetail(node.dataset.offer);
+          else if (node.dataset.action === "found-detail") showFoundDetail(node.dataset.app);
           else showAppDetail(node.dataset.app);
         }
       });

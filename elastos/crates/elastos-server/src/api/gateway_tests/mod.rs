@@ -51,6 +51,52 @@ fn gateway_router(state: GatewayState) -> Router {
     )
 }
 
+/// Home's clock stands still while this lives, however slow the machine is. What
+/// happens then happens by its own event, not by one of Home's later looks, and
+/// a limit of the test counts Home's time and not the machine's. When the event
+/// does not come in 20 s, the clock goes on and the limit runs out as usual.
+struct StillClock(std::sync::mpsc::Sender<()>);
+
+impl StillClock {
+    fn new() -> Self {
+        tokio::time::pause();
+        let (until, held) = std::sync::mpsc::channel();
+        // Tokio does not move a paused clock while blocking work runs.
+        tokio::task::spawn_blocking(move || held.recv_timeout(std::time::Duration::from_secs(20)));
+        Self(until)
+    }
+}
+
+impl Drop for StillClock {
+    fn drop(&mut self) {
+        tokio::time::resume();
+        let _ = self.0.send(());
+    }
+}
+
+/// `timeout`, with the limit in Home's time. See [`StillClock`].
+async fn timeout_in_home_time<F: std::future::Future>(
+    limit: std::time::Duration,
+    event: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let _still = StillClock::new();
+    tokio::time::timeout(limit, event).await
+}
+
+/// Whether `there` comes true while Home's clock stands still.
+async fn comes_without_a_later_look(there: impl AsyncFn() -> bool) -> bool {
+    let _still = StillClock::new();
+    let start = std::time::Instant::now();
+    while !there().await {
+        if start.elapsed() > std::time::Duration::from_secs(20) {
+            return false;
+        }
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        tokio::task::spawn_blocking(pause).await.unwrap();
+    }
+    true
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_refuses_installed_capsule_without_signed_records() {
@@ -242,6 +288,7 @@ fn agent_home_token(data_dir: &std::path::Path) -> String {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: "grant:home-launch-agent".to_string(),
         session_id: "session:home-launch-agent".to_string(),
+        principal_did: None,
         principal_id: agent.principal_id,
         proof_binding_id: agent.proof_binding_id,
         issued_at: now,
@@ -950,7 +997,61 @@ async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
 /// still checks KVM, the signed release and the probe on every open.
 fn install_browser_home_fixture(data: &std::path::Path) {
     install_linux_arm64_browser_supervisor(data);
+    #[cfg(unix)]
+    install_browser_host_programs(data);
     crate::setup::install_signed_browser_vm_image_fixture(data);
+}
+
+/// The host programs of the release and a selection that names them, as setup
+/// leaves them behind. The image fixture then signs the rows. An Engine is
+/// asked nothing without them.
+#[cfg(unix)]
+fn install_browser_host_programs(data: &std::path::Path) {
+    let platform = crate::setup::detect_platform();
+    let path = data.join("components.json");
+    let mut components: Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(_) => json!({"external": {}, "profiles": {}}),
+    };
+    let programs = [
+        "browser-vm-engine-supervisor",
+        "browser-vz-engine-supervisor",
+        "turnserver",
+        "python3",
+        "debugfs",
+    ];
+    std::fs::create_dir_all(data.join("bin")).unwrap();
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    for name in programs {
+        let place = format!("bin/{name}");
+        if !data.join(&place).exists() {
+            crate::test_support::write_from_child(&data.join(&place), name.as_bytes(), 0o755);
+        }
+        let bytes = std::fs::read(data.join(&place)).unwrap();
+        components["external"][name] = json!({"platforms": {(platform.as_str()): {
+            "release_path": name, "install_path": place, "size": bytes.len(),
+            "cid": crate::installed_release::tests::raw_cid(&bytes),
+            "checksum": format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+        }}});
+    }
+    components["profiles"]["browser-host"] = json!({"components": programs});
+    std::fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+    let own = |name: &str| data.join("bin").join(name);
+    let selection = json!({"adapters": [{"id": "fixture-engine", "kind": "chromium_microvm",
+    "display_modes": ["webrtc_remote_display"], "supervisor": {
+        "program": own("browser-vm-engine-supervisor"), "env": {
+            "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": own("browser-vz-engine-supervisor"),
+            "ELASTOS_BROWSER_VM_DATA_DIR": data,
+            "ELASTOS_BROWSER_VM_PLATFORM": platform,
+            "ELASTOS_BROWSER_VM_PYTHON": own("python3"),
+            "ELASTOS_BROWSER_VM_TURN_PROGRAM": own("turnserver"),
+            "ELASTOS_DEBUGFS_BIN": own("debugfs"),
+        }}}]});
+    std::fs::write(
+        data.join("config/browser-engine-adapter.json"),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
 }
 
 /// For a Browser Home built without the image fixture: a Linux ARM64 Home
@@ -1652,7 +1753,7 @@ mod recovery;
 mod remote_engine;
 mod remote_model;
 #[cfg(unix)]
-mod resident_launch;
+pub(in crate::api) mod resident_launch;
 mod room;
 mod s5_fences;
 #[cfg(test)]
@@ -1666,6 +1767,10 @@ mod stab_s3_listing_access;
 mod stab_s4_cover_reads;
 mod stab_s5_buy_offer_no_wallet_account;
 mod wallet;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+pub(super) mod wallet_key_custody;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod wallet_migration;
 mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]

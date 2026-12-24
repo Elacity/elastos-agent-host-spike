@@ -255,10 +255,10 @@ pub(in crate::api::gateway) async fn wallet_app_account_import_recovery_key(
         &launch,
         180,
         "wallet.recovery-key.import",
-        &serde_json::json!({
+        &elastos_wallet_contract::WipingJson::from(serde_json::json!({
             "recovery_key": input.recovery_key,
             "label": input.label,
-        }),
+        })),
     ) {
         return system_error_response(err);
     }
@@ -266,7 +266,7 @@ pub(in crate::api::gateway) async fn wallet_app_account_import_recovery_key(
         &state,
         &authority,
         elastos_wallet_contract::WalletProviderOperationV2::ImportManagedRecoveryKey {
-            recovery_key: input.recovery_key,
+            recovery_key: input.recovery_key.into_value(),
             label: input.label,
         },
     )

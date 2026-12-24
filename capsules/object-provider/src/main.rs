@@ -5,7 +5,7 @@
 //! provider process.
 
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,7 +31,7 @@ impl ObjectProviderProcess {
                 let Some(data_dir) = &self.data_dir else {
                     return response_error("not_initialized", "object-provider is not initialized");
                 };
-                elastos_server::library::handle_object_provider_raw_request(data_dir, &request)
+                elastos_server::library::handle_owned_object_provider_request(data_dir, request)
             }
             None => response_error("invalid_request", "provider request missing op"),
         }
@@ -142,27 +142,14 @@ fn response_error(code: &str, message: &str) -> Value {
     })
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     #[cfg(unix)]
     std::env::set_var("ELASTOS_OBJECT_HELPER", "1");
     eprintln!("object-provider: starting v{PROVIDER_VERSION}");
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut provider = ObjectProviderProcess::new();
-
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(err) => {
-                eprintln!("object-provider read error: {err}");
-                break;
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let request = match serde_json::from_str::<Value>(&line) {
+    elastos_server::library::read_object_stdin(|line| {
+        let request = match line {
             Ok(request) => request,
             Err(err) => response_error("invalid_request", &err.to_string()),
         };
@@ -177,14 +164,12 @@ fn main() {
         if writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).is_err()
             || stdout.flush().is_err()
         {
-            break;
+            return false;
         }
-        if is_shutdown {
-            break;
-        }
-    }
-
+        !is_shutdown
+    })?;
     eprintln!("object-provider: exiting");
+    Ok(())
 }
 
 #[cfg(test)]

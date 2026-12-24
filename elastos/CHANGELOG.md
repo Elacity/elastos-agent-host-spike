@@ -8,6 +8,14 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Changed
 
+- On a Home with a passphrase, `elastos run` starts an app only while Home runs and is unlocked. An app started with `elastos run` or `elastos capsule` ends within a few seconds when Home locks or stops.
+- When Home locks, all apps end, also those that run in the background. Home starts none until you unlock it.
+- A page of an app that is still open when Home locks shows nothing more from that app.
+- If your Home has a passphrase, open it with `elastos home --browser`. Then these commands start nothing and say so: `elastos home` without `--browser`, `elastos chat`, `elastos capsule` with `--interactive`, `elastos serve` with an app or a folder, `elastos open` of a share, and `elastos run` with `--cid`, of a folder of files or of a provider. An app that Home already has still runs with `elastos run --bundle`. The Home terminal in the browser does not start either. A Home without a passphrase works as before.
+- `elastos capsule dev` shows a preview that has no files and no rights from Home, so it goes on while Home is locked.
+- When an app waits for files of another person on this Home, its waiting card does not say who that is.
+- Inbox asks the owner of a folder when an app wants files from it, whoever opened the app. An app that asks for the folders of several people at once is refused.
+- If this Home stores files, an update also installs kubo, the program that keeps them. Before, Home could use a copy from another place on the computer.
 - Home answers HTTP first; the local-app file check runs in the background. The first start moves local app files onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops with a plain sentence when identity/device.key cannot be read.
 
 ### Fixed

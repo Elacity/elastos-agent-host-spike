@@ -98,7 +98,12 @@ async function api(req, res, url) {
     res.end();
     return;
   }
-  if (route === "POST /api/auth/sessions/refresh") return json(res, { home_token: "fixture-home-token" });
+  // As Runtime answers: a refresh without its person and session counts as another person,
+  // and Home then drops a window that is just opening.
+  if (route === "POST /api/auth/sessions/refresh") return json(res, { home_token: "fixture-home-token",
+    principal_id: principal, session_id: "fixture-session", proof_binding_id: "fixture-proof" });
+  // No admin passkey here, so Home does not ask for its passphrase.
+  if (route === "GET /api/auth/passkeys") return json(res, { passkeys: [] });
   if (route === "GET /api/apps/home/summary") { counts.summary += 1; return json(res, summary()); }
   if (route === "POST /api/apps/home/runtime/ensure") return json(res, { running: true });
   if (route === "GET /api/apps/home/events") {
@@ -208,6 +213,7 @@ async function assertNoBar(page, label) {
 }
 
 async function assertOneBar(page, label) {
+  await bar(page).waitFor({ state: "visible" });
   assert.equal(await page.locator("#home-update-bar").count(), 1, `${label}: one bar`);
   assert.equal(await bar(page).isVisible(), true, `${label}: the bar shows`);
   assert.equal((await bar(page).locator("p").textContent()).trim(), BAR_TEXT, label);
@@ -334,6 +340,7 @@ try {
   stage = "System after its update";
   const controller = { id: "a".repeat(32), current_version: "0.8.0", new_version: "0.8.1" };
   let updatePhase = "restarting";
+  let startNeeded = null;
   systemFixture = await startSystemFixtureServer({
     title: "System update reload fixture",
     async onApiRequest({ response, url }) {
@@ -343,6 +350,7 @@ try {
         ...makeSystemSummary(makeAppearanceRecord()),
         runtime_update: {
           configured: true, available: false, can_apply: false, current_version: done ? "0.8.1" : "0.8.0",
+          start_needed: startNeeded,
           controller: { ...controller, phase: updatePhase, message: done ? "Home is up to date." : "Restarting." },
         },
       });
@@ -361,7 +369,54 @@ try {
   // Opened again (a new navigation), System just reports the result.
   await systemPage.reload();
   await status.filter({ hasText: "Home is up to date." }).waitFor({ timeout: 10_000 });
+  // Home repaired its apps too late for a second start: System says what is left to do.
+  startNeeded = "Home repaired its apps late. Stop Home and start it again to use them.";
+  await status.filter({ hasText: startNeeded }).waitFor({ timeout: 10_000 });
 
+  assert.deepEqual(errors, []);
+  assert.deepEqual(systemFixture.requestFailures, []);
+  await systemFixture.close();
+
+  stage = "System opened while Home finishes the update";
+  // Home's first start holds the summary, then Home is away, then its second start answers.
+  let home = "finishing";
+  const accountReads = [];
+  systemFixture = await startSystemFixtureServer({
+    title: "System opened during an update",
+    async onApiRequest({ response, url }) {
+      if (url.pathname === "/api/auth/passkeys") accountReads.push(home);
+      if (home === "away") { response.destroy(); return true; }
+      if (url.pathname !== "/api/apps/system/summary") return false;
+      // Home refuses an ended session without letting this window read the answer.
+      if (home === "refusing") { response.writeHead(403); response.end(); return true; }
+      if (home === "ready") { jsonResponse(response, makeSystemSummary(makeAppearanceRecord())); return true; }
+      response.writeHead(503, HEADERS);
+      response.end("Home is finishing the update.");
+      return true;
+    },
+  });
+  await systemPage.goto(`${systemFixture.baseUrl}/fixture?settings=account`);
+  const notice = system.locator(".system-error");
+  await notice.filter({ hasText: "Home is finishing the update. System opens when Home is ready." }).waitFor({ timeout: 10_000 });
+  home = "away";
+  await new Promise((done) => setTimeout(done, 3_000));
+  assert.equal(await notice.isVisible(), true, "System gave up while Home was away");
+  assert.deepEqual(accountReads, []);
+  assert.equal(await system.locator('[data-field="community-status"]').filter({ hasText: "unavailable" }).count(), 0);
+  home = "ready";
+  await system.locator("#account-list").filter({ hasNotText: "Loading sign-in methods" }).waitFor({ timeout: 10_000 });
+  await notice.waitFor({ state: "hidden", timeout: 10_000 });
+  assert.ok(accountReads.includes("ready"), "System did not load the accounts after the update");
+
+  stage = "session ended while Home finishes the update";
+  home = "finishing";
+  await systemPage.reload();
+  await notice.filter({ hasText: "Home is finishing the update." }).waitFor({ timeout: 10_000 });
+  home = "refusing";
+  await notice.filter({ hasText: "System could not be loaded." }).waitFor({ timeout: 20_000 });
+  // Longer than one poll: a System that did not start asks no more.
+  await new Promise((done) => setTimeout(done, 6_000));
+  assert.equal(await system.locator('[data-field="community-status"]').filter({ hasText: "unavailable" }).count(), 0);
   assert.deepEqual(errors, []);
   assert.deepEqual(systemFixture.requestFailures, []);
   console.log("PASS Home update reload: one Reload bar after a version change (not on first load, same version, under a sheet or signed out), Reload reloads Home; System reloaded by its update says to reload Home");

@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use elastos_frame_rules::{
-    action_refusal, control_refusal, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS, MAX_DEPTH,
-    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_QUOTE_PARAGRAPHS, MAX_ROWS, MAX_SPANS,
-    MAX_TEXT_BYTES,
+    action_refusal, control_refusal, picture_measures_ok, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS,
+    MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_PICTURE_BYTES, MAX_QUOTE_PARAGRAPHS,
+    MAX_ROWS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,12 @@ pub enum Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control(pub String, pub Vec<Span>, pub Option<String>);
 
+impl Control {
+    pub fn new(action: &str, label: &str) -> Self {
+        Self(action.into(), vec![Span::Plain(label.into())], None)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab(
     pub Vec<Span>,
@@ -59,21 +65,56 @@ pub struct StatusBadge(pub String, pub String);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, spans: Vec<Span> },
-    Paragraph { spans: Vec<Span> },
-    Code { text: String },
-    Quote { paragraphs: Vec<Vec<Span>> },
-    List { ordered: bool, items: Vec<Item> },
+    Heading {
+        level: u8,
+        spans: Vec<Span>,
+    },
+    Paragraph {
+        spans: Vec<Span>,
+    },
+    Code {
+        text: String,
+    },
+    Quote {
+        paragraphs: Vec<Vec<Span>>,
+    },
+    List {
+        ordered: bool,
+        items: Vec<Item>,
+    },
     Rule,
-    Image { grant: String, alt: String },
+    Image {
+        grant: String,
+        alt: String,
+    },
+    /// Home lets the person choose one file for the app.
+    FilePicker(Control),
+    /// A PNG, JPEG or WebP picture of at most 12 KiB, from a file the app has
+    /// read. A normal photo is larger, and Home refuses it. One per screen.
+    Picture {
+        grant: String,
+        alt: String,
+    },
     Button(Control),
     Composer(Control),
-    Choice { control: Control, state: Choice },
-    Tabs { tabs: Vec<Tab> },
+    Choice {
+        control: Control,
+        state: Choice,
+    },
+    Tabs {
+        tabs: Vec<Tab>,
+    },
     ModalConfirm(Confirmation),
     Table(Table),
     Card(Card),
     StatusBadge(StatusBadge),
+}
+
+/// Whether Home shows these bytes as a [`Block::Picture`]: a PNG, JPEG or WebP
+/// file of at most 12 KiB that measures at most 2048 by
+/// 2048 pixels and does not move.
+pub fn fits_as_picture(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_PICTURE_BYTES && picture_measures_ok(bytes)
 }
 
 #[derive(Default)]
@@ -84,6 +125,7 @@ struct Counts {
     paragraphs: usize,
     text: usize,
     actions: HashSet<String>,
+    picture: bool,
 }
 
 fn add(slot: &mut usize, n: usize, max: usize, unit: &str) -> Result<(), String> {
@@ -188,7 +230,9 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             | Block::ModalConfirm(_)
             | Block::Table(_)
             | Block::Card(_)
-            | Block::StatusBadge(_) => {
+            | Block::StatusBadge(_)
+            | Block::FilePicker(_)
+            | Block::Picture { .. } => {
                 return Err("a nested block stays in the nested set".to_string());
             }
             _ => {}
@@ -237,6 +281,14 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             Ok(())
         }
         Block::Rule => Ok(()),
+        Block::Picture { .. } if std::mem::replace(&mut counts.picture, true) => {
+            Err("a document has at most one picture".to_string())
+        }
+        // As in Home: only the words a person reads count.
+        Block::Picture { grant, .. } if grant.is_empty() => {
+            Err("a picture names a file the app has read".to_string())
+        }
+        Block::Picture { alt, .. } => text(alt, counts),
         Block::Image { grant, alt } => {
             if grant.is_empty() {
                 return Err("a control names a grant".to_string());
@@ -244,7 +296,9 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             text(grant, counts)?;
             text(alt, counts)
         }
-        Block::Button(body) | Block::Composer(body) => control(body, counts),
+        Block::Button(body) | Block::Composer(body) | Block::FilePicker(body) => {
+            control(body, counts)
+        }
         Block::Choice {
             control: body,
             state,
@@ -312,8 +366,50 @@ impl Document {
         Ok(())
     }
 
+    pub fn heading(&mut self, level: u8, text: &str) -> Result<(), String> {
+        let spans = vec![Span::Plain(text.into())];
+        self.push(Block::Heading { level, spans })
+    }
+
+    pub fn paragraph(&mut self, text: &str) -> Result<(), String> {
+        let spans = vec![Span::Plain(text.into())];
+        self.push(Block::Paragraph { spans })
+    }
+
+    /// A button. Pressing it sends [`Event::Pressed`](crate::Event) with `action`.
+    pub fn button(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::Button(Control::new(action, label)))
+    }
+
+    /// A text field. Sending it gives [`Event::TextSubmitted`](crate::Event).
+    pub fn text_field(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::Composer(Control::new(action, label)))
+    }
+
+    /// A button that lets the person choose one file for the app. The answer is
+    /// [`Event::FilePicked`](crate::Event) or [`Event::Cancelled`](crate::Event).
+    /// The app's `asks` name the folders it may be given files from.
+    pub fn file_picker(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::FilePicker(Control::new(action, label)))
+    }
+
+    /// The picture in a file the app has read. Ask [`fits_as_picture`] first:
+    /// Home refuses the whole screen otherwise.
+    pub fn picture(&mut self, grant: &str, alt: &str) -> Result<(), String> {
+        let (grant, alt) = (grant.into(), alt.into());
+        self.push(Block::Picture { grant, alt })
+    }
+
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    /// The grant of the picture on this screen.
+    pub(crate) fn picture_grant(&self) -> Option<&str> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::Picture { grant, .. } => Some(grant.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -469,6 +565,37 @@ mod tests {
             vec!["c".into()],
             vec![vec!["\u{1}".into()]],
         )));
+    }
+
+    #[test]
+    fn a_screen_has_one_picture_from_a_small_picture_file() {
+        let small = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x18\0\0\0\x1e\x08\x02\0\0\0crc.\0\0\0\0IENDcrc.";
+        // Bytes after the picture's end change its length and nothing else.
+        let png = |size| [&small[..], &vec![0; size - small.len()]].concat();
+        assert!(fits_as_picture(&png(MAX_PICTURE_BYTES)));
+        assert!(!fits_as_picture(&png(MAX_PICTURE_BYTES + 1)));
+        assert!(!fits_as_picture(b"<svg/>"));
+        let mut doc = Document::new();
+        doc.file_picker("choose", "Choose a file").unwrap();
+        assert!(doc.picture("", "nothing").is_err());
+        doc.picture("shared-file:1", "one").unwrap();
+        assert!(doc.picture("shared-file:2", "two").is_err());
+        // Home counts the same words, so what fits here fits there.
+        let mut full = Document::new();
+        full.picture("shared-file:1", "Photo").unwrap();
+        let words = MAX_DOCUMENT_BYTES - "Photo".len();
+        for start in (0..words).step_by(1000) {
+            full.paragraph(&"w".repeat(1000.min(words - start)))
+                .unwrap();
+        }
+        assert!(full.paragraph("w").is_err());
+        for block in &doc.blocks {
+            let items = vec![Item::Blocks(vec![block.clone()])];
+            fail(Block::List {
+                ordered: false,
+                items,
+            });
+        }
     }
 
     #[test]

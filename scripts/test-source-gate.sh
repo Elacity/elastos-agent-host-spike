@@ -135,12 +135,15 @@ release() {
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test
   python3 scripts/ci-release-policy-test.py
+  python3 -I scripts/repeat-failed-test-test.py
   python3 scripts/ci-installed-app-paths-test.py
+  python3 scripts/app-worker-facts-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
   python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
+  python3 -I scripts/ci-download-repeat-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   python3 scripts/publish-platform-artifacts-test.py
   python3 scripts/fixture-git-env-test.py

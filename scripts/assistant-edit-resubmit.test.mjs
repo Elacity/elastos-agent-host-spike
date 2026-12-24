@@ -406,7 +406,12 @@ test("Scrolling up while a reply streams keeps the reader's place and offers Jum
   const box = await app.frame.locator("#agent-harness-stream").boundingBox();
   await app.page.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
   await app.page.mouse.wheel(0, -400);
-  // mouse.wheel returns before the scroll finishes: wait until it stops moving.
+  // mouse.wheel returns before the scroll starts: wait until the reader is
+  // away from the end, then until the transcript stops moving.
+  await app.frame.locator("#agent-harness-stream").evaluate(scroller => new Promise(done => {
+    const look = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 100 ? done() : requestAnimationFrame(look);
+    look();
+  }));
   for (let last = -1, now = (await scrollState(app.frame)).scrollTop; now !== last;) {
     await settled(app.frame);
     [last, now] = [now, (await scrollState(app.frame)).scrollTop];

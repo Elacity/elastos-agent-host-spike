@@ -32,10 +32,23 @@ pub(super) struct AgentPlanContext<'a> {
 }
 
 /// Record one pending agent plan without any effect.
+#[cfg(test)]
 pub(super) fn create_pending_agent_plan_record(
     data_dir: &Path,
     context: &AgentPlanContext<'_>,
     plan: &Value,
+    now: u64,
+) -> anyhow::Result<InspectActionRequestRecord> {
+    create_pending_agent_plan_record_with_envelope(data_dir, context, plan, None, now)
+}
+
+/// Record one pending agent plan with what its agent signed. Without that, it
+/// can be read and denied, and never approved.
+pub(super) fn create_pending_agent_plan_record_with_envelope(
+    data_dir: &Path,
+    context: &AgentPlanContext<'_>,
+    plan: &Value,
+    agent_envelope: Option<Value>,
     now: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
     for value in [
@@ -91,6 +104,7 @@ pub(super) fn create_pending_agent_plan_record(
         result: None,
         error: None,
         audit_recorded: false,
+        agent_envelope,
     };
     let request_binding = agent_plan_request_binding(&record)
         .ok_or_else(|| anyhow::anyhow!("agent plan requires a requester"))?;
@@ -151,6 +165,82 @@ pub(super) fn agent_plan_request_binding(
             "step": record.request,
         }),
     ))
+}
+
+/// What an agent signs when it hands in a plan: the whole plan, for whom, from
+/// which run, and when.
+fn signed_content(context: &AgentPlanContext<'_>, plan: &Value, now: u64) -> Value {
+    json!({
+        "owner_id": context.principal_id,
+        "requester_id": context.requester_id,
+        "capsule_id": context.capsule_id,
+        "session_id": context.session_id,
+        "plan": plan,
+        "submitted_at": now,
+    })
+}
+
+/// The plan signed with the key of the agent that hands it in.
+pub(super) fn sign_agent_plan(
+    data_dir: &Path,
+    context: &AgentPlanContext<'_>,
+    plan: &Value,
+    now: u64,
+) -> anyhow::Result<Value> {
+    let signed = crate::agent_signing_key::sign_agent_envelope(
+        data_dir,
+        context.principal_id,
+        context.requester_id,
+        crate::agent_signing_key::AGENT_PLAN_ENVELOPE_DOMAIN,
+        signed_content(context, plan, now).to_string().as_bytes(),
+    )?;
+    Ok(serde_json::from_slice(&signed)?)
+}
+
+pub(super) const NOT_THE_AGENTS_PLAN: &str = "this plan is not signed by its agent";
+
+/// Refuses a stored plan that its own agent did not sign with the key it has
+/// now, or whose step, owner, agent, run or time is not the signed one. Home
+/// asks this when the owner approves, and again before the step runs.
+pub(super) fn check_agent_signature(
+    data_dir: &Path,
+    record: &InspectActionRequestRecord,
+) -> anyhow::Result<()> {
+    use crate::signature_envelope::{verify_envelope, SignaturePolicy};
+    let policy = SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let checked = || -> anyhow::Result<bool> {
+        let (Some(agent), Some(envelope)) = (&record.requester_id, &record.agent_envelope) else {
+            return Ok(false);
+        };
+        let (content, signer) = verify_envelope(
+            &serde_json::to_vec(envelope)?,
+            crate::agent_signing_key::AGENT_PLAN_ENVELOPE_DOMAIN,
+            &policy,
+        )?;
+        let signed: Value = serde_json::from_slice(&content)?;
+        let context = AgentPlanContext {
+            principal_id: &record.principal_id,
+            requester_id: agent,
+            capsule_id: &record.id,
+            session_id: &record.session_id,
+        };
+        Ok(
+            crate::agents::live_agent_did(data_dir, &record.principal_id, agent)? == Some(signer)
+                && signed == signed_content(&context, &signed["plan"], record.created_at)
+                && agent_plan_step(&signed["plan"])? == record.request,
+        )
+    };
+    match checked() {
+        Ok(true) => Ok(()),
+        Ok(false) => anyhow::bail!(NOT_THE_AGENTS_PLAN),
+        Err(error) => {
+            tracing::warn!("{NOT_THE_AGENTS_PLAN}: {error:#}");
+            anyhow::bail!(NOT_THE_AGENTS_PLAN)
+        }
+    }
 }
 
 /// The one typed step a record keeps. More than one step fails closed until the

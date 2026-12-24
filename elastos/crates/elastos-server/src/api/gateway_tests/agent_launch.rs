@@ -143,6 +143,7 @@ fn add_person(
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: principal.principal_id.clone(),
         proof_binding_id: principal.proof_binding_id.clone(),
         issued_at: now,
@@ -453,7 +454,10 @@ async fn record_capsule_post(
         .await
 }
 
-async fn serve_runtime(data: &std::path::Path) -> RuntimeHost {
+async fn serve_runtime(
+    data: &std::path::Path,
+    provider: elastos_compute::providers::ComponentProvider,
+) -> RuntimeHost {
     use elastos_runtime::capability::{CapabilityManager, CapabilityStore, PendingRequestStore};
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_runtime::primitives::metrics::MetricsManager;
@@ -467,9 +471,7 @@ async fn serve_runtime(data: &std::path::Path) -> RuntimeHost {
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         storage,
         Vec::new(),
-        Some(Arc::new(
-            elastos_compute::providers::ComponentProvider::new(),
-        )),
+        Some(Arc::new(provider)),
     ));
     runtime
         .configure_capsule_admission(data, &[], false)
@@ -614,6 +616,10 @@ fn the_installed_agent_probe_has_its_own_signed_record() {
 }
 
 async fn world() -> World {
+    world_on(elastos_compute::providers::ComponentProvider::new()).await
+}
+
+async fn world_on(provider: elastos_compute::providers::ComponentProvider) -> World {
     let home = installed_probe();
     #[cfg(unix)]
     {
@@ -644,7 +650,7 @@ async fn world() -> World {
         crate::auth::RuntimePrincipalRole::Guest,
     );
     store.save().unwrap();
-    let runtime = serve_runtime(&home.data).await;
+    let runtime = serve_runtime(&home.data, provider).await;
     let scratch = tempfile::tempdir().unwrap();
     let state = GatewayState {
         cache_dir: home.data.clone(),
@@ -652,7 +658,15 @@ async fn world() -> World {
         ..test_state(scratch.path())
     };
     let app = gateway_router(state);
-    let (status, body) = call(&app, ENABLE, &admin.system_token, "null", None).await;
+    let proof = step_up_token_for_app_context(
+        &home.data,
+        SYSTEM_CAPSULE_ID,
+        &admin.system_token,
+        "agents.enable",
+        &json!({ "enabled": true }),
+    );
+    let allow = Some(json!({ "step_up_token": proof }));
+    let (status, body) = call(&app, ENABLE, &admin.system_token, "null", allow).await;
     assert_eq!(status, StatusCode::OK, "enable: {body}");
     let created = |name: &str, request_id: &str| {
         json!({
@@ -842,6 +856,51 @@ async fn system_agent_launch_with_a_fresh_step_up_starts_one_short_agent_bound_g
         running[0].principal.as_deref(),
         Some(world.agent_a.as_str())
     );
+}
+
+/// The signed row says how far the start got, in the Runtime's own word.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn an_agent_whose_worker_is_ready_is_signed_as_ready_to_run() {
+    let told = Arc::new(tokio::sync::Semaphore::new(1));
+    let worker = crate::worker_load_installed_tests::workers_that_wait(told, true);
+    let in_process = elastos_compute::providers::ComponentProvider::new();
+    for (provider, reached) in [(worker, "ready to run"), (in_process, "starting")] {
+        let world = world_on(provider).await;
+        let token = step_up(&world.app, &world.admin, &world.agent_a).await;
+        let (status, body) = start(&world, &world.admin, &world.agent_a, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let completed = signed_audit_rows(&world, "agent.start.completed");
+        assert_eq!(completed.len(), 1, "{completed:?}");
+        assert_eq!(completed[0].result, "ok");
+        let reason: Value = serde_json::from_str(&completed[0].reason).unwrap();
+        assert_eq!(reason["reached"], reached, "{reason}");
+    }
+}
+
+/// An agent whose program its worker cannot compile never ran. The owner is
+/// told so, the signed row says failed, and nothing of the start stays.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn an_agent_that_cannot_be_compiled_is_not_signed_as_started() {
+    let told = Arc::new(tokio::sync::Semaphore::new(1));
+    let provider = crate::worker_load_installed_tests::workers_that_cannot_compile(told);
+    let world = world_on(provider).await;
+    let token = step_up(&world.app, &world.admin, &world.agent_a).await;
+    let (status, body) = start(&world, &world.admin, &world.agent_a, &token).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    let completed = signed_audit_rows(&world, "agent.start.completed");
+    assert_eq!(completed.len(), 1, "{completed:?}");
+    assert_eq!(completed[0].result, "failed", "{completed:?}");
+    assert_eq!(guests(&world).await, 0);
 }
 
 #[tokio::test]

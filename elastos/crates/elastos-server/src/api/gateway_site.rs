@@ -1055,6 +1055,11 @@ enum CidReader {
 /// public CID gateway. A published site is served through its own route.
 fn cid_route_admitted(state: &GatewayState, headers: &HeaderMap) -> Option<CidReader> {
     if super::gateway_home_token::require_gateway_launch(&state.data_dir, headers).is_ok() {
+        // A person's own files wait for the unlock like the rest of Home.
+        #[cfg(unix)]
+        if crate::home_key_custody::apps_locked(&state.data_dir) {
+            return None;
+        }
         return Some(CidReader::App);
     }
     crate::carrier::is_trusted_source_runtime(&state.data_dir).then_some(CidReader::Public)

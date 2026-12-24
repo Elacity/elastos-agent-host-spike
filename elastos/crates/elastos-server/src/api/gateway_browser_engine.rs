@@ -15,15 +15,42 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     guarantee_level: BrowserGuaranteeLevel,
 ) -> Result<(String, Option<crate::setup::VerifiedBrowserImage>), BrowserCompatibilityError> {
     let platform = crate::setup::detect_platform();
+    let refused = |_| {
+        if crate::setup::browser_available(&platform) {
+            BrowserCompatibilityError::EngineNotReady {
+                reason: BrowserEngineReadinessReason::ArtifactInvalid,
+            }
+        } else {
+            // Setup cannot repair what this computer has no Engine for.
+            BrowserCompatibilityError::EngineUnavailable
+        }
+    };
+    // The readiness question already makes the host programs run, and an image
+    // can take minutes to arrive before it.
+    crate::setup::admit_browser_host_use(data_dir)
+        .await
+        .map_err(refused)?;
     let adapter_id = resolve_browser_engine_adapter_with_preparation(
         registry,
         principal_id,
         requested_adapter,
         display_mode,
         guarantee_level,
-        || crate::setup::ensure_browser_vm_image_for_local_engine(data_dir),
+        || async {
+            // Named by what it returns, or this future's own type grows past
+            // what the compiler follows on Linux.
+            let image: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+                Box::pin(crate::setup::ensure_browser_vm_image_for_local_engine(
+                    data_dir,
+                ));
+            image.await?;
+            crate::setup::admit_browser_host_use(data_dir).await
+        },
     )
     .await?;
+    crate::setup::admit_browser_host_use(data_dir)
+        .await
+        .map_err(refused)?;
     let seed =
         match browser_engine_runtime_image_path(registry, data_dir, &adapter_id, &platform).await {
             Some(path) => Some(
@@ -961,6 +988,59 @@ mod tests {
                 "{platform} {options:?}"
             );
         }
+    }
+
+    /// The readiness question makes the host programs run, so a refused
+    /// selection must end before the Engine is asked anything.
+    #[tokio::test]
+    async fn a_refused_engine_selection_is_not_asked_for_its_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = &dir;
+        let ask = |registry: ProviderRegistry| async move {
+            resolve_browser_engine_adapter(
+                &registry,
+                dir.path(),
+                "person:test",
+                Some("other"),
+                BrowserDisplayMode::WebrtcRemoteDisplay,
+                BrowserGuaranteeLevel::MechanismMicrovm,
+            )
+            .await
+        };
+        let config = dir.path().join("config/browser-engine-adapter.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"no selection").unwrap();
+        let engine = || async {
+            image_registry(
+                "capsule-provider",
+                vec![image_adapter("other", "configured_provider", true)],
+                Duration::ZERO,
+            )
+            .await
+        };
+        let (registry, calls) = engine().await;
+        let refused = ask(registry).await.unwrap_err();
+        // Where Home has no Engine for this computer, setup cannot repair it.
+        if crate::setup::browser_available(&crate::setup::detect_platform()) {
+            assert!(matches!(
+                refused,
+                BrowserCompatibilityError::EngineNotReady {
+                    reason: BrowserEngineReadinessReason::ArtifactInvalid
+                }
+            ));
+        } else {
+            assert!(matches!(
+                refused,
+                BrowserCompatibilityError::EngineUnavailable
+            ));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+
+        // The same Engine answers once the selection is accepted.
+        std::fs::write(&config, br#"{"adapters": []}"#).unwrap();
+        let (registry, calls) = engine().await;
+        assert_eq!(ask(registry).await.unwrap().0, "other");
+        assert_eq!(*calls.lock().unwrap(), ["status", "readiness"]);
     }
 
     #[tokio::test(start_paused = true)]

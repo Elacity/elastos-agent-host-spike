@@ -1,4 +1,4 @@
-//! Prepared object authority contract. Production retains its existing authority.
+//! Runtime authority for one object operation.
 //!
 //! Runtime owns principal/root resolution and supplies the envelope over its
 //! trusted channel. Parsing checks that assertion; it does not authenticate a
@@ -16,13 +16,14 @@ const PRINCIPAL_MISMATCH: &str = "object authority principal does not match the 
 const UNSUPPORTED: &str = "unsupported object authority envelope";
 const BAD_ROOT: &str = "object authority requires a stored principal root";
 const METADATA_ONLY: &str = "metadata authority cannot access object content";
-const KEY_REQUIRED: &str = "protected content requires its matching data key";
+pub(crate) const KEY_REQUIRED: &str = "protected content requires its matching data key";
 
 /// Immutable, validated principal/root binding. Only the wire validator constructs it.
 pub struct ObjectAuthorityV1 {
     principal_id: String,
     root: String,
     access: Access,
+    key: Option<crate::auth::reads::RootDataKey>,
 }
 
 #[derive(Deserialize)]
@@ -43,13 +44,6 @@ enum Access {
     Protected { data_key_id: String },
 }
 
-/// A content capability borrows its immutable context and any supplied key.
-/// Private fields keep metadata access from constructing a content capability.
-pub struct ContentAccess<'a> {
-    authority: &'a ObjectAuthorityV1,
-    protection: ContentProtection<'a>,
-}
-
 /// Storage must handle the explicit protection choice before writing content.
 /// A protected choice always carries a key; plaintext requires stored authority.
 pub enum ContentProtection<'a> {
@@ -58,8 +52,7 @@ pub enum ContentProtection<'a> {
 }
 
 /// Which access the envelope grants, so a store classifies without reading
-/// error text. Test-only until the protected store lands.
-#[cfg(all(test, unix))]
+/// error text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AuthorityAccess {
     Metadata,
@@ -88,6 +81,9 @@ impl ObjectAuthorityV1 {
     /// Validate a trusted Runtime assertion before the caller enters storage.
     /// Unknown envelope and access fields refuse, including legacy key fields.
     pub fn from_request(request: &Value) -> anyhow::Result<Self> {
+        if request.get("data_key").is_some() || request.get("_runtime_object_dek").is_some() {
+            bail!(UNSUPPORTED);
+        }
         let raw = request
             .get(WIRE_FIELD)
             .ok_or_else(|| anyhow!(MISSING_ENVELOPE))?;
@@ -128,6 +124,7 @@ impl ObjectAuthorityV1 {
             principal_id: wire.principal_id,
             root: wire.root,
             access: wire.access,
+            key: None,
         })
     }
 
@@ -139,7 +136,28 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    #[cfg(all(test, unix))]
+    pub(crate) fn bind(
+        &mut self,
+        key: Option<crate::auth::reads::RootDataKey>,
+    ) -> anyhow::Result<()> {
+        if key.is_some() || self.access_kind() != AuthorityAccess::Metadata {
+            self.content_access(key.as_deref())?;
+        }
+        self.key = key;
+        Ok(())
+    }
+
+    pub(crate) fn bound_content(&self) -> anyhow::Result<ContentProtection<'_>> {
+        self.content_access(self.key.as_deref())
+    }
+
+    pub(crate) fn data_key_id(&self) -> Option<&str> {
+        match &self.access {
+            Access::Protected { data_key_id } => Some(data_key_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn access_kind(&self) -> AuthorityAccess {
         match self.access {
             Access::Metadata {} => AuthorityAccess::Metadata,
@@ -153,8 +171,8 @@ impl ObjectAuthorityV1 {
     pub fn content_access<'a>(
         &'a self,
         data_key: Option<&'a [u8; 32]>,
-    ) -> anyhow::Result<ContentAccess<'a>> {
-        let protection = match &self.access {
+    ) -> anyhow::Result<ContentProtection<'a>> {
+        Ok(match &self.access {
             Access::Metadata {} => bail!(METADATA_ONLY),
             Access::StoredUnprotected {} => {
                 if data_key.is_some() {
@@ -169,21 +187,7 @@ impl ObjectAuthorityV1 {
                 }
                 ContentProtection::Protected { data_key }
             }
-        };
-        Ok(ContentAccess {
-            authority: self,
-            protection,
         })
-    }
-}
-
-impl ContentAccess<'_> {
-    pub fn authority(&self) -> &ObjectAuthorityV1 {
-        self.authority
-    }
-
-    pub fn protection(&self) -> &ContentProtection<'_> {
-        &self.protection
     }
 }
 
@@ -225,9 +229,9 @@ mod tests {
 
     // This storage stand-in is reached only with a content capability. It
     // records both entry and the selected protection, rather than error wording.
-    fn write_content(access: ContentAccess<'_>, storage: &Cell<usize>) -> bool {
+    fn write_content(access: ContentProtection<'_>, storage: &Cell<usize>) -> bool {
         storage.set(storage.get() + 1);
-        matches!(access.protection(), ContentProtection::StoredUnprotected)
+        matches!(access, ContentProtection::StoredUnprotected)
     }
 
     fn attempt_write(
@@ -244,6 +248,15 @@ mod tests {
         let result = attempt_write(request, key, &storage);
         assert_eq!(storage.get(), 0, "refused request entered storage");
         assert!(result.is_err(), "request unexpectedly admitted");
+    }
+
+    #[test]
+    fn object_authority_refuses_top_level_caller_keys_before_storage() {
+        for field in ["data_key", "_runtime_object_dek"] {
+            let mut request = unprotected_request();
+            request[field] = json!("ab".repeat(32));
+            assert_refused_before_storage(&request, None);
+        }
     }
 
     #[test]
@@ -297,9 +310,8 @@ mod tests {
         assert_eq!(storage.get(), 1);
         let authority = ObjectAuthorityV1::from_request(&request).unwrap();
         let access = authority.content_access(Some(&key)).unwrap();
-        assert_eq!(access.authority().root(), authority.root());
-        match access.protection() {
-            ContentProtection::Protected { data_key } => assert_eq!(*data_key, &key),
+        match access {
+            ContentProtection::Protected { data_key } => assert_eq!(data_key, &key),
             ContentProtection::StoredUnprotected => panic!("protected access became plaintext"),
         }
     }

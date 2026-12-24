@@ -210,7 +210,8 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
         for (const entry of registry.interfaces.filter(e => e.capsule === capsule)) {
           check(text(entry.interface?.id, 160) && /^[A-Za-z0-9_.:-]+$/.test(entry.interface.id));
           for (const method of entry.interface?.methods || []) {
-            if (method.resource !== "elastos://capsules/*" || !["use", "status", "cancel", "retention", "reclaim"].includes(method.operation)) continue;
+            if (!["localhost://capsules/*", "elastos://capsules/*"].includes(method.resource)
+              || !["use", "status", "cancel", "retention", "reclaim"].includes(method.operation)) continue;
             check(!found.has(method.operation));
             const bindings = entry.bindings?.filter(b => b.method === method.id);
             check(method.id === `content.${method.operation}` && bindings?.length === 1

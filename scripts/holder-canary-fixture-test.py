@@ -971,6 +971,40 @@ class HolderFixtureTests(unittest.TestCase):
             self.assertEqual(len([row for row in rows if fixture.runs_provider(row, provider)]), 2)
         self.assertEqual(readlink.call_count, 2)
 
+    def test_a_private_copy_counts_only_in_its_place_with_the_installed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary).resolve() / "elastos"
+            copies = data / "provider-copies/elastos-provider-aB3dE6"
+            other = data / "provider-copies/elastos-provider-aB3dE67"
+            elsewhere = Path(temporary).resolve() / "provider-copies/elastos-provider-aB3dE6"
+            for folder in (data / "bin", copies, other, elsewhere):
+                folder.mkdir(parents=True)
+            for name in ("ipfs-provider", "kubo"):
+                (data / "bin" / name).write_bytes(name.encode())
+            for folder in (copies, other, elsewhere):
+                (folder / "provider").write_bytes(b"ipfs-provider")
+                (folder / "kubo").write_bytes(b"kubo")
+            (copies / "ipfs-provider").write_bytes(b"ipfs-provider")
+            for copy, name in (("provider", "ipfs-provider"), ("kubo", "kubo")):
+                installed = data / "bin" / name
+                self.assertTrue(fixture.runs_installed(installed, installed))
+                self.assertTrue(fixture.runs_installed(copies / copy, installed))
+                with patch.object(fixture.os, "readlink", return_value=str(copies / copy)):
+                    self.assertTrue(fixture.runs_provider({"pid": 101, "command": "/proc/self/fd/9"}, installed))
+                for wrong in (other / copy, elsewhere / copy, f"{copies / copy} (deleted)"):
+                    self.assertFalse(fixture.runs_installed(wrong, installed), wrong)
+                (copies / copy).write_bytes(b"changed")
+                self.assertFalse(fixture.runs_installed(copies / copy, installed))
+            self.assertFalse(fixture.runs_installed(copies / "ipfs-provider", data / "bin/ipfs-provider"))
+            # Another Runtime's copy counts only for a caller that names that Runtime's data folder.
+            second = data / "managed-runtimes/home/home/.local/share/elastos"
+            theirs = second / "provider-copies/elastos-provider-aB3dE6"
+            theirs.mkdir(parents=True)
+            (theirs / "kubo").write_bytes((data / "bin/kubo").read_bytes())
+            self.assertFalse(fixture.runs_installed(theirs / "kubo", data / "bin/kubo"))
+            for folder, expected in ((second, True), (data, False)):
+                self.assertEqual(fixture.private_copy_of(theirs / "kubo", data / "bin/kubo", folder), expected)
+
     def test_readlink_only_ignores_gone_processes(self):
         row = {"pid": 101, "command": "/proc/self/fd/9"}
         for number in (errno.ENOENT, errno.ESRCH):

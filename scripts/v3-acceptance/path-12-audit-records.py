@@ -134,8 +134,14 @@ class Runtime:
         assert used.status == 200 and used.json.get("status") == "ok", f"{when} does not work: {used}"
 
 
+NO_ID = "this is not an id that an app was given"
+
+
 def rotation(home):
-    """A permission given before a key rotation is refused after the restart, because of the rotation."""
+    """`elastos emergency rotate` gives every part of Home a new key and a higher revocation number, and records it.
+    A program holds only an id of its permission, and Home forgets all ids when it stops. So a permission never outlives
+    a restart, with or without a rotation, and no request from outside can show which key once signed it. That an old
+    key's signature is refused is a test of the Runtime itself."""
     runtime = Runtime(home)
     program = runtime.session("client")
     permission = runtime.grant(program)
@@ -151,10 +157,12 @@ def rotation(home):
     permission = runtime.grant(program)
     runtime.works(program, permission, "a permission with the new revocation number")
     home.stop()
-    # The control: after a plain restart the signature still counts, and only the ended session is refused.
+    # After a plain restart the id opens nothing any more. A new permission works, so the key itself is unharmed.
     runtime = Runtime(home)
-    plain = runtime.use(runtime.session("client"), permission)
-    assert plain.status == 403 and "wrong capsule" in plain.text, f"a plain restart already broke the key: {plain}"
+    program = runtime.session("client")
+    plain = runtime.use(program, permission)
+    assert plain.status == 403 and NO_ID in plain.text, f"a permission outlived a restart: {plain}"
+    runtime.works(program, runtime.grant(program), "a new permission after a plain restart")
     home.stop()
     keys = {path: path.read_bytes() for path in home.data.rglob("signing_key")}
     assert len(keys) >= 2, f"Home and the Runtime for apps should each have a key: {len(keys)}"
@@ -177,8 +185,7 @@ def rotation(home):
     runtime = Runtime(home)
     program = runtime.session("client")
     old = runtime.use(program, permission)
-    assert old.status == 403 and "invalid token signature" in old.text, \
-        f"a permission from before the rotation is not refused for its signature: {old}"
+    assert old.status == 403 and NO_ID in old.text, f"a permission from before the rotation is not refused: {old}"
     runtime.works(program, runtime.grant(program), "a new permission after the rotation")
     home.stop()
 

@@ -96,33 +96,34 @@ pub(crate) fn install_signed_browser_vm_image_files(data: &Path) -> (PlatformInf
     });
     fs::write(&manifest_path, serde_json::to_vec(&components).unwrap()).unwrap();
     let record_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
-    let checksum = info
-        .checksum
-        .as_deref()
-        .unwrap()
-        .strip_prefix("sha256:")
-        .unwrap();
-    let cid = info.cid.clone().unwrap();
-    let record = crate::capsule_record::signed_record_v2(
-        &record_key,
-        json!({
-            "schema": "elastos.capsule.record/v2",
-            "name": NAME,
-            "platform": platform.clone(),
-            "capsule_version": serde_json::Value::Null,
-            "sha256": checksum,
-            "size": info.size.unwrap(),
-            "cid": cid.clone(),
-            "bundle_cid": cid,
-            "release_path": info.release_path.as_deref().unwrap(),
-            "signer_did": crate::crypto::encode_signing_key_did(&record_key),
-        }),
-    );
+    // Every complete row of this platform has its signed record, as in a release.
+    let mut records = Vec::new();
+    for (name, component) in components["external"].as_object().unwrap() {
+        let row = &component["platforms"][platform.as_str()];
+        let (Some(checksum), Some(cid)) = (row["checksum"].as_str(), row["cid"].as_str()) else {
+            continue;
+        };
+        records.push(crate::capsule_record::signed_record_v2(
+            &record_key,
+            json!({
+                "schema": "elastos.capsule.record/v2",
+                "name": name,
+                "platform": platform.clone(),
+                "capsule_version": serde_json::Value::Null,
+                "sha256": checksum.strip_prefix("sha256:").unwrap(),
+                "size": row["size"],
+                "cid": cid,
+                "bundle_cid": cid,
+                "release_path": row["release_path"],
+                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
+            }),
+        ));
+    }
     crate::installed_release::sign_recorded_test_install(
         data,
         Some(crate::capsule_record::record_release_fields(
             &record_key,
-            vec![record],
+            records,
         )),
     );
     install_archive(data, &archive, &info, &platform).unwrap();

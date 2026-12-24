@@ -62,7 +62,8 @@ impl RestartArchives {
         );
         use std::io::Write as _;
         let mut copies = RestartCopies::new();
-        let cutover = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+        let cutover =
+            crate::update_controller::signed_archive_cutover_gate(&data).unwrap_or_default();
         for entry in std::fs::read_dir(capsules)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -347,8 +348,9 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
-        walked_installed: Option<&WalkedBundle>,
+        walked: Option<&WalkedBundle>,
     ) -> anyhow::Result<(Vec<u8>, usize)> {
+        anyhow::ensure!(walked.is_none() || self.fetch.is_none(), "local walks only");
         anyhow::ensure!(
             budget.max_entries > 0,
             "bundle_walk_over_budget: {} passes the entry limit",
@@ -373,7 +375,7 @@ impl<'a> Session<'a> {
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
             let receipts = marker_receipts(row);
-            let actual = if let Some(walked) = walked_installed {
+            let actual = if let Some(walked) = walked {
                 artifact_files_from_walk(walked, budget, &receipts)?
             } else {
                 let installed = self.data.join(row.info().install_path.as_ref().unwrap());
@@ -433,6 +435,43 @@ impl<'a> Session<'a> {
         };
         crate::setup::verify_release_bytes(row.name(), &bytes, row.info())?;
         Ok(bytes)
+    }
+
+    /// What one file of a signed archive hashes to, from one read of the
+    /// archive that matched its signed checksum. `member` names it in full.
+    #[cfg(unix)]
+    pub(crate) async fn member_sha256(
+        &self,
+        row: &AdmittedRow,
+        member: &Path,
+    ) -> anyhow::Result<String> {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        const MAX_MEMBER_BYTES: u64 = 512 << 20;
+        let bytes = self.read_archive(row).await?;
+        let mut found = None;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let path = entry.path()?.into_owned();
+            if path.strip_prefix(".").unwrap_or(&path) != member {
+                continue;
+            }
+            anyhow::ensure!(
+                entry.header().entry_type().is_file() && found.is_none(),
+                "signed archive names {} twice or not as a file",
+                member.display()
+            );
+            let mut hasher = sha2::Sha256::new();
+            let read = std::io::copy(&mut entry.take(MAX_MEMBER_BYTES + 1), &mut hasher)?;
+            anyhow::ensure!(
+                read <= MAX_MEMBER_BYTES,
+                "{} is too large",
+                member.display()
+            );
+            found = Some(hex::encode(hasher.finalize()));
+        }
+        found.ok_or_else(|| anyhow::anyhow!("signed archive lacks {}", member.display()))
     }
 
     pub(crate) fn publish(
@@ -576,6 +615,7 @@ pub(crate) struct VerifiedArchiveComponent {
     /// Files of the parts folder and `record.json`, by bundle path.
     pub(crate) parts: Vec<(String, Vec<u8>)>,
     pub(crate) remaining_closure_budget: Budget,
+    pub(crate) row: AdmittedRow,
     pub(crate) cid: String,
 }
 
@@ -590,6 +630,16 @@ pub(crate) fn installed_archive_component(
     let data = data.context("archive_launch_not_release_member: no Home data directory")?;
     let pins = crate::setup::installed_launch_release_pins(data)?
         .context("archive_launch_not_release_member: no installed release pins")?;
+    installed_archive_component_with_pins(data, folder, pins)
+}
+
+#[cfg(unix)]
+pub(crate) fn installed_archive_component_with_pins(
+    data: &Path,
+    folder: &Path,
+    pins: std::sync::Arc<crate::capsule_record::ReleasePins>,
+) -> anyhow::Result<VerifiedArchiveComponent> {
+    use anyhow::Context;
     let row = pins
         .resolve_installed_path(data, folder)
         .context("archive_launch_not_release_member: folder is outside the signed destinations")?;
@@ -603,7 +653,9 @@ pub(crate) fn installed_archive_component(
         std::fs::symlink_metadata(signed_folder).is_ok_and(|meta| meta.is_dir()),
         "archive_launch_not_release_member: signed destination is not a directory"
     );
-    verify_installed_archive_component(data, folder, &row, pins.record(&row)?)
+    let mut verified = verify_installed_archive_component(data, folder, &row, pins.record(&row)?)?;
+    verified.row.pins = Some(pins);
+    Ok(verified)
 }
 
 #[cfg(unix)]
@@ -849,6 +901,7 @@ pub(crate) fn verify_installed_archive_component(
         "archive_launch_archive_changed"
     );
     Ok(VerifiedArchiveComponent {
+        row: row.clone(),
         manifest,
         manifest_bytes,
         entrypoint,
@@ -1252,9 +1305,13 @@ fn artifact_tree(
             return Ok(());
         }
         usage.entries += 1;
+        let entry_limit = budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES);
         anyhow::ensure!(
-            usage.entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES)
-                && Path::new(relative).components().count() <= budget.max_depth
+            usage.entries <= entry_limit,
+            "bundle_walk_over_budget: {relative} exceeds the artifact metadata limits ({entry_limit} entries)"
+        );
+        anyhow::ensure!(
+            Path::new(relative).components().count() <= budget.max_depth
                 && relative.len() <= budget.max_path_bytes,
             "bundle_walk_over_budget: {relative} passes the artifact metadata limits"
         );

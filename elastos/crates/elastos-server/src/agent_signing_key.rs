@@ -408,6 +408,9 @@ pub(crate) fn verify_agent_signing_key(
         .map(|(did, _signing_key)| did)
 }
 
+/// Domain separator for Runtime-signed pending agent plans.
+pub(crate) const AGENT_PLAN_ENVELOPE_DOMAIN: &str = "elastos.agent.plan.v1";
+
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
 /// Admission verifies the sealed bundle through `verify_agent_signing_key`.
@@ -437,9 +440,3 @@ pub(crate) fn sign_agent_envelope(
         crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
     }
 }
-
-// Later Runtime signing calls this helper. Admission verifies the key and
-// does not sign. The reference keeps the production library from dropping
-// the signer before those callers land.
-type SignAgentEnvelope = fn(&Path, &str, &str, &str, &[u8]) -> anyhow::Result<Vec<u8>>;
-const _: SignAgentEnvelope = sign_agent_envelope;

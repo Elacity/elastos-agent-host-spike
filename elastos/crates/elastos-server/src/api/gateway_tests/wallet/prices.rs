@@ -221,6 +221,7 @@ async fn inbox_wallet_price_approve_keys_policy_and_audit_to_the_acting_principa
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: authority.grant_id.clone(),
             session_id: acting_session.clone(),
+            principal_did: None,
             principal_id: authority.principal_id.clone(),
             proof_binding_id: authority.proof_binding_id.clone(),
             issued_at: crate::auth::now_ts(),

@@ -399,7 +399,9 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
             },
         )
         .unwrap();
-        std::fs::write(root.join("pid"), launched.pid.to_string()).unwrap();
+        // The test reads the file as soon as it is there, so it comes whole.
+        std::fs::write(root.join("pid.new"), launched.pid.to_string()).unwrap();
+        std::fs::rename(root.join("pid.new"), root.join("pid")).unwrap();
         std::future::pending::<()>().await;
         return;
     }

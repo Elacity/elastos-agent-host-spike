@@ -1259,6 +1259,7 @@ test("System startup and recovery stay ready while the background Carrier check 
     };
     context.fetchJson = () => { throw new Error("boot reached fetchJson"); };
     context.shellHeaders = () => { throw new Error("boot reached shellHeaders"); };
+    context.requestPasskeyStepUp = () => { throw new Error("boot reached requestPasskeyStepUp"); };
     vm.runInContext(boot, context);
     await context.boot();
     await context.initialRecoveryState;
@@ -1319,6 +1320,7 @@ test("System explains an unreachable source or another tab's update before queue
     [424, "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again."],
     [423, "Another update was started on this Home. Wait for it to finish, then check the update again."],
     [410, "This approval is no longer valid. Check for the update again and approve it once more."],
+    [412, "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update."],
   ]) {
     const f = updateFixture();
     f.context.fetchJson = async (_url, init) => {

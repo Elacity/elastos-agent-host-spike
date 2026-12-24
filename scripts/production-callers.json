@@ -40,7 +40,10 @@
   {
    "check": "CORE-3",
    "binary": "elastos-component-worker",
-   "started_by": null
+   "started_by": {
+    "file": "elastos/crates/elastos-server/src/worker_load_home.rs",
+    "fn": "spawn"
+   }
   },
   {
    "check": "CORE-1",
@@ -111,7 +114,7 @@
   {
    "check": "SEC-NSU",
    "file": "elastos/crates/elastos-server/src/home_key_custody.rs",
-   "fn": "lock_and_record"
+   "fn": "record_lock"
   },
   {
    "check": "BUS-2",
@@ -136,7 +139,7 @@
   {
    "check": "CC-1",
    "file": "elastos/crates/elastos-server/src/build_cmd.rs",
-   "fn": "build_component"
+   "fn": "build_core"
   },
   {
    "check": "CC-1",

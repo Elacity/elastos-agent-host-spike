@@ -8,8 +8,10 @@ use std::process::Child;
 use std::sync::Arc;
 
 use axum::{
+    extract::State,
     http::{HeaderName, HeaderValue, Request},
-    middleware as axum_middleware,
+    middleware::{self as axum_middleware, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, head, post, put},
     Extension, Router,
 };
@@ -142,6 +144,58 @@ fn attach_public_capsule_data(app: Router, dir: Option<&Path>) -> Router {
     app.nest_service("/capsule-data", ServeDir::new(dir))
 }
 
+/// Programs beside Home hold no key, so they are refused here while the Home
+/// they belong to is locked.
+pub(crate) async fn refuse_while_home_is_locked(
+    State(home): State<Option<PathBuf>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(home) = home else {
+        return next.run(request).await;
+    };
+    let locked = tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&home));
+    if locked.await.unwrap_or(true) {
+        return (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response();
+    }
+    next.run(request).await
+}
+
+/// The same for what a running app shows and hears. A lock stops the apps, but
+/// one that is still ending, or did not stop, may not show a person's things.
+/// A frame can wait for a change, so the question comes again before the answer.
+async fn refuse_frames_while_home_is_locked(
+    State(runtime): State<Arc<Runtime>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let locked = || async {
+        let runtime = runtime.clone();
+        let asked = tokio::task::spawn_blocking(move || runtime.home_is_locked());
+        asked.await.unwrap_or(true)
+    };
+    if !locked().await {
+        let answer = next.run(request).await;
+        if !locked().await {
+            return answer;
+        }
+    }
+    (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response()
+}
+
+/// The same for the one shell route that gives a grant. A locked Home still
+/// lists, denies and revokes.
+async fn refuse_approval_while_home_is_locked(
+    home: State<Option<PathBuf>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    match request.uri().path() {
+        "/api/capability/grant" => refuse_while_home_is_locked(home, request, next).await,
+        _ => next.run(request).await,
+    }
+}
+
 /// The shell-only capability and audit routes: session auth, then the shell check.
 pub(crate) fn shell_capability_routes(
     api_state: ApiState,
@@ -152,7 +206,9 @@ pub(crate) fn shell_capability_routes(
         .route("/api/capability/requests", get(handlers::session_requests))
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))
-        // Revoke endpoints
+        // Revoke endpoints. Home keeps its own record of what a person allowed
+        // an app it opened (`home_door`): a Home route that calls these for
+        // such an app must end that record too.
         .route("/api/capability/:id", delete(handlers::revoke_capability))
         .route(
             "/api/capability/revoke-all",
@@ -188,9 +244,17 @@ pub(crate) fn resident_frame_routes(
             )),
         )
         .route(
+            "/api/residents/frame/picker",
+            post(routes::resident_frame_picker).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/residents/frame/press",
             post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
+        .layer(axum_middleware::from_fn_with_state(
+            runtime.clone(),
+            refuse_frames_while_home_is_locked,
+        ))
         .layer(Extension(runtime))
         .layer(Extension(sessions))
         .layer(Extension(shells))
@@ -234,6 +298,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         agents_only: _,
         listener: _,
     } = config;
+    let attach_secret_present = attach_secret.is_some();
     if let Some(home) = data_dir.as_deref() {
         crate::runtime::wire_home_runtime(home, &runtime.plan_book);
     }
@@ -329,27 +394,37 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();
     let attach_routes = if let Some(secret) = attach_secret {
-        let attach_state = handlers::attach::AttachState {
-            data_dir: data_dir.clone(),
-            session_registry: session_registry.clone(),
-            secret,
-            shells: attach_shells.clone(),
-        };
-        Router::new()
-            .route("/api/auth/attach", post(handlers::attach::attach))
-            .with_state(attach_state)
+        let secret = zeroize::Zeroizing::new(secret);
+        super::gateway_local_control::attach_router(
+            data_dir.clone(),
+            session_registry.clone(),
+            &secret,
+            attach_shells.clone(),
+        )
     } else {
         Router::new()
     };
+
+    // A locked Home gives a program beside it no grant and no file.
+    let locking_home = (data_dir.as_deref()).map(crate::runtime::shared_home_bundle_and_trust_dir);
+    let open_home =
+        axum_middleware::from_fn_with_state(locking_home.clone(), refuse_while_home_is_locked);
+    // Nor does it open an app or read what a person had open.
+    let open_app = open_home.clone();
 
     // Authenticated routes (require valid session token, rate-limited)
     let auth_routes = Router::new()
         .route("/api/session", get(handlers::session_info))
         .route(
             "/api/capability/request",
-            post(handlers::request_capability),
+            post(handlers::request_capability)
+                .layer(open_home.clone())
+                .delete(handlers::take_back_requests),
         )
-        .route("/api/capability/request/:id", get(handlers::request_status))
+        .route(
+            "/api/capability/request/:id",
+            get(handlers::request_status).layer(open_home.clone()),
+        )
         .route("/api/capability/list", get(handlers::list_capabilities))
         .layer(axum_middleware::from_fn_with_state(
             general_rate_state.clone(),
@@ -364,7 +439,11 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // Shell-only routes (require shell session)
     // The runtime names the app behind each pending request.
     let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone())
-        .layer(Extension(runtime.clone()));
+        .layer(Extension(runtime.clone()))
+        .layer(axum_middleware::from_fn_with_state(
+            locking_home,
+            refuse_approval_while_home_is_locked,
+        ));
 
     // Orchestrator routes (shell-only — runtime coordination for attach flow)
     let orchestrator_state = handlers::orchestrator::OrchestratorState {
@@ -384,6 +463,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // Supervisor routes (shell-only — capsule lifecycle for VM-based supervisor path)
     let supervisor_routes = if let Some(sup) = supervisor {
+        runtime.set_machines(sup.clone());
         let sup_state = handlers::supervisor_api::SupervisorState {
             supervisor: sup,
             data_dir: data_dir.clone(),
@@ -399,7 +479,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             )
             .route(
                 "/api/supervisor/launch-capsule",
-                post(handlers::supervisor_api::launch_capsule),
+                post(handlers::supervisor_api::launch_capsule).layer(open_home.clone()),
             )
             .route(
                 "/api/supervisor/stop-capsule",
@@ -411,7 +491,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             )
             .route(
                 "/api/supervisor/resolve-plan",
-                post(handlers::supervisor_api::resolve_plan),
+                post(handlers::supervisor_api::resolve_plan).layer(open_home.clone()),
             )
             .route(
                 "/api/supervisor/start-gateway",
@@ -443,6 +523,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             .route("/api/namespace/status", get(handlers::namespace_status))
             .route("/api/namespace/cache", get(handlers::cache_status))
             .route("/api/namespace/prefetch", post(handlers::prefetch_content))
+            .layer(open_home.clone())
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -454,6 +535,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
+    let home_key_dir = local_apps_dir.clone().or_else(|| data_dir.clone());
+    let home_key_registry = provider_registry.clone();
     let refusal_dir = local_apps_dir.or(data_dir.clone()).unwrap_or_default();
     let storage_routes = if let Some(registry) = provider_registry {
         let storage_state = handlers::storage::ProviderStorageState {
@@ -472,6 +555,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         };
 
         let storage_router = storage_router()
+            .layer(open_home.clone())
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -484,6 +568,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
                 "/api/provider/:scheme/:op",
                 post(handlers::provider::provider_proxy),
             )
+            .layer(open_home)
             .layer(axum_middleware::from_fn_with_state(
                 api_state.clone(),
                 auth_middleware,
@@ -549,11 +634,25 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // without them does not mount it, so that build has no agent selector.
     let mut capsule_mgmt_routes = Router::new()
         .route("/api/capsules", get(routes::list_capsules))
-        .route("/api/capsules", post(routes::launch_capsule));
+        .route("/api/capsules", post(routes::launch_capsule))
+        .route(
+            "/api/capsules/prepare",
+            post(routes::prepare_capsules).layer(open_app.clone()),
+        );
     if crate::agents::build_allows() {
         capsule_mgmt_routes =
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));
     }
+    #[cfg(unix)]
+    let capsule_mgmt_routes = capsule_mgmt_routes
+        .route(
+            "/api/capsules/lock-home",
+            post(super::home_lock_gateway::lock_residents),
+        )
+        .route(
+            "/api/capsules/unlock-home",
+            post(super::home_lock_gateway::unlock_residents),
+        );
     let capsule_mgmt_routes = capsule_mgmt_routes
         .route(
             "/api/capsules/enforce-revocations",
@@ -564,19 +663,25 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             post(routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route("/api/capsules/:id", delete(routes::stop_capsule))
-        .route("/api/launch/open", post(routes::open_launch))
-        .route("/api/launch/resident", post(routes::resident_launch))
+        .route(
+            "/api/launch/open",
+            post(routes::open_launch).layer(open_app.clone()),
+        )
+        .route(
+            "/api/launch/resident",
+            post(routes::resident_launch).layer(open_app.clone()),
+        )
         .route(
             "/api/launch/:id/output/:name",
-            get(routes::kept_launch_output),
+            get(routes::kept_launch_output).layer(open_app.clone()),
         )
         .route(
             "/api/launch/:id/content/*path",
-            get(routes::kept_launch_content),
+            get(routes::kept_launch_content).layer(open_app.clone()),
         )
         .route(
             "/api/launch/:id/page/*path",
-            get(routes::kept_launch_page_file),
+            get(routes::kept_launch_page_file).layer(open_app),
         )
         .layer(axum_middleware::from_fn(shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
@@ -587,10 +692,46 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(capsule_audit_log))
         .layer(Extension(runtime.clone()))
         .layer(Extension(routes::AgentsOnly(false)));
+    #[cfg(unix)]
+    let home_runtime = runtime.clone();
 
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes =
         resident_frame_routes(runtime, session_registry.clone(), attach_shells.clone());
+
+    let home_key_routes = match home_key_dir {
+        Some(dir)
+            if attach_secret_present
+                && crate::host_lock::process_holds_host_lock(&dir)
+                && !crate::runtime_control::serve_is_subordinate_runtime() =>
+        {
+            #[cfg(unix)]
+            super::home_lock_gateway::remember_runtime(&dir, &home_runtime);
+            let (routes, _) = super::gateway_local_control::home_key_router(
+                dir.clone(),
+                home_key_registry.clone(),
+                false,
+            );
+            #[cfg(unix)]
+            let routes = {
+                // The last standalone route clone drops the set and aborts its
+                // watcher. The gateway owns its watcher separately.
+                let mut idle = tokio::task::JoinSet::new();
+                idle.spawn(crate::home_key_custody::watch_sessions(
+                    dir,
+                    home_key_registry,
+                ));
+                routes.layer(Extension(Arc::new(idle)))
+            };
+            routes
+                .layer(axum_middleware::from_fn(shell_only_middleware))
+                .layer(axum_middleware::from_fn_with_state(
+                    api_state.clone(),
+                    auth_middleware,
+                ))
+        }
+        _ => Router::new(),
+    };
 
     // Combine all routes
     let mut app = Router::new()
@@ -599,6 +740,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(frame_routes)
         .merge(auth_routes)
         .merge(shell_routes)
+        .merge(home_key_routes)
         .merge(orchestrator_routes)
         .merge(supervisor_routes)
         .merge(namespace_routes)
@@ -1242,8 +1384,8 @@ pub(crate) mod tests {
             pending_store: pending,
             local_apps_dir: Some(home.path().to_path_buf()),
             data_dir: Some(public.path().to_path_buf()),
-            attach_secret: None,
             provider_registry: Some(Arc::new(ProviderRegistry::new())),
+            attach_secret: None,
         });
         let response = app
             .oneshot(
@@ -1438,5 +1580,309 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"public-asset");
+    }
+
+    #[tokio::test]
+    async fn microvm_serve_without_attach_secret_does_not_mount_home_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock =
+            crate::host_lock::acquire_host_process_lock(dir.path(), "serve", "fixture").unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = test_server(
+            runtime,
+            sessions,
+            manager,
+            store,
+            pending,
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serve_without_host_lock_does_not_mount_home_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn subordinate_serve_does_not_mount_home_security() {
+        #[cfg(not(unix))]
+        if std::env::var_os("ELASTOS_TEST_ISOLATED").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("ELASTOS_TEST_ISOLATED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        #[cfg(unix)]
+        if !crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _lock =
+            crate::host_lock::acquire_host_process_lock(dir.path(), "serve", "fixture").unwrap();
+        use tower::ServiceExt;
+        const SUBORDINATE: &str = "ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST";
+        std::env::remove_var(SUBORDINATE);
+        for kind in ["managed-chat", "managed-identity", "managed-home"] {
+            std::env::set_var("ELASTOS_RUNTIME_KIND", kind);
+            if kind == "managed-home" {
+                std::env::set_var(SUBORDINATE, "1");
+            }
+            let storage = Arc::new(
+                elastos_storage::providers::LocalFSProvider::new(
+                    dir.path().join(format!("storage-{kind}")),
+                )
+                .await
+                .unwrap(),
+            );
+            let runtime = Arc::new(Runtime::with_providers_and_component(
+                storage,
+                Vec::new(),
+                None,
+            ));
+            let audit = Arc::new(AuditLog::new());
+            let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+            let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+            let manager = Arc::new(CapabilityManager::new(
+                store.clone(),
+                audit.clone(),
+                Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+            ));
+            let pending = Arc::new(PendingRequestStore::new(audit));
+            let shell = sessions
+                .create_session(elastos_runtime::session::SessionType::Shell, None)
+                .await;
+            let app = build_test_router(TestRouterConfig {
+                runtime,
+                session_registry: sessions,
+                capability_manager: manager,
+                capability_store: store,
+                pending_store: pending,
+                local_apps_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                provider_registry: None,
+                attach_secret: Some("fixture-secret".into()),
+            });
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/security/status")
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            format!("Bearer {}", shell.token),
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "{kind} mounted Home security"
+            );
+        }
+        std::env::remove_var(SUBORDINATE);
+        std::env::set_var("ELASTOS_RUNTIME_KIND", "managed-home");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-home"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "standalone managed-home must mount Home security"
+        );
+        std::env::remove_var("ELASTOS_RUNTIME_KIND");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-host"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "the host owner with attach_secret must mount Home security"
+        );
     }
 }

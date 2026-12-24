@@ -39,6 +39,7 @@ LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wron
 PAGES = ("home", "home-gui", "system", "inbox")
 PERSON = os.environ.get("V3_START", "gateway") == "home"
 PERSON_PORT = 8090  # fixed by the program for this start
+PASSPHRASE = "the passphrase of a test Home"
 HOMES = []  # every Home of this test
 CURRENT = ["-"]  # the check that runs now
 
@@ -80,6 +81,17 @@ class NoResult(Exception):
     """The test could not find out: a wait ran out, or the test itself broke. Never a verdict on the product."""
 
 
+class Outside(NoResult):
+    """No result for a reason that lies outside Home, one of a short list. Only such a run may be set aside when another
+    run of the same commit on the same system passes. Whatever may be Home's own doing is an ordinary NoResult: a wait
+    that ran out, a hang, a crash, a program that was left running."""
+    KINDS = ("port", "service", "tool")  # run.OUTSIDE says what each one means
+
+    def __init__(self, kind, why):
+        assert kind in self.KINDS, kind
+        super().__init__(f"[{kind}] {why}")
+
+
 class Case:
     """Collects one result for each check of a path and prints the lines the runner reads."""
 
@@ -115,6 +127,8 @@ class Case:
             self.say(check, "NOT CONNECTED", why)
         except AssertionError as wrong:
             self.say(check, "FAIL", wrong)
+        except Outside as why:
+            self.say(check, "NO RESULT", why)  # its first word names the kind, which the runner reads
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
             self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
         finally:
@@ -230,7 +244,7 @@ class Home:
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
-        self.log, self.way, self.told = folder / "home.log", None, set()
+        self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -397,8 +411,13 @@ class Home:
             if not self.until(lambda: port_is_free(self.port), LIMIT):
                 rows = table_of_processes()
                 names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(self.port)]
-                raise NoResult(f"a person's start needs port {self.port}, and it is not free: "
-                               f"{names or 'nobody says who has it'}")
+                why = (f"a person's start needs port {self.port}, and it is not free: "
+                       f"{names or 'nobody says who has it'}")
+                # A Home of an earlier test that did not end is Home's own fault, and nobody may set that aside.
+                a_home = ("home --browser", "__update-controller", "elastos-v3-acceptance")
+                if not names or any(mark in name for name in names for mark in a_home):
+                    raise NoResult(why)
+                raise Outside("port", why)
         else:
             with contextlib.closing(socket.socket()) as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -427,6 +446,8 @@ class Home:
                         self.record(self.running, "start")
                         if way == "home":  # Home writes there; home.log has the update controller's words
                             self.log = self.data / "update-controller/runtime.log"
+                        if self.opener:
+                            self.open_keys()
                         return self
             time.sleep(0.2)
         raise NoResult(f"Home did not answer in {LIMIT} s: {why or self.last_log()}")
@@ -498,8 +519,15 @@ class Home:
             itself += [pid for pid in found[1:]
                        if rows[pid][0] == itself[0] and rows[pid][1].endswith(" home --browser")]
         mine = str(self.data)
+
+        def of_its_session(pid):
+            # A helper whose Home has ended has another parent, and one that runs from a private copy does not name Home's folder.
+            try:
+                return bool(self.process) and os.getsid(pid) == self.process.pid
+            except OSError:
+                return False  # it has ended, or it is another user's
         return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
-                (pid in found or mine in rows[pid][1])]
+                (pid in found or mine in rows[pid][1] or of_its_session(pid))]
 
     def stop(self):
         if not self.process:
@@ -575,8 +603,9 @@ class Home:
         return reply.json
 
     # -- the owner and the passkey ----------------------------------------------------------------
-    def enrol(self, name="Owner"):
-        """Create this person's passkey and sign in. The first person on a Home is its owner."""
+    def enrol(self, name="Owner", passphrase=True):
+        """Create this person's passkey and sign in. The first person on a Home is its owner. Home's page ends the
+        setup of a new Home with a passphrase, so this does it too. `passphrase=False` leaves that to the test."""
         self.passkey = Passkey(self.folder / f"passkey-{b64(os.urandom(6))}.pem")
         intent = {"purpose": "create", "public_name": name}
         begin = self.ok("/api/auth/passkey/register/begin", {"intent": intent})
@@ -584,7 +613,33 @@ class Home:
             "ceremony_id": begin["ceremony_id"], "intent": intent,
             "response": self.passkey.create(begin["options"]["publicKey"], self.origin)})
         self.token, self.system_token, self.principal = done["home_token"], done["system_token"], done["principal_id"]
+        if passphrase:
+            done.update(self.set_passphrase())
         return done
+
+    def set_passphrase(self):
+        """The owner ends the setup of a new Home with a passphrase. Home's page asks for it after the first passkey,
+        and before it brings back a Recovery Kit. Returns the refreshed sign-in, or {} when Home has its keys already."""
+        keys = self.get("/api/auth/home/lock-status")
+        if keys.status != 200 or keys.json["kek_backend"] != "none":
+            return {}
+        self.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE})  # this leaves Home locked
+        self.opener = self.token, self.jar
+        self.open_keys()
+        done = self.ok("/api/auth/sessions/refresh", {})  # the page loads again and does this
+        self.token, self.system_token = done["home_token"], done["system_token"]
+        self.opener = self.token, self.jar
+        return done
+
+    def open_keys(self):
+        """The owner types the passphrase, as after each start of their Home."""
+        token, own = self.opener
+        jar, self.jar = self.jar, own
+        try:
+            opened = self.ok("/api/auth/home/unlock", {"passphrase": PASSPHRASE}, token=token)
+        finally:
+            self.jar = jar
+        assert opened["locked"] is False, f"the passphrase does not open Home: {opened}"
 
     def step_up(self, operation, request, app_token=None):
         """The fresh passkey approval Home asks for before an important change. For a change in an app,

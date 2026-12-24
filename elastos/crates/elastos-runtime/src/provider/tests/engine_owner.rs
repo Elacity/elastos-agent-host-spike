@@ -27,6 +27,14 @@ fn ample_memory(
     })
 }
 
+/// A machine that is not a virtual Mac, with this much memory.
+fn plain(memory: elastos_common::local_engine::HostMemoryReader) -> EngineHost {
+    EngineHost {
+        memory,
+        virtual_mac: || false,
+    }
+}
+
 pub(in crate::provider) fn authority() -> ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -298,6 +306,14 @@ impl Fixture {
         authority: ProviderAuthority,
         netns: engine_plan::Netns,
     ) -> EngineOwner {
+        self.owner_on(plain(ample_memory), authority, netns).await
+    }
+    async fn owner_on(
+        &self,
+        host: EngineHost,
+        authority: ProviderAuthority,
+        netns: engine_plan::Netns,
+    ) -> EngineOwner {
         let (requests, receiver) = mpsc::channel(128);
         let owner = EngineOwner {
             slots: Arc::new(RwLock::new(BTreeMap::new())),
@@ -307,7 +323,7 @@ impl Fixture {
         tokio::spawn(actor(
             receiver,
             authority,
-            ample_memory,
+            host,
             owner.active.clone(),
             netns,
         ));
@@ -406,7 +422,7 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
     }
     let refusals = Refusals(Arc::default());
     let subscriber = tracing_subscriber::registry().with(refusals.clone());
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let fixture = Fixture::new();
     for changed in [false, true] {
         let mut authority = authority();
@@ -782,7 +798,7 @@ fn start_witness_child(
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
             .unwrap()
             .with_home_data_dir(&offer.base),
-        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap()).unwrap(),
+        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap(), false).unwrap(),
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -832,6 +848,41 @@ fn read_start_witness(observer: OwnedFd, to_eof: bool) -> Result<Vec<u8>, String
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.to_string()),
         }
+    }
+}
+
+/// The launch line of the live engine follows the machine. The saved offer keeps its 99 layers.
+#[tokio::test]
+async fn a_virtual_mac_engine_is_started_without_the_graphics_device() {
+    let mut fixture = Fixture::new();
+    fixture.config.extra["offers"][0]["adapter"]["settings"]["gpu_layers"] = 99.into();
+    for (virtual_mac, wanted) in [
+        ((|| false) as fn() -> bool, [Some("99"), None]),
+        (|| true, [Some("0"), Some("none")]),
+    ] {
+        let memory = ample_memory;
+        let host = EngineHost {
+            memory,
+            virtual_mac,
+        };
+        let owner = fixture
+            .owner_on(host, authority(), Default::default())
+            .await;
+        let (_, (pid, _)) = owner.ensure("slot-a").await.unwrap();
+        let shown = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let line = String::from_utf8(shown.stdout).unwrap();
+        let after = |flag| {
+            line.split_whitespace()
+                .skip_while(|arg| *arg != flag)
+                .nth(1)
+        };
+        assert_eq!([after("--gpu-layers"), after("--device")], wanted, "{line}");
+        let offer = owner.assigned("slot-a").await.unwrap();
+        assert_eq!(offer.settings.gpu_layers, 99);
+        owner.release(None).await.unwrap();
     }
 }
 
@@ -1369,7 +1420,7 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -1958,7 +2009,7 @@ async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
         tokio::spawn(actor(
             receiver,
             authority(),
-            read_memory,
+            plain(read_memory),
             owner.active.clone(),
             Default::default(),
         ));
@@ -2057,42 +2108,28 @@ async fn r9_warm_probe_starts_immediately_with_a_complete_timeout_budget() {
     );
 }
 
-#[tokio::test]
-async fn r9_launch_work_keeps_the_owner_responsive() {
-    static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    fn slow_memory() -> Result<
-        elastos_common::local_engine::HostMemory,
-        elastos_common::local_engine::LocalLlamaFault,
-    > {
-        ENTERED.store(true, std::sync::atomic::Ordering::Release);
-        std::thread::sleep(Duration::from_millis(400));
-        Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
-    }
-    let mut fixture = Fixture::new();
-    let (requests, receiver) = mpsc::channel(128);
-    let owner = EngineOwner {
-        slots: Arc::new(RwLock::new(BTreeMap::new())),
-        requests,
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    };
-    tokio::spawn(actor(
-        receiver,
-        authority(),
-        slow_memory,
-        owner.active.clone(),
-        Default::default(),
-    ));
-    owner.refresh(&mut fixture.config).await.unwrap();
-    let copy = owner.clone();
-    let ensure = tokio::spawn(async move { copy.ensure("slot-a").await });
-    let before = Instant::now();
-    while !ENTERED.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(
-            before.elapsed() < Duration::from_millis(200),
-            "launch blocked the actor executor"
-        );
-        tokio::task::yield_now().await;
-    }
+#[test]
+fn r9_launch_work_keeps_the_owner_responsive() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let test = std::panic::AssertUnwindSafe(|| runtime.block_on(launch_work_is_held()));
+    let outcome = std::panic::catch_unwind(test);
+    // A stuck launch thread must not hold back the failure it caused.
+    runtime.shutdown_background();
+    outcome.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+async fn launch_work_is_held() {
+    // The actor must answer while launch preparation is still held.
+    let HeldStart {
+        gate,
+        fixture: _fixture,
+        owner,
+        mut first,
+        ..
+    } = held_launch::<3>().await;
     let (reply, receive) = oneshot::channel();
     owner
         .requests
@@ -2105,11 +2142,13 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
         .unwrap()
         .unwrap();
     assert!(
-        before.elapsed() < Duration::from_millis(200),
+        matches!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
         "actor waited for blocking launch preparation"
     );
+    // Release(None) waits for the launch in progress, so let it go first.
+    drop(gate);
     owner.release(None).await.unwrap();
-    assert!(ensure.await.unwrap().is_err());
+    assert!(first.await.unwrap().is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -2165,7 +2204,7 @@ async fn r9_release_cancels_deferred_ensures_before_acknowledging() {
     tokio::spawn(actor(
         receiver,
         authority(),
-        slow_memory,
+        plain(slow_memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2298,7 +2337,7 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2340,10 +2379,10 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
 
 // Hold launch preparation without starting a confined child. Each test owns a
 // separate gate; Drop releases blocking work even if an assertion fails.
-static R18_ENTERED: [std::sync::atomic::AtomicUsize; 3] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
-static R18_RELEASED: [std::sync::atomic::AtomicBool; 3] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+static R18_ENTERED: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static R18_RELEASED: [std::sync::atomic::AtomicBool; 4] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
 struct HeldLaunch<const N: usize>;
 impl<const N: usize> Drop for HeldLaunch<N> {
     fn drop(&mut self) {
@@ -2353,6 +2392,8 @@ impl<const N: usize> Drop for HeldLaunch<N> {
 fn held_memory<const N: usize>(
 ) -> Result<elastos_common::local_engine::HostMemory, elastos_common::local_engine::LocalLlamaFault>
 {
+    // Panics on the actor's executor thread, which launch work must never hold.
+    tokio::runtime::Handle::current().block_on(async {});
     R18_ENTERED[N].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     while !R18_RELEASED[N].load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
@@ -2391,7 +2432,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
     tokio::spawn(actor(
         receiver,
         authority(),
-        held_memory::<N>,
+        plain(held_memory::<N>),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2417,7 +2458,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
         }
     })
     .await
-    .unwrap();
+    .expect("launch work never reached the memory reader");
     HeldStart {
         gate: guard,
         fixture,
@@ -2486,13 +2527,17 @@ async fn r18_tick_prunes_closed_deferred_while_launch_is_pending() {
     actor_barrier(&owner).await;
     assert_eq!(Arc::strong_count(&b), baseline + 1);
     drop(done);
-    tokio::time::timeout(Duration::from_millis(100), async {
-        while Arc::strong_count(&b) != baseline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("tick retained a closed deferred ensure");
+    // The test moves the clock, so a machine that stands still has no part in it.
+    tokio::time::pause();
+    let closed = Instant::now();
+    while Arc::strong_count(&b) != baseline {
+        assert!(
+            closed.elapsed() < Duration::from_millis(100),
+            "tick retained a closed deferred ensure"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    tokio::time::resume();
     drop(gate);
     owner.release(None).await.unwrap();
     assert!(first.await.unwrap().is_err());
@@ -2799,7 +2844,7 @@ async fn r24_sigstopped_watcher_is_killed_and_reaped_within_configured_timeout()
         launch(
             offer,
             &authority(),
-            ample_memory,
+            plain(ample_memory),
             &std::sync::atomic::AtomicBool::new(false),
             Default::default(),
         )
@@ -2846,7 +2891,7 @@ async fn r24_idle_critical_pressure_releases_engine_after_active_stream_closes()
     tokio::spawn(actor(
         receiver,
         authority(),
-        memory,
+        plain(memory),
         owner.active.clone(),
         Default::default(),
     ));
@@ -2876,7 +2921,7 @@ async fn r24_launch_checks_cancellation_during_artifact_verification() {
         launch(
             offer,
             &authority(),
-            elastos_common::local_engine::host_memory,
+            EngineHost::THIS_MACHINE,
             &std::sync::atomic::AtomicBool::new(true),
             Default::default(),
         )

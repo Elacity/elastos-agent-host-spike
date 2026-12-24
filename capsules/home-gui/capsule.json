@@ -23,7 +23,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://home/desktop",
+          "resource": "localhost://home/desktop",
           "operation": "render"
         },
         {
@@ -32,7 +32,7 @@
           "risk": "launch",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "launch"
         },
         {
@@ -41,7 +41,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://home/shell",
+          "resource": "localhost://home/shell",
           "operation": "switch"
         }
       ]

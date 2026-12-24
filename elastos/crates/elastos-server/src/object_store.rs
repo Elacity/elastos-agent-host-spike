@@ -16,6 +16,9 @@ pub(crate) struct LibraryContext<'a> {
 /// `Send + Sync` so an admitted context can be held across a coordinator's
 /// awaits (publish, unpublish, repair, Chat attach).
 pub(crate) trait LibraryObjectStore: Send + Sync {
+    fn metadata_only(&self, _: &crate::object_authority::ObjectAuthorityV1) -> bool {
+        false
+    }
     fn guard_target(
         &self,
         data_dir: &Path,
@@ -243,42 +246,26 @@ impl LibraryObjectStore for ExistingLibraryStore {
     }
 }
 
-/// The envelope adapter reads no Auth: the envelope binds the target to its
-/// root, and every byte goes through `ObjectStore` (no protection activation,
-/// no key creation). Metadata refuses content; protected content fails closed
-/// until the key-binding slice. Test-only until the helper registers it.
-#[cfg(all(test, unix))]
+/// Runtime binds a per-request key. This store only reads object files.
 pub(crate) struct EnvelopeLibraryStore;
 
-#[cfg(all(test, unix))]
 const ENVELOPE_STORE: EnvelopeLibraryStore = EnvelopeLibraryStore;
 
-#[cfg(all(test, unix))]
-pub(crate) const PROTECTED_STORE_UNAVAILABLE: &str = "protected object content is not available";
+pub(crate) const PROTECTED_STORE_UNAVAILABLE: &str = crate::object_authority::KEY_REQUIRED;
 
-#[cfg(all(test, unix))]
 const STORED_UNPROTECTED_FOUND_PROTECTED: &str =
     "stored-unprotected authority found protected object content";
 
-#[cfg(all(test, unix))]
 impl EnvelopeLibraryStore {
-    pub(crate) fn is_protected(
-        &self,
-        authority: &crate::object_authority::ObjectAuthorityV1,
-    ) -> bool {
-        authority.access_kind() == crate::object_authority::AuthorityAccess::Protected
-    }
-
-    /// Metadata refuses with the authority's own text; protected refuses
-    /// before any key exists.
     fn admit_content<'a>(
         &self,
         authority: &'a crate::object_authority::ObjectAuthorityV1,
-    ) -> anyhow::Result<crate::object_authority::ContentAccess<'a>> {
-        if self.is_protected(authority) {
-            anyhow::bail!(PROTECTED_STORE_UNAVAILABLE);
-        }
-        authority.content_access(None)
+    ) -> anyhow::Result<Option<&'a [u8; 32]>> {
+        use crate::object_authority::ContentProtection;
+        Ok(match authority.bound_content()? {
+            ContentProtection::Protected { data_key } => Some(data_key),
+            ContentProtection::StoredUnprotected => None,
+        })
     }
 
     fn expected<'a>(
@@ -289,13 +276,15 @@ impl EnvelopeLibraryStore {
             principal_id: authority.principal_id(),
             localhost_root: authority.root(),
             object_uri: uri,
-            data_key_id: None,
+            data_key_id: authority.data_key_id(),
         }
     }
 }
 
-#[cfg(all(test, unix))]
 impl LibraryObjectStore for EnvelopeLibraryStore {
+    fn metadata_only(&self, authority: &crate::object_authority::ObjectAuthorityV1) -> bool {
+        authority.access_kind() == crate::object_authority::AuthorityAccess::Metadata
+    }
     fn guard_target(
         &self,
         _data_dir: &Path,
@@ -304,8 +293,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         Ok(())
     }
 
-    /// Metadata and protected authority refuse before any file changes,
-    /// rather than at the first content write after folders already moved.
+    /// Refuse before any file changes, including folder moves.
     fn guard_mutation(
         &self,
         authority: &crate::object_authority::ObjectAuthorityV1,
@@ -320,8 +308,23 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        // No lazy protection: a plaintext read stays a plaintext read.
-        self.read(data_dir, authority, uri, path)
+        let Some(key) = self.admit_content(authority)? else {
+            return self.read(data_dir, authority, uri, path);
+        };
+        let store = ObjectStore {
+            data_dir,
+            path,
+            expected: Self::expected(authority, uri),
+        };
+        if let Some(opened) = store.probe_protected(u64::MAX)? {
+            return opened.read(key).map(|plain| plain.to_vec());
+        }
+        // Recheck the complete bounded file before replacing it. A changed
+        // or damaged envelope must never become the body of a new envelope.
+        let bytes = store.legacy_plaintext()?;
+        store.check_legacy_plaintext(&bytes)?;
+        store.prepare_write(Some(key), &bytes)?.replace()?;
+        Ok(bytes)
     }
 
     fn read(
@@ -331,18 +334,21 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        self.admit_content(authority)?;
+        let key = self.admit_content(authority)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: Self::expected(authority, uri),
         };
+        if let Some(key) = key {
+            return store
+                .open_protected()?
+                .read(key)
+                .map(|plain| plain.to_vec());
+        }
         let bytes = store.read_plaintext()?;
         match auth::classify_principal_root_object_bytes(&bytes, &store.expected) {
             auth::PrincipalRootObjectClass::Plaintext => Ok(bytes),
-            // Unreachable until slice 8a binds a data key: `expected` sets
-            // none, so a sealed object classifies as Damaged (no key). Kept so
-            // a key-bound expectation still refuses sealed bytes here.
             auth::PrincipalRootObjectClass::Envelope => {
                 Err(anyhow!(STORED_UNPROTECTED_FOUND_PROTECTED))
             }
@@ -359,13 +365,13 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()> {
-        self.admit_content(authority)?;
+        let key = self.admit_content(authority)?;
         let store = ObjectStore {
             data_dir,
             path,
             expected: Self::expected(authority, uri),
         };
-        let write = store.prepare_write(None, bytes)?;
+        let write = store.prepare_write(key, bytes)?;
         if create_only {
             write.create()
         } else {
@@ -373,17 +379,14 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         }
     }
 
-    /// No key is bound until slice 8a: protected content fails closed above.
     fn protection_key_id(
         &self,
         _data_dir: &Path,
-        _authority: &crate::object_authority::ObjectAuthorityV1,
+        authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(authority.data_key_id().map(str::to_owned))
     }
 
-    /// A key-bound expectation refuses: no key is bound until slice 8a, so
-    /// it would otherwise bind nothing.
     fn content_bound(
         &self,
         data_dir: &Path,
@@ -393,7 +396,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         data_key_id: Option<&str>,
     ) -> anyhow::Result<u64> {
         self.admit_content(authority)?;
-        if data_key_id.is_some() {
+        if data_key_id != authority.data_key_id() {
             anyhow::bail!(PROTECTED_STORE_UNAVAILABLE);
         }
         ObjectStore {
@@ -405,8 +408,6 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
     }
 }
 
-/// Test seam for an envelope-admitted context; the helper slice un-gates it.
-#[cfg(all(test, unix))]
 impl LibraryContext<'_> {
     pub(crate) fn from_envelope(
         request: &serde_json::Value,
@@ -468,7 +469,7 @@ pub(crate) fn read_protected_principal_root_object_bounded(
     };
     let opened = store.open_protected_bounded(max_envelope_bytes)?;
     let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
-    opened.read(&key)
+    opened.read(&key).map(|plain| plain.to_vec())
 }
 
 /// Read an owned agent document under the existing object mutation lock.
@@ -504,7 +505,7 @@ pub(crate) fn read_protected_agent_document(
     let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
     let bytes = opened.read(&key)?;
     anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
-    Ok(bytes)
+    Ok(bytes.to_vec())
 }
 
 /// A checked head keeps the existing open descriptor across key acquisition.
@@ -579,6 +580,17 @@ impl ObjectStore<'_> {
         &self,
         max_bytes: u64,
     ) -> anyhow::Result<ProtectedRead<'_>> {
+        self.probe_protected(max_bytes)?.ok_or_else(|| {
+            anyhow!(
+                "{}: {}",
+                auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
+                auth::printable_text(self.expected.object_uri)
+            )
+        })
+    }
+
+    // None permits a whole-file plaintext check, never a plaintext read by itself.
+    fn probe_protected(&self, max_bytes: u64) -> anyhow::Result<Option<ProtectedRead<'_>>> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
@@ -595,26 +607,20 @@ impl ObjectStore<'_> {
         .with_context(|| format!("failed to read {path:?}"))?;
         let damage = match probe.class {
             PrincipalRootObjectFileClass::Plaintext
-            | PrincipalRootObjectFileClass::UnconfirmedPlaintext => {
-                anyhow::bail!(
-                    "{}: {}",
-                    auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
-                    auth::printable_text(self.expected.object_uri)
-                );
-            }
+            | PrincipalRootObjectFileClass::UnconfirmedPlaintext => return Ok(None),
             PrincipalRootObjectFileClass::Envelope => auth::PrincipalRootObjectDamage::FailedCheck,
             PrincipalRootObjectFileClass::Damaged(damage) => damage,
         };
         if auth::principal_root_object_label_never_opens(&damage) {
             return Err(self.damaged(damage));
         }
-        Ok(ProtectedRead {
+        Ok(Some(ProtectedRead {
             store: self,
             file,
             prefix: probe.prefix,
             damage,
             max_bytes,
-        })
+        }))
     }
 
     fn damaged(&self, damage: auth::PrincipalRootObjectDamage) -> anyhow::Error {
@@ -754,7 +760,10 @@ pub(crate) fn take_protected_read_bytes() -> u64 {
 }
 
 impl ProtectedRead<'_> {
-    pub(crate) fn read(mut self, data_key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn read(
+        mut self,
+        data_key: &[u8; 32],
+    ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
         let path = self.store.path;
         let bytes = if self.max_bytes == u64::MAX {
             auth::read_principal_root_object_rest(&mut self.file, self.prefix)
@@ -778,7 +787,7 @@ impl ProtectedRead<'_> {
         if self.max_bytes == u64::MAX {
             PROTECTED_READ_BYTES.with(|slot| slot.set(slot.get() + bytes.len() as u64));
         }
-        auth::decrypt_principal_root_object_envelope_bytes(data_key, &self.store.expected, &bytes)
+        auth::decrypt_protected_object(data_key, &self.store.expected, &bytes)
             .map_err(|_| self.store.damaged(self.damage))
     }
 }

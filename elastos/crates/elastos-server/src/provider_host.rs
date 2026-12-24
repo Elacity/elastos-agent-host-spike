@@ -206,9 +206,8 @@ struct HostedProvider {
     binary_path: PathBuf,
 }
 
-/// A fully resolved provider-host composition. Constructing one proves every
-/// named provider is supported and every binary was found, so `compose` has no
-/// resolution failures left to handle.
+/// A plan names installed providers. Composition rechecks the complete list
+/// before taking the host lock or creating an identity.
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderHostPlan {
     data_dir: PathBuf,
@@ -220,7 +219,7 @@ impl ProviderHostPlan {
     /// Resolve `elastos run <target> [--with <extra>]… [--carrier-addr <addr>]`.
     ///
     /// Each target is either an installed provider name (`custody-provider`)
-    /// or a path to a provider binary, whose file name names the plane.
+    /// or the exact path to that provider in this Home's bin directory.
     pub(crate) fn resolve(
         data_dir: PathBuf,
         target: &str,
@@ -282,9 +281,7 @@ impl ProviderHostPlan {
 /// Interpret a `--with` / target argument as a binary path when it looks like
 /// one, otherwise as an installed provider name.
 ///
-/// A name resolves only to the copy installed in this data dir's `bin/`,
-/// checked against the checksum `components.json` records for it.
-/// Other builds are run by path.
+/// Both forms select the same signed, installed component.
 fn resolve_provider(data_dir: &Path, name_or_path: &str) -> anyhow::Result<HostedProvider> {
     let name = provider_name_of(name_or_path);
     let plane = ProviderPlane::from_provider_name(name).ok_or_else(|| {
@@ -308,14 +305,32 @@ fn resolve_provider(data_dir: &Path, name_or_path: &str) -> anyhow::Result<Hoste
         elastos_server::binaries::verify_component_binary_with_data_dir(data_dir, name, &path).with_context(
             || {
                 format!(
-                    "installed {name} failed verification; reinstall it with `elastos setup --with {name}`, or pass a binary path to run a build you chose"
+                    "installed {name} failed verification. Reinstall it with `elastos setup --with {name}`"
                 )
             },
         )?;
         path
     };
 
-    Ok(HostedProvider { plane, binary_path })
+    #[cfg(unix)]
+    {
+        elastos_server::setup::verify_provider_host_target(data_dir, name, &binary_path)?;
+        Ok(HostedProvider { plane, binary_path })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (plane, binary_path);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native provider hosting requires Unix",
+        )
+        .into())
+    }
+}
+
+/// Whether this name or path is one of the providers that can be hosted.
+pub(crate) fn names_a_provider(name_or_path: &str) -> bool {
+    ProviderPlane::from_provider_name(provider_name_of(name_or_path)).is_some()
 }
 
 fn looks_like_path(value: &str) -> bool {
@@ -386,6 +401,13 @@ impl ProviderHost {
 /// the readiness receipt is published only once every registration succeeded.
 #[cfg(unix)]
 pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderHost> {
+    for hosted in &plan.providers {
+        elastos_server::setup::verify_provider_host_target(
+            &plan.data_dir,
+            hosted.plane.provider_name(),
+            &hosted.binary_path,
+        )?;
+    }
     for hosted in &plan.providers {
         hosted.plane.check_prerequisites(&plan.data_dir)?;
     }
@@ -899,19 +921,17 @@ mod tests {
         assert!(error.to_string().contains("is not a file"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_same_provider_cannot_be_hosted_twice() {
         let temp = tempfile::tempdir().unwrap();
-        let binary = temp.path().join("ipfs-provider");
-        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        let data = data_dir_stamping(temp.path(), b"genuine provider");
+        let binary = data.join("bin/availability-provider");
+        fs::write(&binary, b"genuine provider").unwrap();
+        crate::server_infra::sign_test_home(&data);
         let binary = binary.to_string_lossy().into_owned();
-        let error = ProviderHostPlan::resolve(
-            temp.path().to_path_buf(),
-            &binary,
-            std::slice::from_ref(&binary),
-            None,
-        )
-        .expect_err("a repeated provider must fail closed");
+        let error = ProviderHostPlan::resolve(data, &binary, std::slice::from_ref(&binary), None)
+            .expect_err("a repeated provider must fail closed");
         assert!(error.to_string().contains("more than once"), "{error}");
     }
 
@@ -1021,6 +1041,50 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn unsigned_provider_host(explicit: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let data = data_dir_stamping(temp.path(), b"genuine provider");
+        let installed = data.join("bin/availability-provider");
+        fs::write(&installed, b"genuine provider").unwrap();
+        let target = if explicit {
+            installed.to_str().unwrap()
+        } else {
+            "availability-provider"
+        };
+        let check = || {
+            let error = ProviderHostPlan::resolve(data.clone(), target, &[], None)
+                .expect_err("a stamped provider needs a signed release");
+            assert!(
+                format!("{error:#}").contains("No trusted source"),
+                "{error:#}"
+            );
+        };
+        let config = data.join("config.toml");
+        check();
+        for value in ["false", "[", "true"] {
+            fs::write(&config, format!("dev_mode = {value}")).unwrap();
+            check();
+        }
+        let linked = temp.path().join("dev.toml");
+        fs::rename(&config, &linked).unwrap();
+        std::os::unix::fs::symlink(linked, config).unwrap();
+        check();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_requires_signed_release_by_name() {
+        unsigned_provider_host(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_requires_signed_release_by_path() {
+        unsigned_provider_host(true);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_provider_name_resolves_to_the_verified_installed_binary() {
         let _lock = PROVIDER_NAME_ENV_LOCK
@@ -1032,6 +1096,7 @@ mod tests {
         std::fs::write(&installed, b"genuine provider").unwrap();
         let _env = OverrideEnv::set(&override_binary(temp.path()));
 
+        crate::server_infra::sign_test_home(&data_dir);
         let plan = ProviderHostPlan::resolve(data_dir, "availability-provider", &[], None)
             .expect("the verified installed provider must resolve");
         assert_eq!(plan.providers.len(), 1);
@@ -1059,21 +1124,10 @@ mod tests {
             message.contains(&format!("no platform entry for {}", current_platform())),
             "{message}"
         );
-        assert!(message.contains("pass a binary path"), "{message}");
+        assert!(!message.contains("pass a binary path"), "{message}");
         assert!(
-            ProviderHostPlan::resolve(data_dir, installed.to_str().unwrap(), &[], None).is_ok()
+            ProviderHostPlan::resolve(data_dir, installed.to_str().unwrap(), &[], None).is_err()
         );
-    }
-
-    #[test]
-    fn an_explicit_provider_path_stays_operator_selected() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = data_dir_stamping(temp.path(), b"genuine provider");
-        let chosen = override_binary(temp.path());
-
-        let plan = ProviderHostPlan::resolve(data_dir, chosen.to_str().unwrap(), &[], None)
-            .expect("an explicit binary path is the operator's own choice");
-        assert_eq!(plan.providers[0].binary_path, chosen);
     }
 
     #[test]

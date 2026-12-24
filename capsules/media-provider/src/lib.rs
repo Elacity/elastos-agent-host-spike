@@ -449,6 +449,14 @@ impl MediaProvider {
     }
 }
 
+/// A media tool in this provider's own directory. Runtime starts the provider
+/// from a private directory and places the tools it checked there, so those
+/// copies are used before the paths the configuration names.
+fn tool_beside(exe: Option<&Path>, name: &str) -> Option<PathBuf> {
+    exe.map(|exe| exe.with_file_name(name))
+        .filter(|tool| tool.is_file())
+}
+
 fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
     let config = serde_json::from_value::<InitConfig>(config).map_err(|_| ())?;
     if !config.base_path.is_empty()
@@ -469,8 +477,11 @@ fn load_provider_state(config: Value) -> Result<ConfiguredMediaProvider, ()> {
         return Err(());
     }
     let staging_root = PathBuf::from(extra.staging_root);
-    let ffmpeg_path = PathBuf::from(extra.ffmpeg_path);
-    let ffprobe_path = PathBuf::from(extra.ffprobe_path);
+    let exe = std::env::current_exe().ok();
+    let ffmpeg_path =
+        tool_beside(exe.as_deref(), "ffmpeg").unwrap_or_else(|| extra.ffmpeg_path.into());
+    let ffprobe_path =
+        tool_beside(exe.as_deref(), "ffprobe").unwrap_or_else(|| extra.ffprobe_path.into());
     if !staging_root.is_absolute() || !ffmpeg_path.is_absolute() || !ffprobe_path.is_absolute() {
         return Err(());
     }
@@ -1490,6 +1501,18 @@ mod tests {
         out.extend_from_slice(kind);
         out.extend_from_slice(content);
         out
+    }
+
+    #[test]
+    fn a_tool_beside_the_provider_is_the_one_runtime_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = dir.path().join("provider");
+        assert_eq!(tool_beside(Some(&provider), "ffmpeg"), None);
+        assert_eq!(tool_beside(None, "ffmpeg"), None);
+        let ffmpeg = dir.path().join("ffmpeg");
+        fs::write(&ffmpeg, b"checked").unwrap();
+        assert_eq!(tool_beside(Some(&provider), "ffmpeg"), Some(ffmpeg));
+        assert_eq!(tool_beside(Some(&provider), "ffprobe"), None);
     }
 
     #[test]

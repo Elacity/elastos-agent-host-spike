@@ -1,11 +1,14 @@
 use super::{
-    gateway_router, passkey_authority, passkey_authority_with_name_role_credential,
-    test_browser_request, test_state,
+    gateway_router, passkey_authority, passkey_authority_with_name,
+    passkey_authority_with_name_role_credential, test_browser_request, test_state,
+    wallet_test_state,
 };
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
@@ -24,6 +27,16 @@ fn plain_key(dir: &Path) -> std::path::PathBuf {
     elastos_common::localhost::rooted_localhost_fs_path(dir, "ElastOS/System/Auth")
         .unwrap()
         .join("recovery-archive.key")
+}
+
+// Model a pre-migration Home. The production writer only accepts wrapped keys.
+fn seed_legacy_key(path: &Path) {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::auth_state_files::open_new_secret_file(path)
+        .unwrap()
+        .write_all(&[9; 32])
+        .unwrap();
 }
 
 async fn send(
@@ -51,7 +64,7 @@ async fn send(
         .await
         .unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
         .await
         .unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
@@ -140,7 +153,7 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     prepare(dir);
     let owner = passkey_authority(dir);
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     let (status, text) = send(
         dir,
         "POST",
@@ -151,16 +164,24 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(text.contains("wrap-keys"), "{text}");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
     assert!(!plain.with_extension("key.enc").exists());
+    let grant =
+        crate::auth::load_active_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+            .unwrap();
+    let wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(dir, &grant);
+    let token = super::issue_home_launch_token_for_auth_grant(dir, "home", &wallet).unwrap();
     let (status, _) = send(
         dir,
         "POST",
         "/api/auth/home/wrap-keys",
-        Some(&owner.home_token),
+        Some(&token),
         Some(GOOD),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
     assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
     assert!(!plain.with_extension("key.enc").exists());
 }
@@ -175,7 +196,7 @@ async fn owner_lock_and_expired_status_zeroize_the_vault() {
     let (status, text) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert_eq!(value.as_object().unwrap().len(), 4);
     assert_eq!(value["kek_backend"], "passphrase-argon2id");
     assert_eq!(value["locked"], false);
     let guest = passkey_authority_with_name_role_credential(
@@ -225,7 +246,10 @@ async fn owner_lock_and_expired_status_zeroize_the_vault() {
     .unwrap();
     grant.expires_at = crate::auth::now_ts();
     crate::auth::store_session_grant(dir, grant).unwrap();
-    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(dir.to_owned()));
+    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(
+        dir.to_owned(),
+        None,
+    ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while crate::HomeKeyVault::is_unlocked(dir) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -239,7 +263,7 @@ async fn owner_lock_and_expired_status_zeroize_the_vault() {
 
 #[tokio::test]
 async fn idle_lock_then_owner_unlock_starts_a_fresh_idle_window() {
-    use crate::home_key_custody::{check_sessions, watch_sessions};
+    use crate::home_key_custody::watch_sessions;
     use std::time::Duration;
     if !crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
         return;
@@ -260,7 +284,7 @@ async fn idle_lock_then_owner_unlock_starts_a_fresh_idle_window() {
     let expiry = grant.expires_at;
     crate::auth::store_session_grant(dir, grant).unwrap();
 
-    let watcher = tokio::spawn(watch_sessions(dir.to_owned()));
+    let watcher = tokio::spawn(watch_sessions(dir.to_owned(), None));
     let wait_for_lock = || async {
         tokio::time::timeout(Duration::from_secs(10), async {
             while crate::HomeKeyVault::is_unlocked(dir) {
@@ -273,7 +297,9 @@ async fn idle_lock_then_owner_unlock_starts_a_fresh_idle_window() {
     wait_for_lock().await;
     let (status, text) = send(dir, "POST", UNLOCK, Some(&owner.home_token), Some(GOOD)).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    check_sessions(dir, None);
+    crate::wallet_key_custody::lock_if_idle(dir, None, None)
+        .await
+        .unwrap();
     assert!(
         crate::HomeKeyVault::is_unlocked(dir),
         "unlock counts as owner activity"
@@ -301,7 +327,7 @@ fn wrap_refuses_an_owner_revoked_during_derivation() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-elastos-home-token", token.parse().unwrap());
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     let authorize = || {
         crate::api::home_lock_gateway::owner_session(dir, &headers, true)
             .map(|session| session.principal_id().to_owned())
@@ -310,6 +336,7 @@ fn wrap_refuses_an_owner_revoked_during_derivation() {
     let result = wrap(dir, Revoke(dir, &owner.session_id), authorize);
     assert!(authorize().is_err());
     assert!(result.is_err(), "wrap must recheck the signing session");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
     assert!(!plain.with_extension("key.enc").exists());
     assert_eq!(std::fs::read(plain).unwrap(), [9; 32]);
 }
@@ -348,18 +375,16 @@ async fn gateway_shutdown_locks_the_home_vault() {
     let owner = passkey_authority(dir);
     assert!(crate::HomeKeyVault::is_unlocked(dir));
     std::fs::create_dir_all(dir.join("cache")).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = format!("127.0.0.1:{port}");
+    // Home's socket is open from here on: nobody else can take its port.
+    let bound = super::super::gateway_server::bind_gateway("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = bound.addr.clone();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_addr = addr.clone();
     let task_data = dir.to_path_buf();
     let task = tokio::spawn(async move {
-        super::super::gateway_server::start_gateway_server_with_shutdown(
-            &task_addr,
+        super::super::gateway_server::serve_gateway(
+            bound,
             Some(std::sync::Arc::new(
                 elastos_runtime::provider::ProviderRegistry::new(),
             )),
@@ -415,6 +440,7 @@ async fn gateway_shutdown_locks_the_home_vault() {
 
 const UNLOCK: &str = "/api/auth/home/unlock";
 const GOOD: &str = r#"{"passphrase":"test Home passphrase"}"#;
+const WITHOUT_KIT: &str = r#"{"passphrase":"test Home passphrase","without_recovery_kit":true}"#;
 
 #[tokio::test]
 async fn only_owner_can_spend_unlock_attempts_and_changes_are_signed() {
@@ -600,10 +626,11 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
     );
     let token = super::issue_home_cli_launch_grant_for_context(dir, &context).unwrap();
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     for (action, grant, expected) in [
         ("wrap-keys", "unsigned", StatusCode::FORBIDDEN),
         ("wrap-keys", &token, StatusCode::OK),
+        ("wrap-keys", &token, StatusCode::UNPROCESSABLE_ENTITY),
         ("wrap-keys", &token, StatusCode::OK),
         ("unlock", &token, StatusCode::OK),
         ("lock", &token, StatusCode::OK),
@@ -614,25 +641,60 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
                     .header("host", "localhost:61180")
                     .header("x-elastos-home-token", grant)
                     .header("content-type", "application/json")
-                    .body(Body::from(GOOD))
+                    .body(Body::from(if action == "wrap-keys" {
+                        WITHOUT_KIT
+                    } else {
+                        GOOD
+                    }))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), expected, "{action}");
         assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action == "unlock");
-        assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
+            assert!(!plain.with_extension("key.enc").exists());
+            continue;
+        }
+        assert!(!plain.try_exists().unwrap());
+        assert!(plain.with_extension("key.enc").is_file());
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body, "This Home has no plaintext recovery key to wrap");
+            // Repeat the signed wrap with a restored copy beside the envelope.
+            seed_legacy_key(&plain);
+            continue;
+        }
+        if action == "unlock" {
+            assert_eq!(
+                crate::HomeKeyVault::archive_key(dir).unwrap().as_ref(),
+                &[9; 32]
+            );
+        }
         if expected.is_success() {
             let status = crate::api::home_lock_gateway::home_lock_status(dir).unwrap();
             if action == "wrap-keys" {
                 let auth = crate::auth::load_auth_state(dir).unwrap();
-                let event = auth.audit.last().unwrap();
-                assert_eq!(event.event_type, "auth.home.keys_wrapped");
-                assert!(event.signature.is_some());
+                // Home opens once to move the wallet key, and closes again.
+                let last = &auth.audit[auth.audit.len() - 3..];
+                let types: Vec<_> = last.iter().map(|event| &event.event_type).collect();
+                assert_eq!(
+                    types,
+                    [
+                        "auth.home.keys_wrapped",
+                        "auth.home.unlocked",
+                        "auth.home.locked"
+                    ]
+                );
+                assert!(last.iter().all(|event| event.signature.is_some()));
                 crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
             }
             assert_eq!(status.kek_backend, "passphrase-argon2id");
-            assert!(status.legacy_plaintext_keys_present);
+            assert_eq!(status.locked, action != "unlock");
+            assert!(!status.legacy_plaintext_keys_present);
         }
     }
 }
@@ -681,7 +743,7 @@ async fn key_status_and_refusals_are_never_cached() {
 }
 
 #[tokio::test]
-async fn locked_summary_keeps_the_session_and_withholds_protected_layout() {
+async fn a_locked_home_refuses_its_state_and_keeps_the_session() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
     prepare(dir);
@@ -698,24 +760,41 @@ async fn locked_summary_keeps_the_session_and_withholds_protected_layout() {
     .await;
     assert_eq!(status, StatusCode::OK);
     crate::HomeKeyVault::lock(dir);
-    let response = gateway_router(test_state(dir))
-        .oneshot(
-            test_browser_request("localhost:61180", "http://localhost:61180")
-                .uri("/api/apps/home/summary")
-                .header("x-elastos-home-token", &owner.home_token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
-        .await
-        .unwrap();
-    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(summary["authority"]["principal_id"], owner.principal_id);
-    assert!(summary["browser_state"]["layout"].is_null());
+    let token = Some(owner.home_token.as_str());
+    let change = Some(r#"{"layout":{"desktopIconsVisible":true}}"#);
+    for (method, path, body) in [
+        ("GET", "/api/apps/home/summary", None),
+        ("GET", "/api/apps/home/state", None),
+        ("POST", "/api/apps/home/state", change),
+        ("GET", "/api/apps/home/events", None),
+        ("POST", "/api/apps/home/appearance/preferences", change),
+        ("GET", "/api/apps/people/summary", None),
+        ("POST", "/api/provider/object/list", change),
+        ("GET", "/api/apps/a-later-app/anything", None),
+    ] {
+        let (status, text) = send(dir, method, path, token, body).await;
+        // A route may refuse the caller before it reaches the lock.
+        assert!(
+            matches!(status, StatusCode::LOCKED | StatusCode::FORBIDDEN),
+            "{path} {status}"
+        );
+        assert!(!text.contains(&owner.principal_id), "{path} {text}");
+    }
+    let (status, text) = send(dir, "GET", "/api/apps/home/summary", token, None).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert!(text.contains("home_locked"), "{text}");
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    // The same session opens the same state once Home is unlocked.
+    unlock_phrase(dir);
+    let (status, text) = send(dir, "GET", "/api/apps/home/summary", token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(summary["authority"]["principal_id"], owner.principal_id);
+    assert_eq!(
+        summary["browser_state"]["layout"]["desktopIconsVisible"],
+        false
+    );
+    crate::HomeKeyVault::lock(dir);
 }
 
 #[tokio::test]
@@ -812,13 +891,11 @@ async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
     crate::auth_state_files::ensure_regular_auth_parent(dir, plain.parent().unwrap()).unwrap();
     let enc = plain.with_extension("key.enc");
     let open = |dir: &Path| {
-        crate::HomeKeyVault::open(
-            dir,
-            Zeroizing::new(PHRASE.to_string()),
-            Some(&|| Ok("auth:owner-session".to_string())),
-        )
+        crate::HomeKeyVault::open(dir, Zeroizing::new(PHRASE.to_string()), || {
+            Ok("auth:owner-session".to_string())
+        })
     };
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     let error = open(dir).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -835,14 +912,56 @@ async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
     assert!(!plain.exists(), "owner unlock created a plaintext key");
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
 
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     unlock_phrase(dir);
     crate::HomeKeyVault::lock(dir);
     assert!(enc.exists());
     open(dir).unwrap();
     assert!(crate::HomeKeyVault::is_unlocked(dir));
-    assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+    assert_eq!(
+        crate::HomeKeyVault::archive_key(dir).unwrap().as_ref(),
+        &[9; 32]
+    );
+    assert!(!plain.try_exists().unwrap());
     crate::HomeKeyVault::lock(dir);
+}
+
+/// The audit record alone also says that a passphrase was in use, and the owner
+/// reads what is missing on the page and at every try.
+#[tokio::test]
+async fn the_owner_reads_which_key_file_is_missing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    crate::HomeKeyVault::lock(dir);
+    let owner = passkey_authority(dir);
+    let token = Some(owner.home_token.as_str());
+    let (status, text) = send(dir, "POST", UNLOCK, token, Some(GOOD)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    crate::HomeKeyVault::lock(dir);
+    let plain = plain_key(dir);
+    let enc = plain.with_extension("key.enc");
+    std::fs::remove_file(&enc).unwrap();
+    std::fs::remove_dir_all(dir.join("ElastOS/SystemServices/Wallet")).unwrap();
+    seed_legacy_key(&plain);
+    let lost = crate::auth::archive_custody::KEY_LOST;
+    let (status, text) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, lost)
+    );
+    for path in [UNLOCK, "/api/auth/home/wrap-keys"] {
+        let (status, text) = send(dir, "POST", path, token, Some(GOOD)).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::CONFLICT, lost),
+            "{path}"
+        );
+    }
+    let (status, _) = send(dir, "GET", "/api/apps/home/summary", token, None).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert!(!enc.exists() && plain.exists());
 }
 
 #[test]
@@ -875,18 +994,22 @@ fn shutdown_waits_for_a_detached_unlock_before_the_final_lock() {
         .unwrap();
 
     runtime.block_on(async {
+        let slots = crate::wallet_key_custody::KDF
+            .acquire_many(2)
+            .await
+            .unwrap();
         let (release, held) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || held.blocking_recv().unwrap());
-        {
-            let mut request = Box::pin(app.oneshot(request));
-            assert!(futures_util::poll!(&mut request).is_pending());
-        }
-        let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir));
+        crate::api::home_lock_gateway::detach_for_test(app.oneshot(request), slots, || {
+            tasks.admitted_for_test()
+        })
+        .await;
+        let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir, None));
         let finished_early = futures_util::poll!(&mut shutdown).is_ready();
         release.send(()).unwrap();
         blocker.await.unwrap();
         if !finished_early {
-            shutdown.await;
+            shutdown.await.unwrap();
         }
         // A barrier on the same single worker also settles the old implementation.
         tokio::task::spawn_blocking(|| ()).await.unwrap();
@@ -916,7 +1039,7 @@ async fn lock_status_matches_archive_reads_and_fails_closed_for_unsupported_keys
         ("unsupported", true, true),
     ] {
         if backend == "legacy-plaintext" {
-            crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+            seed_legacy_key(&plain);
         } else if backend == "unsupported" {
             crate::auth_state_files::write_secret_bytes_atomic(&enc, b"unsupported").unwrap();
         }
@@ -925,13 +1048,19 @@ async fn lock_status_matches_archive_reads_and_fails_closed_for_unsupported_keys
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({
-                "locked": locked, "kek_backend": backend, "legacy_plaintext_keys_present": legacy
+                "locked": locked, "kek_backend": backend,
+                "legacy_plaintext_keys_present": legacy, "later": false
             })
         );
-        assert_eq!(
-            crate::auth::reads::archive_key_state(dir).unwrap().locked,
-            locked
-        );
+        let state = crate::auth::reads::archive_key_state(dir);
+        if backend == "unsupported" {
+            let error = state.err().expect("invalid envelope must refuse reads");
+            assert!(error.is::<crate::home_key_custody::CustodyError>());
+            assert_eq!(error.to_string(), "invalid wrapped key");
+        } else {
+            assert_eq!(state.unwrap().locked, locked);
+        }
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
     }
 }
 
@@ -1023,18 +1152,20 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
     let owner = passkey_authority(dir);
     let token = super::owner_cli_home_launch_grant(dir, &owner);
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     let tasks = crate::api::home_lock_gateway::KeyTasks::default();
     let app = super::super::gateway_routes(
         test_state(dir),
         "http://localhost:61180".into(),
         tasks.clone(),
     );
-    tasks.lock_on_shutdown(dir).await;
+    tasks.lock_on_shutdown(dir, None).await.unwrap();
     let before = crate::auth::load_auth_state(dir).unwrap().audit.len();
     for action in ["wrap-keys", "lock", "unlock"] {
         if action == "lock" {
             assert!(!plain.with_extension("key.enc").exists());
+            assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
+            assert!(!crate::HomeKeyVault::is_unlocked(dir));
             unlock_phrase(dir);
         }
         let response = app
@@ -1058,6 +1189,7 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
             .await
             .unwrap();
         assert_eq!(body, "The Home gateway is shutting down");
+        assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action != "wrap-keys");
         assert!(
             crate::api::home_lock_gateway::is_displayable_home_lock_error(
                 std::str::from_utf8(&body).unwrap()
@@ -1070,4 +1202,471 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
     }
     assert!(crate::HomeKeyVault::is_unlocked(dir));
     crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn wire_u10_browser_wrap_requires_the_owner_passkey() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let plain = plain_key(dir);
+    seed_legacy_key(&plain);
+    let wrap = "/api/auth/home/wrap-keys";
+    let (status, body) = send(
+        dir,
+        "POST",
+        wrap,
+        Some(&owner.home_token),
+        Some(WITHOUT_KIT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(plain.with_extension("key.enc").is_file());
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn wire_u10_lock_and_last_sign_out_stop_the_resident() {
+    use crate::runtime::tests::{people_runtime, wait_v2_status};
+    for action in ["/api/auth/home/lock", "/api/auth/sessions/sign-out"] {
+        let (runtime, home) = people_runtime().await;
+        let runtime = std::sync::Arc::new(runtime);
+        let dir = home.path();
+        prepare(dir);
+        unlock_phrase(dir);
+        let owner = passkey_authority(dir);
+        let folder = dir.join("people");
+        let person = crate::resource_bridge::BridgePrincipal::for_test(&owner.principal_id);
+        let id = runtime
+            .start_local_with_signer(&folder, vec![], Some(person), Some("people"), None)
+            .await
+            .unwrap()
+            .0
+            .id;
+        assert_eq!(
+            wait_v2_status(&runtime, id.as_str(), true).await.status,
+            "running"
+        );
+        crate::api::agent_plane::plant_retiring_runtime(dir, runtime.clone());
+        let (status, text) = send(dir, "POST", action, Some(&owner.home_token), None).await;
+        let row = runtime.get_capsule(id.as_str()).await.unwrap();
+        runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
+        crate::api::agent_plane::release_idle_retiring(dir).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(row.status, "stopped", "{action}");
+        assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    }
+}
+
+#[tokio::test]
+async fn wire_u10_unconfirmed_stop_stays_locked_and_refuses_launch() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), b"{}").unwrap();
+    let token = Some(owner.home_token.as_str());
+    let (status, text) = send(dir, "POST", "/api/auth/home/lock", token, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        text,
+        "Home locked, but Runtime could not confirm that all apps stopped."
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    for uri in [
+        "/api/apps/home/launch",
+        "/api/home/launch/content",
+        "/api/apps/home/launch/open",
+        "/api/apps/home/launch/resident",
+    ] {
+        let (status, text) = send(dir, "POST", uri, token, Some(r#"{"target":"people"}"#)).await;
+        assert_eq!(status, StatusCode::LOCKED, "{uri} {text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["code"],
+            "home_locked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_setup_gives_a_new_home_its_first_key() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let token = Some(owner.home_token.as_str());
+    let enc = plain_key(dir).with_extension("key.enc");
+    let post = |action: &'static str| send(dir, "POST", action, token, Some(GOOD));
+    let (status, _) = post("/api/auth/home/unlock").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!enc.exists(), "unlock made a key");
+    let (status, text) = post("/api/auth/home/wrap-keys").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(enc.is_file() && !plain_key(dir).exists());
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    let first = std::fs::read(&enc).unwrap();
+    let (status, text) = post("/api/auth/home/wrap-keys").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert_eq!(std::fs::read(&enc).unwrap(), first);
+    let (status, text) = post("/api/auth/home/unlock").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn a_locked_home_refuses_an_app_start_inside_the_runtime() {
+    let (runtime, home) = crate::runtime::tests::connected_people_runtime().await;
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let folder = dir.join("people");
+    let person = || crate::resource_bridge::BridgePrincipal::for_test("person:local:owner");
+    let start =
+        || runtime.start_local_with_signer(&folder, vec![], Some(person()), Some("people"), None);
+    crate::HomeKeyVault::lock(dir);
+    let refused = start().await.err().unwrap().to_string();
+    assert!(refused.contains("home_locked"), "{refused}");
+    assert!(runtime.list_capsules().await.is_empty());
+    unlock_phrase(dir);
+    let id = start().await.unwrap().0.id;
+    assert!(runtime.lock_active_home_state().await);
+    let row = runtime.get_capsule(id.as_str()).await.unwrap();
+    assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+    crate::HomeKeyVault::lock(dir);
+}
+
+/// The lock asks nobody who started an app. One without a person, as a program
+/// beside Home starts it, is refused and is stopped like any other.
+#[tokio::test]
+async fn a_locked_home_refuses_and_stops_an_app_that_runs_for_nobody() {
+    let (runtime, home) = crate::runtime::tests::connected_people_runtime().await;
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let folder = dir.join("people");
+    let start = || runtime.start_local_with_signer(&folder, vec![], None, None, None);
+    let id = start().await.unwrap().0.id;
+    crate::HomeKeyVault::lock(dir);
+    assert!(runtime.lock_active_home_state().await);
+    let row = runtime.get_capsule(id.as_str()).await.unwrap();
+    assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+    let refused = start().await.err().unwrap().to_string();
+    assert!(refused.contains("home_locked"), "{refused}");
+    let live = runtime.list_capsules().await;
+    assert!(live.iter().all(|row| row.ended_at.is_some()));
+}
+
+#[tokio::test]
+async fn the_managed_runtime_opens_only_with_the_key_of_the_wrapped_file() {
+    use crate::api::home_lock_gateway::unlock_residents;
+    use axum::{body::Bytes, Extension};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let key = crate::HomeKeyVault::passphrase_kek(dir).unwrap();
+    let ask = |body: String| unlock_residents(Extension(Some(dir.to_owned())), Bytes::from(body));
+    crate::HomeKeyVault::lock(dir);
+    assert_eq!(ask("zz".into()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(ask("11".repeat(32)).await, StatusCode::CONFLICT);
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(ask(hex::encode(&key[..])).await, StatusCode::NO_CONTENT);
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    crate::HomeKeyVault::lock(dir);
+}
+
+/// What a managed Runtime in its own process was asked.
+#[derive(Default)]
+pub(super) struct ManagedCalls {
+    pub(super) unlock: std::sync::atomic::AtomicUsize,
+    pub(super) lock: std::sync::atomic::AtomicUsize,
+}
+
+/// A live managed Runtime for `dir` that answers key changes with these codes.
+/// Without a code for the unlock it takes the call and drops the connection.
+pub(super) async fn managed_runtime(
+    dir: &Path,
+    unlock: impl Into<Option<StatusCode>>,
+    lock: StatusCode,
+) -> std::sync::Arc<ManagedCalls> {
+    use axum::routing::{get, post};
+    use std::sync::atomic::Ordering::SeqCst;
+    let unlock = unlock.into();
+    let calls = std::sync::Arc::new(ManagedCalls::default());
+    let (opened, closed) = (calls.clone(), calls.clone());
+    let app = axum::Router::new()
+        .route("/api/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/api/auth/attach",
+            post(|| async { axum::Json(serde_json::json!({"token": "shell"})) }),
+        )
+        .route(
+            "/api/capsules/unlock-home",
+            post(move || async move {
+                opened.unlock.fetch_add(1, SeqCst);
+                unlock.expect("this process drops the connection")
+            }),
+        )
+        .route(
+            "/api/capsules/lock-home",
+            post(move || async move {
+                closed.lock.fetch_add(1, SeqCst);
+                lock
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coords = serde_json::json!({
+        "api_url": format!("http://{}", listener.local_addr().unwrap()),
+        "attach_secret": "fixture", "pid": std::process::id(),
+        "runtime_kind": crate::runtime_control::RUNTIME_KIND_MANAGED_HOME
+    });
+    crate::runtime_control::write_runtime_coords(
+        &crate::runtime_control::home_runtime_coord_path(dir),
+        &serde_json::from_value(coords).unwrap(),
+    )
+    .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    calls
+}
+
+#[tokio::test]
+async fn an_unlock_the_apps_process_refuses_closes_every_part_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let failed = "Home locked, but Runtime could not confirm that all apps stopped.";
+    let unready = "Home could not open its files for apps. Try again.";
+    for (unlock, lock, message) in [
+        (Some(StatusCode::CONFLICT), StatusCode::NO_CONTENT, unready),
+        (None, StatusCode::NO_CONTENT, unready),
+        (
+            Some(StatusCode::CONFLICT),
+            StatusCode::SERVICE_UNAVAILABLE,
+            failed,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        prepare(dir);
+        unlock_phrase(dir);
+        crate::HomeKeyVault::lock(dir);
+        let owner = passkey_authority(dir);
+        let token = Some(owner.home_token.as_str());
+        let calls = managed_runtime(dir, unlock, lock).await;
+        let (status, text) = send(dir, "POST", UNLOCK, token, Some(GOOD)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(text, message);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir), "{message}");
+        assert_eq!(calls.unlock.load(SeqCst), 1);
+        assert_eq!(calls.lock.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn lock_and_unlock_reach_the_apps_process_once_each() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    crate::HomeKeyVault::lock(dir);
+    let owner = passkey_authority(dir);
+    let token = Some(owner.home_token.as_str());
+    let done = StatusCode::NO_CONTENT;
+    let calls = managed_runtime(dir, done, done).await;
+    let (status, text) = send(dir, "POST", UNLOCK, token, Some(GOOD)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = send(dir, "POST", "/api/auth/home/lock", token, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(calls.unlock.load(SeqCst), 1);
+    assert_eq!(calls.lock.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_saved_recovery_kit_lets_an_updated_home_set_its_passphrase() {
+    const SET: &str = "/api/auth/home/wrap-keys";
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    seed_legacy_key(&plain_key(dir));
+    let owner = passkey_authority_with_name(dir, Some("owner"));
+    let token = Some(owner.home_token.as_str());
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &owner.proof_binding_id).unwrap();
+    let (status, text) = send(dir, "POST", SET, token, Some(GOOD)).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{text}");
+    assert!(text.contains("lost for good"), "{text}");
+    // Saying "saved" does not count before Home made one.
+    let early = r#"{"passphrase":"test Home passphrase","recovery_kit_saved":true}"#;
+    let (status, _) = send(dir, "POST", SET, token, Some(early)).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    // The Home works without a passphrase, so the owner can save a kit first.
+    let app = gateway_router(wallet_test_state(dir).await);
+    let export =
+        super::recovery::export_full_recovery_bundle_response(&app, dir, &owner, &principal).await;
+    assert_eq!(export.status(), StatusCode::OK);
+    // Home made a kit. It cannot know whether the file was saved, so it asks.
+    let (status, text) = send(dir, "POST", SET, token, Some(GOOD)).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{text}");
+    assert!(
+        text.contains("have their Recovery Kit file: owner"),
+        "{text}"
+    );
+    let saved = r#"{"passphrase":"test Home passphrase","recovery_kit_saved":true}"#;
+    let (status, text) = send(dir, "POST", SET, token, Some(saved)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(plain_key(dir).with_extension("key.enc").exists() && !plain_key(dir).exists());
+}
+
+#[tokio::test]
+async fn later_waits_a_week_before_the_first_reminder() {
+    use crate::api::home_lock_gateway::weeks_waiting;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    seed_legacy_key(&plain_key(dir));
+    let owner = passkey_authority(dir);
+    assert_eq!(weeks_waiting(dir), None);
+    let token = Some(owner.home_token.as_str());
+    let (status, text) = send(dir, "POST", "/api/auth/home/later", token, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"later\":true"), "{text}");
+    assert_eq!(weeks_waiting(dir), None);
+    let note = plain_key(dir).with_file_name("home-keys-later.json");
+    let days = |count: u64| {
+        let at = crate::auth::now_ts() - count * 24 * 60 * 60;
+        std::fs::write(&note, format!("{{\"at\":{at}}}")).unwrap();
+        weeks_waiting(dir)
+    };
+    assert_eq!((days(6), days(7), days(20)), (None, Some(1), Some(2)));
+    // One reminder a week, and a dismissed one stays away for that week.
+    let remind = |week| {
+        crate::notifications::weekly_home_keys_reminder(dir, "did:key:owner", week, 1)
+            .unwrap()
+            .entries
+    };
+    let first = remind(1);
+    assert_eq!((first.len(), remind(1).len()), (1, 1));
+    crate::notifications::dismiss(dir, Some("did:key:owner"), &first[0].id).unwrap();
+    assert!(remind(1).is_empty());
+    assert_eq!(remind(2).len(), 1);
+}
+
+/// The person's sign-in outlasts the lock, and a file they chose for an app
+/// does not.
+#[tokio::test]
+async fn a_file_that_a_person_chose_ends_when_home_locks() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let sharer = crate::shared_files::Sharer {
+        auth_dir: dir.to_path_buf(),
+        person: owner.principal_id.clone(),
+        session: owner.session_id.clone(),
+    };
+    unlock_phrase(dir);
+    assert!(sharer.shares());
+    crate::HomeKeyVault::lock(dir);
+    assert!(!sharer.shares());
+    unlock_phrase(dir);
+    assert!(sharer.shares());
+    crate::HomeKeyVault::lock(dir);
+}
+
+/// A program beside Home keeps its session while Home is locked. It gets no
+/// grant and no file, and it can still look at what it has.
+#[tokio::test]
+async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let mut config = crate::api::server::tests::server_config(&home).await;
+    config.data_dir = Some(dir.to_path_buf());
+    config.provider_registry = Some(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+    let session = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Capsule, None)
+        .await;
+    let app = crate::api::server::build_router(config).unwrap();
+    let ask = |method: &str, path: &str, body: serde_json::Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", session.token))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let wanted = json!({"resource": "localhost://Local/a.md", "action": "read", "reason": "x"});
+    let routes = [
+        ("POST", "/api/capability/request", wanted.clone()),
+        ("GET", "/api/capability/request/none", json!(null)),
+        ("GET", "/api/localhost/Local/a.md", json!(null)),
+        (
+            "POST",
+            "/api/provider/localhost/read",
+            json!({"path": "localhost://Local/a.md"}),
+        ),
+    ];
+    unlock_phrase(dir);
+    for (method, path, body) in &routes {
+        let open = ask(method, path, body.clone()).await;
+        assert_ne!(open, StatusCode::LOCKED, "{path}");
+    }
+    crate::HomeKeyVault::lock(dir);
+    for (method, path, body) in routes {
+        assert_eq!(ask(method, path, body).await, StatusCode::LOCKED, "{path}");
+    }
+    let list = ask("GET", "/api/capability/list", json!(null)).await;
+    assert_eq!(list, StatusCode::OK);
+    let taken_back = ask("DELETE", "/api/capability/request", json!(null)).await;
+    assert_eq!(taken_back, StatusCode::NO_CONTENT);
+}
+
+/// What a person had open is kept in memory for its page. A lock empties that,
+/// and the ways to read it or to open more are shut.
+#[tokio::test]
+async fn a_locked_home_opens_no_content_and_serves_none() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let mut config = crate::api::server::tests::server_config(&home).await;
+    config.data_dir = Some(dir.to_path_buf());
+    let shell = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Shell, None)
+        .await;
+    let app = crate::api::server::build_router(config).unwrap();
+    let ask = |method: &str, path: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let routes = [
+        ("GET", "/api/launch/some/output/out.json"),
+        ("GET", "/api/launch/some/content/a.md"),
+        ("GET", "/api/launch/some/page/index.html"),
+        ("POST", "/api/launch/open"),
+        ("POST", "/api/launch/resident"),
+        ("POST", "/api/capsules/prepare"),
+    ];
+    unlock_phrase(dir);
+    for (method, path) in routes {
+        assert_ne!(ask(method, path).await, StatusCode::LOCKED, "{path}");
+    }
+    crate::HomeKeyVault::lock(dir);
+    for (method, path) in routes {
+        assert_eq!(ask(method, path).await, StatusCode::LOCKED, "{path}");
+    }
 }

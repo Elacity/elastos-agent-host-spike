@@ -17,12 +17,16 @@ const PREBUILD = 'build the elastos-server lib-test alone';
 const CAP = "cap Rust compile memory below the runner's";
 const REMOVE = 'remove the lib-test swap';
 const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
+// In the merge queue the script repeats a failed test once, alone. Elsewhere it only starts the command.
+const REPEAT = 'python3 -I ../scripts/repeat-failed-test.py ';
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
-  'cargo test': 'cargo test --workspace --no-fail-fast',
+  'cargo test': `${REPEAT}cargo test --workspace --no-fail-fast`,
 };
 const AGENTS_CAPPED = {
-  'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
+  'build the programs of the two-Home test':
+    'cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker',
+  'cargo test with prototype-agents': `${REPEAT}cargo test --locked -p elastos-server --lib --features prototype-agents`,
 };
 const separateSelections = [
   PREBUILD,
@@ -155,7 +159,7 @@ function assertWorkspaceSelection(source) {
 test('capsule browser CI and recipe reuse the workspace test build', () => {
   assertWorkspaceSelection(shared);
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf('\n          cargo test --workspace --no-fail-fast\n');
+  const unit = job.indexOf(`\n          ${REPEAT}cargo test --workspace --no-fail-fast\n`);
   const install = job.indexOf('- name: install content boundary browser fixture');
   const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
@@ -172,7 +176,7 @@ test('only the two named separate selections leave the shared build', () => {
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
   assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          cargo test --workspace --no-fail-fast\n'),
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${REPEAT}cargo test --workspace --no-fail-fast\n`),
     'the pre-build runs before the workspace step');
   assertMemoryCap(job);
   assertSwapRemoval(job);

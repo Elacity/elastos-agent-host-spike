@@ -423,6 +423,27 @@ try {
       jump: Boolean(jump && !jump.hidden && jump.getBoundingClientRect().height > 0) };
   });
   const settled = () => frame.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const standsStill = async () => {
+    for (let last = null, now = (await scrollState()).top; now !== last;) {
+      await settled();
+      await settled();
+      [last, now] = [now, (await scrollState()).top];
+    }
+  };
+  // One movement of the reader, to its end. The browser animates a key's scroll
+  // and a wheel's by itself; two at once can jump back without Home's doing.
+  const readerGesture = async (act) => {
+    const from = await frame.evaluate(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      return { top: scroller.scrollTop, following: scroller.classList.contains("is-follow-bottom") };
+    });
+    await act();
+    await frame.waitForFunction(({ top, following }) => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      return following ? !scroller.classList.contains("is-follow-bottom") : scroller.scrollTop < top;
+    }, from, { timeout: BROWSER_WAIT_TIMEOUT_MS });
+    await standsStill();
+  };
   const atEnd = () => frame.waitForFunction(() => {
     const scroller = document.querySelector("#agent-harness-stream");
     return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
@@ -452,7 +473,13 @@ try {
   const point = await gutter();
   await page.mouse.move(point.x, point.y);
   await page.mouse.wheel(0, -400);
-  await page.waitForTimeout(400);
+  // The wheel's scroll starts and ends on its own: wait until the reader is
+  // away from the end, then until the transcript stands still.
+  await frame.waitForFunction(() => {
+    const scroller = document.querySelector("#agent-harness-stream");
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 300;
+  }, null, { timeout: BROWSER_WAIT_TIMEOUT_MS });
+  await standsStill();
   const held = await scrollState();
   assert.ok(held.fromEnd > 300, "the reader leaves during the status line");
   const first = fixture.runs.get(`run-sent-${fixture.runs.size}`);
@@ -558,10 +585,8 @@ try {
   };
   seen.smallStepsMovedPx = await readerMovesUp("ArrowUp and a 40 px wheel", async (pushChunk) => {
     for (let step = 0; step < 4; step += 1) {
-      await page.keyboard.press("ArrowUp");
-      await pushChunk();
-      await page.mouse.wheel(0, -40);
-      await pushChunk();
+      await readerGesture(async () => { await page.keyboard.press("ArrowUp"); await pushChunk(); });
+      await readerGesture(async () => { await page.mouse.wheel(0, -40); await pushChunk(); });
     }
   }, async () => {
     await focusTranscriptAWhileAgo();
@@ -655,16 +680,22 @@ try {
     const box = await room.locator("#agent-harness-stream").boundingBox();
     assert.ok(box && box.width > 40 && box.height > 200, `the transcript can show a scrollbar: ${JSON.stringify(box)}`);
     await page.mouse.move(box.x + box.width - 40, box.y + box.height / 2);
-    const startTop = (await scrollState()).top;
-    await page.mouse.wheel(0, -40);
-    await frame.waitForFunction(top => document.querySelector("#agent-harness-stream").scrollTop < top - 10,
-      startTop, { timeout: 5000 });
-    await room.locator("[data-agent-jump-latest]").click();
-    await frame.waitForFunction(() => {
+    // The reply's last words can still grow the transcript, so a position read
+    // before the wheel says nothing. The reader has left the end when follow is off.
+    const leftTheEnd = () => frame.waitForFunction(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      return !scroller.classList.contains("is-follow-bottom")
+        && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 10;
+    }, null, { timeout: 5000 });
+    const backAtTheEnd = () => frame.waitForFunction(() => {
       const scroller = document.querySelector("#agent-harness-stream");
       return scroller.classList.contains("is-follow-bottom")
         && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 8;
     }, null, { timeout: 5000 });
+    await page.mouse.wheel(0, -40);
+    await leftTheEnd();
+    await room.locator("[data-agent-jump-latest]").click();
+    await backAtTheEnd();
     thumbDrag = {
       // The native overlay thumb is inset from the outer edge of the scrollport.
       x: Math.round(box.x + box.width - 6),
@@ -689,6 +720,24 @@ try {
     // fade. Rest the pointer on the thumb now, before them. A hover is neither
     // a pointerdown nor a scroll, so sampling still starts with the drag.
     await page.mouse.move(thumbDrag.x, thumbDrag.startY);
+    // It can have faded before the pointer came. Scroll once more under the
+    // pointer, away from the end and back: the thumb shows again and stays.
+    await page.mouse.wheel(0, -40);
+    await leftTheEnd();
+    // The reply's last words can move the end away in between, further than one
+    // movement goes. Then the reader moves again. Each movement is left to end:
+    // the room follows again only when the reader has rested at the end.
+    for (let follows = false, limit = Date.now() + 5000; !follows;) {
+      await page.mouse.wheel(0, 400);
+      await standsStill();
+      const rested = await frame.waitForFunction(() => {
+        const scroller = document.querySelector("#agent-harness-stream");
+        if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 8) return "away";
+        return scroller.classList.contains("is-follow-bottom") && "follows";
+      }, null, { timeout: Math.max(1, limit - Date.now()) });
+      follows = await rested.jsonValue() === "follows";
+    }
+    await backAtTheEnd();
   }, { sampleOnInput: true });
   await frame.evaluate(() => {
     const scroller = document.querySelector("#agent-harness-stream");

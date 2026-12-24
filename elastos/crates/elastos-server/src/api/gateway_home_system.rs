@@ -419,7 +419,7 @@ async fn build_home_summary(
                         .await
                         .unwrap_or_default()
                 });
-            let contact_authority = load_configured_contact_authority_for_context(
+            let contact_authority = contact_authority_to_open_home(
                 &state.data_dir,
                 context,
                 state.collaboration_discovery_service.as_ref(),
@@ -551,11 +551,8 @@ pub(super) async fn people_summary(
     let community_names = community_member_names_or_none(&state).await;
     match tokio::task::spawn_blocking(move || {
         let mut state = home_state(&data_dir);
-        let contact_authority = load_configured_contact_authority_for_context(
-            &data_dir,
-            &context,
-            discovery_service.as_ref(),
-        )?;
+        let contact_authority =
+            contact_authority_to_open_home(&data_dir, &context, discovery_service.as_ref())?;
         apply_profile_people_authority(
             &mut state.people,
             contact_authority.as_ref().map(|authority| &authority.store),
@@ -581,9 +578,12 @@ pub(super) async fn people_summary(
         };
         // The local Profile DID, so People can show "Your DID" and copy it.
         // It is deliberately not part of `identity`, which never carries DIDs.
-        let profile_id = contact_authority
-            .as_ref()
-            .map(|authority| authority.profile.document().profile_did.clone());
+        // It is there without a community service, which contacts need.
+        let profile_id = match contact_authority.as_ref() {
+            Some(authority) => Some(authority.profile.document().profile_did.clone()),
+            None => profile_to_open_home(&data_dir, &context)
+                .map(|profile| profile.document().profile_did.clone()),
+        };
         Ok::<_, anyhow::Error>(serde_json::json!({
             "schema": "elastos.people.summary/v1",
             "identity": identity.without_device_identity(),
@@ -1187,6 +1187,38 @@ pub(super) fn load_configured_contact_authority_for_context(
     configured_contact_authority_from_profile(data_dir, context, discovery_service, profile)
         .map(Some)
 }
+/// The person's Profile for what Home shows or opens. One that cannot be read
+/// counts as none there, so that Home, its Inbox and every app still open. An
+/// action that needs the Profile reads it itself, and is refused.
+pub(super) fn profile_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> Option<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument> {
+    load_profile_authority_for_context(data_dir, context).unwrap_or_else(|error| {
+        tracing::warn!("Home opens without this person's Profile: {error:#}");
+        None
+    })
+}
+
+/// [`load_configured_contact_authority_for_context`] for what Home shows or
+/// opens, by the rule of [`profile_to_open_home`].
+pub(super) fn contact_authority_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    discovery_service: Option<
+        &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    >,
+) -> anyhow::Result<Option<ConfiguredContactAuthority>> {
+    let Some(service) = discovery_service else {
+        return Ok(None);
+    };
+    profile_to_open_home(data_dir, context)
+        .map(|profile| {
+            configured_contact_authority_from_profile(data_dir, context, service, profile)
+        })
+        .transpose()
+}
+
 pub(super) fn configured_contact_authority_from_profile(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -1412,6 +1444,7 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
 #[derive(Deserialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
+    after: Option<u64>,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1434,9 +1467,19 @@ pub(super) async fn home_v2_frame(
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &token, &app).await
+        managed_frame_nodes(&state.data_dir, &context, &token, &app, query.after).await
     };
-    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
+    if query.after.is_some() {
+        // The sign-in can end while this read waits, so ask the same gate again.
+        if let Err(err) = gateway_home_token::require_frame_launch(&state.data_dir, &headers) {
+            return home_error_response(err);
+        }
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "revision": revision, "nodes": nodes })),
+    )
+        .into_response()
 }
 
 pub(super) async fn home_v2_frame_press(
@@ -1444,7 +1487,27 @@ pub(super) async fn home_v2_frame_press(
     headers: HeaderMap,
     Json(press): Json<crate::api::routes::ResidentFramePress>,
 ) -> Response {
-    forward_frame_input(&state, &headers, || Ok(press), "press").await
+    forward_frame_input(
+        &state,
+        &headers,
+        async { Ok::<_, StatusCode>(press) },
+        "press",
+    )
+    .await
+}
+
+pub(super) async fn home_v2_frame_picker(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        crate::api::routes::ResidentFramePicker::parse(request),
+        "picker",
+    )
+    .await
 }
 
 pub(super) async fn home_v2_frame_submit(
@@ -1455,7 +1518,7 @@ pub(super) async fn home_v2_frame_submit(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameSubmit::parse(&body),
+        async { crate::api::routes::ResidentFrameSubmit::parse(&body) },
         "submit",
     )
     .await
@@ -1469,16 +1532,16 @@ pub(super) async fn home_v2_frame_change(
     forward_frame_input(
         &state,
         &headers,
-        || crate::api::routes::ResidentFrameChange::parse(&body),
+        async { crate::api::routes::ResidentFrameChange::parse(&body) },
         "change",
     )
     .await
 }
 
-async fn forward_frame_input<T: serde::Serialize>(
+async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
     state: &GatewayState,
     headers: &HeaderMap,
-    input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
+    input: impl Future<Output = Result<T, E>>,
     kind: &str,
 ) -> Response {
     let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, headers)
@@ -1489,7 +1552,8 @@ async fn forward_frame_input<T: serde::Serialize>(
     if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    let input = match input() {
+    // Poll the body only after verifying the Home token and its proof binding.
+    let input = match input.await {
         Ok(input) => input,
         Err(refusal) => return refusal.into_response(),
     };
@@ -1515,6 +1579,10 @@ async fn forward_frame_input<T: serde::Serialize>(
             coords.api_url.trim_end_matches('/')
         ))
         .bearer_auth(shell)
+        .header(
+            crate::api::routes::PICKER_SESSION_HEADER,
+            context.session_id(),
+        )
         .json(&input)
         .send()
         .await
@@ -1523,6 +1591,13 @@ async fn forward_frame_input<T: serde::Serialize>(
     };
     let status = response.status();
     if status == StatusCode::OK {
+        if kind == "picker" {
+            let bytes = frame_bytes(response).await;
+            return match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => unavailable(),
+            };
+        }
         let key = match kind {
             "submit" => "submitted",
             "change" => "changed",
@@ -2023,17 +2098,21 @@ async fn ask_resident_frame(
     shell: &str,
     principal: &str,
     app: &str,
+    after: Option<u64>,
 ) -> FrameAnswer {
-    let Ok(response) = client
+    let request = client
         .get(format!(
             "{}/api/residents/frame",
             api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .query(&[("app", app), ("principal", principal)])
-        .send()
-        .await
-    else {
+        .query(&[("app", app), ("principal", principal)]);
+    let request = if let Some(after) = after {
+        request.query(&[("after", after)])
+    } else {
+        request
+    };
+    let Ok(response) = request.send().await else {
         return FrameAnswer::Other;
     };
     if response.status() == StatusCode::UNAUTHORIZED {
@@ -2056,6 +2135,7 @@ async fn managed_frame_nodes(
     context: &HomeLaunchTokenContext,
     home_token: &str,
     app: &str,
+    after: Option<u64>,
 ) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
         return (0, Vec::new());
@@ -2066,7 +2146,7 @@ async fn managed_frame_nodes(
     else {
         return (0, Vec::new());
     };
-    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
         FrameAnswer::Frame(revision, nodes) => (revision, nodes),
         FrameAnswer::Other => (0, Vec::new()),
         FrameAnswer::Unauthorized => {
@@ -2076,7 +2156,8 @@ async fn managed_frame_nodes(
             else {
                 return (0, Vec::new());
             };
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+            // The first try may have used up the wait, so this one answers at once.
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, None).await {
                 FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
@@ -3147,8 +3228,7 @@ fn apply_services_peer_authority(
     >,
     services: &mut HomeServicesSummary,
 ) -> anyhow::Result<()> {
-    let authority =
-        load_configured_contact_authority_for_context(data_dir, context, discovery_service)?;
+    let authority = contact_authority_to_open_home(data_dir, context, discovery_service)?;
     let read = authority
         .as_ref()
         .map(|authority| authority.store.read_only_snapshot())
@@ -3243,7 +3323,9 @@ pub(super) async fn people_profile_update(
                 &principal,
                 context.session_id(),
                 &req.display_name,
-            )
+            )?;
+            let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+            crate::principal_did::bind_active(&auth_dir, context.session_id()).map(|_| ())
         })();
         if let Err(err) = initialized {
             return home_error_response(err);
@@ -6674,7 +6756,7 @@ async fn home_realtime_snapshot(
     let mut home_state = tokio::task::spawn_blocking(move || home_state(&data_dir))
         .await
         .unwrap_or_default();
-    let contact_authority = load_configured_contact_authority_for_context(
+    let contact_authority = contact_authority_to_open_home(
         &state.data_dir,
         context,
         state.collaboration_discovery_service.as_ref(),
@@ -7907,7 +7989,7 @@ fn home_browser_state_uri(context: &HomeLaunchTokenContext) -> String {
     )
 }
 
-fn home_browser_state(
+pub(super) fn home_browser_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<HomeBrowserStateSummary> {
@@ -8031,6 +8113,25 @@ fn write_home_state_object_resolved(
     crate::auth::write_principal_root_object_resolved(data_dir, resolved, object_uri, path, bytes)
 }
 
+/// A page that closes, or that got no answer in time, sends its next save while
+/// the last may still arrive. The page writes into each part which browser
+/// changed it and when; only two changes of one browser are compared.
+fn is_earlier_home_change(
+    sent: &Option<serde_json::Value>,
+    kept: &Option<serde_json::Value>,
+) -> bool {
+    let (Some(sent), Some(kept)) = (sent, kept) else {
+        return false;
+    };
+    let (sent, kept) = (&sent["saved"], &kept["saved"]);
+    sent["by"].is_string()
+        && sent["by"] == kept["by"]
+        && sent["at"]
+            .as_u64()
+            .zip(kept["at"].as_u64())
+            .is_some_and(|(sent, kept)| sent < kept)
+}
+
 fn home_save_browser_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -8040,13 +8141,25 @@ fn home_save_browser_state(
     gateway_assistant_workspace_v2::preserve_legacy_home_agent(data_dir, context, &mut input)?;
     let mut state = home_browser_state(data_dir, context)?;
     if let Some(layout) = input.layout {
-        state.layout = layout;
+        if !is_earlier_home_change(&layout, &state.layout) {
+            state.layout = layout;
+        }
     }
     if let Some(session) = input.session {
-        state.session = session;
+        if !is_earlier_home_change(&session, &state.session) {
+            state.session = session;
+        }
     }
     if let Some(recent_targets) = input.recent_targets {
-        state.recent_targets = sanitize_recent_targets(recent_targets);
+        // The list names its change in an entry of its own, which is no target.
+        let change = recent_targets
+            .iter()
+            .filter_map(|entry| serde_json::from_str::<serde_json::Value>(entry).ok())
+            .find(|entry| entry["saved"].is_object());
+        if !is_earlier_home_change(&change, &state.recent_change) {
+            state.recent_targets = sanitize_recent_targets(recent_targets);
+            state.recent_change = change;
+        }
     }
     sanitize_home_browser_state_targets(data_dir, &mut state);
     let bytes = serde_json::to_vec_pretty(&state)?;
@@ -8638,7 +8751,9 @@ fn sanitize_home_session_targets(
             .is_some_and(|target| known_targets.contains(target))
     });
     if windows.is_empty() && !retains_agent {
-        return None;
+        // The change that closed the last window is still the later one.
+        let saved = session.get("saved")?;
+        return Some(serde_json::json!({ "windows": [], "saved": saved }));
     }
     Some(session)
 }
@@ -8667,7 +8782,12 @@ pub(super) async fn home_runtime_ensure(
         return home_error_response(err);
     }
 
-    Json(ensure_home_runtime(&state.data_dir).await).into_response()
+    let runtime = ensure_home_runtime(&state.data_dir).await;
+    let context = gateway_home_token::require_home_token_context(&state.data_dir, &headers);
+    if let (true, Ok(context)) = (runtime.running, context) {
+        super::gateway_home_runtime::prepare_home_apps(&state.data_dir, &context);
+    }
+    Json(runtime).into_response()
 }
 
 pub(super) async fn system_summary(
@@ -8679,6 +8799,16 @@ pub(super) async fn system_summary(
             Ok(authority) => authority,
             Err(err) => return system_error_response(err),
         };
+    // System keeps asking on this answer. It reloads on the new version, and a
+    // reload must not meet Home's second start. system.js knows this sentence.
+    #[cfg(unix)]
+    if crate::update_controller::home_update_unsettled(&state.data_dir) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Home is finishing the update.",
+        )
+            .into_response();
+    }
     let context = authority.home_launch_context();
 
     let host_log_allowed = acts_for_host(&state.data_dir, context.proof_binding_id());
@@ -10776,6 +10906,7 @@ mod stored_root_tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:parent-store-services".to_string(),
             session_id: "auth:parent-store-services".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -12280,6 +12411,7 @@ mod home_frame_binding_tests {
             schema: AuthSessionGrantV1::SCHEMA.into(),
             grant_id: "grant:guest".into(),
             session_id: "auth:guest".into(),
+            principal_did: None,
             principal_id: guest.principal_id,
             proof_binding_id: guest.proof_binding_id,
             issued_at: now,

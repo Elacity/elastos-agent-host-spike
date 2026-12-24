@@ -1801,7 +1801,7 @@ fn recovery_bundle_for_authority(
     .unwrap();
     json!({
         "schema":"elastos.full-recovery-bundle/v1", "bundle_id":"bundle:relay-retirement",
-        "principal_id":kit.principal_id, "localhost_root":kit.localhost_root,
+        "principal_id":kit.principal_id.clone(), "localhost_root":kit.localhost_root.clone(),
         "data_kit":kit, "wallet_recovery_keys":[]
     })
 }
@@ -2856,13 +2856,8 @@ async fn held_attach_server(
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !done() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"));
+    let done = comes_without_a_later_look(async || done()).await;
+    assert!(done, "{what}");
 }
 
 /// A window that waits on another window's mint in flight is recorded too:

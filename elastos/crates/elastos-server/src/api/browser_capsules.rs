@@ -21,6 +21,13 @@ const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-r
 const BROWSER_CAPSULE_COOP: &str = "same-origin";
 const BROWSER_CAPSULE_COEP: &str = "require-corp";
 const BROWSER_CAPSULE_DOCUMENT_CORP: &str = "cross-origin";
+/// sha256 of the inline retry in `capsules/system/browser/index.html`.
+/// Script-src has no unsafe-inline. The second hash is the same script with
+/// the leading newline removed, which some browsers hash instead.
+const SYSTEM_CUTOVER_RETRY_SCRIPT_HASH: &str = concat!(
+    "'sha256-6SMAyvqq2hjfRdIl0qkd8YG4s4NmqdD78qAExQMKd50=' ",
+    "'sha256-iRLx+r5z/L9V3WFd0tN+/Do8bl5SKRSl8C2XbAk1Gks='"
+);
 const BROWSER_CAPSULE_ASSET_CORP: &str = "cross-origin";
 const BROWSER_CAPSULE_OPAQUE_ORIGIN: &str = "null";
 
@@ -40,16 +47,18 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub entrypoint: String,
     /// Capsule-relative icon directory as declared in the manifest.
     pub icon: Option<String>,
-    /// True only for Bus v2 component capsules attached as a Home typed frame.
+    /// True only for resident component capsules attached as a Home typed frame.
     pub typed_frame: bool,
 }
 
 pub(in crate::api) fn is_typed_frame_contract(
     runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
     bus_contract: Option<&str>,
+    wit_interfaces: &BTreeMap<String, String>,
 ) -> bool {
     runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
-        && bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        && (bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+            || !wit_interfaces.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +108,7 @@ pub async fn serve_home_asset(
     AxumPath(path): AxumPath<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    serve_browser_capsule_asset(
+    serve_checked_capsule_asset(
         &state.data_dir,
         &headers,
         HOME_CAPSULE_ID,
@@ -145,7 +154,7 @@ pub async fn serve_browser_app_asset(
             StatusCode::NOT_FOUND.into_response()
         };
     }
-    serve_browser_capsule_asset(
+    serve_checked_capsule_asset(
         &state.data_dir,
         &headers,
         &app,
@@ -215,7 +224,22 @@ async fn serve_browser_capsule_path(
     app: &str,
     requested_path: Option<&str>,
 ) -> Response {
-    serve_browser_capsule_asset(data_dir, request_headers, app, requested_path, None).await
+    serve_checked_capsule_asset(data_dir, request_headers, app, requested_path, None).await
+}
+
+/// A file whose check failed is an empty 404, with no bytes of the app.
+async fn serve_checked_capsule_asset(
+    data_dir: &Path,
+    request_headers: &axum::http::HeaderMap,
+    app: &str,
+    requested_path: Option<&str>,
+    raw_query: Option<&str>,
+) -> Response {
+    crate::setup::check_page_until_update_ends(data_dir, || {
+        serve_browser_capsule_asset(data_dir, request_headers, app, requested_path, raw_query)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn serve_browser_capsule_asset(
@@ -224,51 +248,49 @@ async fn serve_browser_capsule_asset(
     app: &str,
     requested_path: Option<&str>,
     raw_query: Option<&str>,
-) -> Response {
+) -> anyhow::Result<Response> {
     if app == "documents"
         && requested_path
             .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
     {
-        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+        return Ok((StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response());
     }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
-        return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
+        return Ok((StatusCode::NOT_FOUND, "Browser capsule not found").into_response());
     }
 
-    let Ok(admission) = crate::setup::admit_browser_capsule_folder(data_dir, app).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let admission = crate::setup::admit_browser_capsule_folder(data_dir, app).await?;
     let data_dir = admission.data_dir();
     let capsule = match resolve_browser_capsule(data_dir, app) {
         Ok(capsule) => capsule,
         Err(_) if requested_path.is_some() => {
             match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap()) {
                 Ok(capsule) => capsule,
-                Err(status) => return (status, "Browser capsule not found").into_response(),
+                Err(status) => return Ok((status, "Browser capsule not found").into_response()),
             }
         }
-        Err(status) => return (status, "Browser capsule not found").into_response(),
+        Err(status) => return Ok((status, "Browser capsule not found").into_response()),
     };
 
     let relative_path = requested_path.unwrap_or(&capsule.entrypoint);
     if validate_file_path(relative_path).is_err() {
-        return (StatusCode::BAD_REQUEST, "Invalid file path").into_response();
+        return Ok((StatusCode::BAD_REQUEST, "Invalid file path").into_response());
     }
 
     let installed_root = match tokio::fs::canonicalize(installed_capsules_root(data_dir)).await {
         Ok(path) => path,
-        Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        Err(_) => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
     let capsule_root = match tokio::fs::canonicalize(&capsule.root).await {
         Ok(path) if path.starts_with(&installed_root) => path,
-        _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
     if is_declared_content_icon_path(&capsule, app, relative_path)
         && strict_declared_content_icon_path(&capsule_root, relative_path)
             .await
             .is_err()
     {
-        return (StatusCode::NOT_FOUND, "File not found").into_response();
+        return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
     }
 
     // The connector's locked SDK is a sibling of browser/. This one asset has
@@ -278,17 +300,17 @@ async fn serve_browser_capsule_asset(
         && capsule.root.ends_with("browser")
     {
         let Some(root) = capsule.root.parent() else {
-            return (StatusCode::NOT_FOUND, "File not found").into_response();
+            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
         };
         let root = match tokio::fs::canonicalize(root).await {
             Ok(path) if path.starts_with(&installed_root) => path,
-            _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+            _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
         };
         if strict_declared_content_icon_path(&root, relative_path)
             .await
             .is_err()
         {
-            return (StatusCode::NOT_FOUND, "File not found").into_response();
+            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
         }
         root
     } else {
@@ -296,11 +318,9 @@ async fn serve_browser_capsule_asset(
     };
     let asset_path = match tokio::fs::canonicalize(asset_root.join(relative_path)).await {
         Ok(path) if path.starts_with(&asset_root) => path,
-        _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
     };
-    let Ok(bytes) = admission.read_asset(asset_path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let bytes = admission.read_asset(asset_path).await?;
     let resource_policy =
         if relative_path == capsule.entrypoint && app != super::gateway::HOME_CAPSULE_ID {
             BROWSER_CAPSULE_DOCUMENT_CORP
@@ -354,7 +374,7 @@ async fn serve_browser_capsule_asset(
                     headers.insert("content-security-policy", policy.parse().unwrap());
                 }
             }
-            return response;
+            return Ok(response);
         }
     }
     let mut response = (
@@ -389,7 +409,7 @@ async fn serve_browser_capsule_asset(
             headers.insert("content-security-policy", policy.parse().unwrap());
         }
     }
-    response
+    Ok(response)
 }
 
 /// `GET /launch/:id/page/*path`: a file of the page a kept launch was opened
@@ -509,8 +529,11 @@ fn shell_content_security_policy(
     };
     let script_source = if is_home_host {
         "'self'".to_string()
-    } else {
+    } else if app == "system" && entrypoint {
         // WebKit does not match 'self' after the sandbox makes the origin opaque.
+        // The hash is System's cutover retry. Other inline scripts stay refused.
+        format!("'self' 'wasm-unsafe-eval' {home_source} {SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}")
+    } else {
         format!("'self' 'wasm-unsafe-eval' {home_source}")
     };
     Some(format!(
@@ -575,6 +598,7 @@ pub(super) fn list_launchable_browser_capsules_for(
             && is_typed_frame_contract(
                 manifest.runtime_abi.as_ref(),
                 manifest.bus_contract.as_deref(),
+                &manifest.wit_interfaces,
             );
         let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
             Ok(capsule) => capsule.manifest,
@@ -593,6 +617,7 @@ pub(super) fn list_launchable_browser_capsules_for(
             && is_typed_frame_contract(
                 manifest.runtime_abi.as_ref(),
                 manifest.bus_contract.as_deref(),
+                &manifest.wit_interfaces,
             );
         capsules.insert(
             manifest.name.clone(),
@@ -829,6 +854,7 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
@@ -854,6 +880,46 @@ mod tests {
         let manifest = load_capsule_manifest(&source, "documents").unwrap();
         assert!(manifest.is_component_capsule());
         assert!(load_browser_capsule(&source, "documents").is_none());
+    }
+
+    #[test]
+    fn system_document_csp_allows_only_its_cutover_retry_script() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../capsules/system/browser/index.html");
+        let html = fs::read_to_string(page).unwrap();
+        let marker = "<script type=\"module\" data-system-cutover-retry>";
+        let start = html.find(marker).expect("cutover retry script");
+        let rest = &html[start + marker.len()..];
+        let script = &rest[..rest.find("</script>").expect("script end")];
+        let digest = sha2::Sha256::digest(script.as_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
+        let exact = format!("'sha256-{encoded}'");
+        let stripped = script
+            .strip_prefix('\n')
+            .expect("cutover retry script starts with a newline");
+        assert_ne!(stripped.len(), script.len());
+        let stripped_digest = sha2::Sha256::digest(stripped.as_bytes());
+        let stripped_encoded = base64::engine::general_purpose::STANDARD.encode(stripped_digest);
+        let stripped_exact = format!("'sha256-{stripped_encoded}'");
+        assert!(
+            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&exact),
+            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
+        );
+        assert!(
+            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&stripped_exact),
+            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
+        );
+        let policy =
+            shell_content_security_policy(&test_request_headers(), "system", true, false).unwrap();
+        assert!(policy.contains(&exact));
+        assert!(policy.contains(&stripped_exact));
+        assert!(policy.contains(SYSTEM_CUTOVER_RETRY_SCRIPT_HASH));
+        let asset =
+            shell_content_security_policy(&test_request_headers(), "system", false, false).unwrap();
+        assert!(!asset.contains("sha256-"));
+        let home =
+            shell_content_security_policy(&test_request_headers(), "home", true, false).unwrap();
+        assert!(!home.contains("sha256-"));
     }
 
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
@@ -1130,7 +1196,7 @@ mod tests {
             "export const version = 1;\n",
         )
         .unwrap();
-        let first = serve_browser_capsule_asset(
+        let first = serve_checked_capsule_asset(
             data_dir.path(),
             &test_request_headers(),
             "test-browser",
@@ -1154,7 +1220,7 @@ mod tests {
             .to_string();
         let mut headers = test_request_headers();
         headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
-        let again = serve_browser_capsule_asset(
+        let again = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1168,7 +1234,7 @@ mod tests {
             "export const version = 2;\n",
         )
         .unwrap();
-        let changed = serve_browser_capsule_asset(
+        let changed = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1234,7 +1300,7 @@ mod tests {
         )
         .unwrap();
         let mut headers = test_request_headers();
-        let first = serve_browser_capsule_asset(
+        let first = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1256,7 +1322,7 @@ mod tests {
             .starts_with("sandbox allow-scripts allow-forms allow-downloads; "));
         assert!(!policy.to_str().unwrap().contains("allow-popups"));
         headers.insert("if-none-match", first.headers()["etag"].clone());
-        let cached = serve_browser_capsule_asset(
+        let cached = serve_checked_capsule_asset(
             data_dir.path(),
             &headers,
             "test-browser",
@@ -1479,7 +1545,7 @@ mod tests {
         assert!(refused.is_err());
 
         fs::write(path, b"changed").unwrap();
-        let response = serve_browser_capsule_asset(
+        let response = serve_checked_capsule_asset(
             data,
             &headers,
             "home-gui",
@@ -1532,6 +1598,8 @@ mod tests {
             let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
             (status, body.unwrap())
         };
+        // On a coarse clock the save must not share its moment with this folder.
+        crate::setup::wait_until_browser_stamps_are_stable(&auth);
         let state = auth.join("auth-state.json");
         let saved = state.clone();
         crate::setup::during_next_browser_check(&home.data, move || {

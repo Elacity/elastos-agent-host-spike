@@ -14,6 +14,7 @@ name: Example gates (nightly)
 # First slice: non-strict and without a browser. A gate whose browser smoke
 # cannot run ends "INCOMPLETE, the parts that ran passed" and exits 0. The
 # smokes are added once this has run for a week and its times are known.
+# The last job is no example: it runs the static release build of `elastos`.
 on:
   schedule:
     # 03:43 Bangkok, after the main workflow's nightly run.
@@ -124,3 +125,42 @@ jobs:
           rm -f gate.log selfcheck.log
           git status --porcelain
           test -z "$(git status --porcelain)"
+
+  # CC-1: Linux releases ship a static musl `elastos`. This builds that program
+  # and lets it create, build, sign and preview a new app with only its app
+  # worker and Rust beside it: an empty HOME, an empty crate cache and no
+  # checkout in reach.
+  app-journey-musl:
+    name: app-journey-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CI_APT_PACKAGES: musl-tools
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      # Only the link time differs from a release: no features, no test hooks.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
+      - name: install the musl toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: build the static program
+        run: |
+          cd elastos
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release \
+            --target x86_64-unknown-linux-musl -p elastos-server --bin elastos \
+            -p elastos-component-worker --bin elastos-component-worker
+      - name: create, build, sign and preview new apps with it
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          program="$RUNNER_TEMP/target/x86_64-unknown-linux-musl/release/elastos"
+          file "$program" | grep -E 'static(ally|-pie) linked'
+          python3 scripts/v3-acceptance/app_journey.py "$program"
+          python3 scripts/v3-acceptance/kit_journey.py "$program"

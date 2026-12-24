@@ -19,10 +19,10 @@
       "version": "0.1.0",
       "description": "Upload a file into Library, protect it, and list copies at a price",
       "methods": [
-        { "id": "library.roots", "description": "Find the Library folder to upload into.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "elastos://object/*", "operation": "roots" },
-        { "id": "library.stat", "description": "Confirm the uploaded file before protecting it.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "elastos://object/*", "operation": "stat" },
-        { "id": "content.protect_and_list", "description": "Protect the uploaded file and list copies at a price.", "risk": "write", "approval": "user", "audit": "full", "resource": "elastos://object/*", "operation": "publish" },
-        { "id": "creator.public_ipfs.read", "description": "Read whether this Home shares minted assets' metadata on public IPFS, and whether its public IPFS node is ready.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "elastos://creator/public-ipfs", "operation": "read" }
+        { "id": "library.roots", "description": "Find the Library folder to upload into.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "localhost://object/*", "operation": "roots" },
+        { "id": "library.stat", "description": "Confirm the uploaded file before protecting it.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "localhost://object/*", "operation": "stat" },
+        { "id": "content.protect_and_list", "description": "Protect the uploaded file and list copies at a price.", "risk": "write", "approval": "user", "audit": "full", "resource": "localhost://object/*", "operation": "publish" },
+        { "id": "creator.public_ipfs.read", "description": "Read whether this Home shares minted assets' metadata on public IPFS, and whether its public IPFS node is ready.", "risk": "read", "approval": "runtime_policy", "audit": "summary", "resource": "localhost://creator/public-ipfs", "operation": "read" }
       ]
     }
   ],

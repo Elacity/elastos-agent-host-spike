@@ -465,6 +465,11 @@ fn synthetic(seed: u8, dirty: bool) -> (Vec<Observation>, GitIdentity) {
                     bundle_lab_cid: synthetic_bundle_cid(&[seed, 4]),
                 },
             },
+            Observation::Native {
+                role: "elastos-component-worker".into(),
+                sha256: sha256(&[seed, 5]),
+                path: None,
+            },
         ],
         GitIdentity {
             commit: format!("{seed:040x}"),
@@ -522,6 +527,7 @@ fn versions_receipt_binds_current_run() {
         assert_eq!(document["repository"], serde_json::to_value(git).unwrap());
         assert_eq!(document["runtime_sha256"], sha256(&[seed, 1]));
         assert_eq!(document["localhost_provider_sha256"], sha256(&[seed, 2]));
+        assert_eq!(document["app_worker_sha256"], sha256(&[seed, 5]));
         assert_eq!(
             document["probes"][0]["component_sha256"],
             sha256(&[seed, 3])
@@ -621,6 +627,7 @@ fn versions_receipt_rejects_incomplete_identity() {
         (0, "missing Runtime SHA-256"),
         (1, "missing localhost-provider SHA-256"),
         (2, "missing launched probe identity: default"),
+        (3, "missing elastos-component-worker SHA-256"),
     ] {
         let mut missing = observations.clone();
         missing.remove(index);
@@ -712,6 +719,7 @@ fn versions_receipt_rejects_incomplete_identity() {
         (0, "conflicting elastos SHA-256"),
         (1, "conflicting localhost-provider SHA-256"),
         (2, "conflicting probe identity: default"),
+        (3, "conflicting elastos-component-worker SHA-256"),
     ] {
         let (other, _) = synthetic(2, false);
         refusal(
@@ -1310,8 +1318,8 @@ fn versions_receipt_fails_when_every_probe_row_is_skipped() {
         .collect();
     assert_eq!(
         natives.len(),
-        2,
-        "the skipped case still has both native hashes"
+        3,
+        "the skipped case still has every native hash"
     );
     let names = ["ungranted_effect_is_refused", "granted_read_succeeds"];
     let mut listed = String::new();
@@ -2491,7 +2499,8 @@ fn no_installed_runtime_leaves_the_receipt_unchanged() {
 fn receipt_without_an_installed_runtime_has_exactly_these_fields() {
     use agent_conformance::report::STAGED_BUNDLE_SCOPE;
     // The whole list, so a field added under any name shows up here.
-    const FIELDS: [&str; 24] = [
+    const FIELDS: [&str; 25] = [
+        "app_worker_sha256",
         "build_only_probes",
         "cargo_success",
         "command_success",

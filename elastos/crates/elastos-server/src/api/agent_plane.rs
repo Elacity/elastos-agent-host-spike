@@ -953,6 +953,13 @@ async fn grant_if_asker_is_live(
                 if !crate::agents::owner_is_admin_now(dir, &owner).unwrap_or(false) {
                     return (StatusCode::FORBIDDEN, crate::agents::OWNER_NOT_ADMIN).into_response();
                 }
+                if request.principal_did.is_none() {
+                    return (
+                        StatusCode::CONFLICT,
+                        "the agent that asks has no identity of its own",
+                    )
+                        .into_response();
+                }
             }
         }
     }
@@ -1018,7 +1025,13 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
     let asks = Router::new()
         .route("/api/audit", get(crate::api::handlers::get_audit_log))
         .route("/api/capability/pending", get(list_owner_pending))
-        .route("/api/capability/grant", post(grant_if_asker_is_live))
+        .route(
+            "/api/capability/grant",
+            post(grant_if_asker_is_live).layer(from_fn_with_state(
+                (data_dir.as_deref()).map(crate::runtime::shared_home_bundle_and_trust_dir),
+                crate::api::server::refuse_while_home_is_locked,
+            )),
+        )
         .route(
             "/api/capability/:id",
             axum::routing::delete(crate::api::handlers::revoke_capability)
@@ -1294,6 +1307,17 @@ async fn start_owned(
     started
 }
 
+/// Agents run in their own processes too. Most agent tests use a Home with no
+/// installed worker, and run their guests here instead.
+#[cfg(unix)]
+pub(crate) fn app_provider(data_dir: &Path) -> elastos_compute::providers::ComponentProvider {
+    #[cfg(test)]
+    if !data_dir.join("bin/elastos-component-worker").exists() {
+        return elastos_compute::providers::ComponentProvider::new();
+    }
+    crate::worker_load_home::app_provider(data_dir)
+}
+
 #[cfg(unix)]
 async fn listen(
     data_dir: PathBuf,
@@ -1308,9 +1332,7 @@ async fn listen(
     let mut runtime = crate::runtime::Runtime::with_providers_and_component(
         storage,
         Vec::new(),
-        Some(std::sync::Arc::new(
-            elastos_compute::providers::ComponentProvider::new(),
-        )),
+        Some(std::sync::Arc::new(app_provider(&data_dir))),
     );
     runtime.bind_home_epoch(home_start_epoch(&data_dir));
     // This Home already has the one plan book. A second Runtime, including a

@@ -180,6 +180,18 @@ pub fn localhost_provider_under_test() -> Result<&'static BinaryUnderTest, &'sta
         .map_err(String::as_str)
 }
 
+/// The program that runs every app in a process of its own.
+pub const APP_WORKER: &str = "elastos-component-worker";
+
+/// Built like the provider. A given Runtime also starts this checkout's worker.
+pub fn app_worker_under_test() -> Result<&'static BinaryUnderTest, &'static str> {
+    static WORKER: OnceLock<Result<BinaryUnderTest, String>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| build_native(APP_WORKER, APP_WORKER))
+        .as_ref()
+        .map_err(String::as_str)
+}
+
 fn build_native(package: &str, name: &str) -> Result<BinaryUnderTest, String> {
     let target = lane().join("target/runtime");
     let started = Instant::now();

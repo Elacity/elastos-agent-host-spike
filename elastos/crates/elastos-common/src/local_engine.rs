@@ -80,13 +80,26 @@ pub const UBATCH_SIZE: u64 = 128;
 const BASE_SCRATCH: u64 = 512 * MIB;
 const MIN_HEADROOM: u64 = 1024 * MIB;
 
-pub use crate::host_memory::{HostMemory, MemoryPressure};
+pub use crate::host_memory::{in_virtual_mac, HostMemory, MemoryPressure};
 
 fn fits(host: HostMemory, required: u64) -> bool {
     required <= host.available && host.pressure != MemoryPressure::Critical
 }
 
 pub type HostMemoryReader = fn() -> Result<HostMemory, LocalLlamaFault>;
+/// What Runtime asks this machine before it starts an engine. Tests answer for another one.
+#[derive(Clone, Copy)]
+pub struct EngineHost {
+    pub memory: HostMemoryReader,
+    pub virtual_mac: fn() -> bool,
+}
+impl EngineHost {
+    pub const THIS_MACHINE: Self = Self {
+        memory: host_memory,
+        virtual_mac: in_virtual_mac,
+    };
+}
+
 pub type MemoryPressureReader = fn() -> MemoryPressure;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -528,6 +541,45 @@ mod tests {
     }
 
     #[test]
+    fn a_virtual_mac_runs_the_engine_on_its_processor() {
+        let settings = Settings {
+            context_size: 4096,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 99,
+            health_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let (weight, socket) = (Path::new("model.gguf"), Path::new("engine.sock"));
+        let real = settings.launch_arguments(false, weight, socket, "alias");
+        assert_eq!(real, settings.arguments(weight, socket, "alias"));
+        let mut expected = real.clone();
+        let layers = real.iter().position(|arg| arg == "--gpu-layers").unwrap() + 1;
+        assert_eq!(expected[layers], "99");
+        expected[layers] = "0".into();
+        expected.extend(["--device".into(), "none".into()]);
+        assert_eq!(
+            settings.launch_arguments(true, weight, socket, "alias"),
+            expected
+        );
+    }
+
+    #[test]
+    fn this_machine_is_asked_itself() {
+        let host = EngineHost::THIS_MACHINE;
+        assert!(std::ptr::fn_addr_eq(
+            host.memory,
+            host_memory as HostMemoryReader
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            host.virtual_mac,
+            in_virtual_mac as fn() -> bool
+        ));
+    }
+
+    #[test]
     fn r42_health_timeout_refusal_names_the_cause() {
         let refusal = StartRefusal::from(LocalLlamaFault::Timeout);
         assert_eq!(refusal.fault, Some(LocalLlamaFault::Timeout));
@@ -759,6 +811,30 @@ impl Settings {
             return Err("engine start refused: invalid settings".into());
         }
         Ok(())
+    }
+
+    /// What Runtime starts the engine with; `virtual_mac` is `host_memory::in_virtual_mac`.
+    /// On GitHub's virtual Mac the graphics device gave a 135M model only a few tokens
+    /// a second, so a long answer met the run's time limit. A virtual Mac uses the
+    /// processor instead. Zero layers alone would still offer prompt batches to the
+    /// graphics device, so no device is named either.
+    pub fn launch_arguments(
+        &self,
+        virtual_mac: bool,
+        weight: &Path,
+        socket: &Path,
+        alias: &str,
+    ) -> Vec<std::ffi::OsString> {
+        if !virtual_mac {
+            return self.arguments(weight, socket, alias);
+        }
+        let processor_only = Self {
+            gpu_layers: 0,
+            ..self.clone()
+        };
+        let mut arguments = processor_only.arguments(weight, socket, alias);
+        arguments.extend(["--device".into(), "none".into()]);
+        arguments
     }
 
     pub fn arguments(&self, weight: &Path, socket: &Path, alias: &str) -> Vec<std::ffi::OsString> {

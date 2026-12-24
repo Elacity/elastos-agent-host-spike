@@ -223,7 +223,8 @@ class PrepareWorkerTest(unittest.TestCase):
             r"SUPPORT_BINARY_ASSETS=\((.*?)\n\)", publisher, re.S).group(1).split()))
         external = {}
         for name in self.native:
-            capsule = self.repo / "capsules" / name
+            directory = "elastos/crates" if name == "elastos-component-worker" else "capsules"
+            capsule = self.repo / directory / name
             capsule.mkdir(parents=True)
             (capsule / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="0.1.0"\n')
             if name not in LINUX_ONLY:
@@ -234,12 +235,21 @@ class PrepareWorkerTest(unittest.TestCase):
                 platforms["darwin-arm64"] = {"strategy": "source-build"}
             external[name] = {"install_path": f"bin/{name}", "platforms": platforms}
             if name == "shell":
+                manifest_text = json.dumps(
+                    {"name": name, "role": "shell", "type": "microvm",
+                     "entrypoint": "rootfs.ext4"})
+                (capsule / "capsule.json").write_text(manifest_text)
+                reviewed = self.repo / "elastos/capsules/shell/capsule.json"
+                reviewed.parent.mkdir(parents=True, exist_ok=True)
+                reviewed.write_text(manifest_text)
+            if name == "media-provider":
                 external[name]["provider_runtime"] = {}
                 external[name]["capsule_metadata"] = {
-                    "install_path": "capsules/shell", "platforms": {"*": self.stale_descriptor("metadata")}}
+                    "install_path": f"capsules/{name}", "platforms": {"*": self.stale_descriptor("metadata")}}
                 (capsule / "capsule.json").write_text(json.dumps(
-                    {"name": name, "role": "provider", "type": "microvm",
-                     "entrypoint": "rootfs.ext4", "icon": "icons"}))
+                    {"name": name, "role": "provider", "type": "native-provider",
+                     "execution": "native-provider", "runtime_abi": "elastos.provider-stdio/v1",
+                     "entrypoint": name, "icon": "icons"}))
                 (capsule / "icons").mkdir()
                 for size in (32, 64, 128, 256):
                     (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
@@ -779,8 +789,13 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(set(receipt["omitted_platform_components"]), LINUX_ONLY)
         manifest = json.loads((output / "components.json").read_text())
         self.assertEqual(manifest["capsules"], {})
+        shell = manifest["external"]["shell"]
+        self.assertNotIn("capsule_metadata", shell)
+        self.assertEqual(shell["platforms"]["darwin-arm64"]["install_path"], "bin/shell")
+        self.assertFalse((output / "artifacts/shell-capsule-metadata.tar.gz").exists())
         for info in (manifest["external"]["home"]["platforms"]["*"],
-                     manifest["external"]["shell"]["capsule_metadata"]["platforms"]["*"]):
+                     shell["platforms"]["darwin-arm64"],
+                     manifest["external"]["media-provider"]["capsule_metadata"]["platforms"]["*"]):
             self.assertNotIn("cid", info)
             self.assertNotIn("url", info)
         with tarfile.open(output / "artifacts/home.tar.gz") as archive:
@@ -1155,6 +1170,14 @@ class PrepareWorkerTest(unittest.TestCase):
             output, result = self.prepare(platform, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((output / f"artifacts/elastos-{platform}").is_file())
+            worker = "elastos-component-worker"
+            artifact = output / "artifacts" / f"{worker}-{setup_platform}"
+            self.assertTrue(artifact.is_file(), artifact)
+            components = json.loads((output / "components.json").read_bytes())
+            info = components["external"][worker]["platforms"][setup_platform]
+            self.assertEqual(info["install_path"], f"bin/{worker}")
+            self.assertEqual(info["release_path"], artifact.name)
+            self.assertEqual(info["checksum"], "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest())
             self.assert_media_archive(output, platform, setup_platform)
             if platform == "aarch64-linux":
                 prepared = json.loads((output / "components.json").read_bytes())

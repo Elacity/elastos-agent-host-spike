@@ -1170,7 +1170,7 @@ mod tests {
             let retiring=Arc::new(AtomicBool::new(false));
             bind_target(engine_root.path(),consumer.endpoint.id(),&authority,retiring.clone()).await.unwrap();
             let grant=json!({"peer_did":engine.endpoint.id().to_string(),"connect_ticket":super::super::local_carrier_connect_ticket(&engine.endpoint)});
-            let unused=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let port=unused.local_addr().unwrap().port();drop(unused);
+            let viewer_side=super::super::tests::port_of_this_process();let port=viewer_side.port();
             std::fs::create_dir_all(consumer_root.path().join("config")).unwrap();
             std::fs::write(consumer_root.path().join("config/browser-viewer-ingress.json"),serde_json::to_vec(&json!({
                 "schema":"elastos.browser.viewer-ingress-config/v1","listen_host":"127.0.0.1","advertised_host":"127.0.0.1",
@@ -1195,13 +1195,15 @@ mod tests {
             remove_target(engine_root.path(),"page:media-test",authority["generation"].as_str().unwrap()).await.unwrap();
             echo.await.unwrap();
             close_ingress(consumer_root.path(),"page:media-test",authority["generation"].as_str().unwrap()).await.unwrap();
+            super::super::tests::port_is_let_go(viewer_side,false).await;
             assert!(tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.is_err());
             assert!(connect(consumer_root.path(),&consumer.endpoint,&grant,&authority).await.is_err());
             anonymous.close().await;consumer.endpoint.close().await;engine.endpoint.close().await;
         }).await.unwrap();
     }
 
-    #[tokio::test]
+    // The clock stands still while a task runs, so a late thread changes nothing.
+    #[tokio::test(start_paused = true)]
     async fn stream_warm_deadline_aborts_hung_prepare() {
         let prepared = tokio::spawn(std::future::pending::<()>());
         let abort = prepared.abort_handle();
@@ -1254,9 +1256,7 @@ mod tests {
     #[tokio::test]
     async fn close_ingress_aborts_prepared_warm_worker() {
         let root = tempfile::tempdir().unwrap();
-        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = unused.local_addr().unwrap().port();
-        drop(unused);
+        let port = super::super::tests::port_of_this_process().port();
         std::fs::create_dir_all(root.path().join("config")).unwrap();
         std::fs::write(
             root.path().join("config/browser-viewer-ingress.json"),

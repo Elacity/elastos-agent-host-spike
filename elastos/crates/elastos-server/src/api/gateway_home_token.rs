@@ -15,12 +15,22 @@ pub(in crate::api) struct HomeLaunchTokenContext {
     pub session_id: String,
     pub proof_binding_id: Option<String>,
     pub grant_id: String,
+    pub principal_did: Option<String>,
     pub root: crate::auth::ResolvedPrincipalRoot,
 }
 
 impl HomeLaunchTokenContext {
     pub(in crate::api) fn principal_id(&self) -> &str {
         self.root.principal_id()
+    }
+
+    pub(in crate::api) fn principal_did(&self) -> Option<&str> {
+        self.principal_did.as_deref()
+    }
+
+    pub(in crate::api) fn with_principal_did(mut self, principal_did: Option<String>) -> Self {
+        self.principal_did = principal_did;
+        self
     }
 
     pub(in crate::api) fn session_id(&self) -> &str {
@@ -60,6 +70,7 @@ impl HomeLaunchTokenContext {
             session_id,
             proof_binding_id,
             grant_id,
+            principal_did: None,
             root,
         }
     }
@@ -82,6 +93,7 @@ impl HomeLaunchTokenContext {
             session_id: session_id.into(),
             proof_binding_id,
             grant_id: grant_id.into(),
+            principal_did: None,
         }
     }
 }
@@ -142,6 +154,8 @@ struct HomeLaunchTokenPayload {
     iat: u64,
     exp: u64,
     principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal_did: Option<String>,
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     proof_binding_id: Option<String>,
@@ -168,11 +182,16 @@ struct HomeLaunchTokenEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedLaunchGrant {
     principal_id: String,
+    principal_did: Option<String>,
 }
 
 impl VerifiedLaunchGrant {
     pub(crate) fn principal_id(&self) -> &str {
         &self.principal_id
+    }
+
+    pub(crate) fn principal_did(&self) -> Option<&str> {
+        self.principal_did.as_deref()
     }
 }
 
@@ -184,6 +203,7 @@ impl VerifiedLaunchGrant {
     pub(crate) fn for_test(principal_id: &str) -> Self {
         Self {
             principal_id: principal_id.to_string(),
+            principal_did: None,
         }
     }
 }
@@ -203,6 +223,7 @@ pub(in crate::api) struct RequiredHomeLaunchToken {
 pub(crate) struct RuntimeWalletAuthority {
     context: VerifiedWalletInvocationContext,
     root: crate::auth::ResolvedPrincipalRoot,
+    principal_did: Option<String>,
 }
 
 impl RuntimeWalletAuthority {
@@ -221,6 +242,7 @@ impl RuntimeWalletAuthority {
             self.context.proof_binding_id().map(ToString::to_string),
             self.context.grant_id().to_string(),
         )
+        .with_principal_did(self.principal_did.clone())
     }
 
     #[cfg(test)]
@@ -230,7 +252,11 @@ impl RuntimeWalletAuthority {
     ) -> Self {
         let root =
             crate::auth::ResolvedPrincipalRoot::for_test_principal(context.principal_id(), kind);
-        Self { context, root }
+        Self {
+            context,
+            root,
+            principal_did: None,
+        }
     }
 
     /// The authority a persisted transaction effect was created under, rebuilt
@@ -245,7 +271,11 @@ impl RuntimeWalletAuthority {
         context: VerifiedWalletInvocationContext,
     ) -> anyhow::Result<Self> {
         let root = wallet_principal_root(data_dir, context.principal_id())?;
-        Ok(Self { context, root })
+        Ok(Self {
+            context,
+            root,
+            principal_did: None,
+        })
     }
 }
 
@@ -302,13 +332,14 @@ pub(in crate::api) fn legacy_session_cookie_token(
         .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
     let (_, verified) =
         crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
-    let payload: HomeLaunchTokenPayload = serde_json::from_value(
+    let mut payload: HomeLaunchTokenPayload = serde_json::from_value(
         verified
             .get("payload")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("invalid home launch token payload"))?,
     )
     .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+    payload.principal_did = None;
     let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
     let (signature, signer_did) = crate::crypto::domain_separated_sign(
@@ -527,6 +558,7 @@ fn load_or_create_device_launch_grant(
         grant_id: format!("grant:local:{}", uuid_like_token()),
         session_id: format!("local:{}", uuid_like_token()),
         principal_id: principal_id.to_string(),
+        principal_did: None,
         proof_binding_id: String::new(),
         issued_at: now,
         expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
@@ -612,6 +644,7 @@ pub(crate) fn bind_device_session_grant(
             grant_id: grant_id.clone(),
             session_id: session_id.clone(),
             principal_id: root.principal_id().to_string(),
+            principal_did: None,
             proof_binding_id: proof_binding_id.clone(),
             issued_at: now,
             expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
@@ -695,7 +728,8 @@ pub(in crate::api) fn issue_home_launch_token_for_verified_grant(
             grant.session_id.clone(),
             Some(grant.proof_binding_id.clone()),
             grant.grant_id.clone(),
-        ),
+        )
+        .with_principal_did(grant.principal_did.clone()),
         now_ts(),
         LaunchExpiry::Prepared(grant.expires_at),
     )
@@ -880,6 +914,9 @@ fn issue_home_launch_token_at_with_identity(
     if context.principal_id().trim().is_empty()
         || context.session_id().trim().is_empty()
         || context.grant_id().trim().is_empty()
+        || context
+            .principal_did()
+            .is_some_and(|did| did.trim().is_empty())
     {
         anyhow::bail!("home launch token is missing authority context");
     }
@@ -913,6 +950,7 @@ fn issue_home_launch_token_at_with_identity(
         iat: issued_at,
         exp: expires_at,
         principal_id: context.principal_id().to_string(),
+        principal_did: context.principal_did().map(ToString::to_string),
         session_id: context.session_id().to_string(),
         proof_binding_id: context.proof_binding_id().map(ToString::to_string),
         grant_id: context.grant_id().to_string(),
@@ -1157,6 +1195,24 @@ fn issue_short_home_projection_launch_token_with_context(
         issued_at,
         LaunchExpiry::Cap(expiry),
     )
+}
+
+/// When this sign-in session ends, or `None` once it is over: signed out,
+/// expired, or its passkey revoked.
+#[cfg(unix)]
+pub(in crate::api) fn home_session_expiry(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> Option<u64> {
+    grant_bound_expiry(
+        data_dir,
+        context.principal_id(),
+        context.session_id(),
+        context.proof_binding_id(),
+        context.grant_id(),
+        HOME_CAPSULE_ID,
+    )
+    .ok()
 }
 
 pub(in crate::api) fn require_resident_owner(
@@ -1804,7 +1860,11 @@ pub(in crate::api) fn runtime_wallet_authority(
     )
     .map_err(|err| anyhow::anyhow!("invalid verified Wallet authority: {err}"))?;
     let root = required.context.root().clone();
-    Ok(RuntimeWalletAuthority { context, root })
+    Ok(RuntimeWalletAuthority {
+        context,
+        root,
+        principal_did: required.context.principal_did.clone(),
+    })
 }
 
 pub(in crate::api) fn require_home_launch_token_binding(
@@ -2100,9 +2160,15 @@ fn verify_home_launch_token_value(
     if envelope.payload.session_id.trim().is_empty()
         || envelope.payload.principal_id.trim().is_empty()
         || envelope.payload.grant_id.trim().is_empty()
+        || envelope
+            .payload
+            .principal_did
+            .as_deref()
+            .is_some_and(|did| did.trim().is_empty())
     {
         anyhow::bail!("home launch token is missing authority context");
     }
+    let mut principal_did = None;
     let root = match envelope.payload.proof_binding_id.as_deref() {
         Some(proof_binding_id) if proof_binding_id.trim().is_empty() => {
             anyhow::bail!("home launch token is missing authority context")
@@ -2124,12 +2190,23 @@ fn verify_home_launch_token_value(
             {
                 anyhow::bail!("home launch token authority context mismatch");
             }
+            // The stored session says whose identity this is. A token from
+            // before the session had one, and the cookie that older releases
+            // read, name none. A token that names another is refused, and so is
+            // a session that names this computer.
+            let named = &envelope.payload.principal_did;
+            let computers = grant.principal_did.as_ref() == Some(&expected_dids[0]);
+            if computers || (named.is_some() && *named != grant.principal_did) {
+                return Err(GrantLookup::Mismatch.into());
+            }
+            principal_did = grant.principal_did;
             launch_principal_root(data_dir, auth_data_dir, &envelope.payload.principal_id)?
         }
         None => {
             let expected_principal =
                 elastos_runtime::auth::PrincipalId::device_did(&expected_dids[0]);
             if envelope.payload.principal_id != expected_principal.as_str()
+                || envelope.payload.principal_did.is_some()
                 || !valid_local_authority_id(&envelope.payload.session_id, "local:")
                 || !valid_local_authority_id(&envelope.payload.grant_id, "grant:local:")
             {
@@ -2177,6 +2254,7 @@ fn verify_home_launch_token_value(
     // context. This literal is the only production construction.
     let grant = VerifiedLaunchGrant {
         principal_id: root.principal_id().to_string(),
+        principal_did: principal_did.clone(),
     };
     Ok(RequiredHomeLaunchToken {
         issued_at: envelope.payload.iat,
@@ -2188,7 +2266,8 @@ fn verify_home_launch_token_value(
             envelope.payload.session_id,
             envelope.payload.proof_binding_id,
             envelope.payload.grant_id,
-        ),
+        )
+        .with_principal_did(principal_did),
         grant,
     })
 }
@@ -2587,6 +2666,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:root-mismatch".to_string(),
             session_id: "auth:root-mismatch".to_string(),
+            principal_did: None,
             principal_id: "person:local:grant-person".to_string(),
             proof_binding_id: "proof:root-mismatch".to_string(),
             issued_at: now,
@@ -2914,6 +2994,7 @@ mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:agent-root".into(),
             session_id: "session:agent-root".into(),
+            principal_did: None,
             principal_id: agent.principal_id.clone(),
             proof_binding_id: agent.proof_binding_id.clone(),
             issued_at: now,
@@ -2980,6 +3061,7 @@ mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:browser-renewal".to_string(),
             session_id: "session:browser-renewal".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -3283,6 +3365,7 @@ mod tests {
         );
         let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             session_id: context.session_id.clone(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
@@ -3350,6 +3433,7 @@ mod tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: context.grant_id.clone(),
                 session_id: context.session_id.clone(),
+                principal_did: None,
                 principal_id: context.principal_id().to_string(),
                 proof_binding_id: context.proof_binding_id.clone().unwrap(),
                 issued_at: now,
@@ -3404,6 +3488,7 @@ mod tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: system_context.grant_id.clone(),
                 session_id: system_context.session_id.clone(),
+                principal_did: None,
                 principal_id: system_context.principal_id().to_string(),
                 proof_binding_id: system_context.proof_binding_id.clone().unwrap(),
                 issued_at: now,
@@ -3453,6 +3538,7 @@ mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:expiry".into(),
             session_id: "auth:expiry".into(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -3629,6 +3715,7 @@ mod tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: stored.grant_id.clone(),
                 session_id: stored.session_id.clone(),
+                principal_did: None,
                 principal_id: stored.principal_id().to_string(),
                 proof_binding_id: stored.proof_binding_id.clone().unwrap(),
                 issued_at: now,
@@ -3791,6 +3878,7 @@ mod tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: other.grant_id.clone(),
                 session_id: other.session_id.clone(),
+                principal_did: None,
                 principal_id: other.principal_id().to_string(),
                 proof_binding_id: other.proof_binding_id.clone().unwrap(),
                 issued_at: now,
@@ -3975,6 +4063,7 @@ mod tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: context.grant_id.clone(),
                 session_id: context.session_id.clone(),
+                principal_did: None,
                 principal_id: context.principal_id().to_string(),
                 proof_binding_id: context.proof_binding_id.clone().unwrap(),
                 issued_at: now,
@@ -4088,6 +4177,7 @@ mod tests {
                 schema: AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: format!("grant:{}", uuid_like_token()),
                 session_id: format!("auth:{}", uuid_like_token()),
+                principal_did: None,
                 principal_id,
                 proof_binding_id,
                 issued_at: now,
@@ -4167,6 +4257,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:r1-human".to_string(),
             session_id: "auth:r1-human".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -4208,6 +4299,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
             principal_id: principal_id.to_string(),
             proof_binding_id: format!("proof:r1:{principal_id}"),
             issued_at: now,
@@ -4255,6 +4347,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
             principal_id: other.principal_id.clone(),
             proof_binding_id: owner.proof_binding_id.clone(),
             issued_at: now,
@@ -4286,6 +4379,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: "proof:vanished-binding".to_string(),
             issued_at: now,
@@ -4340,6 +4434,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:r6-grant".to_string(),
             session_id: "auth:r6-grant".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -4362,6 +4457,114 @@ mod tests {
             required.grant.principal_id(),
             required.context.principal_id(),
             "the grant names the same verified principal the context holds"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_carries_the_identity_that_its_stored_session_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, did) = elastos_identity::load_or_create_did(data).unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let verify = |token: &str| {
+            require_home_launch_token_value_from_expected_did(
+                child.path(),
+                token,
+                &[HOME_CAPSULE_ID],
+                did.clone(),
+                data,
+            )
+        };
+        let check = |token: &str, identity, message: &str| {
+            let mut envelope = decode_launch_token(token);
+            envelope.payload.principal_did = identity;
+            let changed = sign_launch_token_for_test(data, envelope, HOME_LAUNCH_TOKEN_DOMAIN);
+            assert_eq!(verify(&changed).unwrap_err().to_string(), message);
+        };
+        let local = issue_local_runtime_home_launch_token(data, HOME_CAPSULE_ID).unwrap();
+        assert_eq!(verify(&local).unwrap().grant.principal_did(), None);
+        check(
+            &local,
+            Some(did.clone()),
+            "proofless home launch token is not exact Runtime-local device authority",
+        );
+
+        let record = crate::auth::store_test_human_principal(data, "person:local:u14");
+        let now = now_ts();
+        let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+            grant_id: "grant:u14".into(),
+            session_id: "auth:u14".into(),
+            principal_id: record.principal_id,
+            proof_binding_id: record.proof_binding_id,
+            principal_did: None,
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.into()],
+        };
+        crate::auth::store_session_grant(data, grant.clone()).unwrap();
+        let issue = |grant: &elastos_runtime::auth::AuthSessionGrantV1| {
+            issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, grant)
+        };
+        let before_the_profile = issue(&grant).unwrap();
+        let none = verify(&before_the_profile).unwrap();
+        assert_eq!(none.grant.principal_did(), None);
+
+        crate::auth::store_test_principal_root_protection(data, &grant.principal_id);
+        let profile = crate::collaboration_profile_authority::test_plant_profile_authority(
+            data,
+            &grant.principal_id,
+            &record.localhost_root,
+            "Alice",
+            None,
+            now,
+        )
+        .unwrap();
+        let person = profile.document().profile_did.clone();
+        assert_ne!(person, did);
+        grant = crate::principal_did::bind_active(data, &grant.session_id).unwrap();
+        assert_eq!(grant.principal_did.as_ref(), Some(&person));
+        let token = issue(&grant).unwrap();
+        let payload = decode_home_launch_token_payload_for_test(&token);
+        assert_eq!(payload["principal_did"].as_str(), Some(person.as_str()));
+        // The stored session answers for a token that names nobody: one from
+        // before the Profile, and the cookie that older releases read.
+        let cookie = legacy_session_cookie_token(data, &token).unwrap();
+        let legacy = decode_home_launch_token_payload_for_test(&cookie);
+        assert!(legacy.get("principal_did").is_none());
+        for token in [&token, &before_the_profile, &cookie] {
+            let required = verify(token).unwrap();
+            assert_eq!(required.grant.principal_did(), Some(person.as_str()));
+            assert_eq!(required.context.principal_did(), Some(person.as_str()));
+            // Inbox reads the session from its wallet authority.
+            let inbox = runtime_wallet_authority(data, &required).unwrap();
+            assert_eq!(inbox.home_launch_context(), required.context);
+        }
+        let mismatch = "home launch token authority context mismatch";
+        check(&token, Some(did.clone()), mismatch);
+        check(&token, Some("did:key:another-person".into()), mismatch);
+        // A stored session that names this computer is not taken either.
+        let mut swapped = grant.clone();
+        swapped.principal_did = Some(did.clone());
+        crate::auth::renew_session_grant(data, swapped.clone()).unwrap();
+        for token in [&cookie, &issue(&swapped).unwrap()] {
+            assert_eq!(verify(token).unwrap_err().to_string(), mismatch);
+        }
+        crate::auth::renew_session_grant(data, grant.clone()).unwrap();
+        check(
+            &token,
+            Some(" ".into()),
+            "home launch token is missing authority context",
+        );
+        grant.principal_did = Some(" ".into());
+        assert_eq!(
+            issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant)
+                .unwrap_err()
+                .to_string(),
+            "home launch token is missing authority context"
         );
     }
 
@@ -4398,6 +4601,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:fence-agent".to_string(),
             session_id: "session:fence-agent".to_string(),
+            principal_did: None,
             principal_id: agent.principal_id.clone(),
             proof_binding_id: agent.proof_binding_id.clone(),
             issued_at: now,
@@ -4418,6 +4622,7 @@ mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:fence-person".to_string(),
             session_id: "session:fence-person".to_string(),
+            principal_did: None,
             principal_id: record.principal_id.clone(),
             proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
@@ -5289,6 +5494,7 @@ mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),
             session_id: context.session_id.clone(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),
             issued_at: now,

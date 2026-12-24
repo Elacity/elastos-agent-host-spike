@@ -1434,13 +1434,30 @@ mod tests {
             |()| (),
         );
         launcher.backoff_base = std::time::Duration::from_millis(20);
-        for _ in 0..3 {
+        let tried = || attempts.load(std::sync::atomic::Ordering::SeqCst);
+        // One launch, and how long the next one has to wait after it.
+        let wait_after_launch = || {
+            let before = std::time::Instant::now();
             assert!(launcher.launch(()).is_err());
-        }
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        assert!(launcher.launch(()).is_err());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+            let after = std::time::Instant::now();
+            let until = launcher.state.lock().unwrap().backoff_until;
+            until.map(|until| (until - after, until - before))
+        };
+        assert_eq!(wait_after_launch(), None, "one failure waits for nothing");
+        let (least, most) = wait_after_launch().unwrap();
+        assert!(least <= launcher.backoff_base && launcher.backoff_base <= most);
+        assert_eq!(tried(), 2);
+        // The test moves the end of the wait and not the machine: a launch
+        // before it makes no thread, and one after it does.
+        let now = std::time::Instant::now();
+        let set_end = |end| launcher.state.lock().unwrap().backoff_until = Some(end);
+        set_end(now + std::time::Duration::from_secs(3600));
+        assert!(launcher.launch(()).unwrap_err().contains("backoff"));
+        assert_eq!(tried(), 2);
+        set_end(now);
+        let (least, most) = wait_after_launch().unwrap();
+        assert!(least <= launcher.backoff_base * 2 && launcher.backoff_base * 2 <= most);
+        assert_eq!(tried(), 3);
     }
 
     #[test]
@@ -2873,8 +2890,6 @@ mod tests {
         let chain = data.join("chain-provider");
         std::fs::create_dir(&chain).unwrap();
         std::fs::write(chain.join("own.txt"), b"chain").unwrap();
-        // Object's own root is ElastOS/System, not ElastOS. The file directly
-        // under ElastOS is outside that grant.
         let system = data.join("ElastOS/System");
         std::fs::create_dir(&system).unwrap();
         std::fs::write(system.join("own.txt"), b"own").unwrap();
@@ -2891,8 +2906,8 @@ mod tests {
             ),
             (
                 "object-provider",
+                data.join("Users/own.txt"),
                 data.join("ElastOS/System/own.txt"),
-                data.join("ElastOS/own.txt"),
                 data.join("Users/result.txt"),
             ),
             (

@@ -2,23 +2,46 @@
 
 pub use agent_conformance::census::loopback_socket_count;
 use agent_conformance::harness::{RunningChild, ThrowawayHome};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub struct Operator<'a> {
     pub child: RunningChild<'a>,
     home: &'a ThrowawayHome,
     pub port: u16,
+    _taken: UdpSocket,
+}
+
+/// A port that no other program is given before the operator takes it. The
+/// numbers lie below the ones that Linux (from 32768) and macOS (from 49152)
+/// give out by themselves. The bound UDP socket of the same number shows other
+/// runs on this machine that it is taken; scripts/fixture_port.py does the same.
+pub fn own_port() -> std::io::Result<(u16, UdpSocket)> {
+    const FIRST: u16 = 20000;
+    const COUNT: u16 = 32768 - FIRST;
+    // The system's own choice is only the place where the search begins.
+    let begin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port()
+        % COUNT;
+    for step in 0..COUNT {
+        let port = FIRST + (begin + step) % COUNT;
+        let Ok(taken) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
+            continue;
+        };
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return Ok((port, taken));
+        }
+    }
+    Err(ErrorKind::AddrInUse.into())
 }
 
 impl<'a> Operator<'a> {
     pub fn start(home: &'a ThrowawayHome) -> Result<Self, Box<dyn std::error::Error>> {
         super::admit_operator_platform();
         let (runtime, _) = super::write_operator_home(home)?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
+        let (port, taken) = own_port()?;
         let host = include_str!("../../fixtures/operator-api-host.txt").trim();
         // The wildcard is solely the F-ac1j listener mutation. All requests still
         // connect to loopback; the census, rather than this selector, rejects it.
@@ -38,7 +61,12 @@ impl<'a> Operator<'a> {
                     .ok_or("storage path is not UTF-8")?,
             ],
         )?;
-        Ok(Self { child, home, port })
+        Ok(Self {
+            child,
+            home,
+            port,
+            _taken: taken,
+        })
     }
 
     pub fn ready(&mut self) -> Result<(), &'static str> {

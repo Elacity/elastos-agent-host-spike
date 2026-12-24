@@ -78,6 +78,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/home/wallet-connector/evm/link/challenge",
     "POST /api/apps/home/wallet-connector/evm/link/verify",
     "POST /api/apps/inbox/actions",
+    "POST /api/apps/marketplace/capsules/install",
+    "POST /api/apps/marketplace/capsules/remove",
     "POST /api/apps/marketplace/channel-access",
     "POST /api/apps/marketplace/listing",
     "POST /api/apps/people/contacts/remove",
@@ -145,6 +147,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/auth/passkeys/:proof_binding_id/demote-guest",
     "POST /api/auth/passkeys/:proof_binding_id/promote-admin",
     "POST /api/auth/recovery/full-export",
+    "POST /api/apps/home/frame/picker",
+    "POST /api/auth/home/later",
     "POST /api/auth/recovery/full-import",
     "POST /api/auth/wallet-methods/begin",
     "POST /api/auth/wallet-methods/complete",
@@ -293,6 +297,7 @@ impl Home {
         )
         .unwrap();
         let grant = AuthSessionGrantV1 {
+            principal_did: None,
             schema: AuthSessionGrantV1::SCHEMA.into(),
             grant_id: format!("grant:{digit}:{app}"),
             session_id: format!("auth:{digit}:{app}"),

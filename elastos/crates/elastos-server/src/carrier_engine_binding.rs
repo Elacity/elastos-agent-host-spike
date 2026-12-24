@@ -526,9 +526,9 @@ mod tests {
         )
         .await
         .unwrap();
-        engine
-            .memory_lookup
-            .add_endpoint_info(consumer.endpoint.watch_addr().get());
+        engine.memory_lookup.add_endpoint_info(
+            super::super::tests::wait_for_direct_endpoint_addr(&consumer.endpoint).await,
+        );
         let path = consumer_root.path().join("exit.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let (grant, request) = owner_fixture();
@@ -609,7 +609,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn egress_propagates_each_eof_without_waiting_for_reverse_stream() {
-        use iroh::Watcher as _;
         use std::{sync::Arc, time::Duration};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let consumer_root = tempfile::tempdir().unwrap();
@@ -638,9 +637,9 @@ mod tests {
         )
         .await
         .unwrap();
-        engine
-            .memory_lookup
-            .add_endpoint_info(consumer.endpoint.watch_addr().get());
+        engine.memory_lookup.add_endpoint_info(
+            super::super::tests::wait_for_direct_endpoint_addr(&consumer.endpoint).await,
+        );
         let path = consumer_root.path().join("exit.sock");
         let listener = Arc::new(tokio::net::UnixListener::bind(&path).unwrap());
         let (grant, request) = owner_fixture();

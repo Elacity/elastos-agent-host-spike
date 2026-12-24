@@ -1300,6 +1300,23 @@ pub(super) fn append_custody_request_notifications(
     ) {
         tracing::warn!(error = %format!("{error:#}"), "custody pool notices are unreadable");
     }
+    #[cfg(unix)]
+    if let Some(week) = super::super::home_lock_gateway::weeks_waiting(data_dir) {
+        match crate::notifications::weekly_home_keys_reminder(
+            data_dir,
+            &profile.document().profile_did,
+            week,
+            now_ts(),
+        ) {
+            Ok(reminder) => {
+                projected.unread_count += reminder.unread_count;
+                projected.entries.extend(reminder.entries);
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the Home keys reminder is unreadable")
+            }
+        }
+    }
     if projected.entries.is_empty() {
         return;
     }

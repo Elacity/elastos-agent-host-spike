@@ -104,6 +104,48 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
     }))
 }
 
+/// The sign-in state as a start of Home would take it, for a question that must
+/// write nothing. It refuses in the words of a start. A start also takes a
+/// record whose end mark is missing, and writes a new mark. This takes it and
+/// leaves the mark missing, so that the owner's check still finds it.
+pub(crate) fn state_as_saved(data_dir: &Path) -> anyhow::Result<AuthState> {
+    // The end mark first: a record read after it is never behind it.
+    let mark = load_audit_chain_activation_unlocked(data_dir)?;
+    let mut again = 0..3;
+    let state = loop {
+        match read_auth_state_bytes(data_dir) {
+            // A running Home saved the file meanwhile.
+            Err(error) if error.is::<AuthStateReadRace>() && again.next().is_some() => {}
+            read => break read?,
+        }
+    };
+    let state = state.map(|(bytes, _)| parse_auth_state(data_dir, &bytes));
+    let state = state.transpose()?;
+    let there = state.is_some();
+    let mut state = state.unwrap_or_default();
+    verify_audit_chain(data_dir, &state)?;
+    match (state.audit_chain_state.as_ref(), mark) {
+        (Some(chain), Some(mark)) => {
+            anyhow::ensure!(
+                chain.activated_at == mark.activated_at,
+                "audit chain state does not match its activation record"
+            );
+            let checkpoint = audit_chain_checkpoint(&state)?
+                .expect("audit chain state must produce a checkpoint");
+            validate_checkpoint_progress(&mark.checkpoint, &checkpoint)?;
+        }
+        (Some(_), None) => {}
+        (None, Some(_)) => anyhow::bail!("audit chain state is required after activation"),
+        (None, None) => anyhow::ensure!(
+            !there || !auth_state_requires_audit_chain(&state),
+            "unchained auth state is unsupported; preserve and back up the existing data root, then use a fresh data root; no automatic migration or offline migration script is provided"
+        ),
+    }
+    prune_auth_state(&mut state, now_ts());
+    crate::agents::merge_into(data_dir, &mut state);
+    Ok(state)
+}
+
 /// Whether any part of the audit record is there. An end mark without its record
 /// counts, so that a caller meets the refusal and does not take it for a new Home.
 pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {

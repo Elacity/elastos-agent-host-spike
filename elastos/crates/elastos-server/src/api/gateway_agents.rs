@@ -573,11 +573,44 @@ pub(super) async fn agents_document(
     })())
 }
 
+/// The passkey step-up operation for turning agents on.
+const AGENTS_ENABLE_OPERATION: &str = "agents.enable";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableRequest {
+    step_up_token: String,
+}
+
+/// The owner, who decides now, with the passkey, that agents can run here.
+/// Being signed in is not that decision. Turning agents off never asks.
+fn owner_who_allows_agents(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> anyhow::Result<AgentsOwner> {
+    let owner = agents_owner(state, headers)?;
+    crate::agents::refuse_unsound_file(&state.data_dir)?;
+    let request: EnableRequest = agents_request(body)?;
+    let launch = require_home_launch_token_binding(&state.data_dir, headers, &[SYSTEM_CAPSULE_ID])?;
+    consume_passkey_step_up_for_effect(
+        &state.data_dir,
+        request.step_up_token.trim(),
+        &launch,
+        AGENT_START_STEP_UP_MAX_AGE_SECS,
+        AGENTS_ENABLE_OPERATION,
+        &serde_json::json!({ "enabled": true }),
+        (false, |_| Ok(())),
+    )?;
+    Ok(owner)
+}
+
 pub(super) async fn agents_enable(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    let owner = match agents_owner(&state, &headers) {
+    let owner = match owner_who_allows_agents(&state, &headers, &body) {
         Ok(owner) => owner,
         Err(error) => {
             return agents_response(Err(error) as anyhow::Result<serde_json::Value>);
@@ -1250,6 +1283,16 @@ pub(super) async fn agents_create(
     }))
 }
 
+/// Which installed apps an agent can be made from. It answers also while
+/// agents are off, so the page can say beside the switch that there are none.
+pub(super) async fn agents_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    agents_response(agents_owner(&state, &headers).map(|_| {
+        serde_json::json!({
+            "apps": crate::agent_admission::installed_agent_apps(&state.data_dir),
+        })
+    }))
+}
+
 pub(super) async fn agents_list(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let owner = match agents_owner(&state, &headers) {
         Ok(owner) => owner,
@@ -1754,6 +1797,11 @@ async fn start_agent(
         ))
         .into());
     }
+    // The row says how far the start got. What the agent's program then does
+    // is not known here; its end has a row of its own.
+    let mut reason = agent_start_reason(&request.agent_id, &launch, &host, &host_sha256, None);
+    let ready = started.status == crate::runtime::CAPSULE_RUNNING;
+    reason["reached"] = if ready { "ready to run" } else { "starting" }.into();
     if let Err(audit_error) = append_agent_lifecycle_audit(
         &state.data_dir,
         "agent.start.completed",
@@ -1764,7 +1812,7 @@ async fn start_agent(
             session_id: Some(&started.session_id),
         },
         "ok",
-        agent_start_reason(&request.agent_id, &launch, &host, &host_sha256, None),
+        reason,
     ) {
         // The launch succeeded and the completion row was not stored. The
         // settle stop ends only the session this Start made, named by

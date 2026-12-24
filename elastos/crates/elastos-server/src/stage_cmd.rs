@@ -25,7 +25,7 @@ use elastos_compute::CapsuleHandle;
 
 // Staging retains its 4,096-entry limit before signature admission. Release
 // archives can have more entries; the remaining walk limits are shared.
-const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
+pub(crate) const STAGING_BUNDLE_WALK_BUDGET: Budget = Budget {
     max_entries: 4_096,
     ..BUNDLE_WALK_BUDGET
 };
@@ -47,7 +47,15 @@ pub struct Staged {
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
 pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+    Ok(staged_walk(folder)?.0)
+}
+
+/// The same walk with what it counted, for an admission that shares its budget.
+pub(crate) fn staged_walk(folder: &Path) -> Result<(CheckedBundle, WalkReport), BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, STAGING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    Ok((bundle, report))
 }
 
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
@@ -217,14 +225,16 @@ async fn stage_bundle_observed(
         .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
         .await?;
 
-    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    // Wait up to 10 s for another process that holds the signature lock.
+    // The list is read only after this lock is held.
+    let _lifecycle = crate::app_install::wait_for_signature_lock(data_dir)
+        .await
+        .map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
     let (id, signer) = (cid.to_string(), &accepted.signer_did);
-    if crate::app_install::installed_from_another(data_dir, &id, signer)?.is_some() {
-        return Err(BundleRefusal::InstalledFromAnotherPublisher.into());
-    }
+    crate::app_install::check_staging_publisher(data_dir, &id, signer)?;
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
@@ -1202,18 +1212,20 @@ mod tests {
         // walk, so they add no site of their own.
         assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all twenty-one calls: the bundle verifiers,
+        // The same budget binds all twenty-four calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
         // folder_or_archive_cid uses the release budget for admission.
+        // Legacy pin recovery walks each installed slot under what is left.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
         // Trusted standalone admission adds its root walk. The preview snapshot
-        // checks its copied bytes with the same bounded walk.
-        assert_eq!(closure_walks, 21, "the closure walks the server makes");
+        // checks its copied bytes with the same bounded walk. A release child
+        // adds its folder walk and the comparison with its kept archive.
+        assert_eq!(closure_walks, 24, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

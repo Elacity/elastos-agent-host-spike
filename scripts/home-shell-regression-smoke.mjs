@@ -356,6 +356,9 @@ function sendDocumentEvent(type, event = {}) {
   }
   return payload;
 }
+// Home saves one state at a time: the answers here are ready at once, so every
+// save that waits has left when this turn ends.
+const homeStateSaved = () => new Promise((resolve) => setImmediate(resolve));
 globalThis.fetch = async (_url, init = {}) => {
   requests.push({
     url: String(_url),
@@ -1022,7 +1025,10 @@ assert(
     assert(toast.hidden === false && title.textContent === fixedTitle && body.textContent === fixedBody,
       `Home did not raise its fixed notification for a new ${kind}`,
       { kind, hidden: toast.hidden, title: title.textContent, body: body.textContent, fixedTitle });
-    toast.hidden = true;
+    shellSurface.maybeShowInboxRequestToast(after, after);
+    assert(toast.hidden === false, `Home hid its notification while the ${kind} still waits`, { kind });
+    shellSurface.maybeShowInboxRequestToast(after, before);
+    assert(toast.hidden === true, `Home kept its notification for an answered ${kind}`, { kind });
     shellSurface.maybeShowInboxRequestToast(after, after);
     assert(toast.hidden === true, `Home raised its notification again for the same ${kind}`, { kind });
   }
@@ -2825,30 +2831,33 @@ for (const [target, entry] of consumerEntries) {
   entry.targetId = oldTarget;
   assert(JSON.stringify(entry.launchQuery) === before, "Wrong actor/effect altered selector");
 
-  const sessionSaves = () => savedStatePatches.filter((patch) => Object.hasOwn(patch, "session")).length;
+  const sessionSaves = async () => {
+    await homeStateSaved();
+    return savedStatePatches.filter((patch) => Object.hasOwn(patch, "session")).length;
+  };
   const settledQuery = { ...entry.launchQuery };
-  const savesBeforeRefresh = sessionSaves();
+  const savesBeforeRefresh = await sessionSaves();
   for (let refresh = 0; refresh < 8; refresh += 1) {
     const hint = { ...report, sequence: record.sequence + 1, query: settledQuery };
     assert(shellWindows.acceptHomeNavigation(entry, hint), `${target} rejected a fresh unchanged selection`);
     assert(record.sequence === hint.sequence, `${target} did not advance its navigation guard`);
     assert(!shellWindows.acceptHomeNavigation(entry, hint), `${target} accepted a replay after an unchanged selection`);
   }
-  assert(sessionSaves() === savesBeforeRefresh, `${target} saved Home state for an unchanged selection`);
+  assert(await sessionSaves() === savesBeforeRefresh, `${target} saved Home state for an unchanged selection`);
   assert(shellWindows.acceptHomeNavigation(entry, { ...report, sequence: record.sequence + 1, query: null }),
     `${target} rejected a loading document hint`);
-  assert(JSON.stringify(entry.launchQuery) === before && sessionSaves() === savesBeforeRefresh,
+  assert(JSON.stringify(entry.launchQuery) === before && await sessionSaves() === savesBeforeRefresh,
     `${target} changed settled selection while loading`);
   assert(shellWindows.acceptHomeNavigation(entry, { ...report, sequence: record.sequence + 1, query: {} }),
     `${target} rejected an explicit selection clear`);
-  assert(sessionSaves() === savesBeforeRefresh + 1 && Object.keys(entry.launchQuery).length === 0,
+  assert(await sessionSaves() === savesBeforeRefresh + 1 && Object.keys(entry.launchQuery).length === 0,
     `${target} did not persist its selection clear exactly once`);
   assert(shellWindows.acceptHomeNavigation(entry, { ...report, sequence: record.sequence + 1, query: {} }),
     `${target} rejected a fresh empty selection`);
-  assert(sessionSaves() === savesBeforeRefresh + 1, `${target} saved the same empty selection twice`);
+  assert(await sessionSaves() === savesBeforeRefresh + 1, `${target} saved the same empty selection twice`);
   assert(shellWindows.acceptHomeNavigation(entry, { ...report, sequence: record.sequence + 1, query: settledQuery }),
     `${target} rejected its next settled selection`);
-  assert(sessionSaves() === savesBeforeRefresh + 2 && JSON.stringify(entry.launchQuery) === before,
+  assert(await sessionSaves() === savesBeforeRefresh + 2 && JSON.stringify(entry.launchQuery) === before,
     `${target} did not persist its changed selection exactly once`);
 }
 await openHybrid("library", { query: { mode: "attach", returnTarget: "chat-room" } });
@@ -2899,6 +2908,7 @@ const arrangedVisible = Object.fromEntries(["inbox", "people"].map((id) => [
   id, { ...shellCore.shellState.shellLayoutState.desktop[id] },
 ]));
 const hiddenWallet = { ...shellCore.shellState.shellLayoutState.desktop.wallet };
+await homeStateSaved();
 const arrangedPatch = savedStatePatches.at(-1);
 assert(arrangedPatch?.layout, "auto-arrange did not persist a layout patch");
 shellCore.initializeShellLayout({ ...arrangedSummary,
@@ -2917,6 +2927,7 @@ assert(
 );
 assert(shellCore.setDesktopPosition("people", { x: 318, y: 58 }), "manual move made no change");
 shellCore.saveShellLayoutState();
+await homeStateSaved();
 const movedPatch = savedStatePatches.at(-1);
 assert(movedPatch?.layout?.desktop?.people, "manual move did not persist a layout patch");
 shellCore.initializeShellLayout({ ...arrangedSummary,
@@ -2935,6 +2946,7 @@ assert(
   "revealed Wallet overlaps auto-arranged Inbox",
 );
 shellCore.saveShellLayoutState();
+await homeStateSaved();
 const revealedPatch = savedStatePatches.at(-1);
 shellCore.initializeShellLayout({ ...arrangedSummary,
   browser_state: { principal_id: "principal:arranged-layout", layout: revealedPatch.layout },

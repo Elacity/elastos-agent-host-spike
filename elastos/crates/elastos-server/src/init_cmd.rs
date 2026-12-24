@@ -1,8 +1,20 @@
 use std::path::{Path, PathBuf};
 
-pub fn run_capsule_init(name: String, dir: Option<PathBuf>) -> anyhow::Result<()> {
+pub fn run_capsule_init(name: String, dir: Option<PathBuf>, with_part: bool) -> anyhow::Result<()> {
     let parent = dir.as_deref().unwrap_or_else(|| Path::new("."));
-    elastos_server::init::init_bus2_capsule_in(parent, &name)
+    if with_part {
+        elastos_server::init::init_bus2_capsule_with_part_in(parent, &name)
+    } else {
+        elastos_server::init::init_bus2_capsule_in(parent, &name)
+    }
+}
+
+pub fn run_capsule_renew(dir: PathBuf) -> anyhow::Result<()> {
+    match elastos_server::app_library::renew(&dir)? {
+        Some(version) => println!("Renewed the app library, which was from {version}."),
+        None => println!("The app library is already the one of this elastos."),
+    }
+    Ok(())
 }
 
 pub fn run_init(name: String, capsule_type: String) -> anyhow::Result<()> {
@@ -171,8 +183,7 @@ mod tests {
             );
             assert!(std::path::Path::new("hello/wit/elastos-bus-v2.wit").is_file());
             let guest = std::fs::read_to_string("hello/src/lib.rs").unwrap();
-            assert!(guest.contains(elastos_common::ELASTOS_BUS_V2_WORLD));
-            assert!(guest.contains("async fn run"));
+            assert!(guest.contains("export_app!"));
             return;
         }
         let temp = tempfile::tempdir().unwrap();

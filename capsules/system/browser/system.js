@@ -237,7 +237,7 @@ async function boot() {
   loadAgents = bindAgents(document, (path, init = {}) => fetchJson(path, {
     ...init,
     headers: shellHeaders(init.body ? { "content-type": "application/json" } : {}),
-  }), (agent) => requestPasskeyStepUp("agent.start", { agent_id: agent.agent_id })).load;
+  }), requestPasskeyStepUp).load;
   // The sidebar starts hidden. This probe shows it when the build has agents
   // and leaves it hidden on a default build. Boot does not wait for the list.
   loadAgents();
@@ -255,7 +255,7 @@ async function boot() {
   configureDeviceDidCopy();
   configureRuntimeUpdate();
   initialRecoveryState = (async () => {
-    await refreshSystemSummary();
+    try { await refreshSystemSummary(); } catch (error) { await reloadWhenUpdateEnds(error); }
     await refreshActiveShell().catch((error) => showActiveShellStatus(String(error.message || error), "error"));
     await refreshAccountList().catch(() => {});
     await refreshRecoveryStatus();
@@ -432,7 +432,7 @@ async function refreshSystemSummary() {
     try {
       systemSummary = await fetchRuntimeUpdateJson({ headers: shellHeaders() });
     } catch (error) {
-      if (runtimeUpdateActive) showCommunityUnavailable(error);
+      if (runtimeUpdateActive && !homeEndsUpdate(error)) showCommunityUnavailable(error);
       throw error;
     }
     if (runtimeUpdateActive) {
@@ -4511,6 +4511,8 @@ function renderRuntimeUpdate(update) {
   } else if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
     showRuntimeUpdateStatus(phase === "restarting"
       ? RUNTIME_UPDATE_RESTART_TEXT : readText(controller?.message) || "Checking the signed update. Keep Home open.");
+  } else if (readText(runtimeUpdate?.start_needed)) {
+    showRuntimeUpdateStatus(readText(runtimeUpdate.start_needed));
   } else if (runtimeUpdateFeedback) {
     showRuntimeUpdateStatus(runtimeUpdateFeedback);
   } else if (phase === "updated" && systemReloadedForUpdate() && readText(controller.new_version)) {
@@ -4558,6 +4560,37 @@ function reloadForRuntimeUpdate() {
   runtimeUpdateActive = false;
   window.clearTimeout(runtimeUpdateTimer);
   window.location.reload();
+}
+
+function homeEndsUpdate(error) {
+  return error.status === 503 && error.detail === "Home is finishing the update.";
+}
+
+// Home can start once more to end an update, and until then it has no summary for System.
+// Other reads of this page can meet that start too, so load the page whole afterwards.
+async function reloadWhenUpdateEnds(error) {
+  if (!homeEndsUpdate(error)) throw error;
+  runtimeUpdateActive = false;
+  if (errorNode) {
+    errorNode.hidden = false;
+    errorNode.textContent = "Home is finishing the update. System opens when Home is ready.";
+  }
+  let failure = error;
+  // A refused session reads like a Home that is down, but then Home still serves this page's files.
+  for (let ask = 0, refused = 0; ask < RUNTIME_UPDATE_RESTART_POLLS && refused < 3; ask += 1) {
+    await new Promise((resolve) => { window.setTimeout(resolve, 2_000); });
+    try {
+      await fetchRuntimeUpdateJson({ headers: shellHeaders() });
+      reloadForRuntimeUpdate();
+      await new Promise(() => {});
+    } catch (later) {
+      failure = later;
+      if (later.status >= 400 && later.status < 500) break;
+      refused = !later.status && await fetch("./system-load.mjs", { cache: "no-store", signal: AbortSignal.timeout(10_000) })
+        .then((file) => file.ok, () => false) ? refused + 1 : 0;
+    }
+  }
+  throw failure;
 }
 
 function runtimeUpdatePollLimit() {
@@ -4624,7 +4657,7 @@ async function pollRuntimeUpdate() {
     }
     if (++runtimeUpdateReconnects >= runtimeUpdatePollLimit()) {
       runtimeUpdateButton.disabled = true;
-      showRuntimeUpdateStatus("Home has not reconnected. Open Home again to check the update.");
+      showRuntimeUpdateStatus("Home has not reconnected. The window where you started Home says how to go on.");
       return;
     }
     showRuntimeUpdateStatus(runtimeUpdateInProgressSeen || runtimeUpdateProgressPhase() === "restarting"
@@ -4690,6 +4723,8 @@ async function onRuntimeUpdateApply() {
           ? "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again."
         : error.status === 423
           ? "Another update was started on this Home. Wait for it to finish, then check the update again."
+        : error.status === 412
+          ? "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update."
         : error.status === 410
           ? "This approval is no longer valid. Check for the update again and approve it once more."
         : error.status === 401 || error.status === 403

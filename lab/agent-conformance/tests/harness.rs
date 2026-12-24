@@ -201,6 +201,51 @@ fn managed_child_drop_kills_its_group_and_keeps_root() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A killed worker's app must have been there and must end by itself. The
+/// shells stand in for a worker: the inner process is its app.
+#[test]
+fn a_killed_worker_takes_its_app_with_it() {
+    let ends = "(while kill -0 $$ 2>/dev/null; do /bin/sleep 0.05; done) & : > ready; wait";
+    let stays = "/bin/sleep 30 & : > ready; wait";
+    let alone = ": > ready; exec /bin/sleep 30";
+    for (script, expected) in [
+        (ends, Ok(())),
+        (
+            stays,
+            Err("kill: the app's process outlived its killed worker"),
+        ),
+        (
+            alone,
+            Err("kill: the worker's app must run in a process of its own"),
+        ),
+    ] {
+        let home = ThrowawayHome::new().unwrap();
+        let root = home.root().to_path_buf();
+        let launches = [Launch {
+            home: &home,
+            program: Path::new("/bin/sh"),
+            args: vec!["-c", script],
+        }];
+        let mut running = RunningInstances::start(&launches, None).unwrap();
+        let started = Instant::now();
+        while !home.home().join("ready").exists() {
+            assert!(started.elapsed() < Duration::from_secs(2), "{script}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(running.kill_worker(0), expected, "{script}");
+        assert_eq!(running.kill_recorded(0), script != alone, "{script}");
+        if expected.is_ok() {
+            use std::os::unix::process::ExitStatusExt;
+            let completions = running.collect(Duration::from_secs(5)).unwrap();
+            assert_eq!(completions[0].output.status.signal(), Some(9));
+            home.finish().unwrap();
+        } else {
+            drop(running);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
 #[test]
 fn kill_arguments_name_only_the_started_group() {
     for group in [false, true] {

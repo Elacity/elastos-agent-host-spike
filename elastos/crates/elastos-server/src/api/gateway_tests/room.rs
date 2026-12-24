@@ -3363,7 +3363,7 @@ impl AttachFixture {
     fn library(&self, op: &str, mut body: serde_json::Value) -> serde_json::Value {
         body["op"] = json!(op);
         body["principal_id"] = json!(self.principal_id);
-        crate::library::handle_object_provider_raw_request(self.dir.path(), &body)
+        crate::library::test_object_request(self.dir.path(), &body)
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> String {

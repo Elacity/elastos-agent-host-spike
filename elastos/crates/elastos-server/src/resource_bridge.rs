@@ -19,8 +19,8 @@ use crate::access_gate::PaidLaunch;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
-    build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    build_capability_resource, ensure_generic_wallet_capability, provider_operation_action,
+    request_target, RequestTarget, BROWSER_INTERNET_DENIAL, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 #[cfg(unix)]
@@ -29,8 +29,9 @@ use elastos_common::bounded_line::{
     FramePolicy, IdlePolicy, OversizePolicy,
 };
 use elastos_common::localhost::{
-    is_supported_resource_scheme, is_system_only_backend_resource, rooted_localhost_fs_path,
-    rooted_localhost_uri,
+    canonical_resource_name, canonicalize_resource_uri, is_supported_resource_scheme,
+    is_system_only_backend_resource, parse_local_service_uri, rooted_localhost_fs_path,
+    rooted_localhost_uri, spelled_as,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -52,39 +53,28 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// The name a content launch binds for its program, and the pattern that
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
-pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
+pub const LAUNCH_CONTENT: &str = "localhost://launch/content/";
 /// Every name of a launch starts so. The bridge answers each itself, at
 /// once: none is put to the shell and none reaches a provider.
-pub const LAUNCH_NAMES: &str = "elastos://launch/";
+pub const LAUNCH_NAMES: &str = "localhost://launch/";
 
-/// A launch name under either scheme is reserved before approval. Match the
-/// authority as ResourceId does for empty and dot segments. Only exact names
-/// can receive a grant.
+/// A launch name under either scheme is reserved before approval. Only exact
+/// names can receive a grant.
 pub(crate) fn is_launch_resource(resource: &str) -> bool {
-    let Some((scheme, rest)) = resource.split_once("://") else {
-        return false;
-    };
-    (scheme.eq_ignore_ascii_case("localhost") || scheme.eq_ignore_ascii_case("elastos"))
-        && rest
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .split('/')
-            .find(|segment| !segment.is_empty() && *segment != ".")
-            .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+    request_target(resource) == RequestTarget::Launch
 }
 
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
-pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
+pub const LAUNCH_CONTENT_PATTERN: &str = "localhost://launch/content/*";
 /// The listing of a launch's content may be this long as text, no longer.
 pub const LAUNCH_LISTING_MAX_BYTES: usize = 256 * 1024;
 /// Where the program of a content launch writes what it makes for the
 /// launch (the photo core, its playlist): names directly under this, kept
 /// in the launch's memory and gone with it. The program asks for the
 /// pattern, to write and to read.
-pub const LAUNCH_OUTPUT: &str = "elastos://launch/output/";
-pub const LAUNCH_OUTPUT_PATTERN: &str = "elastos://launch/output/*";
+pub const LAUNCH_OUTPUT: &str = "localhost://launch/output/";
+pub const LAUNCH_OUTPUT_PATTERN: &str = "localhost://launch/output/*";
 /// All of one launch's output together may be this large, no larger: each
 /// name's bytes and the bytes of its contents count.
 pub const LAUNCH_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -173,6 +163,7 @@ impl LaunchContent {
     /// name under it the file with exactly that path. The path is looked up
     /// as text among the files the walk read; it is joined onto no folder.
     pub(crate) fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let name = canonicalize_resource_uri(name);
         if let Some(name) = name.strip_prefix(LAUNCH_OUTPUT) {
             let output = self.output.lock().unwrap_or_else(|it| it.into_inner());
             return output.get(name).cloned();
@@ -214,6 +205,7 @@ impl LaunchContent {
     }
 
     fn write(&self, name: &str, bytes: Vec<u8>) -> std::result::Result<usize, OutputRefusal> {
+        let name = canonicalize_resource_uri(name);
         let name = name
             .strip_prefix(LAUNCH_OUTPUT)
             .ok_or(OutputRefusal::Name)?;
@@ -299,7 +291,8 @@ fn launch_response(
     // A digest names one file of the content, whole: `offset` and `length`
     // are no part of it, and neither the listing nor the output has one.
     if operation == "digest" {
-        let held = name
+        let canonical = canonicalize_resource_uri(name);
+        let held = canonical
             .strip_prefix(LAUNCH_CONTENT)
             .filter(|path| !path.is_empty());
         return match held.and_then(|path| launch.digest(path)) {
@@ -351,17 +344,26 @@ fn launch_response(
 /// A bridge principal: who a capsule runs for, after verification.
 ///
 /// The seal is the private field plus the `pub(crate)` constructors: a
-/// `BridgePrincipal` is minted only from a verified launch grant
-/// (`from_grant`) or from an agent admission context (`from_admission`), and
+/// `BridgePrincipal` comes from a verified grant, an agent admission
+/// or the fixed human id of an isolated preview, and
 /// no string constructor, `From`, `Deref`, `Default`, `FromStr`, `Serialize`
 /// or `Deserialize` exists. Reading the id (`principal_str`) gives no
 /// authority. The guarantee ends at the two named conversion sites that hand
 /// a `String` to `BridgeContext::principal_id` (supervisor.rs and runtime.rs),
 /// and inside the witness modules' single pinned construction literals.
+///
+/// Its parts: the id, the session and grant a person opened the app with, and
+/// the public identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgePrincipal(String, Option<(String, String)>);
+pub struct BridgePrincipal(String, Option<(String, String)>, Option<String>);
 
 impl BridgePrincipal {
+    pub(crate) const DEV_ID: &'static str = "person:local:capsule-dev";
+
+    pub(crate) fn for_ephemeral_dev() -> Self {
+        Self(Self::DEV_ID.into(), None, None)
+    }
+
     pub(crate) fn from_grant(
         grant: &crate::api::gateway::VerifiedLaunchGrant,
         session: &str,
@@ -370,6 +372,7 @@ impl BridgePrincipal {
         Self(
             grant.principal_id().to_string(),
             Some((session.into(), grant_id.into())),
+            grant.principal_did().map(ToString::to_string),
         )
     }
 
@@ -384,8 +387,9 @@ impl BridgePrincipal {
             })
     }
 
-    pub(crate) fn from_admission(admission: &crate::agent_admission::AdmissionContext) -> Self {
-        Self(admission.actor().to_string(), None)
+    pub(crate) fn from_admission(actor: &crate::agent_admission::AdmittedActor) -> Self {
+        let (id, did) = actor.identity();
+        Self(id.to_string(), None, Some(did.to_string()))
     }
 
     /// A guest on a Home that its operator runs for visitors. On an ordinary
@@ -429,13 +433,22 @@ impl BridgePrincipal {
         self.0 == id
     }
 
+    pub(crate) fn public_did(&self) -> Option<String> {
+        self.2.clone()
+    }
+
     pub(crate) fn into_bridge_principal_string(self) -> String {
         self.0
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test_with_did(id: &str, did: &str) -> Self {
+        Self(id.into(), None, Some(did.into()))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(id: &str) -> Self {
-        Self(id.to_string(), None)
+        Self(id.to_string(), None, None)
     }
 }
 
@@ -463,6 +476,9 @@ pub struct BridgeContext {
     pub session_id: String,
     /// Runtime principal used to resolve capsule-facing `Users/self` aliases.
     pub principal_id: Option<String>,
+    /// The public identity of whoever this app runs for. Its requests and
+    /// grants are bound to it.
+    pub principal_did: Option<String>,
     /// Manifest-declared resource ceilings for capsule-requestable authority:
     /// each a resource pattern and, for a manifest with asks, its actions.
     pub manifest_capabilities: Vec<AuthorityBound>,
@@ -518,9 +534,10 @@ pub(crate) async fn own_root_token_replay_refused_for_test(request_id: &str) -> 
     };
     token.constraints().max_uses() == Some(1)
         && manager
-            .validate(
+            .validate_for_principal(
                 &token,
                 token.capsule(),
+                token.principal_did(),
                 token.action(),
                 token.resource(),
                 None,
@@ -564,9 +581,10 @@ pub(crate) async fn own_root_token_revoked_for_test(request_id: &str) -> bool {
     };
     matches!(
         manager
-            .validate(
+            .validate_for_principal(
                 &token,
                 token.capsule(),
+                token.principal_did(),
                 token.action(),
                 token.resource(),
                 None,
@@ -956,6 +974,93 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
     ctx.stop
         .as_ref()
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
+}
+
+/// The call in `dispatch`. The bridge adds its own `op` to a request. Any
+/// other field that is not part of a message refuses it, a sender among them.
+fn app_message_call(
+    dispatch: &ResourceInvokeDispatch,
+) -> Option<crate::collaboration_direct_messages::app_inbox::AppCall> {
+    use crate::collaboration_direct_messages::app_inbox::AppCall;
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
+    match dispatch.operation.as_str() {
+        "send" => serde_json::from_value(request).ok().map(AppCall::Send),
+        "next_event" => serde_json::from_value(request).ok().map(AppCall::NextEvent),
+        _ => None,
+    }
+}
+
+/// An app's `send` or `next_event`. In an installed Home the process that
+/// runs apps has no contacts, so the call goes on to the one that does.
+async fn answer_message_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    let call = app_message_call(dispatch);
+    let Some(call) = call else {
+        return serde_json::json!({
+            "status": "error", "code": "rejected", "message": "the message is not complete",
+        });
+    };
+    let stopped = || instance_has_ended(ctx);
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, HomeCall::Message(call), stopped).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (call, stopped);
+        return serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "messages are not available on this system",
+        });
+    }
+    #[cfg(unix)]
+    use crate::collaboration_direct_messages::app_inbox;
+    #[cfg(unix)]
+    app_inbox::invoke_for_app(
+        &ctx.provider_registry,
+        &app_inbox::Asker {
+            person: ctx.principal_id.as_deref(),
+            app: &ctx.session_id,
+            launch: &ctx.session_id,
+            since: std::time::Instant::now(),
+        },
+        &call,
+        stopped,
+    )
+    .await
+}
+
+/// `localhost://did` in a process that Home started: the identity Home gave
+/// it. Such a process has a key of its own, and nothing may answer or sign
+/// with that one. `None` in a Runtime that holds the identity itself.
+fn answer_identity_call(homes: Option<String>, operation: &str) -> Option<serde_json::Value> {
+    let did = homes?;
+    Some(if operation == "get_did" {
+        serde_json::json!({"status": "ok", "data": {"did": did}})
+    } else {
+        serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "an app can only read this Home's identity",
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_home_started_answers_with_homes_identity_only() {
+    let answer = |operation| answer_identity_call(Some("did:key:home".into()), operation);
+    let read = serde_json::json!({"status": "ok", "data": {"did": "did:key:home"}});
+    assert_eq!(answer("get_did"), Some(read));
+    for other in ["sign", "GET_DID", "get_did/more", ""] {
+        assert_eq!(answer(other).unwrap()["code"], "unavailable", "{other}");
+    }
+    assert_eq!(answer_identity_call(None, "get_did"), None);
 }
 
 fn stopped_before_send() -> serde_json::Value {
@@ -1562,7 +1667,7 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
     request_id: &str,
     step: &serde_json::Value,
 ) {
-    let (manager, store, capsule_id, principal_id, data_dir) = {
+    let (manager, store, capsule_id, principal_id, principal_did, data_dir) = {
         let authorities = plan_authorities().lock().unwrap();
         let held = authorities.get(request_id).unwrap();
         (
@@ -1570,6 +1675,7 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
             held.context.pending_store.clone(),
             held.context.capsule_id.clone(),
             held.context.principal_id.clone(),
+            held.context.principal_did.clone(),
             held.context.data_dir.clone(),
         )
     };
@@ -1585,14 +1691,17 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
     .unwrap();
     let resource = ResourceId::new(&dispatch.resource);
     let pending = store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(capsule_id.clone()),
+            principal_did.clone(),
             resource.clone(),
             dispatch.required_action,
+            String::new(),
         )
         .await;
-    let token = manager.grant(
+    let token = manager.grant_for_principal_did(
         &capsule_id,
+        principal_did,
         resource,
         dispatch.required_action,
         elastos_runtime::capability::TokenConstraints::default(),
@@ -1806,10 +1915,12 @@ async fn register_one_use_grant(
 ) -> Result<String, ()> {
     let pending = ctx
         .pending_store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+            ctx.principal_did.clone(),
             ResourceId::new(resource),
             action,
+            String::new(),
         )
         .await;
     let id = pending.id.as_str().to_string();
@@ -2194,11 +2305,12 @@ pub(crate) async fn revoke_abandoned_plan_grant(request_id: &str) {
 }
 
 /// The product spend of a bridge token. A dropped dispatch's grant is refused
-/// here before `validate` counts a use.
+/// here before `validate_for_principal` counts a use.
 async fn spend_invoked_capability(
     manager: &CapabilityManager,
     token: &CapabilityToken,
     caller: &str,
+    expected_principal_did: Option<&str>,
     action: Action,
     resource: &ResourceId,
 ) -> Result<(), elastos_runtime::capability::manager::ValidationError> {
@@ -2206,7 +2318,14 @@ async fn spend_invoked_capability(
         return Err(elastos_runtime::capability::manager::ValidationError::TokenRevoked);
     }
     manager
-        .validate(token, caller, action, resource, None)
+        .validate_for_principal(
+            token,
+            caller,
+            expected_principal_did,
+            action,
+            resource,
+            None,
+        )
         .await
 }
 
@@ -2219,6 +2338,7 @@ pub(crate) async fn spend_plan_grant_for_test(
         manager,
         token,
         token.capsule(),
+        token.principal_did(),
         token.action(),
         token.resource(),
     )
@@ -2399,8 +2519,9 @@ pub(crate) async fn dispatch_agent_plan_step(
         if instance_has_ended(&ctx) {
             return stopped_before_send();
         }
-        let token = ctx.capability_manager.grant(
+        let token = ctx.capability_manager.grant_for_principal_did(
             &ctx.capsule_id,
+            ctx.principal_did.clone(),
             ResourceId::new(&dispatch.resource),
             dispatch.required_action,
             elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
@@ -2440,7 +2561,11 @@ pub(crate) async fn dispatch_agent_plan_step(
                 && ResourceId::new(&dispatch.resource).matches(token.resource())
                 && ctx
                     .capability_manager
-                    .can_still_validate_for_caller(token, &ctx.capsule_id)
+                    .can_still_validate_for_principal(
+                        token,
+                        &ctx.capsule_id,
+                        ctx.principal_did.as_deref(),
+                    )
                     .await
             {
                 granted = Some(token.clone());
@@ -3774,7 +3899,8 @@ fn resource_invoke_dispatch(
         reject_localhost_parent_segments(&scoped)?;
         Ok(scoped)
     };
-    let uri = scope_path(uri)?;
+    let asked = scope_path(uri)?;
+    let uri = canonical_resource_name(&asked)?.into_owned();
 
     // A reserved launch name never reaches a provider.
     if is_launch_resource(&uri) && !uri.starts_with(LAUNCH_NAMES) {
@@ -3788,7 +3914,7 @@ fn resource_invoke_dispatch(
     if scheme == "wallet" {
         if uri != WALLET_STATUS_RESOURCE || operation != "status" {
             return Err(
-                "generic Wallet dispatch is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+                "generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
                     .into(),
             );
         }
@@ -3820,7 +3946,8 @@ fn resource_invoke_dispatch(
         }
     }
     if scheme == "launch" {
-        body["path"] = serde_json::Value::String(uri.to_string());
+        // The answer names the file as the app did.
+        body["path"] = serde_json::Value::String(asked);
     }
     if scheme == "localhost" {
         if let Some(object) = body.as_object_mut() {
@@ -4034,7 +4161,7 @@ async fn checks_before_plan_admit(
             "denied",
             manifest_denied_response(
                 &bridge_ctx.manifest_capabilities,
-                &dispatch.resource,
+                &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                 &dispatch.required_action.to_string(),
             ),
         ));
@@ -4065,7 +4192,7 @@ async fn checks_before_plan_admit(
         ));
     }
 
-    let token = match CapabilityToken::from_base64(token_b64) {
+    let token = match crate::app_grant_id::grant_behind(token_b64) {
         Ok(token) => token,
         Err(_) => {
             return Err(finish_component_invoke(
@@ -4116,7 +4243,11 @@ async fn authorize_and_dispatch_resource_invoke(
             && !plan_grant_spend_is_refused(token.id())
             && bridge_ctx
                 .capability_manager
-                .can_still_validate_for_caller(&token, &bridge_ctx.capsule_id)
+                .can_still_validate_for_principal(
+                    &token,
+                    &bridge_ctx.capsule_id,
+                    bridge_ctx.principal_did.as_deref(),
+                )
                 .await;
         let response = match ready {
             true => serde_json::json!({"type": "resource_result", "result": {"status": "ok"}}),
@@ -4130,6 +4261,7 @@ async fn authorize_and_dispatch_resource_invoke(
         &bridge_ctx.capability_manager,
         &token,
         &bridge_ctx.capsule_id,
+        bridge_ctx.principal_did.as_deref(),
         dispatch.required_action,
         &resource_id,
     )
@@ -4271,6 +4403,22 @@ async fn dispatch_admitted_effect(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+    }
+
+    // App messages go out as the person this app runs for. The body cannot
+    // name a sender.
+    let from_home = match dispatch.scheme.as_str() {
+        "messaging" => Some(answer_message_call(bridge_ctx, &dispatch).await),
+        "did" => answer_identity_call(
+            crate::api::gateway::identity_home_gave(),
+            &dispatch.operation,
+        ),
+        _ => None,
+    };
+    if let Some(result) = from_home {
+        let outcome = invoke_outcome(&result);
+        let response = serde_json::json!({"type": "resource_result", "result": result});
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
@@ -4490,16 +4638,30 @@ async fn submit_agent_plan_response(
         )
         .await;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    match crate::api::gateway::submit_pending_agent_plan(
+    let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return resource_error_response(
+            "submit_agent_plan_refused",
+            "the system clock is before the Unix epoch",
+        );
+    };
+    let now = elapsed.as_secs();
+    // The agent that Home admitted for this run signs, and no other.
+    let signer = crate::agents::live_agent_did(data_dir, &owner_id, requester_id);
+    let admitted = bridge_ctx.principal_did.as_deref();
+    if admitted.is_none() || !matches!(&signer, Ok(did) if did.as_deref() == admitted) {
+        return resource_error_response(
+            "submit_agent_plan_refused",
+            "the agent's identity is not the one this run was started with",
+        );
+    }
+    match crate::api::gateway::submit_signed_agent_plan(
         data_dir,
-        &owner_id,
-        requester_id,
-        &bridge_ctx.capsule_id,
-        &bridge_ctx.session_id,
+        (
+            &owner_id,
+            requester_id,
+            &bridge_ctx.capsule_id,
+            &bridge_ctx.session_id,
+        ),
         plan,
         now,
     ) {
@@ -4600,6 +4762,14 @@ fn protected_principal_root_resource_response(
             "principal-root storage requires a local runtime data directory",
         ));
     };
+
+    #[cfg(unix)]
+    if crate::home_key_custody::locked(data_dir) {
+        return Some(resource_error_response(
+            "home_locked",
+            "Unlock Home to use these files.",
+        ));
+    }
 
     // The dispatch already ran this rule; it runs again here so this storage
     // path never depends on the caller's order of checks.
@@ -5519,10 +5689,13 @@ fn is_unscoped_current_user_alias(uri_or_resource: &str) -> bool {
 
 fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
     if uri.starts_with("localhost://") {
-        if rooted_localhost_uri(uri).is_none() {
-            return Err(format!("Invalid rooted localhost URI: {}", uri));
+        if rooted_localhost_uri(uri).is_some() {
+            return Ok("localhost".to_string());
         }
-        return Ok("localhost".to_string());
+        if let Some((service, _)) = parse_local_service_uri(uri) {
+            return Ok(service.to_string());
+        }
+        return Err(format!("Invalid rooted localhost URI: {}", uri));
     }
 
     let rest = uri
@@ -5553,6 +5726,9 @@ pub(crate) async fn handle_component_resource_request_with_launch(
 ) -> Result<serde_json::Value> {
     handle_request_with_launch(line, &Some(ctx), component).await
 }
+
+/// What an app hears when its visitor has no such files.
+pub(crate) const VISITORS_FILES_ONLY: &str = "Guests can use only local scratch files.";
 
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
@@ -5585,7 +5761,7 @@ fn fits_workspace_put(line: &str) -> bool {
     };
     let bytes = request.body.get().len();
     request.r#type == "resource_invoke"
-        && request.uri == crate::provider_resource::ASSISTANT_WORKSPACE
+        && canonicalize_resource_uri(request.uri) == crate::provider_resource::ASSISTANT_WORKSPACE
         && request.operation == "put"
         && bytes <= LIMIT
         && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
@@ -5604,6 +5780,16 @@ async fn handle_request_with_launch(
         serde_json::from_str(line.trim()).context("Invalid JSON from guest")?;
 
     let id = envelope["id"].as_u64().unwrap_or(0);
+    // Every call of an app and of an agent passes here. A locked Home answers
+    // none, also when the lock could not stop the one that asks.
+    let home = ctx.as_ref().and_then(|ctx| ctx.data_dir.as_deref());
+    if let Some(home) = principal_data_dir(home) {
+        let locked = move || crate::shared_files::home_is_locked(&home);
+        if tokio::task::spawn_blocking(locked).await.unwrap_or(true) {
+            let locked = bridge_error_envelope(id, "home_locked", "Unlock Home first.");
+            return Ok(locked);
+        }
+    }
     let request = &envelope["request"];
     let request_type = request["type"].as_str().unwrap_or("");
 
@@ -5684,6 +5870,10 @@ async fn handle_request_with_launch(
                         }));
                     }
                 };
+                let target = request_target(resource);
+                if target == RequestTarget::BrowserInternet {
+                    return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+                }
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -5694,6 +5884,15 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                let asked = resource;
+                let resource = match canonical_resource_name(asked) {
+                    Ok(resource) => resource,
+                    Err(_) if target == RequestTarget::Launch => {
+                        return Ok(bridge_error_envelope(id, "not_found", NO_LAUNCH));
+                    }
+                    Err(why) => return Ok(bridge_error_envelope(id, "unsupported_resource", why)),
+                };
+                let resource = resource.as_ref();
                 if !manifest_allows_resource(
                     &ctx.manifest_capabilities,
                     resource,
@@ -5705,7 +5904,7 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": manifest_denied_response(
                             &ctx.manifest_capabilities,
-                            resource,
+                            asked,
                             &action.to_string(),
                         ),
                     }));
@@ -5718,13 +5917,38 @@ async fn handle_request_with_launch(
                         "response": resource_error_response("principal_context_required", &message),
                     }));
                 }
+                // A visitor keeps files only in the storage of the visit. Nobody
+                // can give them others, so nobody is asked.
+                let visits = ctx.stop.as_ref().is_some_and(|stop| stop.guest.is_some());
+                if visits
+                    && rooted_localhost_uri(resource).is_some_and(|file| {
+                        file != "localhost://Local" && !file.starts_with("localhost://Local/")
+                    })
+                {
+                    return Ok(bridge_error_envelope(id, "denied", VISITORS_FILES_ONLY));
+                }
+                let agents = ctx.principal_id.as_deref();
+                if let Some(reason) =
+                    crate::principal_did::why_an_agent_cannot_ask(agents, resource).or_else(|| {
+                        crate::principal_did::why_it_cannot_ask(
+                            resource,
+                            action,
+                            ctx.principal_did.as_deref(),
+                        )
+                    })
+                {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": resource_error_response("denied", reason),
+                    }));
+                }
                 let resource_id = elastos_runtime::capability::ResourceId::new(resource);
 
                 // A launch name is never put to the shell. The bridge answers
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if is_launch_resource(resource) {
+                if target == RequestTarget::Launch {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
                         LAUNCH_CONTENT_PATTERN => action == Read && launch.paid.is_none(),
@@ -5735,14 +5959,14 @@ async fn handle_request_with_launch(
                     });
                     let response = match bound {
                         true => {
-                            let token = ctx.capability_manager.grant(
+                            let token = ctx.capability_manager.grant_for_principal_did(
                                 &ctx.capsule_id,
+                                ctx.principal_did.clone(),
                                 resource_id,
                                 action,
                                 elastos_runtime::capability::TokenConstraints::default(),
                                 None,
                             );
-                            let token = encode_bridge_capability_token(&token);
                             capability_token_response(&token)
                         }
                         false => resource_error_response("not_found", NO_LAUNCH),
@@ -5778,8 +6002,9 @@ async fn handle_request_with_launch(
                             .await
                         {
                             elastos_compute::providers::LaunchRead::Granted => {
-                                let token = ctx.capability_manager.grant(
+                                let token = ctx.capability_manager.grant_for_principal_did(
                                     &ctx.capsule_id,
+                                    ctx.principal_did.clone(),
                                     resource_id,
                                     action,
                                     elastos_runtime::capability::TokenConstraints::new(
@@ -5792,9 +6017,7 @@ async fn handle_request_with_launch(
                                 );
                                 return Ok(serde_json::json!({
                                     "id": id,
-                                    "response": capability_token_response(
-                                        &encode_bridge_capability_token(&token),
-                                    ),
+                                    "response": capability_token_response(&token),
                                 }));
                             }
                             elastos_compute::providers::LaunchRead::Spent => {
@@ -5812,11 +6035,12 @@ async fn handle_request_with_launch(
                 }
 
                 // Create a pending request — the shell decides whether to grant.
-                let pending = crate::api::handlers::capability::create_request_retiring(
+                let caller = elastos_runtime::session::SessionId(ctx.capsule_id.clone());
+                let pending = crate::api::handlers::capability::create_request_retiring_as(
                     &ctx.pending_store,
                     &ctx.capability_manager,
                     ctx.host_state.as_deref(),
-                    elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+                    (caller, ctx.principal_did.clone()),
                     resource_id.clone(),
                     action,
                     reason,
@@ -5915,14 +6139,13 @@ async fn handle_request_with_launch(
                     }
 
                     if let Some(token) = granted_token {
-                        let token_b64 = encode_bridge_capability_token(&token);
                         tracing::info!(
                             "bridge: shell granted {} {} to capsule '{}'",
                             action,
                             recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
-                        capability_token_response(&token_b64)
+                        capability_token_response(&token)
                     } else {
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
@@ -5985,33 +6208,43 @@ async fn handle_request_with_launch(
 fn encode_bridge_capability_token(
     token: &elastos_runtime::capability::token::CapabilityToken,
 ) -> String {
-    token.to_base64().unwrap_or_default()
+    crate::app_grant_id::id_for_app(token).unwrap_or_default()
 }
 
 /// The guest's grant line. A once grant carries `max_uses`. An expiring
 /// grant carries `expires_at_ms`. A session grant stays the two-field line.
-fn capability_token_response(token_b64: &str) -> serde_json::Value {
+fn grant_line(id: &str, max_uses: Option<u64>, expires_at_ms: Option<u64>) -> serde_json::Value {
     let mut response = serde_json::Map::new();
     response.insert(
         "type".into(),
         serde_json::Value::String("capability_token".into()),
     );
-    response.insert(
-        "token".into(),
-        serde_json::Value::String(token_b64.to_string()),
-    );
-    if let Ok(token) = elastos_runtime::capability::token::CapabilityToken::from_base64(token_b64) {
-        if let Some(uses) = token.constraints().max_uses() {
-            response.insert("max_uses".into(), serde_json::json!(uses));
-        }
-        if let Some(expiry) = token.expiry() {
-            response.insert(
-                "expires_at_ms".into(),
-                serde_json::json!(expiry.unix_secs.saturating_mul(1_000)),
-            );
-        }
+    response.insert("token".into(), serde_json::Value::String(id.to_string()));
+    if let Some(uses) = max_uses {
+        response.insert("max_uses".into(), serde_json::json!(uses));
+    }
+    if let Some(at) = expires_at_ms {
+        response.insert("expires_at_ms".into(), serde_json::json!(at));
     }
     serde_json::Value::Object(response)
+}
+
+/// What an app of this Runtime gets for its grant.
+fn capability_token_response(token: &CapabilityToken) -> serde_json::Value {
+    grant_line(
+        &encode_bridge_capability_token(token),
+        token.constraints().max_uses().map(u64::from),
+        token
+            .expiry()
+            .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
+    )
+}
+
+/// What a program gets whose Runtime answers over HTTP. Only that Runtime can
+/// open the id, so it says itself what limits the grant.
+fn remote_capability_token_response(id: &str, answer: &serde_json::Value) -> serde_json::Value {
+    let limit = |name: &str| answer.get(name).and_then(serde_json::Value::as_u64);
+    grant_line(id, limit("max_uses"), limit("expires_at_ms"))
 }
 
 pub async fn handle_remote_request(
@@ -6151,7 +6384,7 @@ pub async fn handle_remote_request_with_audit_dir(
             ) {
                 Some(manifest_denied_response(
                     manifest_capabilities,
-                    &dispatch.resource,
+                    &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                     &dispatch.required_action.to_string(),
                 ))
             } else if let Err(message) = reject_localhost_user_area_root(&dispatch.resource)
@@ -6271,7 +6504,11 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if is_launch_resource(resource) {
+            let target = request_target(resource);
+            if target == RequestTarget::BrowserInternet {
+                return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+            }
+            if target == RequestTarget::Launch {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6297,7 +6534,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     "response": refusal,
                 }));
             }
-            if is_wallet_resource(resource) {
+            if target == RequestTarget::Wallet {
                 let action = match parse_action(action_str) {
                     Some(action) => action,
                     None => {
@@ -6362,7 +6599,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                capability_token_response(token)
+                remote_capability_token_response(token, &body)
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -6395,7 +6632,7 @@ pub async fn handle_remote_request_with_audit_dir(
                         .await?;
                     let status: serde_json::Value = resp.json().await?;
                     if let Some(granted) = status.get("token").and_then(|t| t.as_str()) {
-                        token = Some(granted.to_string());
+                        token = Some(remote_capability_token_response(granted, &status));
                         break;
                     }
                     match status.get("status").and_then(|s| s.as_str()) {
@@ -6413,9 +6650,8 @@ pub async fn handle_remote_request_with_audit_dir(
                     }
                 }
 
-                let token = token
-                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                capability_token_response(&token)
+                token
+                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -6553,6 +6789,135 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(unoffered_v2_read_root("https://example/a"), None);
+    }
+
+    // The grant guest requests execute, passes its grant to get_did, and checks
+    // the status, audit id, nonempty reply and trailer before it returns.
+    fn did_guest_wasm() -> Vec<u8> {
+        let uri = "localhost://did/get_did";
+        let source = include_str!("../../../tests/fixtures/components/v2-grant.wat")
+            .replace(
+                "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
+                uri,
+            )
+            .replace(
+                "i32.const 57 i32.store",
+                &format!("i32.const {} i32.store", uri.len()),
+            )
+            .replace(
+                r#"(data (i32.const 192) "read")"#,
+                r#"(data (i32.const 192) "get_did") (data (i32.const 240) "execute")"#,
+            )
+            .replace("i32.const 76 i32.const 4", "i32.const 76 i32.const 7")
+            .replace(r"\c0\00\00\00\04", r"\f0\00\00\00\07")
+            .replace("to read", "get DID")
+            .replace(r#"{\"max_bytes\":64}"#, "{}")
+            .replace("i32.const 96 i32.const 16", "i32.const 96 i32.const 2")
+            .replace(
+                "i32.add i32.const 64 i32.gt_u",
+                "i32.add i32.const 4096 i32.gt_u",
+            );
+        wat::parse_str(source).unwrap()
+    }
+
+    // The test owner grants its one pending request. Only the DID endpoint is a fixture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ns1_bus_v2_guest_invokes_localhost_did() {
+        use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
+        use elastos_runtime::capability::GrantDuration;
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        manifest.capabilities = vec!["localhost://did/*".into()];
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = manifest.resource_authority_bounds();
+        let did = Arc::new(CapturingProvider::default());
+        ctx.provider_registry
+            .register_sub_provider("did", did.clone())
+            .await
+            .unwrap();
+        let component = ComponentProvider::new();
+        component.set_bus_hostcall_async(Arc::new(move |line, capsule, _| {
+            let mut ctx = ctx.clone();
+            ctx.capsule_id = capsule.into();
+            ctx.session_id = capsule.into();
+            Box::pin(async move {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                let request = &envelope["request"];
+                let bridge = handle_component_resource_request(line, ctx.clone());
+                let response = if request["type"] == "request_capability" {
+                    // Poll the bridge first. It files the request before its first approval sleep.
+                    let approve = async {
+                        let pending = ctx.pending_store.list_pending().await;
+                        assert_eq!(pending.len(), 1);
+                        let ask = &pending[0];
+                        assert_eq!(ask.resource.as_str(), "localhost://did/get_did");
+                        assert_eq!(ask.action, Action::Execute);
+                        let token = ctx.capability_manager.grant(
+                            &ctx.capsule_id,
+                            ask.resource.clone(),
+                            ask.action,
+                            TokenConstraints::default(),
+                            None,
+                        );
+                        ctx.pending_store
+                            .grant_request(ask.id.as_str(), token, GrantDuration::Session)
+                            .await
+                            .unwrap();
+                    };
+                    tokio::join!(biased; bridge, approve).0
+                } else {
+                    assert_eq!(request["type"], "resource_invoke");
+                    assert_eq!(request["uri"], "localhost://did/get_did");
+                    assert_eq!(request["operation"], "get_did");
+                    bridge.await
+                };
+                response.map(|v| v.to_string()).map_err(|e| e.to_string())
+            })
+        }));
+        let handle = component
+            .load_admitted(did_guest_wasm(), manifest)
+            .await
+            .unwrap();
+        let mut resident = component.start_resident(&handle).await.unwrap();
+        // The guest gets 40 s total for the 30 s approval and 2 s provider deadlines.
+        let outcome = tokio::time::timeout(Duration::from_secs(40), resident.ended()).await;
+        if outcome.is_err() {
+            component.stop(&handle).await.unwrap();
+        }
+        assert_eq!(outcome.unwrap(), ActivationOutcome::Returned);
+        let calls = did.requests().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "get_did");
+    }
+
+    #[test]
+    fn ns1_bridge_resolves_localhost_local_services_and_refuses_invalid_names() {
+        for (uri, scheme) in [
+            ("localhost://did/get_did", "did"),
+            ("localhost://model/offers", "model"),
+            ("localhost://object/list", "object"),
+            ("localhost://wallet/meta/status", "wallet"),
+            ("localhost://Users/self/doc.md", "localhost"),
+        ] {
+            assert_eq!(
+                provider_scheme_for_resource_uri(uri).unwrap(),
+                scheme,
+                "{uri}"
+            );
+        }
+        for bad in [
+            "localhost://chain/esc/balance",
+            "localhost://Did/get_did",
+            "localhost://object?x",
+            "localhost://UnknownRoot/x",
+        ] {
+            assert!(provider_scheme_for_resource_uri(bad).is_err(), "{bad}");
+        }
     }
 
     /// UsersAI is refused by name on a v2 read before the protected path,
@@ -6831,6 +7196,36 @@ pub(crate) mod tests {
         plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
     }
 
+    /// The one way in for apps and agents answers nothing while Home is locked,
+    /// so it holds for an app that a lock could not stop.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_locked_home_answers_no_call_of_a_living_app() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        crate::HomeKeyVault::unlock_for_test(home.path()).unwrap();
+        let ctx = plan_wait_bridge(home.path(), "person:owner", "capsule:app", "session:app");
+        let ctx = Some(ctx);
+        let calls = [
+            serde_json::json!({"type": "request_capability", "resource": "localhost://Local/a", "action": "x"}),
+            serde_json::json!({"type": "resource_invoke", "uri": "localhost://did", "operation": "get_did", "token": ""}),
+            serde_json::json!({"type": "resource_invoke", "uri": "localhost://Local/a", "operation": "read", "token": ""}),
+        ];
+        let code = async |call: &serde_json::Value| {
+            let line = serde_json::json!({"id": 7, "request": call}).to_string();
+            let answer = handle_request(&line, &ctx).await.unwrap();
+            assert_eq!(answer["id"], 7);
+            answer["response"]["code"].clone()
+        };
+        for call in &calls {
+            assert_ne!(code(call).await, "home_locked", "{call}");
+        }
+        crate::HomeKeyVault::lock(home.path());
+        for call in &calls {
+            assert_eq!(code(call).await, "home_locked", "{call}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn bus_timeout_cancels_a_parked_plan_and_releases_its_permit() {
@@ -6905,6 +7300,7 @@ pub(crate) mod tests {
             ),
             capsule_id: "test-capsule".to_string(),
             session_id: "test-session".to_string(),
+            principal_did: None,
             principal_id: None,
             manifest_capabilities: any_action(vec![
                 "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -7272,11 +7668,14 @@ pub(crate) mod tests {
         {
             let missing = dir.join("missing Home");
             let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            // Without its folder nobody can tell that this Home is open.
+            assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "home_locked");
+            assert!(!missing.exists());
+            std::fs::create_dir(&missing).unwrap();
             assert_eq!(
                 ask(&ctx, vec![7; 16]).await.unwrap_err(),
                 "access_unavailable"
             );
-            assert!(!missing.exists());
         }
         flip.await;
         assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "access_denied");
@@ -7846,7 +8245,7 @@ pub(crate) mod tests {
         assert_eq!(answer["response"]["code"], "manifest_capability_denied");
         assert_eq!(
             answer["response"]["message"],
-            "capsule manifest does not declare authority for elastos://launch/content/*"
+            "capsule manifest does not declare authority for localhost://launch/content/*"
         );
         let line = launch_read(LAUNCH_CONTENT, "", serde_json::json!({}));
         assert_eq!(
@@ -8970,12 +9369,14 @@ pub(crate) mod tests {
         // agent check and again in `LaunchInput::Selector` to bind delivery
         // to the admitted person for both new and reused residents.
         // `start_resident_by_bundle_observed` and supervisor each read it once.
-        // The two Runtime conversions below stay at the launch boundaries.
+        // Runtime converts it once, for both launch boundaries, together with
+        // the person's or agent's public identity. It asks once more whether
+        // the launcher is an agent, which is told its own identity unasked.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
                 ("elastos-server/src/api/routes.rs", 3),
-                ("elastos-server/src/runtime.rs", 3),
+                ("elastos-server/src/runtime.rs", 4),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
@@ -8983,7 +9384,7 @@ pub(crate) mod tests {
         assert_eq!(
             production_counts("into_bridge_principal_string"),
             expected_counts(&[
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 1),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "into_bridge_principal_string uses"
@@ -9256,6 +9657,32 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         temp
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn wire_u10_locked_root_refuses_reads_and_writes_before_dispatch() {
+        let id = "person:local:active";
+        let home = stored_human_dir(id);
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let protection = crate::auth::store_test_principal_root_protection(dir, id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(id.into());
+        ctx.data_dir = Some(dir.into());
+        let path = format!("{}/Documents/locked.txt", protection.localhost_root);
+        let request = serde_json::json!({"path": path, "content": "keep private"});
+        let call = |op| protected_principal_root_resource_response(&ctx, op, &request).unwrap();
+        crate::HomeKeyVault::lock(dir);
+        for op in ["write", "read"] {
+            assert_eq!(call(op)["code"], "home_locked", "{op}");
+        }
+        assert!(!rooted_localhost_fs_path(dir, &path).unwrap().exists());
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        assert_eq!(call("write")["result"]["status"], "ok");
+        assert_eq!(call("read")["result"]["status"], "ok");
+        crate::HomeKeyVault::lock(dir);
     }
 
     #[cfg(unix)]
@@ -9561,14 +9988,180 @@ pub(crate) mod tests {
     }
 
     fn bridge_token(ctx: &BridgeContext, resource: &str, action: Action) -> String {
-        let token = ctx.capability_manager.grant(
+        let token = ctx.capability_manager.grant_for_principal_did(
             &ctx.capsule_id,
+            ctx.principal_did.clone(),
             ResourceId::new(resource),
             action,
             TokenConstraints::default(),
             None,
         );
         encode_bridge_capability_token(&token)
+    }
+
+    const SOMEBODY: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    /// What an app can find in an answer: every text in it, as it stands and
+    /// decoded, as often as it still decodes.
+    fn assert_nobody_is_named(answer: &serde_json::Value) {
+        use base64::engine::general_purpose::{
+            STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+        };
+        use base64::Engine as _;
+        let mut found = vec![answer.to_string().into_bytes()];
+        let mut texts = vec![answer];
+        while let Some(value) = texts.pop() {
+            match value {
+                serde_json::Value::String(text) => found.push(text.clone().into_bytes()),
+                serde_json::Value::Array(all) => {
+                    let bytes = all
+                        .iter()
+                        .map(|it| it.as_u64().and_then(|it| it.try_into().ok()));
+                    found.extend(bytes.collect::<Option<Vec<u8>>>());
+                    texts.extend(all);
+                }
+                serde_json::Value::Object(all) => texts.extend(all.values()),
+                _ => {}
+            }
+        }
+        while let Some(bytes) = found.pop() {
+            for part in [SOMEBODY, &SOMEBODY["did:key:".len()..]] {
+                assert!(
+                    !bytes.windows(part.len()).any(|at| at == part.as_bytes()),
+                    "the app reads who the person is: {answer}"
+                );
+            }
+            if bytes.len() > 8 {
+                for way in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+                    found.extend(way.decode(&bytes).ok());
+                }
+                found.extend(hex::decode(&bytes).ok());
+            }
+        }
+    }
+
+    /// The person allows a document, and nothing else. The app gets an id for
+    /// that, reads with it, and finds the person's identity in nothing it got.
+    #[tokio::test]
+    async fn an_app_with_another_right_does_not_learn_who_the_person_is() {
+        let provider = Arc::new(CapturingProvider::default());
+        let mut ctx = bridge_context();
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        ctx.manifest_capabilities = any_action(vec![uri.to_string()]);
+        ctx.principal_did = Some(SOMEBODY.into());
+        let (store, manager) = (ctx.pending_store.clone(), ctx.capability_manager.clone());
+        let ask = serde_json::json!({
+            "id": 1,
+            "request": {"type": "request_capability", "resource": uri, "action": "read"},
+        });
+        let asking = {
+            let ctx = Some(ctx.clone());
+            tokio::spawn(async move { handle_request(&ask.to_string(), &ctx).await })
+        };
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(request) = store.list_pending().await.into_iter().next() {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the app asks");
+        // The Runtime's own record stays bound to the person.
+        assert_eq!(request.principal_did.as_deref(), Some(SOMEBODY));
+        let grant = manager.grant_for_principal_did(
+            request.session_id.as_str(),
+            request.principal_did.clone(),
+            request.resource.clone(),
+            request.action,
+            TokenConstraints::default(),
+            None,
+        );
+        let session = elastos_runtime::capability::GrantDuration::Session;
+        store
+            .grant_request(request.id.as_str(), grant.clone(), session)
+            .await
+            .unwrap();
+        let answer = asking.await.unwrap().unwrap();
+        assert_eq!(answer["response"]["type"], "capability_token", "{answer}");
+        assert_nobody_is_named(&answer);
+        let id = answer["response"]["token"].as_str().unwrap();
+        assert_eq!(id, encode_bridge_capability_token(&grant));
+        let read = serde_json::json!({
+            "id": 2,
+            "request": {"type": "resource_invoke", "uri": uri, "operation": "read",
+                "body": {"path": uri}, "token": id},
+        });
+        let read = handle_request(&read.to_string(), &Some(ctx.clone()))
+            .await
+            .unwrap();
+        assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
+        assert_nobody_is_named(&read);
+        assert_eq!(provider.requests().await.len(), 1);
+        // Only that id is taken, not a grant as it is, also not one that names
+        // nobody and is for an app that runs for nobody.
+        for person in [Some(SOMEBODY.to_string()), None] {
+            let mut ctx = ctx.clone();
+            ctx.principal_did = person.clone();
+            let bare = manager.grant_for_principal_did(
+                &ctx.capsule_id,
+                person,
+                ResourceId::new(uri),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            );
+            let read = serde_json::json!({
+                "id": 3,
+                "request": {"type": "resource_invoke", "uri": uri, "operation": "read",
+                    "body": {"path": uri}, "token": bare.to_base64().unwrap()},
+            });
+            let read = handle_request(&read.to_string(), &Some(ctx)).await.unwrap();
+            assert_eq!(read["response"]["code"], "invalid_token", "{read}");
+        }
+        assert_eq!(provider.requests().await.len(), 1);
+    }
+
+    /// A one-time grant made for Alice's app. The same app cannot use it for
+    /// Bob, an agent, or nobody, and trying does not use it up.
+    #[tokio::test]
+    async fn a_grant_for_one_person_is_refused_for_anyone_else() {
+        let provider = Arc::new(CapturingProvider::default());
+        let mut alice = bridge_context();
+        crate::provider_claims::replace_builtin(&alice.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        alice.manifest_capabilities = any_action(vec![uri.to_string()]);
+        alice.principal_did = Some("did:key:alice".into());
+        let token = alice.capability_manager.grant_for_principal_did(
+            &alice.capsule_id,
+            alice.principal_did.clone(),
+            ResourceId::new(uri),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        let read = serde_json::json!({
+            "uri": uri, "operation": "read", "body": {"path": uri},
+            "token": encode_bridge_capability_token(&token),
+        });
+        for other in [None, Some("did:key:bob"), Some("did:key:an-agent")] {
+            let mut caller = alice.clone();
+            caller.principal_did = other.map(str::to_string);
+            let refused = authorize_and_dispatch_resource_invoke(&read, &caller).await;
+            assert_eq!(refused["code"], "capability_denied", "{other:?}: {refused}");
+        }
+        assert!(provider.requests().await.is_empty());
+        let answered = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(answered["result"]["status"], "ok", "{answered}");
+        let again = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(again["code"], "capability_denied", "{again}");
+        assert_eq!(provider.requests().await.len(), 1);
     }
 
     fn once_read_token(ctx: &BridgeContext, resource: &str) -> (CapabilityToken, String) {
@@ -9916,6 +10509,47 @@ pub(crate) mod tests {
         assert!(is_runtime_control_request("provider_call"));
         assert!(!is_runtime_control_request("resource_invoke"));
         assert!(!is_runtime_control_request("request_capability"));
+    }
+
+    /// The bridge adds `op` to the body, and a message still arrives whole.
+    /// Any other field refuses it, a sender that the app names among them.
+    #[test]
+    fn an_apps_message_survives_the_bridges_own_fields() {
+        let request = |body: serde_json::Value| {
+            serde_json::json!({
+                "uri": "elastos://messaging/inbox/send", "operation": "send", "body": body,
+            })
+        };
+        let call = |body| {
+            let dispatch = resource_invoke_dispatch(&request(body), Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        let message = serde_json::json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": [],
+        });
+        for extra in ["from", "principal_id", "anything"] {
+            let mut named = message.clone();
+            named[extra] = "person:b".into();
+            assert_eq!(call(named), None, "{extra}");
+        }
+        let expected = Some(serde_json::json!({"send": message}));
+        assert_eq!(call(message), expected);
+        assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
+        let request = |body| {
+            let request = serde_json::json!({
+                "uri": "elastos://messaging/inbox/next_event", "operation": "next_event",
+                "body": body,
+            });
+            let dispatch = resource_invoke_dispatch(&request, Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        for body in [serde_json::json!({}), serde_json::json!({"finished": 7})] {
+            let expected = Some(serde_json::json!({ "next_event": body }));
+            assert_eq!(request(body), expected);
+        }
+        assert_eq!(request(serde_json::json!({"principal_id": "b"})), None);
     }
 
     #[test]
@@ -10464,8 +11098,7 @@ pub(crate) mod tests {
         let encoded = encode_bridge_capability_token(&token);
         assert!(!encoded.starts_with('{'));
 
-        let decoded =
-            CapabilityToken::from_base64(&encoded).expect("bridge token should decode as base64");
+        let decoded = crate::app_grant_id::grant_behind(&encoded).expect("the app's id opens here");
         assert_eq!(token.id(), decoded.id());
         assert_eq!(token.capsule(), decoded.capsule());
         assert_eq!(token.action(), decoded.action());
@@ -10485,8 +11118,18 @@ pub(crate) mod tests {
             Some(SecureTimestamp::at(10)),
         );
         dated.sign(&signing_key);
-        let encoded = encode_bridge_capability_token(&dated);
-        assert_eq!(capability_token_response(&encoded)["expires_at_ms"], 10_000);
+        assert_eq!(capability_token_response(&dated)["expires_at_ms"], 10_000);
+        // The same line for a program whose Runtime answers over HTTP. That
+        // Runtime names the limits. Release 2.0.2 does not: its grant is
+        // passed on and handed back unread, so it needs no form of its own.
+        let answer = serde_json::json!({"max_uses": 1, "expires_at_ms": 10_000});
+        let line = remote_capability_token_response("an-id", &answer);
+        assert_eq!(line["max_uses"], 1);
+        assert_eq!(line["expires_at_ms"], 10_000);
+        let bare = dated.to_base64().unwrap();
+        let line = remote_capability_token_response(&bare, &serde_json::json!({}));
+        let unread = serde_json::json!({"type": "capability_token", "token": bare});
+        assert_eq!(line, unread);
         let mut open = CapabilityToken::new(
             "test-capsule".to_string(),
             verifying_key.to_bytes(),
@@ -10497,11 +11140,134 @@ pub(crate) mod tests {
             None,
         );
         open.sign(&signing_key);
-        assert!(
-            capability_token_response(&encode_bridge_capability_token(&open))
-                .get("expires_at_ms")
-                .is_none()
+        assert!(capability_token_response(&open)
+            .get("expires_at_ms")
+            .is_none());
+    }
+
+    /// `elastos run` and `elastos capsule`: the program asks over HTTP, and the
+    /// real routes of this Runtime give it the id of its grant and take only it.
+    #[tokio::test]
+    async fn a_program_attached_over_http_holds_and_uses_only_the_id_of_its_grant() {
+        use elastos_runtime::capability::GrantDuration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::api::server::tests::server_config(&dir).await;
+        let provider = Arc::new(CapturingProvider::default());
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::provider_claims::replace_builtin(&registry, "localhost", provider.clone())
+            .await
+            .unwrap();
+        config.provider_registry = Some(registry);
+        config.attach_secret = Some("attach-fixture".into());
+        let (manager, pending) = (
+            config.capability_manager.clone(),
+            config.pending_store.clone(),
         );
+        let router = crate::api::server::build_router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let attached: serde_json::Value = reqwest::Client::new()
+            .post(format!("{url}/api/auth/attach"))
+            .json(&serde_json::json!({"secret": "attach-fixture", "scope": "client"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session = attached["token"].as_str().expect("a client session");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        let ceiling = any_action(vec![uri.to_string()]);
+        let ask = |request: serde_json::Value| {
+            let line = serde_json::json!({"id": 1, "request": request}).to_string();
+            let (url, ceiling) = (&url, &ceiling);
+            async move { handle_remote_request(&line, url, session, "program", ceiling, None).await }
+        };
+        let approve = async {
+            loop {
+                if let Some(asked) = pending.list_requests().await.pop() {
+                    let token = manager.grant(
+                        asked.session_id.as_str(),
+                        asked.resource.clone(),
+                        asked.action,
+                        TokenConstraints::new(0, false, None, Some(2)),
+                        None,
+                    );
+                    let id = asked.id.as_str();
+                    let given = pending.grant_request(id, token.clone(), GrantDuration::Once);
+                    given.await.unwrap();
+                    break token;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let request = serde_json::json!({
+            "type": "request_capability", "resource": uri, "action": "read"
+        });
+        let (granted, token) = tokio::join!(ask(request), approve);
+        let granted = granted.unwrap();
+        let held = granted["response"]["token"].as_str().expect("the grant");
+        assert_eq!(held, encode_bridge_capability_token(&token));
+        assert_eq!(granted["response"]["max_uses"], 2, "{granted}");
+        let read = |held: String| {
+            ask(serde_json::json!({
+                "type": "resource_invoke", "uri": uri, "operation": "read",
+                "body": {"path": uri}, "token": held,
+            }))
+        };
+        // The same grant as it is: signed, live and this session's own.
+        let bare = read(token.to_base64().unwrap()).await;
+        assert!(bare.is_err(), "{bare:?}");
+        assert!(provider.requests().await.is_empty());
+        let answer = read(held.to_string()).await.unwrap();
+        assert_eq!(answer["response"]["result"]["status"], "ok", "{answer}");
+        assert_eq!(provider.requests().await.len(), 1);
+        served.abort();
+    }
+
+    /// A command that ends takes back what its own app still asks, and nothing
+    /// of another one. The owner can then not say yes to an app that is gone.
+    #[tokio::test]
+    async fn a_program_that_ends_takes_back_only_its_own_open_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::api::server::tests::server_config(&dir).await;
+        config.attach_secret = Some("attach-fixture".into());
+        let pending = config.pending_store.clone();
+        let router = crate::api::server::build_router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let attach = client.post(format!("{url}/api/auth/attach"));
+            let secret = serde_json::json!({"secret": "attach-fixture", "scope": "client"});
+            let attached = attach.json(&secret).send().await.unwrap();
+            let attached: serde_json::Value = attached.json().await.unwrap();
+            let session = attached["token"].as_str().unwrap().to_string();
+            let answer = client
+                .post(format!("{url}/api/capability/request"))
+                .bearer_auth(&session)
+                .json(&serde_json::json!({
+                    "resource": "localhost://Local/a.md", "action": "read", "reason": "x"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let answer: serde_json::Value = answer.json().await.unwrap();
+            asked.push((session, answer["request_id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(pending.list_pending().await.len(), 2);
+        crate::runtime_control::take_back_questions(&url, &asked[0].0)
+            .await
+            .unwrap();
+        let open = pending.list_pending().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.as_str(), asked[1].1);
+        let gone = pending.get_request(&asked[0].1).await.unwrap();
+        assert!(gone.is_denied(), "{:?}", gone.status);
+        served.abort();
     }
 
     #[tokio::test]
@@ -10627,6 +11393,86 @@ pub(crate) mod tests {
                 response["response"]["message"],
                 "principal-root storage requires an in-runtime protected storage bridge"
             );
+        }
+    }
+
+    /// An app that runs for nobody with an identity hears so at once, and does
+    /// not wait for an answer that nobody can give. One that runs for a person
+    /// asks by the exact name, or not at all.
+    #[tokio::test]
+    async fn an_app_asks_who_the_person_is_by_name_and_only_a_person() {
+        let person = Some("did:key:person".to_string());
+        let exact = "a right that is only about the person is asked by its exact name and action";
+        let nobody = "this app runs for nobody with a public identity";
+        let name = "localhost://people/self/identity".to_string();
+        let mut asked = vec![
+            (name.clone(), "read", None, nobody),
+            (
+                "elastos://people/self/identity".into(),
+                "read",
+                None,
+                nobody,
+            ),
+            (name, "write", person.clone(), exact),
+        ];
+        let odd = crate::principal_did::odd_spellings();
+        asked.extend(odd.into_iter().map(|odd| {
+            // A name that no app may write at all is refused as such.
+            let spelled = elastos_common::localhost::canonical_resource_name(&odd);
+            let reason = spelled.err().unwrap_or(exact);
+            (odd, "read", person.clone(), reason)
+        }));
+        for (resource, action, did, reason) in asked {
+            let mut bridge = bridge_context();
+            bridge.principal_did = did;
+            bridge.manifest_capabilities = any_action(vec![resource.clone()]);
+            let line = serde_json::json!({
+                "id": 47,
+                "request": {"type": "request_capability", "resource": resource, "action": action},
+            });
+            let pending = bridge.pending_store.clone();
+            let answer = handle_request(&line.to_string(), &Some(bridge))
+                .await
+                .unwrap();
+            let why = answer["response"]["message"].as_str().unwrap_or_default();
+            // A star over everything also covers people's folders.
+            let refused = why == reason || why.contains("localhost user area root");
+            assert!(refused, "{action} {resource}: {answer}");
+            assert!(pending.list_requests().await.is_empty(), "{resource}");
+        }
+    }
+
+    /// An agent has an identity of its own, and still cannot ask for a person's:
+    /// nobody is asked, so nobody can give it by mistake.
+    #[tokio::test]
+    async fn an_agent_cannot_ask_who_the_person_is() {
+        let names = ["localhost://people/self/identity".to_string()]
+            .into_iter()
+            .chain(crate::principal_did::odd_spellings());
+        for resource in names {
+            let mut bridge = bridge_context();
+            bridge.principal_id = Some("agent:v2:0123456789abcdef0123456789abcdef".into());
+            bridge.principal_did = Some("did:key:agent".into());
+            bridge.manifest_capabilities = any_action(vec![resource.clone()]);
+            let line = serde_json::json!({
+                "id": 48,
+                "request": {"type": "request_capability", "resource": resource, "action": "read"},
+            });
+            let pending = bridge.pending_store.clone();
+            let answer = handle_request(&line.to_string(), &Some(bridge))
+                .await
+                .unwrap();
+            let why = answer["response"]["message"].as_str().unwrap_or_default();
+            // A star over everything also covers people's folders.
+            let spelled = elastos_common::localhost::canonical_resource_name(&resource);
+            let own = match crate::principal_did::is_the_question(&resource) {
+                true => "an agent knows its own identity and cannot ask for the person's",
+                false => "an agent cannot ask for what is only about a person",
+            };
+            let refused =
+                why == spelled.err().unwrap_or(own) || why.contains("localhost user area root");
+            assert!(refused, "{resource}: {answer}");
+            assert!(pending.list_requests().await.is_empty(), "{resource}");
         }
     }
 
@@ -10830,6 +11676,69 @@ pub(crate) mod tests {
         assert_eq!(response["id"], 16);
         assert_eq!(response["response"]["type"], "error");
         assert_eq!(response["response"]["code"], "invalid_resource_invoke");
+    }
+
+    /// Whoever asks for a blockchain name or a name of other people under
+    /// `localhost://` is told what to write, for a request and for a call.
+    #[tokio::test]
+    async fn ns1_a_blockchain_name_under_localhost_is_told_to_use_elastos() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        for name in [
+            "localhost://chain/esc/balance",
+            "localhost://peer/list",
+            "localhost://content/fetch",
+            "localhost://messaging/inbox/send",
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            for line in [
+                launch_request(name, "read"),
+                launch_read(name, "none", serde_json::json!({})),
+            ] {
+                let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+                assert_eq!(
+                    local["response"]["message"],
+                    "a name for a blockchain, published content or other people uses \
+                     elastos://, not localhost://",
+                    "{line}: {local}"
+                );
+                assert!(ctx.pending_store.list_requests().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_bridges_refuse_reserved_aliases_before_pending_or_http() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        // A regression that starts an approval wait returns cancelled immediately.
+        let stop = Arc::new(ActivationStopFlag::default());
+        stop.requested.store(true, Ordering::Release);
+        ctx.stop = Some(stop.clone());
+        for (name, code) in [
+            ("localhost://./launch/content/*", "not_found"),
+            ("elastos:///launch/content/*", "not_found"),
+            ("localhost:///wallet/account/list", "generic_wallet_denied"),
+            ("elastos://./Wallet#status", "generic_wallet_denied"),
+            ("localhost:///browser/internet", "denied"),
+            ("elastos://browser/./internet", "denied"),
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            let line = launch_request(name, "read");
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            assert_eq!(local["response"]["code"], code, "{name}: {local}");
+            assert!(ctx.pending_store.list_requests().await.is_empty());
+            assert!(!stop.cancelled.load(Ordering::Acquire));
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "client",
+                "guest",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote["response"], local["response"], "{name}");
+        }
     }
 
     #[tokio::test]
@@ -11200,7 +12109,8 @@ pub(crate) mod tests {
         use elastos_runtime::capability::pending::{GrantDuration, Settler};
         use elastos_runtime::capability::pending::{MAX_PENDING_PER_SESSION, MAX_PENDING_REQUESTS};
         use elastos_runtime::capability::TokenConstraints;
-        let ctx = bridge_context();
+        let mut ctx = bridge_context();
+        ctx.principal_did = Some("did:key:person".into());
         let (store, manager) = (ctx.pending_store.clone(), ctx.capability_manager.clone());
         let resource = ResourceId::new("localhost://Local/SharedByLocalUsersAndBots/Home/a.txt");
         for n in 0..MAX_PENDING_REQUESTS {
@@ -11246,6 +12156,8 @@ pub(crate) mod tests {
             tokio::task::yield_now().await;
         };
         let admitted = admitted.expect("the bridge admits a request once dead grants are retired");
+        let row = store.get_request(&admitted).await.unwrap();
+        assert_eq!(row.principal_did.as_deref(), Some("did:key:person"));
         store
             .deny_request_by(&admitted, "test done", Settler::Shell)
             .await
@@ -11545,6 +12457,63 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn wire_u14_missing_records_refuse_local_and_attached_agent_asks() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let owner = "person:local:bridge-owner";
+        crate::auth::store_test_human_principal(dir, owner);
+        let agent = crate::agents::tests::plant_for_dispatch(dir, owner, owner);
+        let mut bridge = bridge_context();
+        bridge.data_dir = Some(dir.to_owned());
+        bridge.principal_id = Some(agent.clone());
+        bridge.principal_did = crate::agents::agent_did_for_principal(dir, &agent).unwrap();
+        assert!(bridge.principal_did.is_some());
+        let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/example.md";
+        bridge.manifest_capabilities = any_action(vec![resource.into()]);
+        let _auth_dir = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+        let line = launch_request(resource, "read");
+        let path = crate::agents::agent_file_path(dir).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        crate::agents::refuse_inactive_agent(dir, &agent).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let auth = crate::auth::auth_state_path(dir).unwrap();
+        let before = std::fs::read(&auth).unwrap();
+        crate::agents::refuse_inactive_agent(dir, owner).unwrap();
+        let expected =
+            "agents are unavailable: the agent file does not match this Home's signed record";
+        let err = crate::agents::refuse_inactive_agent(dir, &agent).unwrap_err();
+        assert_eq!(crate::agents::refusal_text(&err).as_deref(), Some(expected));
+        let local = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_request(&line, &Some(bridge.clone())),
+        )
+        .await
+        .expect("the refusal must precede the shell prompt")
+        .unwrap();
+        let attached = handle_remote_request_with_audit_dir(
+            &line,
+            "http://127.0.0.1:1",
+            "client-token",
+            &bridge.capsule_id,
+            &bridge.manifest_capabilities,
+            Some(&agent),
+            Some(dir),
+        )
+        .await
+        .unwrap();
+        for answer in [local, attached] {
+            assert_eq!(answer["response"]["code"], "agent_inactive");
+            assert_eq!(answer["response"]["message"], expected);
+        }
+        assert!(bridge.pending_store.list_requests().await.is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(auth).unwrap(), before);
+        crate::auth::atomic_write(&path, &original).unwrap();
+        crate::agents::refuse_inactive_agent(dir, &agent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn managed_home_bridge_uses_parent_principal_storage() {
         let parent = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();
@@ -11575,6 +12544,7 @@ pub(crate) mod tests {
         let mut ctx = Some(bridge_context());
         let bridge = ctx.as_mut().unwrap();
         bridge.principal_id = Some(principal.into());
+        bridge.principal_did = Some(SOMEBODY.into());
         bridge.data_dir = Some(child.path().into());
         bridge.manifest_capabilities = any_action(vec![alias.into()]);
 
@@ -11601,11 +12571,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(grant["response"]["type"], "capability_token", "{grant}");
+            assert_nobody_is_named(&grant);
             let token = grant["response"]["token"].as_str().unwrap().to_string();
             let read = handle_request(&journal_checked_read_line(2, resource, token), &ctx)
                 .await
                 .unwrap();
             assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
+            assert_nobody_is_named(&read);
             assert_eq!(
                 read["response"]["result"]["data"]["content"],
                 read_content_value(plaintext, true)
@@ -14117,6 +15089,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// Nobody could answer for the folders of several people, so the app hears
+    /// that at once and no request waits.
+    #[tokio::test]
+    async fn capability_request_refuses_the_folders_of_several_people_before_pending() {
+        for person in [None, Some("person:local:active".to_string())] {
+            let mut ctx = bridge_context();
+            ctx.principal_id = person;
+            ctx.manifest_capabilities = any_action(vec![
+                "localhost://Users/*".to_string(),
+                "elastos://Users/*".to_string(),
+            ]);
+            // The Bus itself knows no `localhost://Users` but the person's own.
+            for (resource, code) in [
+                ("localhost://Users/*", "principal_context_required"),
+                ("localhost://Users//./*", "principal_context_required"),
+                ("elastos://Users/*", "denied"),
+            ] {
+                let request = serde_json::json!({
+                    "type": "request_capability", "resource": resource, "action": "read",
+                });
+                let line = serde_json::json!({"id": 44, "request": request}).to_string();
+                let asker = Some(ctx.clone());
+                let asked = handle_request(&line, &asker);
+                let within = std::time::Duration::from_secs(10);
+                let answer = tokio::time::timeout(within, asked).await.unwrap().unwrap();
+                assert_eq!(answer["response"]["code"], code, "{answer}");
+                if code == "denied" {
+                    assert_eq!(
+                        answer["response"]["message"],
+                        "an app can ask for the folder of one person only, not for several at once"
+                    );
+                }
+                assert!(ctx.pending_store.list_pending().await.is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn resource_invoke_refuses_user_area_roots_with_a_grant() {
         let mut ctx = bridge_context();
@@ -14144,7 +15153,7 @@ pub(crate) mod tests {
             ));
             ctx.capability_manager
                 .validate(
-                    &CapabilityToken::from_base64(&token).unwrap(),
+                    &crate::app_grant_id::grant_behind(&token).unwrap(),
                     &ctx.capsule_id,
                     action,
                     &ResourceId::new(root),
@@ -14537,6 +15546,7 @@ pub(crate) mod tests {
     ) -> (BridgeContext, Arc<CapturingProvider>) {
         let mut ctx = bridge_context();
         ctx.principal_id = Some(principal.to_string());
+        ctx.principal_did = crate::agents::agent_did_for_principal(data_dir, principal).unwrap();
         ctx.capsule_id = "component-7c1b2a4d".to_string();
         // The Runtime supplies the activation id; it is not read from the Bus
         // identity field.
@@ -14678,6 +15688,91 @@ pub(crate) mod tests {
         let (ctx, provider) = submit_plan_bridge(temp.path(), &agent.principal_id).await;
         let response = submit_with_write(&ctx, 70, &submitted_plan(serde_json::json!({}))).await;
         assert_submit_refused(&response, &ctx, &provider, crate::agents::FEATURE_OFF).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u14_plan_is_signed_by_the_stored_agent() {
+        use crate::signature_envelope::{verify_envelope, SignaturePolicy};
+        let Some((home, ctx, provider, agent, owner)) = submit_agent_plan_context().await else {
+            return assert_refused_without_agents_built().await;
+        };
+        let did = crate::agents::agent_did_for_principal(home.path(), &agent)
+            .unwrap()
+            .unwrap();
+        let plan = submitted_plan(serde_json::json!({"label": "Notes: Tuesday 🌿"}));
+        let response = submit_with_write(&ctx, 71, &plan).await;
+        let data = &response["response"]["result"]["data"];
+        assert_eq!(data["status"], "pending", "{response}");
+        assert_eq!(data["agent_envelope"]["signer_did"], did);
+        let record = read_submit_record(home.path(), data["request_id"].as_str().unwrap());
+        assert_eq!(record["agent_envelope"], data["agent_envelope"]);
+        let policy = SignaturePolicy {
+            required: &["ed25519"],
+            optional: &[],
+        };
+        let (bytes, signer) = verify_envelope(
+            &serde_json::to_vec(&record["agent_envelope"]).unwrap(),
+            "elastos.agent.plan.v1",
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(signer, did);
+        let signed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            signed,
+            serde_json::json!({
+                "owner_id": owner, "requester_id": agent, "capsule_id": ctx.capsule_id,
+                "session_id": ctx.session_id, "plan": plan, "submitted_at": record["created_at"]
+            })
+        );
+        assert!(provider.requests().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u14_grant_checks_the_activation_before_spending() {
+        let Some((_home, ctx, provider, _, _)) = submit_agent_plan_context().await else {
+            return assert_refused_without_agents_built().await;
+        };
+        let uri = "elastos://inspect/submit_agent_plan";
+        let token = ctx.capability_manager.grant_for_principal_did(
+            &ctx.capsule_id,
+            ctx.principal_did.clone(),
+            ResourceId::new(uri),
+            Action::Write,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        let line = submit_agent_plan_line(
+            74,
+            Some(&encode_bridge_capability_token(&token)),
+            &submitted_plan(serde_json::json!({})),
+        );
+        let mut wrong = ctx.clone();
+        wrong.principal_did = Some("different".into());
+        let denied = handle_request(&line, &Some(wrong)).await.unwrap();
+        assert_eq!(denied["response"]["code"], "capability_denied");
+        assert!(submit_record_files(ctx.data_dir.as_deref().unwrap()).is_empty());
+        let allowed = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+        assert_eq!(allowed["response"]["result"]["data"]["status"], "pending");
+        let replay = handle_request(&line, &Some(ctx)).await.unwrap();
+        assert_eq!(replay["response"]["code"], "capability_denied");
+        assert!(provider.requests().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u14_missing_or_changed_identity_never_writes_a_plan() {
+        let Some((_home, mut ctx, provider, _, _)) = submit_agent_plan_context().await else {
+            return assert_refused_without_agents_built().await;
+        };
+        let plan = submitted_plan(serde_json::json!({}));
+        for did in [None, Some("different".to_string())] {
+            ctx.principal_did = did;
+            let response = submit_with_write(&ctx, 73, &plan).await;
+            assert_submit_refused(&response, &ctx, &provider, "started with").await;
+        }
     }
 
     #[tokio::test]
@@ -15125,9 +16220,8 @@ pub(crate) mod tests {
             .contains("local runtime data directory"));
     }
 
-    /// Raw object requests go to the object-provider process unchanged, exactly
-    /// as `capsules/object-provider` forwards them to
-    /// `library::handle_object_provider_raw_request`.
+    /// Record the caller's request, then run Runtime admission and the
+    /// object helper's raw handler in this process.
     #[cfg(unix)]
     struct ObjectRawProvider {
         data_dir: std::path::PathBuf,
@@ -15166,10 +16260,7 @@ pub(crate) mod tests {
             request: &serde_json::Value,
         ) -> Result<serde_json::Value, ProviderError> {
             self.requests.lock().await.push(request.clone());
-            Ok(crate::library::handle_object_provider_raw_request(
-                &self.data_dir,
-                request,
-            ))
+            Ok(crate::library::test_object_request(&self.data_dir, request))
         }
     }
 
@@ -16057,8 +17148,9 @@ fn after() {
                 // Frame read, Documents press, and the shared frame input
                 // helper call require_frame_launch, and that gate calls
                 // require_home_token_context in gateway_home_token.rs.
-                // Resident frame routes still admit one attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                // Resident frame routes still admit one attach shell. Home
+                // prepares apps only for the person its page is open for.
+                ("elastos-server/src/api/gateway_home_system.rs", 3),
                 ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),
@@ -16106,7 +17198,8 @@ fn after() {
         assert!(
             one_line.contains(
                 "if home_keys && super::super::home_lock_gateway::owner_session( \
-                 &state.data_dir, headers, path == \"/api/auth/home/wrap-keys\", \
+                 &state.data_dir, headers, matches!(path, \"/api/auth/home/wrap-keys\" | \
+                 \"/api/auth/home/later\"), \
                  ) .is_err() { return refused(); } if !public"
             ),
             "Home key changes require an owner before the shared launch gate"
@@ -16207,7 +17300,7 @@ fn after() {
             "the checks before the plan admit do not count the one-use grant"
         );
         assert!(
-            !checks.contains(".validate("),
+            !checks.contains(".validate"),
             "validate consumes a one-use grant and stays after admit"
         );
         assert_eq!(authorize.matches("spend_invoked_capability(").count(), 1);
@@ -16219,7 +17312,8 @@ fn after() {
         );
         let spend = function_body(&source, "spend_invoked_capability");
         let refusal_at = spend.find("plan_grant_spend_is_refused(").expect("refusal");
-        let validate_at = spend.find(".validate(").expect("validate");
+        assert_eq!(spend.matches(".validate").count(), 1);
+        let validate_at = spend.find(".validate_for_principal(").expect("validate");
         assert!(
             refusal_at < validate_at,
             "the refusal check runs before validate counts a use"

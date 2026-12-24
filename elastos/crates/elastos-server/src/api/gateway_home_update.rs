@@ -383,7 +383,12 @@ static UPDATE_CHECK: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<Updat
     std::sync::OnceLock::new();
 
 #[cfg(test)]
+type TestUpdateCheck = Box<dyn Fn() -> crate::operator_control::OperatorUpdateCheck>;
+
+#[cfg(test)]
 tokio::task_local! {
+    /// Answers the check between an owner's approval and its queueing.
+    pub(super) static TEST_UPDATE_CHECK: TestUpdateCheck;
     static TEST_CHECK_CACHE: std::sync::Arc<tokio::sync::Mutex<UpdateCheckCache>>;
 }
 
@@ -574,6 +579,7 @@ pub(super) fn update_account_view(
         "checking":checking,
         "available":available,
         "can_apply":can_apply,
+        "start_needed":crate::update_controller::home_start_needed(data_dir),
         "current_version":source.installed_version,
         "new_version":check.map(|check|check.latest_version.as_str()),
         "publisher":check.map(|check|check.publisher_did.as_str()),
@@ -654,10 +660,38 @@ pub(super) fn system_update_failure(error: &anyhow::Error) -> Response {
             })),
         )
             .into_response();
+    } else if let Some(updater) = updater_from_before(error) {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({"error":updater})),
+        )
+            .into_response();
     } else {
         (StatusCode::CONFLICT, "The update could not start: the release was refused or verification failed. Select Update again.")
     };
     (status, Json(serde_json::json!({"error":message}))).into_response()
+}
+
+async fn current_update_check(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<crate::operator_control::OperatorUpdateCheck> {
+    #[cfg(test)]
+    if let Ok(check) = TEST_UPDATE_CHECK.try_with(|check| check()) {
+        return Ok(check);
+    }
+    crate::operator_control::gather_local_update_check(data_dir).await
+}
+
+fn updater_from_before(error: &anyhow::Error) -> Option<String> {
+    #[cfg(unix)]
+    return error
+        .downcast_ref::<crate::update_controller::UpdaterFromBefore>()
+        .map(ToString::to_string);
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        None
+    }
 }
 
 async fn system_update_apply_inner(
@@ -669,6 +703,9 @@ async fn system_update_apply_inner(
     if let Some(source) = sources.default_source() {
         crate::update::installed_release_version(&source.installed_version)?;
     }
+    // Before the passkey approval is used up.
+    #[cfg(unix)]
+    crate::update_controller::require_updater_for_passphrase(&state.data_dir)?;
     let request = input.request()?;
     anyhow::ensure!(
         !crate::update_controller::release_refused(
@@ -702,7 +739,7 @@ async fn system_update_apply_inner(
         &effect.step_up_id,
         &effect.request_sha256,
     )? {
-        let check = crate::operator_control::gather_local_update_check(&state.data_dir).await?;
+        let check = current_update_check(&state.data_dir).await?;
         anyhow::ensure!(
             choice_matches(&request, &check),
             "Home update choice changed"

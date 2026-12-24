@@ -99,6 +99,7 @@ export function syncIdentity(summary) {
   if (toolbarSignOutButton) {
     toolbarSignOutButton.hidden = false;
   }
+  document.querySelector("#identity-menu-keys")?.removeAttribute("hidden");
   const seed =
     typeof summary?.identity?.principal_id === "string"
       ? summary.identity.principal_id
@@ -115,6 +116,7 @@ export function clearIdentitySurface() {
   if (toolbarSignOutButton) {
     toolbarSignOutButton.hidden = true;
   }
+  document.querySelector("#identity-menu-keys")?.setAttribute("hidden", "");
   avatarResolveSeq += 1;
   clearAvatarPhoto();
   if (toolbarIdentityMonogram) {

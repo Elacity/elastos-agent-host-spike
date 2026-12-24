@@ -82,6 +82,9 @@ const state = {
   balanceReads: [],
   holdMarket: '',
   heldMarket: [],
+  // Home also warms a hidden Wallet. Only the shown Wallet's market reads are held:
+  // the browser opens six connections to Home, and both would take them all.
+  marketToken: '',
   homeStateWrites: [],
   serverErrors: [],
 };
@@ -262,6 +265,10 @@ function launchResponse(origin, target, query) {
   };
 }
 
+function holdsMarket(req, kind) {
+  return state.holdMarket === kind && req.headers["x-elastos-home-token"] === state.marketToken;
+}
+
 function requireToken(req, token, res) {
   if (req.headers["x-elastos-home-token"] === token || issuedLaunchTokens.get(req.headers["x-elastos-home-token"]) === token) {
     return true;
@@ -292,7 +299,9 @@ async function handleApi(req, res, url) {
     return true;
   }
   if (url.pathname === "/api/auth/sessions/refresh" && req.method === "POST") {
-    json(res, 200, { home_token: homeAuthorityToken });
+    // As Runtime answers: a refresh without its person and session counts as another person,
+    // and Home then drops a window that is just opening.
+    json(res, 200, { home_token: homeAuthorityToken, principal_id: principalId, session_id: "fixture-session", proof_binding_id: "fixture-proof-binding" });
     return true;
   }
   if (url.pathname === "/api/apps/home/summary" && req.method === "GET") {
@@ -354,7 +363,7 @@ async function handleApi(req, res, url) {
     const input = await readBody(req);
     state.balanceReads.push({address:input.address,network:input.network});
     const value = {status:'ok',data:{balance_hex:state.balanceHex}};
-    if (state.holdMarket === 'balances') state.heldMarket.push(()=>json(res,200,value));
+    if (holdsMarket(req, 'balances')) state.heldMarket.push(()=>json(res,200,value));
     else json(res,200,value);
     return true;
   }
@@ -363,7 +372,7 @@ async function handleApi(req, res, url) {
       return true;
     }
     const value = {prices:{},stale:false,unavailable:false};
-    if (state.holdMarket === 'prices') state.heldMarket.push(()=>json(res,200,value));
+    if (holdsMarket(req, 'prices')) state.heldMarket.push(()=>json(res,200,value));
     else json(res,200,value);
     return true;
   }
@@ -887,6 +896,7 @@ try {
     const walletFrame = windowNode.locator('iframe');
     await walletFrame.waitFor({timeout:15000});
     const wallet = await (await walletFrame.elementHandle()).contentFrame();
+    state.marketToken = new URLSearchParams(new URL(await walletFrame.getAttribute('data-route'), origin).hash.slice(1)).get('home_token');
     await wallet.locator('.wallet-account').nth(1).waitFor();
     await wallet.evaluate(()=>{window.walletReturnDocument=document;});
     if(marketFailure) {
@@ -949,6 +959,11 @@ try {
     await connector.locator('[data-action="close-window"]').click();
     await waitFor(()=>!frameFor(page,'wallet-metamask'),5000,'MetaMask closes');
     await windowNode.evaluate(()=>{window.walletReturnFocus=document.activeElement;});
+    // The saved address adds a row above this card and can move it out of view.
+    // Bring the card back before its position is read, so that the pointer alone is tested.
+    const card = wallet.locator('#wallet-methods [data-wallet-open-method="wallet-metamask"]');
+    await wallet.waitForFunction(()=>document.querySelectorAll('.wallet-account').length===3);
+    await card.scrollIntoViewIfNeeded();
     const before = await wallet.evaluate(()=>({rows:document.querySelectorAll('.wallet-account').length,metamask:[...document.querySelectorAll('.wallet-account')].some(node=>node.textContent.includes('MetaMask')),scroll:document.scrollingElement.scrollTop,height:document.scrollingElement.scrollHeight,viewport:document.documentElement.clientHeight,modal:!!document.querySelector(':modal'),inert:document.body.inert}));
     assert(before.rows===3 && before.metamask && before.height>before.viewport && !before.modal && !before.inert,
       'Wallet renders the saved MetaMask and its scroll range as the connector closes, while market reads wait',before);
@@ -961,7 +976,10 @@ try {
       window.walletReturnWheels=[];
       if(observe)addEventListener('wheel',event=>window.walletReturnWheels.push({trusted:event.isTrusted,deltaY:event.deltaY,prevented:event.defaultPrevented}),{passive:true});
     },observeWheel);
-    await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-metamask"]').hover();
+    // A pointer move, not hover(): hover() may scroll by itself when it tries again.
+    const cardBox = await card.boundingBox();
+    await page.mouse.move(cardBox.x+cardBox.width/2,cardBox.y+cardBox.height/2);
+    await wallet.waitForFunction(()=>window.walletReturnPointer);
     assert(await wallet.evaluate(top=>document.scrollingElement.scrollTop===top,before.scroll),
       'Targeting the visible Wallet card keeps the initial scroll position');
     await page.mouse.wheel(0,460);

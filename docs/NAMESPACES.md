@@ -2,11 +2,19 @@
 
 ## Current schemes
 
-Runtime accepts two resource schemes:
+Use `localhost://` for services on this computer, rooted files and mounted
+views. For example, `localhost://did/get_did` calls a local service and
+`localhost://namespace/photos/test.jpg` names an entry in the caller’s
+namespace. Only a file root can resolve to a disk path.
 
-- `localhost://...` names rooted local objects and mounted views.
-- `elastos://...` names decentralized identities, immutable content, and
-  provider-routed services.
+Use `elastos://` for blockchain operations, peer services and published
+content. For example, a remote Exit offer names `elastos://exit/open_stream`.
+Runtime calls its local Exit provider through `localhost://exit/open_stream`.
+
+Runtime accepts the older `elastos://` spelling of each local service in
+installed capsules and signed grants. It compares both spellings without
+changing the signed bytes. A file grant such as `localhost://*` covers
+Home roots only. Each service needs its own grant.
 
 The accepted local roots are defined in
 [`localhost.rs`](../elastos/crates/elastos-common/src/localhost.rs). Mounted

@@ -25,7 +25,7 @@
           "risk": "launch",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser/page",
+          "resource": "localhost://browser/page",
           "operation": "open"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser/page",
+          "resource": "localhost://browser/page",
           "operation": "navigate"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser/page",
+          "resource": "localhost://browser/page",
           "operation": "input"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser/page",
+          "resource": "localhost://browser/page",
           "operation": "close"
         },
         {
@@ -61,7 +61,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser/display",
+          "resource": "localhost://browser/display",
           "operation": "attach"
         },
         {
@@ -70,7 +70,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser/exit",
+          "resource": "localhost://browser/exit",
           "operation": "select"
         },
         {
@@ -79,7 +79,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://browser/profile",
+          "resource": "localhost://browser/profile",
           "operation": "reset"
         },
         {
@@ -88,18 +88,18 @@
           "risk": "payment",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://browser/wallet-bridge",
+          "resource": "localhost://browser/wallet-bridge",
           "operation": "request"
         }
       ]
     }
   ],
   "capabilities": [
-    "elastos://browser/page",
-    "elastos://browser/display",
-    "elastos://browser/exit",
-    "elastos://browser/profile",
-    "elastos://browser/wallet-bridge"
+    "localhost://browser/page",
+    "localhost://browser/display",
+    "localhost://browser/exit",
+    "localhost://browser/profile",
+    "localhost://browser/wallet-bridge"
   ],
   "requires": [
     { "name": "browser-engine-adapter", "kind": "capsule" },

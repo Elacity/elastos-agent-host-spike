@@ -1648,6 +1648,11 @@ JSON
                 .expect("initrd alias")
                 .0,
         );
+        let node = data.join("bin/node");
+        if !node.exists() {
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            crate::test_support::write_from_child(&node, b"#!/bin/sh\nexec node \"$@\"\n", 0o755);
+        }
         let output = std::process::Command::new(
             repo_root().join("scripts/browser-vm-artifact-preflight.sh"),
         )
@@ -2959,6 +2964,11 @@ JSON
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let archive = temp.path().join("image.tar.gz");
         let metadata = temp.path().join("components.json");
+        // Packaging runs the image-set preflight with DATA_DIR at the image
+        // parent. A real packaging path plants this Home's Node there.
+        let node = temp.path().join("bin/node");
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(&node, b"#!/bin/sh\nexec node \"$@\"\n", 0o755);
         let run = || {
             std::process::Command::new("python3")
                 .arg(repo.join("scripts/package-browser-vm-image.py"))
@@ -3079,14 +3089,16 @@ JSON
                 .is_err());
                 done.send(digests).unwrap();
             });
-            let independent = finished.recv_timeout(Duration::from_millis(500));
-            release.send(()).unwrap();
-            hashing.join().unwrap().unwrap();
-            other.join().unwrap();
+            // The first Home hashes until this test lets it go, or for the five
+            // seconds above. A second Home that waited for it is done after that.
+            let independent = finished.recv();
+            let still_hashing = release.send(()).is_ok();
             assert!(
-                independent.is_ok(),
+                independent.is_ok() && still_hashing,
                 "one Home held another Home's admission: {independent:?}"
             );
+            hashing.join().unwrap().unwrap();
+            other.join().unwrap();
         });
     }
 
@@ -3343,10 +3355,14 @@ JSON
             );
             std::thread::yield_now();
         }
-        let stopped = tokio::time::timeout(Duration::from_millis(500), worker.shutdown()).await;
-        release.send(()).unwrap();
+        worker.shutdown().await;
+        // A shutdown that waited for the foreground hash is back only when that
+        // one gave up after its five seconds, and nobody is there to let go.
+        assert!(
+            release.send(()).is_ok(),
+            "shutdown waited for another worker's hash"
+        );
         foreground.join().unwrap().unwrap();
-        assert!(stopped.is_ok(), "shutdown waited for another worker's hash");
     }
 
     #[cfg(target_os = "linux")]

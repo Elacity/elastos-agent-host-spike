@@ -32,7 +32,7 @@ const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
 /// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
 /// Only a deliberate change here can take a file out of the review.
-const REVIEWED: &str = "2d59ad04e8a984cbf852e4136f31a34eaa217ba45fc4abe2b07e1041616545ae";
+const REVIEWED: &str = "7be2358b5d9f815f11d557d946858ff7a9e3eb46cf7e93161be10723480c8031";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -654,12 +654,16 @@ fn coverage(
          server/src/bundle_revocation server/src/api/gateway_home_publisher_trust
          server/src/provider_claims server/src/stage_cmd
          server/src/agent_admission server/src/runtime.rs server/src/loader_census
-         server/src/app_catalog server/src/app_install",
+         server/src/app_catalog server/src/app_install server/src/third_party_install
+         server/src/marketplace_capsule server/src/carrier_bundle_transfer
+         server/src/api/gateway_marketplace_capsules",
         "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
          compute/src/providers/component/worker.rs server/src/server_infra
+         compute/src/providers/component/app_bus.rs server/src/worker_
          server/src/confine_helper",
         "module-record/ elastos/tests/fixtures/module-record-guest/",
-        "server/src/enclave/ server/src/home_key_custody server/src/api/gateway_guest_saves",
+        "server/src/enclave/ server/src/home_key_custody server/src/wallet_key_custody
+         server/src/api/gateway_guest_saves",
         "protected-content- server/src/protected_content_ server/src/access_gate
          server/src/runtime.rs compute/src/providers/component/access.rs",
         "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
@@ -674,7 +678,8 @@ fn coverage(
          server/src/api/home_lock_gateway server/src/api/gateway_home_token
          server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
          server/src/api/gateway_home_update server/src/api/handlers/capability
-         server/src/api/handlers/settle server/src/api/handlers/attach",
+         server/src/api/handlers/settle server/src/api/handlers/attach
+         server/src/principal_did server/src/app_grant_id",
     ];
     for (paths, rules) in groups.iter_mut().zip(prefixes) {
         require(!paths.is_empty(), "Empty audit surface")?;

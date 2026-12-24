@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 
 spec = importlib.util.spec_from_file_location('release_signer', Path(__file__).with_name('release-signer.py'))
@@ -232,8 +233,28 @@ def seal(package, output, source, platform, versions, producer):
             (output / (name + '.platform-input.json')).write_bytes(S.json_bytes(receipt))
 
 
+def github(path, timeout, target=None):
+    """Ask GitHub at most five times. What it answers is compared once, by the caller."""
+    for wait in (5, 5, 5, 5, None):
+        try:
+            result = subprocess.run(['gh', 'api', '--hostname', 'github.com', path], timeout=timeout,
+                                    stdout=target or subprocess.PIPE, stderr=subprocess.PIPE)
+            if result.returncode:
+                print('release-provenance-seal: ' + result.stderr.decode(errors='replace').strip()[:200], file=sys.stderr)
+            if result.returncode == 0 or wait is None:
+                return result
+        except subprocess.TimeoutExpired:
+            if wait is None:
+                raise
+        if target is not None:
+            target.seek(0)
+            target.truncate()
+        time.sleep(wait)
+    raise AssertionError('unreachable')
+
+
 def api(path):
-    result = subprocess.run(['gh', 'api', '--hostname', 'github.com', path], capture_output=True, timeout=30)
+    result = github(path, 30)
     S.require(result.returncode == 0 and len(result.stdout) <= 8 * S.MAX_JSON, 'attester GitHub authority unavailable')
     return S.parse_json(result.stdout)
 
@@ -278,8 +299,7 @@ def main():
         staging.mkdir(mode=0o700, parents=True)
         archive = staging / 'input.zip'
         with archive.open('xb') as target:
-            result = subprocess.run(['gh', 'api', '--hostname', 'github.com',
-                                     f'/repos/{S.REPOSITORY}/actions/artifacts/{artifact["id"]}/zip'], stdout=target, timeout=600)
+            result = github(f'/repos/{S.REPOSITORY}/actions/artifacts/{artifact["id"]}/zip', 600, target)
         S.require(result.returncode == 0 and archive.stat().st_size <= LIMIT and 'sha256:' + digest_file(archive) == artifact['digest'],
                   'native artifact ZIP differs')
         package = staging / 'package'

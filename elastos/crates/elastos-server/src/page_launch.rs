@@ -260,6 +260,11 @@ impl Runtime {
             return Err(OpenRefusal::PageEntrypointNotPlain);
         }
         let mut kept = kept_ones(&self.page_launches);
+        // A lock empties the table once. A launch that comes later is not kept.
+        if self.home_is_locked() {
+            let locked = BundleRefusal::StartFailed("home_locked".into());
+            return Err(OpenRefusal::Start(locked));
+        }
         // The place this open took is filled and its time starts now. It is
         // still there: an unfilled place does not expire, and only its own
         // `Place` gives it back. Were it gone, the open says so by name.
@@ -278,6 +283,13 @@ impl Runtime {
             content_name,
             binding: one.binding.clone(),
         })
+    }
+
+    /// Home was locked: nothing that a person had open is kept. An open whose
+    /// start still runs keeps its place and is refused when the start is over.
+    #[cfg(unix)]
+    pub(crate) fn forget_kept_launches(&self) {
+        kept_ones(&self.page_launches).retain(|_, one| one.launch.is_none());
     }
 
     /// Read a kept launch: for `principal`, for its `page`, one name of what

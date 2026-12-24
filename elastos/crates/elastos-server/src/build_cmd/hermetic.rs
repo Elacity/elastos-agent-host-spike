@@ -91,16 +91,28 @@ pub(super) fn run_hermetic_cargo(
     _: &Path,
     _: &Path,
     _: Option<&Path>,
-    image: BuilderImage,
-    _: &super::Modules,
-) -> Result<Vec<u8>> {
-    let library = image.wasm_std.map_or_else(String::new, |pin| {
+    image: &BuilderImage,
+    _: &Path,
+) -> Result<super::Core> {
+    let library = image.wasm_std.as_ref().map_or_else(String::new, |pin| {
         format!(" and the Rust {} library {}", pin.channel, pin.tree_sha256)
     });
     anyhow::bail!(
         "building with {}{library} requires docker or podman on Linux or macOS",
         image.reference
     )
+}
+
+/// Cargo ends with 101 when the app does not compile: that is not the
+/// computer's fault. Any other failure on a computer that is not x86-64 may
+/// mean that it cannot run the builder at all.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn amd64_hint(code: Option<i32>, arch: &str) -> &'static str {
+    if code == Some(101) || arch == "x86_64" {
+        return "";
+    }
+    ". The builder is an amd64 image, so this computer must be able to run amd64 programs: \
+     Rosetta in a virtual machine on a Mac, or QEMU"
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -361,9 +373,12 @@ directory = "/vendor"
             .args(["image", "inspect", image])
             .stdin(Stdio::null())
             .output()?;
+        let engine = runtime.file_name().unwrap_or_default().to_string_lossy();
         ensure!(
             output.status.success(),
-            "cannot inspect the local builder image digest for {image}"
+            "cannot inspect the local builder image digest for {image}. \
+             Start {engine} if it is not running. If the image is missing, fetch it: \
+             {engine} pull --platform=linux/amd64 {image}"
         );
         let data: Vec<serde_json::Value> =
             serde_json::from_slice(&output.stdout).context("cannot verify builder image digest")?;
@@ -447,11 +462,16 @@ directory = "/vendor"
         dir: &Path,
         root: &Path,
         vendor: Option<&Path>,
-        image: BuilderImage,
-        modules: &build::Modules,
-    ) -> Result<Vec<u8>> {
+        image: &BuilderImage,
+        krate: &Path,
+    ) -> Result<build::Core> {
         let workspace = root.join("workspace");
-        let name = cdylib(&workspace)?;
+        let source = workspace.join(krate);
+        let name = cdylib(&source)?;
+        let manifest = format!(
+            "{}/Cargo.toml",
+            build::path_text(&Path::new("/workspace").join(krate))?.trim_end_matches('/')
+        );
         let mut forbidden = vec![
             build::modules::path_text(dir)?,
             build::modules::path_text(root)?,
@@ -464,9 +484,12 @@ directory = "/vendor"
                 forbidden.push(build::modules::path_text(&resolved)?);
             }
         }
+        // Each crate of the project has its own build folders.
+        let work = tempfile::tempdir_in(root)?;
+        let work = work.path();
         let vendor = match vendor {
             Some(source) => {
-                let dest = root.join("vendor");
+                let dest = work.join("vendor");
                 let path = source
                     .canonicalize()
                     .context("cannot find --vendor directory")?;
@@ -481,21 +504,20 @@ directory = "/vendor"
             }
             None if workspace.join("vendor").try_exists()? => workspace.join("vendor"),
             None => {
-                let dest = root.join("vendor");
+                let dest = work.join("vendor");
                 let home = std::env::var_os("CARGO_HOME")
                     .filter(|p| !p.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or(PathBuf::from(build::home_folder()?).join(".cargo"));
                 hermetic_vendor::check_path_dependencies(&workspace)?;
                 hermetic_vendor::materialize_vendor_from_cargo_cache(
-                    &fs::read(workspace.join("Cargo.lock"))?,
+                    &fs::read(source.join("Cargo.lock"))?,
                     &home,
                     &dest,
                 )?;
                 dest
             }
         };
-        build::modules::check_paths(modules, &forbidden)?;
         ensure!(
             vendor.is_dir(),
             "hermetic builds require --vendor <DIR> or a vendor directory in the capsule"
@@ -508,7 +530,7 @@ directory = "/vendor"
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or(PathBuf::from(build::home_folder()?).join(".rustup"));
-            let dest = root.join("wasm-std");
+            let dest = work.join("wasm-std");
             stage_wasm_std(&rustup, pin, &dest)?;
             wasm_std = Some((
                 dest,
@@ -518,8 +540,8 @@ directory = "/vendor"
                 ),
             ));
         }
-        let config = root.join("config");
-        let target = root.join("target");
+        let config = work.join("config");
+        let target = work.join("target");
         let config_file = config.join("config.toml");
         fs::create_dir(&config)?;
         fs::set_permissions(&config, Permissions::from_mode(0o755))?;
@@ -583,7 +605,7 @@ directory = "/vendor"
         let status = command
             .arg("-e")
             .arg(format!("CARGO_ENCODED_RUSTFLAGS={flags}"))
-            .arg(image.reference)
+            .arg(&image.reference)
             .args([
                 "cargo",
                 "build",
@@ -594,14 +616,21 @@ directory = "/vendor"
                 TARGET,
                 "--release",
                 "--manifest-path",
-                "/workspace/Cargo.toml",
+                &manifest,
                 "--config",
                 "/cargo-config/config.toml",
             ])
             .stdout(Stdio::null())
             .status()?;
-        ensure!(status.success(), "hermetic cargo build failed ({status})");
-        build::encode_and_scan(&read_core(&target, &name)?, &forbidden)
+        ensure!(
+            status.success(),
+            "hermetic cargo build failed ({status}){}",
+            super::amd64_hint(status.code(), std::env::consts::ARCH)
+        );
+        Ok(build::Core {
+            wasm: read_core(&target, &name)?,
+            forbidden_paths: forbidden,
+        })
     }
 }
 
@@ -633,6 +662,18 @@ mod tests {
         let named = format!("builder@sha256:{}", "a".repeat(64));
         let named = super::builder_image(Some(named.parse().unwrap())).unwrap();
         assert!(named.wasm_std.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_failure_names_amd64_only_when_the_computer_may_be_the_cause() {
+        // Exec format error (1, 126 or 255), a crash of the emulator (139) or a signal.
+        for code in [Some(1), Some(126), Some(139), Some(255), None] {
+            assert!(super::amd64_hint(code, "aarch64").contains("run amd64 programs"));
+            assert_eq!(super::amd64_hint(code, "x86_64"), "");
+        }
+        // The app itself does not compile.
+        assert_eq!(super::amd64_hint(Some(101), "aarch64"), "");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

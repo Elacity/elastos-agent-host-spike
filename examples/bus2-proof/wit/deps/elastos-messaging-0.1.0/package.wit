@@ -19,7 +19,10 @@ interface types {
   }
   variant inbox-event {
     received(tuple<message-id, person, string, list<webspace-ref>>),
+    // The message reached the other person's Home.
     delivered(message-id),
+    // One of their apps is finished with the message. It does not mean that
+    // the person saw it, and no app may show it as such.
     read(message-id),
   }
 }
@@ -27,5 +30,7 @@ interface types {
 interface inbox {
   use types.{person, message-id, webspace-ref, messaging-error, inbox-event};
   send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+  // Asking for the next event says that the app is finished with the last one.
+  // An app that ends before that gets the last one again when it is opened.
   next-event: async func() -> result<inbox-event, messaging-error>;
 }

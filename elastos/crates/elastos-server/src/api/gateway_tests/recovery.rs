@@ -32,7 +32,7 @@ fn assert_wallet_authority(request: &WalletProviderRequestV2, expected: &Runtime
     assert_eq!(request.authority.launch_id, expected.launch_id());
 }
 
-async fn export_full_recovery_bundle_response(
+pub(super) async fn export_full_recovery_bundle_response(
     app: &axum::Router,
     data_dir: &std::path::Path,
     authority: &TestPasskeyAuthority,
@@ -110,6 +110,8 @@ async fn create_and_export_raw_full_recovery_bundle(
 async fn full_recovery_export_marks_handoff_only_after_the_complete_bundle_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -180,6 +182,8 @@ async fn full_recovery_export_marks_handoff_only_after_the_complete_bundle_succe
 async fn full_recovery_setup_preserves_identity_and_requires_successful_profile_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -639,6 +643,148 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
     }
 }
 
+/// Someone signed in while their Profile could not be read. Their own Recovery
+/// Kit gives the open session its identity at once.
+#[tokio::test]
+async fn full_recovery_into_the_same_account_gives_the_session_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let authority = passkey_authority_with_profile(dir, "Saved Name");
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &authority.proof_binding_id).unwrap();
+    let app = gateway_router(wallet_test_state(dir).await);
+    let saved = create_and_export_raw_full_recovery_bundle(&app, dir, &authority, &principal).await;
+    let bundle = saved.get("bundle").unwrap_or(&saved);
+    let session = || {
+        crate::auth::load_active_session_grant(dir, &authority.session_id, now_ts())
+            .unwrap()
+            .principal_did
+    };
+    let person = bundle["people_identity"]
+        .pointer("/profile_authority_bundle/signed_profile/payload/profile_did")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let path = crate::collaboration_profile_authority::profile_authority_path(
+        dir,
+        &principal.localhost_root,
+    )
+    .unwrap();
+    std::fs::write(&path, b"damaged").unwrap();
+    // What a sign-in with the damaged Profile leaves.
+    crate::principal_did::bind_active(dir, &authority.session_id).unwrap();
+    assert_eq!(session(), None);
+    std::fs::remove_file(&path).unwrap();
+    let (status, imported) = import_raw_full_recovery_bundle(
+        &app,
+        &authority.system_token,
+        &authority.principal_id,
+        &principal.localhost_root,
+        bundle,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(session(), Some(person));
+}
+
+/// Home, its apps and its Inbox open with a damaged Profile, also with
+/// discovery switched on. The person has no identity until it is back.
+#[cfg(unix)]
+#[tokio::test]
+async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
+    use super::home_system::{home_test_get_json, home_test_post_json};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let owner = passkey_authority_with_profile(dir, "Saved Name");
+    let other = passkey_authority_with_profile_role_credential(
+        dir,
+        "Other",
+        crate::auth::RuntimePrincipalRole::Guest,
+        "other-person",
+    );
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &owner.proof_binding_id).unwrap();
+    let mut state = wallet_test_state(dir).await;
+    let (key, _) = elastos_identity::load_or_create_did(dir).unwrap();
+    let (trusted_key, _) = elastos_runtime::signature::generate_keypair();
+    let service = crate::collaboration_discovery_runtime::CollaborationDiscoveryService::new(
+        ed25519_dalek::SigningKey::from_bytes(&key.to_bytes()),
+        super::home_system::configured_discovery_network_profile_for_test(
+            &trusted_key,
+            "damaged-profile",
+        ),
+        state.provider_registry.clone().unwrap(),
+    )
+    .await
+    .unwrap();
+    state.collaboration_discovery_service = Some(service.clone());
+    let app = gateway_router(state);
+    let path = crate::collaboration_profile_authority::profile_authority_path(
+        dir,
+        &principal.localhost_root,
+    )
+    .unwrap();
+    std::fs::write(&path, b"not a Profile").unwrap();
+    // What signing in with it leaves.
+    let session = crate::principal_did::bind_active(dir, &owner.session_id).unwrap();
+    assert_eq!(session.principal_did, None);
+
+    let page = "http://localhost:61180";
+    let summary = "/api/apps/home/summary";
+    let (status, home) = home_test_get_json(&app, summary, &owner.home_token, page).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert_eq!(home["authority"]["signed_in"], true);
+    assert_eq!(
+        home["identity"]["profile_readiness"]["status"],
+        "unavailable"
+    );
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(dir, bus, "damaged-profile").await;
+    let mut opened = std::collections::BTreeMap::new();
+    // Inbox is a page of Home itself. The other two start a program.
+    for (target, reads, started) in [
+        ("people", "/api/apps/people/summary", json!("launched")),
+        ("inbox", "/api/apps/inbox/summary", Value::Null),
+        ("system", "/api/auth/recovery/status", json!("launched")),
+    ] {
+        let (status, launched) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &owner.home_token,
+            page,
+            json!({ "target": target }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{target}: {launched}");
+        assert_eq!(launched["launch_status"], started, "{target}: {launched}");
+        let route = launched["route"].as_str().unwrap();
+        assert!(!route.is_empty(), "{target}: {launched}");
+        let token = test_launch_token_from_route(route);
+        let payload = decode_home_launch_token_payload_for_test(&token);
+        assert!(payload["principal_did"].is_null(), "{target}: {payload}");
+        // The page works with exactly what this launch gave it.
+        let (status, shown) = home_test_get_json(&app, reads, &token, "null").await;
+        assert_eq!(status, StatusCode::OK, "{target}: {shown}");
+        assert!(shown["profile_id"].is_null(), "{target}: {shown}");
+        opened.insert(target, token);
+    }
+    // An answer in Inbox does not need the Profile either.
+    let (status, answer) = home_test_post_json(
+        &app,
+        "/api/apps/inbox/actions",
+        &opened["inbox"],
+        "null",
+        json!({ "action_id": "notification-dismiss:none" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // The other person on this Home stays reachable.
+    assert_eq!(service.register_runtime_owned_contexts(dir).unwrap(), 1);
+    assert!(!other.principal_id.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a Profile");
+}
+
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
     app: &axum::Router,
     token: &str,
@@ -785,6 +931,8 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -996,6 +1144,8 @@ async fn test_full_recovery_activation_migrates_existing_plaintext_gba_save() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1215,6 +1365,8 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1303,6 +1455,8 @@ async fn export_with_protection_returns_kit_despite_damaged_file() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1356,6 +1510,8 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -1618,6 +1774,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
     let original = passkey_authority_with_name(original_dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(original_dir.path());
     let original_principal = crate::auth::load_principal_for_proof_binding(
         original_dir.path(),
         &original.proof_binding_id,
@@ -1706,6 +1864,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
             "system_token": authority.system_token
         })
     };
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(fresh_dir.path());
     let replacement_principal = crate::auth::load_principal_for_proof_binding(
         fresh_dir.path(),
         replacement["proof_binding_id"].as_str().unwrap(),
@@ -1765,6 +1925,21 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     assert_eq!(people["profile_did"], profile_did);
     assert_eq!(people["rebound_device"], true);
     assert_eq!(people["contact_store_restored"], false);
+    // The session here has the person's identity from the other Home at once,
+    // and it is not this computer's.
+    for token in ["home_token", "system_token"] {
+        let token = import_json[token].as_str().unwrap();
+        let payload = decode_home_launch_token_payload_for_test(token);
+        assert_eq!(payload["principal_did"], profile_did.as_str());
+        let session = payload["session_id"].as_str().unwrap();
+        let stored =
+            crate::auth::load_active_session_grant(fresh_dir.path(), session, now_ts()).unwrap();
+        assert_eq!(stored.principal_did, Some(profile_did.clone()));
+    }
+    let here = elastos_identity::load_or_create_did(fresh_dir.path())
+        .unwrap()
+        .1;
+    assert_ne!(here, profile_did);
 
     // The recovered head on the fresh machine is the next signed revision,
     // keeps the person's name, and authorizes exactly this machine's device.
@@ -1870,6 +2045,8 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2008,6 +2185,8 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2190,6 +2369,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: incomplete["principal_id"].as_str().unwrap().to_string(),
         proof_binding_id: replacement.proof_binding_id.clone(),
         issued_at: now,
@@ -2330,6 +2510,8 @@ async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reas
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2394,6 +2576,8 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     let export =
@@ -2530,6 +2714,8 @@ async fn assert_owner_recovery_restores_same_home(
     }
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     // A real Home keeps the owner's (now lost) passkey in its identity store.
@@ -2567,6 +2753,9 @@ async fn assert_owner_recovery_restores_same_home(
         assert_eq!(earlier["runtime_audit"]["status"], "complete", "{earlier}");
     }
 
+    // The Home restarted since, so it is locked while the owner recovers.
+    #[cfg(unix)]
+    crate::HomeKeyVault::lock(dir.path());
     let code =
         crate::auth::arm_owner_recovery(dir.path(), "http://localhost:61180", "localhost", 300)
             .unwrap();
@@ -2676,6 +2865,31 @@ async fn assert_owner_recovery_restores_same_home(
         crate::auth::active_admin_passkey_principal_count(dir.path()).unwrap(),
         1
     );
+
+    // The replacement passkey opens Home with the passphrase the owner knows.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    {
+        assert!(!crate::HomeKeyVault::is_unlocked(dir.path()));
+        let unlock = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/auth/home/unlock")
+                    .header(
+                        "x-elastos-home-token",
+                        complete["home_token"].as_str().unwrap(),
+                    )
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"passphrase":"test Home passphrase"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock.status(), StatusCode::OK);
+    }
+    #[cfg(all(unix, not(feature = "passphrase-unlock")))]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
 
     // The new session restores the rest exactly as the sign-in screen does.
     let import = app

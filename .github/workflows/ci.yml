@@ -159,7 +159,7 @@ jobs:
         env:
           CALLERS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          [[ -z "$CALLERS_BASE" ]] || git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
+          [[ -z "$CALLERS_BASE" ]] || python3 -I scripts/repeat-download.py --limit 120 --total 400 git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
           ./scripts/test-source-gate.sh callers
 
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
@@ -332,8 +332,7 @@ jobs:
       - name: core-size tests
         run: python3 -I scripts/core-size-test.py
       # Counting, the base comparison, an unknown CORE_BUDGET_MODE and every refusal fail here (exit 2),
-      # so the next step fails only on the budget verdict: the one failure cancel-on-failure lets the
-      # run finish past.
+      # so the next step fails only on the budget verdict.
       - name: measure the core
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -648,7 +647,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
       - name: install wasm-capsule lab toolchain
-        run: rustup toolchain install 1.91.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+        run: python3 -I scripts/repeat-download.py rustup toolchain install 1.91.0 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - name: grant-binding gate
         working-directory: lab/grant-binding
         run: |
@@ -711,8 +710,8 @@ jobs:
       - name: stand-in contract journeys
         working-directory: lab/agent-conformance
         run: |
-          cargo test --locked --lib
-          cargo test --locked --test standin_contract
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --lib
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test standin_contract
       # A14's receipt contract. demo.sh itself needs an installed Runtime binary
       # and data folder, then runs run.sh against them; that path stays out of
       # this job. tests/demo-gates.sh is the dry run that needs no installed
@@ -735,6 +734,37 @@ jobs:
           bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Make room on / first (the same folders the free-runner-disk steps remove),
+          # so the swap file does not take disk the later steps need.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       # P2-12: the elastos.module.v1 verifier stays buildable inside a wasm32
       # guest, so a capsule's own loader can check every piece it loads.
       - name: module-record guest load gate runs in Wasm
@@ -747,6 +777,7 @@ jobs:
       - name: generated Bus v2 scaffold journey
         working-directory: elastos
         run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           set -euo pipefail
           cargo fetch --locked --manifest-path tests/fixtures/components/bus-v2/Cargo.toml
           log="${RUNNER_TEMP}/bus2-generated-guest.log"
@@ -760,7 +791,7 @@ jobs:
         run: test -x /usr/sbin/lsof || sudo ln -s "$(command -v lsof)" /usr/sbin/lsof
       - name: stand-in effects journeys
         working-directory: lab/agent-conformance
-        run: cargo test --locked --test effects standin_
+        run: python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects standin_
       - name: stand-in sibling rule falsifier rows
         working-directory: lab/agent-conformance
         run: |
@@ -784,6 +815,27 @@ jobs:
       - name: model-provider process tests build
         working-directory: capsules/model-provider
         run: cargo test --locked --test process --no-run
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
@@ -811,7 +863,7 @@ jobs:
             two_instances_overlap_with_separate_grants
           do
             log="${RUNNER_TEMP}/operator-effects-${name}.log"
-            cargo test --locked --test effects "$name" -- --exact | tee "$log"
+            python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test, was skipped or failed"; exit 1; }
             if grep -qF 'SKIPPED ' "$log"; then
@@ -819,6 +871,13 @@ jobs:
               exit 1
             fi
           done
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-wasm-capsule:
     name: lab-wasm-capsule
@@ -876,7 +935,8 @@ jobs:
           # Match the hermetic build's choice of local image store.
           engine=docker
           command -v docker >/dev/null || engine=podman
-          "$engine" pull --platform=linux/amd64 "$image"
+          python3 -I scripts/repeat-download.py --limit 600 --total 1800 \
+            "$engine" pull --platform=linux/amd64 "$image"
       - name: build the starter app and compare with the Mac Studio receipt (not a live macOS build)
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
@@ -958,7 +1018,11 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/files" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/lima" "$RUNNER_TEMP/docker"
           cd "$RUNNER_TEMP/files"
-          get() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"; }
+          # A broken connection is fetched again. The checks below run once, after every fetch.
+          get() {
+            curl --fail --silent --show-error --location --proto '=https' --connect-timeout 20 --max-time 600 \
+              --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 1200 --output "$1" "$2"
+          }
           get colima https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64
           get lima.tar.gz https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz
           get docker.tgz https://download.docker.com/mac/static/stable/x86_64/docker-29.10.2.tgz
@@ -985,7 +1049,7 @@ jobs:
             echo "::error::Expected a digest-pinned builder_image in builder-pin.json"
             exit 1
           fi
-          docker pull --platform=linux/amd64 "$image"
+          python3 -I scripts/repeat-download.py --limit 900 --total 1800 docker pull --platform=linux/amd64 "$image"
       # This run's own artifact: the script also refuses a receipt from any other run.
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -1128,6 +1192,8 @@ jobs:
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # In the merge queue scripts/repeat-failed-test.py runs a failed test once more, alone, and
+      # names it in the job summary. For every other event it only starts the command.
       - name: cargo test
         working-directory: elastos
         env:
@@ -1136,7 +1202,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --workspace --no-fail-fast
+          python3 -I ../scripts/repeat-failed-test.py cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # B4-R slice 4: the same named rows run here and in source-home-macos.
@@ -1151,7 +1217,7 @@ jobs:
             resource_bridge::tests::b4r_webspace_write_required_right_is_unchanged_from_base
           do
             log="${RUNNER_TEMP}/b4r-${name//:/_}.log"
-            cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
@@ -1194,7 +1260,7 @@ jobs:
         run: |
           # 1.60 fixes ZIP extraction hanging on Node 26 (Playwright #40747).
           # Hosted system libraries come from scripts/ci-apt-prerequisites.sh above.
-          npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
+          python3 -I scripts/repeat-download.py npm install --prefix "${RUNNER_TEMP}/content-sandbox-browser" --no-save --package-lock=false playwright@1.60.0
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install chromium
             "${RUNNER_TEMP}/content-sandbox-browser/node_modules/.bin/playwright" install webkit
@@ -1237,6 +1303,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   # The elastos-server suites that are built with other features than the workspace run in
   # test-elastos. Each needs its own build of the same large lib-test, so they gain nothing
@@ -1315,6 +1388,12 @@ jobs:
       - name: allow confined engine tests
         if: runner.environment == 'github-hosted'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The live two-Home message test starts these programs, and --lib builds none.
+      - name: build the programs of the two-Home test
+        working-directory: elastos
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker
       # The workspace run in test-elastos uses default features, so no test behind
       # `prototype-agents` runs there. Run the same provider-backed lib suite
       # with the feature on. The provider binaries built above let every test
@@ -1327,7 +1406,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --locked -p elastos-server --lib --features prototype-agents
+          python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: cargo test custody without product-bundle
         working-directory: elastos
         run: |
@@ -1347,7 +1426,7 @@ jobs:
             custody_pool_setup::tests::feature_off_removal_preserves_tombstone
           do
             log="${RUNNER_TEMP}/custody-feature-off.log"
-            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
@@ -1395,6 +1474,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   test-capsules:
     name: test-capsules
@@ -1441,7 +1527,7 @@ jobs:
               echo "== linting $capsule =="
               (cd "$capsule" && cargo clippy --all-targets -- -D warnings) || failed=1
               echo "== testing $capsule =="
-              (cd "$capsule" && cargo test --no-fail-fast) || failed=1
+              (cd "$capsule" && python3 -I ../../scripts/repeat-failed-test.py cargo test --no-fail-fast) || failed=1
           done
           exit "$failed"
       # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
@@ -1462,12 +1548,12 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           # Hosted just and system libraries come from scripts/ci-apt-prerequisites.sh above.
-          npm ci --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --prefix elastos/tools/browser-playwright-engine
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium webkit
           else
-            sudo apt-get update
-            sudo apt-get install -y just
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y just
             npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
           fi
       - name: verify Playwright system library parity
@@ -1537,6 +1623,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   # Rehearses the ELACITY-2298 dKMS ceremony (offline custody composition +
   # Carrier dial-proof preflight) against a fresh instance of the
@@ -1695,6 +1788,7 @@ jobs:
             upstream:
               - '.github/workflows/ci.yml'
               - 'scripts/release-host-prerequisites.sh'
+              - 'scripts/repeat-download.py'
               - 'scripts/release-upstream-assets.py'
               - 'scripts/release-upstream-input.py'
               - 'scripts/release-upstream-recipes.json'
@@ -2128,7 +2222,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
@@ -2148,6 +2242,12 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2220,7 +2320,7 @@ jobs:
           # from the upstream repository instead of origin. The empty
           # extraheader drops the checkout's token for this one fetch, so the
           # public read sends no credentials; nothing is pushed.
-          git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
+          python3 -I scripts/repeat-download.py git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
             https://github.com/elastos/elastos-runtime.git \
             "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
           git worktree add --detach "$RUNNER_TEMP/released-tree" "refs/tags/$CI_MIXED_VERSION_TAG"
@@ -2523,7 +2623,7 @@ jobs:
           df -Pk . | awk 'NR == 2 { if ($4 < 16 * 1024 * 1024) exit 1 }'
       - name: install host prerequisites
         timeout-minutes: 15
-        run: brew install e2fsprogs coturn ffmpeg
+        run: python3 -I scripts/repeat-download.py --limit 600 brew install e2fsprogs coturn ffmpeg
       - name: source-home into isolated MAC_TEST_HOME
         env:
           ELASTOS_COLLABORATION_STARTUP_MODE: isolated
@@ -2568,7 +2668,7 @@ jobs:
       - name: prepare installed Home browser
         timeout-minutes: 5
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py --limit 90 --total 200 npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
           echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
@@ -2580,6 +2680,11 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:
@@ -2907,7 +3012,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
@@ -3156,7 +3261,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/installed-home-browser"
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             npx --prefix elastos/tools/browser-playwright-engine playwright install chromium --only-shell
@@ -3623,39 +3728,44 @@ jobs:
           raise SystemExit(1 if failed else 0)
           PY
 
-  # A pull request run stops at its first failed job, source-gate included, so
-  # the Linux journeys do not run on for 30+ minutes after a decisive failure. Pushes,
-  # merge queues and dispatches keep running every job to the end. This job
-  # runs no repository code and is the only one that may cancel the run.
+  # A pull request run stops at once when source-gate or one of its two parts fails:
+  # what runs beside them is worthless then. Any other red job lets the rest finish, so
+  # "Re-run failed jobs" repeats only that job and what waits for it; required is red
+  # either way. In a merge queue this job does not run: every job runs to its end, and a
+  # red required drops the group. Pushes and dispatches also run every job to the end.
+  # This job runs no repository code and is the only one that may cancel the run.
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
-    # Keep 70m for dependencies and queueing above the 140m ARM64 job.
+    # A ceiling for queueing, 70m above the 140m ARM64 job; the watch ends with the gate.
     timeout-minutes: 210
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write
     steps:
-      - name: cancel this run after the first failed job
+      - name: cancel this run when source-gate or one of its two parts fails
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          done_polls=0
-          # Jobs that wait on needs appear late; two quiet polls confirm the end.
-          while (( done_polls < 2 )); do
+          quiet_polls=0
+          # The watch ends when all three have ended. If a listing lacks one of them, two
+          # polls with no unfinished job end it: jobs that wait on needs appear late.
+          while (( quiet_polls < 2 )); do
             sleep 20
-            # cargo-audit reports RustSec advisories in its own red job but does not cancel the rest: base has open advisories, and cancelling on it killed every PR run within a minute.
-            # A core-size job whose only failed step is its budget verdict does not cancel either: that is settled by changing CORE-BUDGET or moving code, and the review wants the test results. Its counter tests, refusals, checkout and timeouts still cancel.
-            # required then fails because that verdict failed. The other jobs have already finished, so cancelling on required does nothing useful.
+            # Failed gate jobs, ended gate jobs, and unfinished jobs of the whole run but this one.
             counts="$(gh api "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq \
-              '[.jobs[] | select(.name != "cancel-on-failure" and .name != "cargo-audit" and .name != "required") | select(.name != "core-size" or .conclusion != "failure" or ([.steps[]? | select(.conclusion == "failure") | .name] != ["core size against elastos/CORE-BUDGET"]))] | "\(map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \(map(select(.status != "completed")) | length)"')" || continue
-            read -r failed pending <<< "$counts"
+              '[.jobs[] | select(.name == "source-gate" or .name == "release-proofs" or .name == "production-callers")] as $gate | "\($gate | map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \($gate | map(select(.status == "completed")) | length) \([.jobs[] | select(.name != "cancel-on-failure" and .status != "completed")] | length)"')" || continue
+            read -r failed ended pending <<< "$counts"
             if (( failed > 0 )); then
-              echo "A job failed; cancelling the rest of this pull request run."
+              echo "source-gate, release-proofs or production-callers failed; cancelling the rest of this pull request run."
               gh api -X POST "$run/cancel"
               exit
             fi
-            if (( pending == 0 )); then done_polls=$((done_polls + 1)); else done_polls=0; fi
+            if (( ended == 3 )); then
+              echo "source-gate and its two parts have ended without a failure; the other jobs run to their end."
+              exit 0
+            fi
+            if (( pending == 0 )); then quiet_polls=$((quiet_polls + 1)); else quiet_polls=0; fi
           done

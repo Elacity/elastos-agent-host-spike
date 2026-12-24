@@ -473,8 +473,29 @@ def sign_install(home, data, runtime, environment, preserve_source=False, packag
         key.unlink(missing_ok=True)
 
 
+def private_copy_of(executable, installed, data):
+    """Whether this path is the place of the private copy that the Runtime with
+    this data folder makes to start that program. It says nothing of the bytes."""
+    folder = Path(executable).parent
+    name = "provider" if installed.name.endswith("-provider") else installed.name
+    return (Path(executable).name == name and folder.parent == Path(data) / "provider-copies"
+            and re.fullmatch("elastos-provider-[A-Za-z0-9]{6}", folder.name) is not None)
+
+
+def runs_installed(executable, installed):
+    """Whether this executable is that program of a Home's bin folder: the file
+    itself, or the private copy a Home starts it from. Home checks ipfs-provider
+    and the kubo it starts, and puts both in one folder of provider-copies. There
+    the provider is named `provider`; the copy counts only with the same bytes."""
+    executable, installed = (Path(os.path.realpath(path)) for path in (executable, installed))
+    if executable == installed:
+        return True
+    return (installed.parent.name == "bin" and private_copy_of(executable, installed, installed.parent.parent)
+            and executable.is_file() and installed.is_file() and sha(executable) == sha(installed))
+
+
 def runs_provider(row, provider):
-    """Identify a native provider exec'd by path or checked /proc/self/fd/N."""
+    """Identify a native provider exec'd by path, checked /proc/self/fd/N or private copy."""
     if row["command"].split(" ", 1)[0] == str(provider):
         return True
     try:
@@ -483,7 +504,7 @@ def runs_provider(row, provider):
         if error.errno in (errno.ENOENT, errno.ESRCH):
             return False
         raise
-    return os.path.realpath(executable) == os.path.realpath(str(provider))
+    return runs_installed(executable, provider)
 
 
 def restrict_components(data, published, names):

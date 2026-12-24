@@ -7,7 +7,7 @@ struct Fixture {
     principal_id: String,
     localhost_root: String,
     protection: PrincipalRootProtectionV1,
-    data_key: [u8; 32],
+    data_key: crate::auth::reads::RootDataKey,
 }
 
 impl Fixture {

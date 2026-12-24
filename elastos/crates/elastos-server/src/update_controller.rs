@@ -57,8 +57,8 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-// Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
-// bounded by a candidate start plus one rollback start.
+// All starts need the same slow-device allowance. An observed child exit
+// starts rollback immediately, without waiting for the startup deadline.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
 // This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
@@ -134,6 +134,184 @@ fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> O
     (installed == current).then_some(current)
 }
 
+fn browser_home_runtime(
+    data: &Path,
+    source: &TrustedSource,
+    opened_by_controller: bool,
+) -> Result<Option<PathBuf>> {
+    let direct = installed_runtime(&source.install_path, std::env::current_exe());
+    if direct.is_some() || !opened_by_controller {
+        return Ok(direct);
+    }
+    // The controller can launch a private copy. The installation still owns
+    // the journal and lock. Check the claimed generation and signed bytes.
+    let running = crate::running_executable::RunningExecutable::current()?;
+    if !running.is_held_copy() {
+        return Ok(None);
+    }
+    let (installed, digest) = crate::binaries::signed_runtime_install(data)?
+        .context("Controller Home needs a signed Runtime installation")?;
+    anyhow::ensure!(
+        installed == fs::canonicalize(&source.install_path)? && running.sha256 == digest,
+        "Controller Home does not match the signed Runtime installation"
+    );
+    Ok(Some(installed))
+}
+
+/// Until Home accepts an update it can still return to the older version, which
+/// opens only the key files it left. Keys move to their wrapped files after
+/// that. The guards keep the next update out while they move, and no key moves
+/// from the moment an update is queued until it has ended.
+///
+/// The question is about the release this data belongs to, never about the file
+/// that runs now: a person's Home runs from a private copy of its program.
+/// `None` means that no release is installed here. Not being able to tell is a
+/// refusal.
+#[cfg(unix)]
+pub(crate) fn accepted_installation(data: &Path) -> Result<Option<AcceptedInstallation>> {
+    let installed = || -> Result<Option<PathBuf>> {
+        let retained = installed_writer_binary(data)?;
+        let Some(binary) = crate::install_transaction::installed_binary(data, retained)? else {
+            return Ok(None);
+        };
+        // The updater names the program the same way.
+        let parent = fs::canonicalize(binary.parent().context("no program folder")?)?;
+        let binary = parent.join(binary.file_name().context("no program name")?);
+        fs::symlink_metadata(&binary)?;
+        Ok(Some(binary))
+    };
+    match installed() {
+        Ok(None) => Ok(None),
+        Ok(Some(binary)) => {
+            let owner = no_queued_update(data)?;
+            Ok(
+                accepted_binary(&binary)?.map(|installation| AcceptedInstallation {
+                    installation,
+                    _owner: owner,
+                }),
+            )
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the installed program cannot be found");
+            anyhow::bail!(UPDATE_UNCHECKED)
+        }
+    }
+}
+
+/// Held while keys move: nobody replaces the release or approves an update.
+#[cfg(unix)]
+pub(crate) struct AcceptedInstallation {
+    pub(crate) installation: crate::install_transaction::InstallationGuard,
+    _owner: Option<FileLock>,
+}
+
+/// No key moves while an update is queued or running. An approval that is not
+/// queued yet holds nothing back: queueing asks about the updater again.
+#[cfg(unix)]
+fn no_queued_update(data: &Path) -> Result<Option<FileLock>> {
+    let unchecked = |error: anyhow::Error| {
+        tracing::warn!(error = %format!("{error:#}"), "the owner's update cannot be checked");
+        anyhow::anyhow!(UPDATE_UNCHECKED)
+    };
+    if !path_present(&data.join(DIRECTORY)).map_err(unchecked)? {
+        return Ok(None);
+    }
+    let (_, owner) = owner_action_guard(data).map_err(|error| {
+        if error.is::<UpdateInProgress>() {
+            anyhow::anyhow!(UPDATE_UNFINISHED)
+        } else {
+            unchecked(error)
+        }
+    })?;
+    anyhow::ensure!(
+        !has_queued_update(data).map_err(unchecked)?,
+        UPDATE_UNFINISHED
+    );
+    Ok(Some(owner))
+}
+
+/// The updater beside Home stays the program that Home was started with. One
+/// from 2.0.2 or before knows no wrapped keys, so its update cannot succeed.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct UpdaterFromBefore;
+
+#[cfg(unix)]
+impl std::fmt::Display for UpdaterFromBefore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for UpdaterFromBefore {}
+
+/// Refuses to give an update to an updater that cannot open a Home with a
+/// passphrase, or that does not say what it is.
+#[cfg(unix)]
+pub(crate) fn require_updater_for_passphrase(data: &Path) -> Result<()> {
+    if !crate::wallet_key_custody::passphrase_set(data) {
+        return Ok(());
+    }
+    let knows = || -> Result<bool> {
+        let receipt: Receipt = read_private_json(&data.join(DIRECTORY).join(RECEIPT))?;
+        anyhow::ensure!(
+            receipt.data_dir == fs::canonicalize(data)?,
+            "Controller receipt belongs to another Home"
+        );
+        validate_retained_receipt(&receipt)?;
+        let started_with = semver::Version::parse(&receipt.trusted_source.installed_version)?;
+        if started_with
+            .cmp_precedence(&semver::Version::new(2, 0, 2))
+            .is_gt()
+        {
+            return Ok(true);
+        }
+        // The very program that Home runs knows what Home knows.
+        let source = installed_source(data)?;
+        let installed =
+            crate::installed_release::read_without_migration(data, &receipt.binary, &source)?;
+        Ok(installed.binary_sha256 == receipt.controller_sha256)
+    };
+    match knows() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(UpdaterFromBefore.into()),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "Home cannot tell which updater runs");
+            Err(UpdaterFromBefore.into())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn accepted_binary(binary: &Path) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+    use crate::install_transaction::{InstallTransaction, InstallationGuard, WriterUnavailable};
+    let parent = binary
+        .parent()
+        .context("installed Runtime parent missing")?;
+    let wait = std::time::Duration::from_secs(1);
+    let guard = match InstallationGuard::acquire_within(parent, wait) {
+        Ok(guard) => guard,
+        Err(error) if error.is::<WriterUnavailable>() => anyhow::bail!(UPDATE_UNFINISHED),
+        Err(error) => {
+            tracing::warn!(%error, "the installation lock cannot be taken");
+            anyhow::bail!(UPDATE_UNCHECKED)
+        }
+    };
+    anyhow::ensure!(
+        !InstallTransaction::has_pending_recovery(binary),
+        UPDATE_UNFINISHED
+    );
+    Ok(Some(guard))
+}
+
+#[cfg(unix)]
+pub(crate) const UPDATE_UNFINISHED: &str =
+    "Home is finishing an update. Try again in a few minutes.";
+
+#[cfg(unix)]
+pub(crate) const UPDATE_UNCHECKED: &str = "Home cannot check whether an update is running, so it moved no key. The ElastOS program must be in the folder where it was installed, your account must own that folder, and not everybody may write to it. Correct that, then try again.";
+
 // The installer owns this marker. The trusted source and the device key may
 // both be missing, so neither can determine whether a root is managed.
 #[cfg(unix)]
@@ -194,6 +372,28 @@ pub fn resume_restart_recovery() -> Result<()> {
     ))
 }
 
+/// A request that a controller took and did not finish. An unreadable folder
+/// counts: only the controller may then say what happened to it.
+pub(crate) fn has_active_request(data: &Path) -> bool {
+    path_present(&data.join(DIRECTORY).join(ACTIVE_REQUEST)).unwrap_or(true)
+}
+
+/// What to do once the restored Home used up its starts for this update.
+pub(crate) fn previous_start_limit(data: &Path, request_id: &str) -> Option<String> {
+    let directory = data.join(DIRECTORY);
+    let attempts: RecoveryAttempts = read_private_json(&directory.join(RECOVERY_ATTEMPTS)).ok()?;
+    (attempts.request_id == request_id && attempts.count >= PREVIOUS_START_ATTEMPTS)
+        .then(|| previous_start_limit_message(&directory))
+}
+
+fn previous_start_limit_message(directory: &Path) -> String {
+    format!(
+        "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+        directory.join(RUNTIME_LOG).display(),
+        directory.join(RECOVERY_ATTEMPTS).display()
+    )
+}
+
 struct RecoveryHandoff {
     controller: PathBuf,
     receipt: PathBuf,
@@ -203,7 +403,7 @@ struct RecoveryHandoff {
 fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<RecoveryHandoff>> {
     let directory = data.join(DIRECTORY);
     if !crate::install_transaction::pending_restart_recovery(data, binary, || {
-        path_present(&directory.join(ACTIVE_REQUEST))
+        Ok(has_active_request(data))
     })? {
         return Ok(None);
     }
@@ -796,6 +996,9 @@ pub(crate) fn queue_owner_update(
     if receipt.queued {
         return Ok(());
     }
+    // Under this lock no passphrase can be set, so the answer holds.
+    #[cfg(unix)]
+    require_updater_for_passphrase(data_dir)?;
     queue_update(data_dir, request)?;
     receipt.queued = true;
     write_private(&path, &receipt)
@@ -933,18 +1136,36 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     let data = crate::sources::default_data_dir();
     #[cfg(unix)]
     require_legacy_home_launch(&data)?;
-    if std::env::var(HOST_ENV).as_deref() == Ok("1") {
-        return Ok(());
-    }
+    // The update controller already owns restart. This process is still the Home
+    // it opened, so it repairs the installed release before admission. An updater
+    // from before signed archives leaves the provider folders and omits the
+    // archives those providers must match. While that updater's journal remains,
+    // repair waits; once the journal is gone the same repair runs in this process.
+    let opened_by_controller = std::env::var(HOST_ENV).as_deref() == Ok("1");
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
+    let Some(binary) = browser_home_runtime(&data, &source, opened_by_controller)? else {
         return Ok(());
     };
     let data = fs::canonicalize(data)?;
-    if !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
-        repair_installed_support(&data, &binary, &source).await?;
+    // The updater that opened this process still holds the journal until this
+    // Home is ready. Repair cannot take the installation lock before that, and
+    // a support write would fail the updater's restart check. Schedule the
+    // repair for after the journal is gone, then return so readiness can happen.
+    if crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
+        if opened_by_controller {
+            schedule_signed_archive_repair_after_cutover(
+                data.clone(),
+                binary.clone(),
+                source.clone(),
+            );
+        }
+    } else {
+        repair_signed_archives_after_cutover(&data, &binary, &source).await?;
+    }
+    if opened_by_controller {
+        return Ok(());
     }
     enter_browser_home_controller(
         no_open,
@@ -1028,6 +1249,596 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
     }
 }
 
+/// How often a controller-opened Home looks for the update journal to clear, and
+/// the pause before it checks a page again.
+pub(crate) const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
+
+/// A browser document waits this long for archive repair, then reads once.
+#[cfg(unix)]
+const BROWSER_ARCHIVE_REPAIR_WAIT: Duration = Duration::from_secs(45);
+
+/// After the journal is gone, the updater may still be dropping its lock.
+const SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS: u32 = 200;
+
+const SIGNED_ARCHIVE_REPAIR_STOPPED: &str =
+    "signed archive repair stopped waiting for the update journal";
+
+const HOME_ARCHIVE_REPAIR_RESTARTED: &str = "ELASTOS_HOME_ARCHIVE_REPAIR_RESTARTED";
+
+/// The update journal is still present, so archive repair cannot take the lock.
+#[derive(Debug)]
+struct SignedArchiveJournalPending;
+
+impl std::fmt::Display for SignedArchiveJournalPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("signed archive repair waits until the update journal is clear")
+    }
+}
+
+impl std::error::Error for SignedArchiveJournalPending {}
+
+struct SignedArchiveRepairRestart {
+    binary: PathBuf,
+    checksum: String,
+}
+
+struct CutoverBoot {
+    // enter_browser_home resolves the data directory before scheduling repair.
+    data: PathBuf,
+    /// Runtime whose update journal this boot is waiting on. A simulated boot
+    /// leaves this empty and is treated as a repair that is already writing.
+    #[cfg(unix)]
+    binary: Option<PathBuf>,
+    // A reader can still be queued when publication removes the last copy.
+    #[cfg(unix)]
+    cutover: Arc<tokio::sync::RwLock<()>>,
+    native_refused: bool,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum RestartSignal {
+    WaitingForGateway,
+    Armed,
+    Sent,
+    Stopping,
+}
+
+struct HomeRestart {
+    #[cfg(unix)]
+    signal: RestartSignal,
+    boot: Option<CutoverBoot>,
+    restart: Option<SignedArchiveRepairRestart>,
+    /// In-process drain request. Repair must not send SIGTERM: the Home
+    /// binary treats that signal as an external stop and arms a 15 s kill.
+    #[cfg(unix)]
+    repair_drain: Option<tokio::sync::watch::Sender<bool>>,
+    /// The Home whose update is not over yet, and until when it may plan a
+    /// second start. A planned one keeps the update open past that time.
+    #[cfg(unix)]
+    unsettled: Option<(PathBuf, tokio::time::Instant)>,
+    /// The Home whose repair ended too late for a second start.
+    #[cfg(unix)]
+    repaired_late: Option<PathBuf>,
+}
+
+static SIGNED_ARCHIVE_REPAIR_RESTART: std::sync::Mutex<HomeRestart> =
+    std::sync::Mutex::new(HomeRestart {
+        #[cfg(unix)]
+        signal: RestartSignal::WaitingForGateway,
+        boot: None,
+        restart: None,
+        #[cfg(unix)]
+        repair_drain: None,
+        #[cfg(unix)]
+        unsettled: None,
+        #[cfg(unix)]
+        repaired_late: None,
+    });
+
+fn home_restart() -> std::sync::MutexGuard<'static, HomeRestart> {
+    SIGNED_ARCHIVE_REPAIR_RESTART
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+// The updater can restore the archive before clearing its journal. The
+// provider that failed admission on this boot still needs a fresh registry.
+#[cfg(unix)]
+pub(crate) fn native_provider_refused_at_boot(data: &Path) {
+    // Provider admission uses the configured path, which can include symlinks.
+    let Ok(data) = fs::canonicalize(data) else {
+        return;
+    };
+    let mut state = home_restart();
+    if state.signal != RestartSignal::WaitingForGateway {
+        return;
+    }
+    if let Some(boot) = state.boot.as_mut().filter(|boot| boot.data == data) {
+        boot.native_refused = true;
+    }
+}
+
+/// True while this Home is still repairing signed capsule archives.
+///
+/// The published updater freezes folders and omits their archives. Browser
+/// admission refuses that tree. Repair writes the signed folders, then the
+/// same request can read them. Callers compare the canonical data directory.
+#[cfg(unix)]
+pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    home_restart()
+        .boot
+        .as_ref()
+        .is_some_and(|boot| boot.data == data)
+}
+
+/// True while this updated Home may still start a second time.
+///
+/// System reloads its window as soon as it reads the new version. A reload
+/// between the two starts finds no Home and leaves a browser error page, where
+/// no script can try again. Unlike [`signed_archive_repair_pending`], this
+/// stays true after the repair until the process is replaced.
+#[cfg(unix)]
+pub(crate) fn home_update_unsettled(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    let state = home_restart();
+    state.unsettled.as_ref().is_some_and(|(home, until)| {
+        *home == data && (state.restart.is_some() || tokio::time::Instant::now() < *until)
+    })
+}
+
+#[cfg(unix)]
+const HOME_REPAIRED_LATE: &str =
+    "Home repaired its apps late. Stop Home and start it again to use them.";
+
+/// What System says until this Home is started again after a late repair.
+#[cfg(unix)]
+pub(crate) fn home_start_needed(data: &Path) -> Option<&'static str> {
+    let data = fs::canonicalize(data).ok()?;
+    (home_restart().repaired_late.as_ref() == Some(&data)).then_some(HOME_REPAIRED_LATE)
+}
+
+/// Only Unix plans a second start.
+#[cfg(not(unix))]
+pub(crate) fn home_start_needed(_data: &Path) -> Option<&'static str> {
+    None
+}
+
+/// Preparation, admission and repair share the boot's gate even after the
+/// last private archive is published. Other Homes use their own archive gate.
+/// Release the state mutex before looking up archives or awaiting the gate.
+#[cfg(unix)]
+pub(crate) fn signed_archive_cutover_gate(data: &Path) -> Option<Arc<tokio::sync::RwLock<()>>> {
+    let gate = home_restart()
+        .boot
+        .as_ref()
+        .filter(|boot| boot.data == data)
+        .map(|boot| Arc::clone(&boot.cutover));
+    gate.or_else(|| crate::release_closure::RestartArchives::cutover_gate(data))
+}
+
+/// An app that admission refuses waits for repair when the journal has cleared
+/// and there are no private archives to serve.
+///
+/// A scheduled repair stores its runtime. While that runtime's journal remains,
+/// repair is polling and Home must answer GET /home/. After the journal clears,
+/// repair takes the cutover write lock before it rewrites `capsules/`.
+/// A request that skips this wait still takes the matching read lock.
+#[cfg(unix)]
+pub(crate) fn signed_archive_repair_blocks_browser_admission(data: &Path) -> bool {
+    let Ok(data) = fs::canonicalize(data) else {
+        return false;
+    };
+    let journal_pending = {
+        let state = home_restart();
+        let Some(boot) = state.boot.as_ref().filter(|boot| boot.data == data) else {
+            return false;
+        };
+        boot.binary.as_ref().is_some_and(|binary| {
+            crate::install_transaction::InstallTransaction::has_pending_recovery(binary)
+        })
+    };
+    if journal_pending {
+        return false;
+    }
+    crate::release_closure::RestartArchives::cutover_gate(&data).is_none()
+}
+
+/// Block until archive repair finishes or [`BROWSER_ARCHIVE_REPAIR_WAIT`] ends.
+///
+/// System's reload is one navigation. Returning "not found" for that navigation
+/// leaves the document on screen with its modules refused. Waiting lets the
+/// navigation read the repaired release instead.
+#[cfg(unix)]
+pub(crate) async fn wait_until_signed_archive_repair_settles(data: &Path) {
+    let deadline = tokio::time::Instant::now() + BROWSER_ARCHIVE_REPAIR_WAIT;
+    while signed_archive_repair_pending(data) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+    }
+}
+
+/// An app page waits for the end of the update that started this Home as long as
+/// it waits for archive repair.
+#[cfg(unix)]
+pub(crate) fn page_wait_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + BROWSER_ARCHIVE_REPAIR_WAIT
+}
+
+/// Block until the updater has cleared its journal, its last step, or `deadline`.
+#[cfg(unix)]
+pub(crate) async fn wait_until_update_ends(data: &Path, deadline: tokio::time::Instant) {
+    let binary = crate::install_transaction::installed_binary(data, None);
+    let binary = binary.ok().flatten();
+    loop {
+        tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+        if tokio::time::Instant::now() >= deadline
+            || !binary
+                .as_deref()
+                .is_some_and(InstallTransaction::has_pending_recovery)
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
+    let data = fs::canonicalize(data).expect("test home");
+    home_restart().boot = Some(CutoverBoot {
+        data,
+        binary: None,
+        cutover: Arc::default(),
+        native_refused: false,
+    });
+}
+
+/// Set or end the answer of [`home_update_unsettled`] in a test's own process.
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_update_unsettled_for_test(data: Option<&Path>) {
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+    home_restart().unsettled = data.map(|data| (fs::canonicalize(data).unwrap(), until));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_home_repaired_late_for_test(data: &Path) {
+    home_restart().repaired_late = Some(fs::canonicalize(data).unwrap());
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn end_signed_archive_repair_for_test(data: &Path) {
+    let Ok(data) = fs::canonicalize(data) else {
+        return;
+    };
+    home_restart().boot.take_if(|boot| boot.data == data);
+}
+
+#[cfg(unix)]
+impl HomeRestart {
+    // Ask the gateway to drain once both it and the repaired Home are ready.
+    fn signal_if_ready(&mut self) -> Result<()> {
+        if self.signal == RestartSignal::Armed && self.restart.is_some() {
+            if let Some(drain) = self.repair_drain.as_ref() {
+                let _ = drain.send(true);
+            }
+            self.signal = RestartSignal::Sent;
+        }
+        Ok(())
+    }
+}
+
+/// The gateway is waiting for drain. Repair may ask it to stop in process.
+#[cfg(unix)]
+pub(crate) fn arm_home_restart_signal() -> Result<()> {
+    let mut state = home_restart();
+    if state.signal == RestartSignal::WaitingForGateway {
+        state.signal = RestartSignal::Armed;
+    }
+    state.signal_if_ready()
+}
+
+/// Subscribe before arming so a repair queued during startup is not lost.
+#[cfg(unix)]
+pub(crate) fn subscribe_home_repair_drain() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    home_restart().repair_drain = Some(tx);
+    rx
+}
+
+/// Repair asked the gateway to drain. The restart plan stays until exec,
+/// unless an external stop clears it while the gateway is still draining.
+#[cfg(unix)]
+pub(crate) fn home_repair_drain_started() {
+    let mut state = home_restart();
+    if state.signal == RestartSignal::Stopping {
+        state.restart = None;
+    }
+}
+
+/// An OS stop owns Home. Repair must not exec after this drain.
+#[cfg(unix)]
+pub(crate) fn home_shutdown_started(_signal: tokio::signal::unix::SignalKind) {
+    let mut state = home_restart();
+    state.signal = RestartSignal::Stopping;
+    state.restart = None;
+}
+
+/// Home-ready wait plus the post-journal lock attempts. The v2 controller
+/// keeps the journal until this Home is ready, so a shorter budget gives up
+/// before that clear and leaves the providers unregistered.
+fn signed_archive_repair_budget() -> Duration {
+    READY_TIMEOUT + SIGNED_ARCHIVE_REPAIR_POLL * SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS
+}
+
+/// Repairs signed capsule archives once the update journal is gone.
+/// Returns true when an archive changed or a provider missed admission at boot.
+///
+/// The controller-opened Home calls this after `finish_restart` clears the
+/// journal. The gateway cutover calls this same function before a managed
+/// Runtime admits native components. Each archive is checked against its
+/// signed checksum before it is kept. Nothing unsigned is trusted. Admission
+/// refuses a folder that is changed after the repair.
+pub(crate) async fn repair_signed_archives_after_cutover(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<bool> {
+    if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+        return Err(SignedArchiveJournalPending.into());
+    }
+    // Lock order: cutover_gate write, then InstallationGuard inside
+    // repair_installed_support. RestartArchives::publish_once uses the same
+    // order. Browser admission takes the gate for read. Hold the write guard
+    // across the support rewrite so a reader cannot observe a half-written
+    // capsules tree. The gate wait lasts until the current holder finishes;
+    // the installation lock wait is the flock inside repair_installed_support.
+    //
+    // Most updates leave nothing to repair, and finding that out reads every
+    // installed program. So look before taking the gate: pages open meanwhile.
+    // A look that finds a whole installation keeps the installation lock until
+    // the gate is taken, so nobody changes in between what it found. After any
+    // other look the repair checks all of it again under the gate. The order
+    // above cannot block this: an attempt at that lock never waits for it.
+    #[cfg(unix)]
+    let (_cutover_write, whole) = {
+        let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+        match signed_archive_cutover_gate(&canonical) {
+            Some(gate) => {
+                let whole = installed_support_is_whole(data, binary, source).await?;
+                (Some(gate.write_owned().await), whole)
+            }
+            None => (None, None),
+        }
+    };
+    #[cfg(not(unix))]
+    let whole = None::<()>;
+    let repaired = whole.is_none() && repair_installed_support(data, binary, source).await?;
+    let boot = home_restart().boot.take_if(|boot| boot.data == data);
+    Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
+}
+
+fn schedule_signed_archive_repair_after_cutover(
+    data: PathBuf,
+    binary: PathBuf,
+    source: TrustedSource,
+) {
+    home_restart().boot = Some(CutoverBoot {
+        data: data.clone(),
+        #[cfg(unix)]
+        binary: Some(binary.clone()),
+        #[cfg(unix)]
+        cutover: Arc::default(),
+        native_refused: false,
+    });
+    // A second start is planned within the repair's budget or not in this
+    // run: a later one would outlast the wait of an open System window.
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+    #[cfg(unix)]
+    {
+        home_restart().unsettled = Some((data.clone(), until));
+    }
+    tokio::spawn(async move {
+        let repaired =
+            repair_signed_archives_beside_home(data.clone(), binary, source, until).await;
+        let mut state = home_restart();
+        if let Err(error) = repaired {
+            state.boot.take_if(|boot| boot.data == data);
+            eprintln!("Home could not repair signed archives after the update: {error:#}");
+        }
+        // Without a second start, this Home is the updated one.
+        #[cfg(unix)]
+        if state.restart.is_none() {
+            state.unsettled = None;
+        }
+    });
+}
+
+/// Repair reads and hashes every installed program without a pause. On a thread
+/// that answers requests, all of Home would stand still meanwhile, so it has a
+/// thread of its own. A Home that stops drops this future, and the repair then
+/// ends where it waits next: for the updater, a lock, a page or a download.
+async fn repair_signed_archives_beside_home(
+    data: PathBuf,
+    binary: PathBuf,
+    source: TrustedSource,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let (_home, home_stopped) = tokio::sync::oneshot::channel::<()>();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = home_stopped => Ok(()),
+                repaired = repair_signed_archives_until(&data, &binary, &source, deadline) => {
+                    repaired
+                }
+            }
+        })
+    })
+    .await?
+}
+
+async fn repair_signed_archives_until(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let mut lock_attempts = 0u32;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("{SIGNED_ARCHIVE_REPAIR_STOPPED}");
+        }
+        if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+            lock_attempts = 0;
+            tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            continue;
+        }
+        match repair_signed_archives_after_cutover(data, binary, source).await {
+            Ok(false) => return Ok(()),
+            Ok(true) => return request_home_restart_after_archive_repair(data, binary, source),
+            Err(error) if signed_archive_repair_should_wait(&error) => {
+                if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+                    lock_attempts = lock_attempts.saturating_add(1);
+                    if lock_attempts > SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS {
+                        return Err(error);
+                    }
+                }
+                tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Typed wait causes only. A lock message, a journal sentence, or any
+/// `WouldBlock` elsewhere in the chain is a real failure.
+fn signed_archive_repair_should_wait(error: &anyhow::Error) -> bool {
+    error.is::<crate::install_transaction::InstallationLockBusy>()
+        || error.is::<SignedArchiveJournalPending>()
+        || error.is::<crate::installed_release::PendingRecoveryOwner>()
+}
+
+fn request_home_restart_after_archive_repair(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<()> {
+    if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let installed = crate::installed_release::read_without_migration(data, binary, source)?;
+    let checksum = format!("sha256:{}", installed.binary_sha256);
+    {
+        let mut slot = home_restart();
+        #[cfg(unix)]
+        if matches!(slot.signal, RestartSignal::Stopping | RestartSignal::Sent) {
+            return Ok(());
+        }
+        // System was told that the update is over, so its window may be loading.
+        // The apps on disk are whole; the next start of Home admits them.
+        #[cfg(unix)]
+        if slot
+            .unsettled
+            .as_ref()
+            .is_some_and(|(_, until)| tokio::time::Instant::now() >= *until)
+        {
+            slot.repaired_late = Some(data.to_path_buf());
+            eprintln!("{HOME_REPAIRED_LATE}");
+            return Ok(());
+        }
+        slot.restart = Some(SignedArchiveRepairRestart {
+            binary: binary.to_path_buf(),
+            checksum,
+        });
+        #[cfg(unix)]
+        slot.signal_if_ready()?;
+    }
+    Ok(())
+}
+
+/// Exec the admitted Home once, in this process, after archive repair.
+///
+/// Boot already refused the native providers. The next image admits them.
+/// The same pid keeps the v2 controller from treating the hop as a stop.
+/// Returns only when no restart is pending or exec fails.
+pub fn restart_home_after_signed_archive_repair() -> Result<()> {
+    let plan = home_restart().restart.take();
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    restart_home_host_after_archive_repair(&plan.binary, &plan.checksum)
+}
+
+#[cfg(unix)]
+fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
+    // Keep the installed path across exec. A private copy's lock closes on exec.
+    let prepared =
+        crate::setup::verified_executable::VerifiedExecutable::prepare_in_place(binary, checksum)?;
+    let mut command = std::process::Command::new(prepared.exec_path());
+    command
+        .args(std::env::args_os().skip(1))
+        .env(HOME_ARCHIVE_REPAIR_RESTARTED, "1");
+    // watch_parent marked the pipe close-on-exec. Pass it to the new image
+    // and cover the Linux loader until the new watcher takes ownership.
+    elastos_common::process_lifetime::ParentLifetime::configure_inherited(&mut command)?;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    prepared.attach_std(&mut command, false)?;
+    let error = command.exec();
+    Err(error).context("Home could not restart after signed archive repair")
+}
+
+#[cfg(not(unix))]
+fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Result<()> {
+    let _ = (binary, checksum);
+    Err(unsupported_windows(
+        "Home restart after signed archive repair",
+    ))
+}
+
+/// Debug builds record whether this boot registered object-provider, then
+/// return before the listen socket. Release builds omit the probe.
+#[cfg(all(debug_assertions, unix))]
+pub(crate) async fn cutover_object_probe_handled(
+    registry: &elastos_runtime::provider::ProviderRegistry,
+) -> Result<bool> {
+    let Some(dir) = std::env::var_os("ELASTOS_CUTOVER_OBJECT_PROBE") else {
+        return Ok(false);
+    };
+    let present = registry
+        .registration_for_uri("elastos://object/*")
+        .await
+        .is_some();
+    let marker = PathBuf::from(dir).join(if present {
+        "object-present"
+    } else {
+        "object-absent"
+    });
+    fs::write(&marker, b"1")
+        .with_context(|| format!("record object provider probe {}", marker.display()))?;
+    if !present {
+        anyhow::ensure!(
+            std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() != Ok("1"),
+            "object-provider was absent after archive repair"
+        );
+        crate::api::gateway::shutdown_signal()?.await;
+    }
+    Ok(true)
+}
+
 /// An older updater or an interrupted Undo can leave this release's support
 /// incomplete. Components are repaired before Home starts; the model catalogue is
 /// Local AI's, so Home starts without it when the source is unreachable. The
@@ -1036,7 +1847,7 @@ async fn repair_installed_support(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<()> {
+) -> Result<bool> {
     let _writer = crate::install_transaction::InstallationGuard::acquire(
         binary
             .parent()
@@ -1053,6 +1864,23 @@ async fn repair_installed_support(
     .await
 }
 
+/// The installation lock when [`repair_installed_support`] would change nothing.
+/// That stays true for as long as the caller keeps the lock.
+#[cfg(unix)]
+async fn installed_support_is_whole(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+    let writer = crate::install_transaction::InstallationGuard::acquire(
+        binary
+            .parent()
+            .context("installed Runtime parent missing")?,
+    )?;
+    let whole = crate::setup::installed_support_is_whole(data, binary, source).await?;
+    Ok(whole.then_some(writer))
+}
+
 /// System Update and Undo admit the installed release only after repairing its own
 /// support: the catalogue, now required, and any component an older updater or an
 /// interrupted Undo left behind. Returns the admitted Runtime digest.
@@ -1067,6 +1895,8 @@ async fn admit_for_update(
             .parent()
             .context("installed Runtime parent missing")?,
     )?;
+    // A Home that is not ready for the update keeps every file as it is.
+    crate::api::auth_gateway::verify_configured_principal_roots_for_update(data)?;
     crate::setup::repair_installed_support(
         data,
         binary,
@@ -1128,9 +1958,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         controller.serve().await
     }
     .await;
-    let closed = controller.close_carrier().await;
-    let stopped = controller.stop_child().await;
-    result.and(closed).and(stopped)
+    controller.end(result).await
 }
 
 pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
@@ -1219,7 +2047,8 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
     anyhow::ensure!(
         !path_present(&data_dir.join(DIRECTORY).join(ACTIVE_REQUEST))?
             && !InstallTransaction::has_pending_recovery(Path::new(&source.install_path)),
-        "An earlier update requires recovery. Run `elastos home --browser` to finish it."
+        "An earlier update requires recovery. {}",
+        next_step(Path::new(&source.install_path))
     );
     let path = data_dir.join(DIRECTORY).join(REQUEST);
     let bytes = serde_json::to_vec(&request)?;
@@ -1227,6 +2056,13 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         .context("Another update is queued. Wait for it to finish.")?;
     File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+/// How to go on after an update that did not settle. Without a journal only its
+/// request is left, and a new start retires that.
+fn next_step(binary: &Path) -> String {
+    crate::install_transaction::recovery_instruction(binary)
+        .unwrap_or_else(|| "Run `elastos home --browser` to recover.".into())
 }
 
 fn initial_ready_result(
@@ -1368,11 +2204,12 @@ impl Controller {
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
-            let ready = self.wait_ready(
+            let ready = self.supervise_new_generation_until_ready(
                 &generation,
                 &source.installed_version,
                 &expected,
                 READY_TIMEOUT,
+                self.readiness_now(),
             );
             note_while_starting(ready, |seconds| {
                 println!("Still starting Home ({seconds} s)...")
@@ -1426,13 +2263,16 @@ impl Controller {
         Ok(())
     }
 
-    async fn wait_ready(
+    async fn supervise_new_generation_until_ready(
         &mut self,
         generation: &str,
         version: &str,
         binary_sha256: &str,
         budget: Duration,
+        spawned: tokio::time::Instant,
     ) -> Result<()> {
+        // Each 2 s HTTP request also shares the remaining 120 s from spawn.
+        let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
@@ -1442,7 +2282,6 @@ impl Controller {
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let deadline = self.readiness_now() + budget;
         #[cfg(all(test, unix))]
         let real_started = std::time::Instant::now();
         loop {
@@ -1477,7 +2316,7 @@ impl Controller {
                 .and_then(|port| port.trim().parse().ok())
                 .unwrap_or(home_port);
             let remaining = deadline.saturating_duration_since(self.readiness_now());
-            if tokio::time::timeout(
+            let proved = tokio::time::timeout(
                 remaining,
                 prove_ready(
                     &client,
@@ -1491,9 +2330,17 @@ impl Controller {
                 ),
             )
             .await
-            .is_ok_and(|proof| proof.is_ok())
+            .is_ok_and(|proof| proof.is_ok());
+            #[cfg(all(test, unix))]
+            if let Some(clock) = self.test_readiness.as_ref().filter(|_| proved) {
+                clock.proof_ended();
+            }
+            // The checks after a proof take time too. A Home that is late by
+            // then is late, and its rollback copy must not be retired.
+            if proved
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
+                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());
@@ -1506,6 +2353,15 @@ impl Controller {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    fn started_home_runs(&self) -> Result<()> {
+        let child = self.child.as_ref().context("Home host missing")?;
+        anyhow::ensure!(
+            child.observed_exit()?.is_none(),
+            "Home ended before it was recorded as ready."
+        );
+        Ok(())
     }
 
     async fn stop_child(&mut self) -> Result<()> {
@@ -1589,6 +2445,10 @@ impl Controller {
     }
 
     fn publish_apply_result(&self, result: &Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            // The page shows a plain sentence. The reason goes to the log.
+            eprintln!("The update did not finish: {error:#}");
+        }
         if result.is_ok() {
             if let Some(request) = self.request.as_ref() {
                 forget_refused_release(&self.directory, request)?;
@@ -1614,10 +2474,8 @@ impl Controller {
         {
             self.publish("restored", "The update could not start. Your previous release is ready. Check the update again.")
         } else {
-            self.publish(
-                "failed",
-                "Home could not restart. Run `elastos home --browser` to recover.",
-            )
+            let next = next_step(&self.receipt.binary);
+            self.publish("failed", &format!("Home could not restart. {next}"))
         }
     }
 
@@ -1646,7 +2504,8 @@ impl Controller {
             let request: UpdateRequest = read_private_json(&path)?;
             anyhow::ensure!(
                 !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                "An earlier update requires recovery."
+                "An earlier update requires recovery. {}",
+                next_step(&self.receipt.binary)
             );
             // The walk holds this lock across a file replace and the marker write.
             let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
@@ -1658,16 +2517,45 @@ impl Controller {
             self.request = Some(request);
             self.publish("staging", "Checking the signed update.")?;
             let result = self.apply().await;
-            self.publish_apply_result(&result)?;
-            if !self.host_ready {
-                return result.map(|()| false);
-            }
-            // A pre-activation refusal keeps the current Home and recovery owner
-            // alive. Only a settled transaction can retire its consumed request.
-            if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
-                self.finish_request()?;
-            }
+            return self.settle_apply(result).await;
         }
+        Ok(true)
+    }
+
+    /// The controller's last act. Home is gone then and no page can say how to go
+    /// on, so the terminal that ran Home says it, also after a clean Ctrl+C.
+    async fn end(&mut self, result: Result<()>) -> Result<()> {
+        let closed = self.close_carrier().await;
+        let stopped = self.stop_child().await;
+        let ended = result.and(closed).and(stopped).map_err(|error| {
+            crate::install_transaction::explain_recovery(&self.receipt.binary, error)
+        });
+        if let (Ok(()), Some(sentence)) = (
+            &ended,
+            crate::install_transaction::recovery_instruction(&self.receipt.binary),
+        ) {
+            eprintln!("{sentence}");
+        }
+        ended
+    }
+
+    /// What follows one update attempt; false ends the controller's serving loop.
+    /// A refusal that settled keeps Home and this controller alive. While a
+    /// recovery is pending, also when only the last clean-up of a good Home
+    /// failed, the next start finishes it. That start needs this controller's
+    /// lease, so stop Home and end first, and only then tell the owner to run it.
+    async fn settle_apply(&mut self, result: Result<()>) -> Result<bool> {
+        let stopped = if InstallTransaction::has_pending_recovery(&self.receipt.binary) {
+            self.stop_child().await
+        } else {
+            Ok(())
+        };
+        self.publish_apply_result(&result)?;
+        stopped?;
+        if !self.host_ready {
+            return result.map(|()| false);
+        }
+        self.finish_request()?;
         Ok(true)
     }
 
@@ -1842,13 +2730,12 @@ impl Controller {
             // release is started again.
             transaction.repair_restart_support(true)?;
             transaction.retire_previous_start()?;
+            crate::update::verify_restart_support(&transaction)?;
         } else {
-            transaction.restore_for_restart()?;
+            transaction.auto_rollback_failed_generation()?;
         }
-        crate::update::verify_restart_support(&transaction)?;
         drop(offline);
         self.start_restored_previous(&transaction).await?;
-        crate::update::finish_ready_restart(&transaction)?;
         transaction.finish_restart()?;
         self.finish_request()?;
         Ok(())
@@ -1872,7 +2759,7 @@ impl Controller {
         anyhow::ensure!(
             count < PREVIOUS_START_ATTEMPTS,
             "{}",
-            self.previous_start_limit_message()
+            previous_start_limit_message(&self.directory)
         );
         // Persist before spawn so an interrupted controller still spends its
         // attempt. Older releases only read the install journal.
@@ -1885,14 +2772,6 @@ impl Controller {
         )
     }
 
-    fn previous_start_limit_message(&self) -> String {
-        format!(
-            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
-            self.directory.join(RUNTIME_LOG).display(),
-            self.directory.join(RECOVERY_ATTEMPTS).display()
-        )
-    }
-
     /// Each retry follows a stop that proved the failed generation gone.
     /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
@@ -1902,21 +2781,22 @@ impl Controller {
             anyhow::ensure!(
                 count < PREVIOUS_START_ATTEMPTS,
                 "{}",
-                self.previous_start_limit_message()
+                previous_start_limit_message(&self.directory)
             );
             let record = transaction.claim_start(true)?;
-            let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
+            let Err(error) = crate::update::start_and_record(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
+            transaction.withdraw_ready()?;
             crate::update::retire_stopped_previous_start(transaction)?;
             let updated = self.previous_start_count(&request_id)?;
             if updated == count {
                 return Err(error);
             }
             if updated >= PREVIOUS_START_ATTEMPTS {
-                return Err(error.context(self.previous_start_limit_message()));
+                return Err(error.context(previous_start_limit_message(&self.directory)));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
         }
@@ -1965,6 +2845,10 @@ impl crate::update::RestartOwner for Controller {
 
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
+    }
+
+    fn started_home_runs(&self) -> Result<()> {
+        Controller::started_home_runs(self)
     }
 
     fn plan(
@@ -2033,23 +2917,28 @@ impl crate::update::RestartOwner for Controller {
                 ),
             )?;
             let pid = self.child.as_ref().unwrap().pid();
+            let spawned = self.readiness_now();
             transaction.record_started(
                 &record.generation,
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
-            // Tests shorten only the candidate start; the previous Home keeps its budget.
+            let budget = READY_TIMEOUT;
             #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness
                 .as_ref()
                 .and_then(|clock| clock.candidate_budget)
                 .filter(|_| !previous)
-                .unwrap_or(READY_TIMEOUT);
-            #[cfg(not(all(test, unix)))]
-            let budget = READY_TIMEOUT;
-            self.wait_ready(&record.generation, version, &expected, budget)
-                .await?;
+                .unwrap_or(budget);
+            self.supervise_new_generation_until_ready(
+                &record.generation,
+                version,
+                &expected,
+                budget,
+                spawned,
+            )
+            .await?;
             Ok(())
         })
     }
@@ -2192,16 +3081,7 @@ fn controller_file_digest(path: &Path) -> Result<Option<String>> {
             && metadata.mode() & 0o7777 == 0o700,
         "Retained controller file is unsafe."
     );
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        digest.update(&buffer[..length]);
-    }
-    Ok(Some(hex::encode(digest.finalize())))
+    Ok(Some(crate::installed_release::program_sha256(&mut file)?))
 }
 
 #[cfg(windows)]
@@ -2447,6 +3327,15 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
 
 /// Controllers through 2.0.2 freeze capsules without their archives. A controller
 /// can own several updates in one session, so use its signed receipt for the version.
+///
+/// After cutover the receipt can already name the new release (for example 3.0.0)
+/// while those archives are still missing. Browser admission still needs the
+/// anonymous restart copies until deferred repair writes them; otherwise System
+/// reloads into a refused `/apps/system` document and never reconnects.
+///
+/// This gate is Unix-wide (`cfg(unix)`): it decides whether to prepare restart
+/// archives before deferred repair. It is not a Linux-only restart cause; the
+/// post-repair self-exec path stays in `restart_home_host_after_archive_repair`.
 #[cfg(unix)]
 pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     let path = data.join(DIRECTORY).join(RECEIPT);
@@ -2454,13 +3343,7 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
         return Ok(false);
     }
     let receipt: Receipt = read_private_json(&path)?;
-    let freezes_without_archives =
-        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
-            version
-                .cmp_precedence(&semver::Version::new(2, 0, 2))
-                .is_le()
-        });
-    if !freezes_without_archives || !InstallTransaction::has_pending_recovery(&receipt.binary) {
+    if !InstallTransaction::has_pending_recovery(&receipt.binary) {
         return Ok(false);
     }
     anyhow::ensure!(
@@ -2468,7 +3351,59 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
         "Controller receipt belongs to another Home"
     );
     validate_retained_receipt(&receipt)?;
-    Ok(true)
+    let freezes_without_archives =
+        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
+            version
+                .cmp_precedence(&semver::Version::new(2, 0, 2))
+                .is_le()
+        });
+    if freezes_without_archives {
+        return Ok(true);
+    }
+    cutover_misses_a_signed_capsule_archive(data)
+}
+
+/// True when an installed capsule folder still has no signed archive file.
+/// RestartArchives::prepare fetches anonymous copies for those rows.
+///
+/// Homes with no capsule folders (fixtures, incomplete installs) return false
+/// without reading launch pins: that read needs the controller's claimed
+/// generation, and skipping RestartArchives here stays fail-closed for start.
+#[cfg(unix)]
+fn cutover_misses_a_signed_capsule_archive(data: &Path) -> Result<bool> {
+    let Ok(entries) = fs::read_dir(data.join("capsules")) else {
+        return Ok(false);
+    };
+    let mut installed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !entry.path().join("capsule.json").is_file() {
+            continue;
+        }
+        installed.push(name);
+    }
+    if installed.is_empty() {
+        return Ok(false);
+    }
+    let Some(pins) = crate::setup::installed_launch_release_pins(data)? else {
+        return Ok(false);
+    };
+    for name in installed {
+        let Ok(row) = pins.resolve(&name, false) else {
+            continue;
+        };
+        let path = crate::release_closure::archive_path(data, &row)?;
+        if !path.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Host preflight keeps the prior receipt's installation while a signed controller repair is pending.
@@ -2505,6 +3440,20 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
         );
     }
     Ok(Some(receipt.binary))
+}
+
+// A separate, replaceable receipt keeps legacy status readers compatible.
+pub(crate) fn record_automatic_rollback(data: &Path, record: &RestartRecord) -> Result<()> {
+    write_private(
+        &controller_directory(data)?.join("last-rollback.json"),
+        &serde_json::json!({
+            "event": "update.rollback.automatic",
+            "request_id": record.plan.request_id,
+            "generation": record.generation,
+            "from": record.plan.candidate_version,
+            "to": record.plan.previous_version,
+        }),
+    )
 }
 
 #[cfg(unix)]
@@ -2894,7 +3843,7 @@ fn open_private_log(_path: &Path) -> Result<File> {
     Err(unsupported_windows("update controller private log"))
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn unsupported_windows(operation: &'static str) -> anyhow::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -3119,11 +4068,19 @@ fn check_browser_home_port(data_dir: &Path, port: u16, output: impl Write) -> Re
     ]
     .into_iter()
     .any(|ip| {
+        use crate::api::gateway::{port_retry_wait, PORT_TRIES};
         // Same address reuse as Home's own bind, so a closed earlier Home never counts.
-        matches!(
-            std::net::TcpListener::bind((ip, port)),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
-        )
+        // Another start may hold the port for the moment of this same check.
+        (1..=PORT_TRIES).all(|asked| {
+            let busy = matches!(
+                std::net::TcpListener::bind((ip, port)),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+            );
+            if busy && asked < PORT_TRIES {
+                std::thread::sleep(port_retry_wait());
+            }
+            busy
+        })
     });
     if in_use {
         let error = port_in_use_error(port);
@@ -3292,4 +4249,52 @@ fn release_hook_does_not_read_the_low_space_fault_env() {
     );
     let read = format!("std::env::var(\"{name}\")");
     assert_eq!(production.matches(read.as_str()).count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn browser_archive_repair_wait_is_unix_only() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains("#[cfg(unix)]\nconst BROWSER_ARCHIVE_REPAIR_WAIT"),
+        "Unix browser admission is the only caller of the repair wait"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cutover_boot_binary_is_unix_only() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains("    #[cfg(unix)]\n    binary: Option<PathBuf>,"),
+        "CutoverBoot.binary is read only on Unix"
+    );
+    assert!(
+        production.contains("        #[cfg(unix)]\n        binary: Some(binary.clone()),"),
+        "scheduled repair stores the runtime only on Unix"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn restart_home_host_after_archive_repair_covers_non_unix() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    assert!(
+        production.contains(
+            "#[cfg(not(unix))]\nfn restart_home_host_after_archive_repair(binary: &Path, checksum: &str)"
+        ),
+        "Home restart after archive repair needs a non-Unix refusal"
+    );
 }

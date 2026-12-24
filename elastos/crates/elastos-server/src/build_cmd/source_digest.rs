@@ -27,6 +27,7 @@ const SOURCES: &[(&str, &[u8])] = sources![
     "elastos/crates/elastos-server/src/build_cmd/hermetic.rs",
     "elastos/crates/elastos-server/src/build_cmd/hermetic_vendor.rs",
     "elastos/crates/elastos-server/src/build_cmd/modules.rs",
+    "elastos/crates/elastos-server/src/build_cmd/parts.rs",
     "elastos/crates/elastos-server/src/build_cmd/source_digest.rs",
     "elastos/crates/elastos-server/src/bundle_admission.rs",
     "elastos/crates/elastos-server/src/component.rs",

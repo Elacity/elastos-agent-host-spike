@@ -45,6 +45,38 @@ async fn linked_start_journey_fresh_start_after_update_keeps_summary_and_updates
     fixture.stop().await;
 }
 
+/// The person reads it in System's update row, which shows this field.
+#[tokio::test]
+async fn system_summary_says_when_home_must_be_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let _app = gateway_router(test_state(dir.path()));
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    configure_update_summary(dir.path());
+    let summary = async || {
+        system_runtime_update_summary_with_cache(
+            dir.path(),
+            &context,
+            &tokio::sync::Mutex::new(UpdateCheckCache::default()),
+            |_, _, _| async { None },
+        )
+        .await
+        .unwrap()
+    };
+    assert!(summary().await["start_needed"].is_null());
+    crate::update_controller::set_home_repaired_late_for_test(dir.path());
+    assert_eq!(
+        summary().await["start_needed"],
+        "Home repaired its apps late. Stop Home and start it again to use them."
+    );
+}
+
 #[tokio::test]
 async fn system_channel_choice_requires_owner_and_exact_fresh_approval() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,7 +394,9 @@ async fn completed_check(
                 .await
             {
                 UpdateCheckSnapshot::Completed(check) => return check.map(|check| *check),
-                UpdateCheckSnapshot::Checking => tokio::task::yield_now().await,
+                UpdateCheckSnapshot::Checking => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await
+                }
             }
         }
     })
@@ -370,7 +404,8 @@ async fn completed_check(
     .expect("local update worker did not finish")
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_update_cache_returns_pending_then_completed_without_duplicate_workers() {
     let mut cache = UpdateCheckCache::default();
     let key = cache_key("policy-a");
@@ -765,7 +800,8 @@ async fn system_update_summary_refuses_invalid_installed_version_with_local_repa
     assert_update_stays_unqueued(dir.path());
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue_eligibility() {
     let dir = tempfile::tempdir().unwrap();
     let _state = test_state(dir.path());
@@ -840,7 +876,7 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
             if summary["checking"] == false {
                 break summary;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
@@ -1010,7 +1046,8 @@ async fn system_update_guest_summary_skips_discovery_and_keeps_owner_check_unsta
     observed.await.unwrap();
 }
 
-#[tokio::test]
+// The clock is paused: it does not count the time that a slow machine takes.
+#[tokio::test(start_paused = true)]
 async fn system_get_summary_returns_offline_update_state_without_waiting_for_carrier() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -1038,7 +1075,7 @@ async fn system_get_summary_returns_offline_update_state_without_waiting_for_car
                 assert_eq!(summary["runtime_update"]["can_apply"], false);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
@@ -1500,6 +1537,101 @@ async fn system_update_exact_retry_recovers_both_queue_write_boundaries() {
     }
 }
 
+/// A Home with an updater of `version`, its app, and the owner's approved update.
+fn approved_update(
+    version: &str,
+) -> (
+    crate::update_controller::tests::PrivateFixture,
+    Router,
+    String,
+    Value,
+) {
+    let home = crate::update_controller::tests::home_with_updater(version);
+    let app = gateway_router(test_state(&home.data));
+    configure_update_summary(&home.data);
+    let owner = passkey_authority_with_name(&home.data, Some("owner"));
+    let mut body = update_intent();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        &home.data,
+        SYSTEM_CAPSULE_ID,
+        &owner.system_token,
+        UPDATE_APPLY_OPERATION,
+        &update_intent(),
+    ));
+    (home, app, owner.system_token, body)
+}
+
+/// The refusal comes before the approval is used up, so nothing is spent.
+#[tokio::test]
+async fn system_update_with_an_old_updater_spends_no_approval() {
+    let (home, app, token, body) = approved_update("2.0.2");
+    crate::auth::archive_custody::unlock_fixture(&home.data);
+    let (status, answer) =
+        home_test_post_json(&app, UPDATE_APPLY_ROUTE, &token, "null", body).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{answer}");
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .ends_with("Stop Home and start it again, then select Update."));
+    assert_eq!(consumed_passkey_step_up_count_for_test(&home.data), 0);
+    assert_update_stays_unqueued(&home.data);
+}
+
+/// Between an approval and its queueing the owner can still set a passphrase.
+/// Either the keys move and the update is refused, or it is queued and no key
+/// moves. Never both.
+#[tokio::test]
+async fn system_update_and_a_new_passphrase_never_both_win() {
+    use super::super::gateway_home_update::TEST_UPDATE_CHECK;
+    use crate::update_controller::accepted_installation;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Keys {
+        MoveBefore,
+        StillMove,
+        ComeLater,
+    }
+    for (keys, expected) in [
+        (Keys::MoveBefore, StatusCode::PRECONDITION_FAILED),
+        (Keys::StillMove, StatusCode::LOCKED),
+        (Keys::ComeLater, StatusCode::OK),
+    ] {
+        let (home, app, token, body) = approved_update("2.0.2");
+        let data = home.data.clone();
+        let moving = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let held = moving.clone();
+        let check = Box::new(move || {
+            if keys != Keys::ComeLater {
+                let accepted = accepted_installation(&data).unwrap();
+                assert!(accepted.is_some(), "a release is installed");
+                crate::auth::archive_custody::unlock_fixture(&data);
+                if keys == Keys::StillMove {
+                    *held.borrow_mut() = accepted;
+                }
+            }
+            cached_offer()
+        });
+        let (status, answer) = TEST_UPDATE_CHECK
+            .scope(
+                check,
+                home_test_post_json(&app, UPDATE_APPLY_ROUTE, &token, "null", body),
+            )
+            .await;
+        assert_eq!(status, expected, "{keys:?}: {answer}");
+        moving.borrow_mut().take();
+        let queued = home.data.join("update-controller/request.json").exists();
+        let moved = crate::wallet_key_custody::passphrase_set(&home.data);
+        assert_eq!(queued, keys == Keys::ComeLater, "{keys:?}");
+        assert_eq!(moved, !queued, "{keys:?}");
+        if queued {
+            let refusal = accepted_installation(&home.data).err().unwrap();
+            assert_eq!(
+                refusal.to_string(),
+                crate::update_controller::UPDATE_UNFINISHED
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn system_update_failures_explain_the_cause_without_private_error_details() {
     for (error, expected_status, expected_cause) in [
@@ -1514,6 +1646,12 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
                 .context("private receipt detail"),
             StatusCode::GONE,
             "approve it once more",
+        ),
+        (
+            anyhow::Error::from(crate::update_controller::UpdaterFromBefore)
+                .context("private receipt detail"),
+            StatusCode::PRECONDITION_FAILED,
+            "Stop Home and start it again, then select Update.",
         ),
         (
             anyhow::Error::from(std::io::Error::other("private lock failure"))

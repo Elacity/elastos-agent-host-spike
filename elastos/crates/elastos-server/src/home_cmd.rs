@@ -2192,10 +2192,7 @@ async fn run_capsule_action(data_dir: &Path, capsule_name: &str) -> anyhow::Resu
             .code()
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_string());
-        Ok(format!(
-            "{} ended with exit {}. You are back at Home.",
-            capsule_name, exit
-        ))
+        anyhow::bail!("{capsule_name} ended with exit {exit}. You are back at Home.")
     }
 }
 
@@ -3909,6 +3906,7 @@ pub(crate) mod tests {
         elastos_server::auth::store_session_grant(
             data_dir,
             elastos_runtime::auth::AuthSessionGrantV1 {
+                principal_did: None,
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: grant_id.to_string(),
                 session_id: session_id.to_string(),
@@ -5994,6 +5992,34 @@ pub(crate) mod tests {
         assert!(
             message.contains("Installed artifact differs from its signed checksum"),
             "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_capsule_action_reports_the_child_exit_code() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        let control = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "capsule",
+                "demo",
+                "--lifecycle",
+                "interactive",
+                "--interactive",
+            ])
+            .env("ELASTOS_PARENT_SURFACE", "home")
+            .output()
+            .unwrap();
+        let code = control.status.code().unwrap();
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&control.stderr).contains("lifecycle"));
+        let error = run_capsule_action(data.path(), "demo").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("demo ended with exit {code}")),
+            "{error}"
         );
     }
 

@@ -59,17 +59,35 @@ def make_set(source, target="linux-arm64"):
 
 with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
     root = Path(temp)
+    # Image packaging runs preflight with DATA_DIR set to the image parent.
+    (root / "bin").mkdir()
+    (root / "bin/node").symlink_to(shutil.which("node"))
     env = {k:v for k,v in os.environ.items() if not k.startswith("ELASTOS_BROWSER_VM_")}
     env["ELASTOS_DEBUGFS_BIN"] = str(root / "absent-debugfs")
     script = repo / "scripts/setup-source-home-browser-artifacts.sh"
 
-    def run(name, data, source=None, platform="darwin-arm64", ok=True):
+    def ensure_home_node(data):
+        (data / "bin").mkdir(parents=True, exist_ok=True)
+        home_node = data / "bin/node"
+        if not home_node.exists():
+            home_node.symlink_to(shutil.which("node"))
+
+    def run(name, data, source=None, platform="darwin-arm64", ok=True, reason=None,
+            home_node=True):
+        if home_node:
+            ensure_home_node(data)
         command = [str(script), "--data-dir", str(data), "--platform", platform]
         if source is not None:
             command += ["--artifact-data-dir", str(source)]
         p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
         result = json.loads(p.stdout)
         assert (p.returncode == 0) is ok, (name, result, p.stderr)
+        if not ok:
+            message = str(result.get("error") or "") + "\n" + (p.stderr or "")
+            if home_node:
+                assert "managed Node" not in message, (name, result, p.stderr)
+            if reason is not None:
+                assert reason in message, (name, reason, result, p.stderr)
         checks.append(name)
         return result
 
@@ -114,6 +132,7 @@ with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
             if corrupt_plan:
                 planned.write_bytes(b"X" + original[1:])
             destination = root / ("conflict-destination-" + platform + str(corrupt_plan))
+            ensure_home_node(destination)
             process = subprocess.run([str(script), "--data-dir", str(destination), "--platform", platform,
                 "--artifact-data-dir", str(source)],
                 env={**env, "ELASTOS_BROWSER_VM_INITRAMFS": str(ambient),
@@ -121,7 +140,16 @@ with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
                 capture_output=True, text=True, timeout=20)
             result = json.loads(process.stdout)
             if corrupt_plan:
-                if process.returncode == 0 or destination.exists():
+                linked = [rel for rel in ["browser-vm/rootfs.ext4",
+                                          "browser-vm/browser-vm-rootfs-manifest.json",
+                                          "bin/vmlinux",
+                                          "bin/initrd" if platform == "darwin-arm64"
+                                          else "browser-vm/initrd"]
+                          if (destination / rel).exists()]
+                error = str(result.get("error") or "")
+                if (process.returncode == 0 or linked
+                        or "Browser image set failed verification" not in error
+                        or "managed Node" in error):
                     conflicts.append((name, "must reject before creating links", result))
             elif process.returncode != 0 or not result["image_set_verified"]:
                 conflicts.append((name, "must admit the planned file", result))
@@ -136,28 +164,53 @@ with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
     original_manifest = manifest.read_bytes()
     partial = root / "partial"
     manifest.unlink()
-    run("missing manifest creates zero links", partial, source, ok=False)
-    assert not partial.exists()
+    run("missing manifest creates zero links", partial, source, ok=False,
+        reason="Browser image set is incomplete")
+    assert not (partial / "browser-vm").exists()
+    assert not (partial / "bin/vmlinux").exists()
     manifest.write_bytes(original_manifest)
     mixed = root / "mixed"
     (mixed / "bin").mkdir(parents=True)
     (mixed / "bin/vmlinux").write_bytes(b"other-kernel")
-    run("mismatched existing kernel is preserved", mixed, source, ok=False)
+    run("mismatched existing kernel is preserved", mixed, source, ok=False,
+        reason="Browser image set failed verification")
     assert (mixed / "bin/vmlinux").read_bytes() == b"other-kernel"
     assert not (mixed / "browser-vm").exists()
     image = source / "browser-vm/rootfs.ext4"
     old = image.read_bytes()
     image.write_bytes(b"changed-image")
-    run("changed image rejected", root / "changed", source, ok=False)
+    run("changed image rejected", root / "changed", source, ok=False,
+        reason="Browser image set failed verification")
     image.write_bytes(old)
-    run("wrong architecture rejected", root / "wrong-arch", source, platform="linux-amd64", ok=False)
+    run("wrong architecture rejected", root / "wrong-arch", source, platform="linux-amd64",
+        ok=False, reason="Browser image set failed verification")
     broken = root / "broken"
     (broken / "browser-vm").mkdir(parents=True)
     (broken / "browser-vm/browser-vm-rootfs-manifest.json").symlink_to(root / "absent")
-    run("broken destination preserves all files", broken, source, ok=False)
-    assert not (broken / "bin").exists()
+    run("broken destination preserves all files", broken, source, ok=False,
+        reason="Broken Browser artifact link requires repair")
+    assert (broken / "bin/node").is_symlink()
+    assert not (broken / "bin/vmlinux").exists()
     assert not (broken / "browser-vm/rootfs.ext4").exists()
-    run("missing explicit artifact store is actionable", root / "missing-explicit", root / "absent-store", ok=False)
+    run("missing explicit artifact store is actionable", root / "missing-explicit",
+        root / "absent-store", ok=False,
+        reason="The selected Browser artifact store has no image set")
+    no_node = root / "no-node"
+    run("complete set without managed Node is refused", no_node, source, ok=False,
+        home_node=False)
+    node_checked = subprocess.run(
+        [str(repo / "scripts/browser-vm-artifact-preflight.sh"), "--verify-image-set"],
+        env={**env, "ELASTOS_BROWSER_VM_DATA_DIR": str(no_node),
+             "ELASTOS_BROWSER_VM_PLATFORM": "darwin-arm64",
+             "ELASTOS_BROWSER_VM_INITRAMFS": str(source / "bin/initrd"),
+             "ELASTOS_BROWSER_VM_KERNEL": str(source / "bin/vmlinux"),
+             "ELASTOS_BROWSER_VM_ROOTFS": str(source / "browser-vm/rootfs.ext4"),
+             "ELASTOS_BROWSER_VM_ROOTFS_MANIFEST": str(
+                 source / "browser-vm/browser-vm-rootfs-manifest.json")},
+        capture_output=True, text=True, timeout=15)
+    assert node_checked.returncode != 0, (node_checked.stdout, node_checked.stderr)
+    assert "Browser needs its managed Node component" in node_checked.stderr, node_checked.stderr
+    checks.append("complete set without managed Node names the Node refusal")
     unavailable = run("no local image permits a viewer Runtime", root / "viewer")
     assert unavailable["missing"] == 4 and not unavailable["image_set_verified"]
     assert unavailable["image_preparation"] == "required" and "browser-vm-image" in unavailable["detail"]
@@ -291,6 +344,8 @@ install_browser_runtime_helpers
     for platform in ["linux-arm64", "linux-amd64", "darwin-arm64"]:
         installed = root / platform / "managed-runtimes" / ("helpers-" + platform) / "data"
         installed.mkdir(parents=True)
+        (installed / "bin").mkdir()
+        (installed / "bin/node").symlink_to(shutil.which("node"))
         manifest = json.loads((repo / "components.json").read_text())
         manifest["profiles"]["source-home"] = {"components": []}
         (installed / "components.json").write_text(json.dumps(manifest))

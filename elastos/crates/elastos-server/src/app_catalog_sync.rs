@@ -279,6 +279,7 @@ pub async fn refresh_publisher_catalog(
     drop(lock);
 
     let revoked = bundle_revocation::load_revocations(&dir).context(RefreshError::Unavailable)?;
+    let mut held_back = Ok(());
     for app in app_install::list_installed_apps(&dir)
         .context(RefreshError::Unavailable)?
         .into_iter()
@@ -295,6 +296,11 @@ pub async fn refresh_publisher_catalog(
                 .is_some_and(|p| p.cid == entry.bundle_cid)
             || revoked.contains_key(&(app.publisher_did, entry.bundle_cid.clone()))
         {
+            continue;
+        }
+        // Nothing of such an update is fetched. The publisher's other apps go on.
+        if !app_install::only_apps(&dir, &pins_elsewhere(&catalog, entry), true)? {
+            held_back = Err(anyhow::anyhow!(app_install::NEEDS_HELPER));
             continue;
         }
         let mut order = Vec::new();
@@ -328,7 +334,26 @@ pub async fn refresh_publisher_catalog(
         ))
         .await?;
     }
+    held_back?;
     Ok(catalog.sequence)
+}
+
+/// What this version and the catalog's apps it needs pin outside the catalog.
+fn pins_elsewhere(catalog: &AppCatalogPayload, entry: &CatalogAppEntry) -> Vec<String> {
+    let mut apps = vec![entry];
+    let mut elsewhere = Vec::new();
+    let mut at = 0;
+    while let Some(app) = apps.get(at).copied() {
+        at += 1;
+        for cid in &app.requires_cids {
+            match catalog.entries.iter().find(|e| &e.bundle_cid == cid) {
+                Some(pin) if apps.iter().any(|seen| seen.bundle_cid == pin.bundle_cid) => {}
+                Some(pin) => apps.push(pin),
+                None => elsewhere.push(cid.clone()),
+            }
+        }
+    }
+    elsewhere
 }
 
 fn stage_order<'a>(

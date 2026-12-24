@@ -108,6 +108,12 @@ run_case ok "root help exposes identity" "identity" "$ELASTOS_BIN" --help
 run_case ok "home help" "" "$ELASTOS_BIN" home --help
 run_case ok "identity help" "" "$ELASTOS_BIN" identity --help
 run_case ok "identity nickname help" "" "$ELASTOS_BIN" identity nickname --help
+for word in init build renew sign dev; do
+  run_case ok "capsule help exposes $word" "^  $word  " "$ELASTOS_BIN" capsule --help
+  run_case ok "capsule $word help" "Usage: elastos capsule $word" "$ELASTOS_BIN" capsule "$word" --help
+done
+run_case fail-fast "capsule dev without a built app names the next command" "elastos capsule build" \
+  run_with_timeout 15 "$ELASTOS_BIN" capsule dev "$TMP_ROOT/none" --no-open
 run_case ok "webspace help" "" "$ELASTOS_BIN" webspace --help
 run_case ok "site help" "" "$ELASTOS_BIN" site --help
 run_case ok "site publish help" "" "$ELASTOS_BIN" site publish --help

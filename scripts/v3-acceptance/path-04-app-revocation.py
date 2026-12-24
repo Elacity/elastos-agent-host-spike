@@ -5,60 +5,12 @@ import shutil
 import subprocess
 import time
 
+from notes_app import APP, NOTE, SAVE, SHOW, build
 from v3home import LIMIT, Case, NotConnected, edit_manifest, one_line, said
 
-APP, OTHER, SPARE = "notes-demo", "tasks-demo", "spare-demo"
-NOTE = f"localhost://Users/self/.AppData/{APP}/note.txt"
+OTHER, SPARE = "tasks-demo", "spare-demo"
 REASON = "It loses notes"
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
-
-# The first version saves a note. The second one shows the note it finds.
-NOTES_APP = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Span};
-struct Capsule;
-async fn show(text: String) -> Result<(), BusError> {
-    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await
-}
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let asked = elastos::bus::capabilities::request(
-            "NOTE".to_string(), vec!["ACTION".to_string()], "my note".to_string()).await;
-        let text = match asked {
-            Err(error) => format!("VERSION request refused: {error:?}"),
-            Ok(grant) => match elastos::bus::providers::invoke(InvokeRequest {
-                resource: "NOTE".to_string(), operation: "ACTION".to_string(),
-                grant: Some(grant.id), params: br#"PARAMS"#.to_vec() }, None).await {
-                Err(error) => format!("VERSION call refused: {error:?}"),
-                Ok((status, body, trailer)) => {
-                    let body = body.collect().await;
-                    match trailer.await {
-                        Err(error) => format!("VERSION answer refused: {error:?}"),
-                        Ok(()) => format!("VERSION ACTION {}: {}", status.status, String::from_utf8_lossy(&body)),
-                    }
-                }
-            },
-        };
-        show(text).await?;
-        while let Some(event) = events.next().await {
-            if matches!(event, Event::StopRequested) { break; }
-        }
-        Ok(())
-    }
-}
-export!(Capsule);
-'''
-
-
-def build(home, project, version, action, params):
-    code = NOTES_APP
-    for name, value in (("NOTE", NOTE), ("ACTION", action), ("PARAMS", json.dumps(params)), ("VERSION", version)):
-        code = code.replace(name, value)
-    (project / "src/lib.rs").write_text(code)
-    edit_manifest(project, version=version, asks=[{"resource": NOTE, "actions": ["read", "write"]}])
-    bundle = home.folder / f"{APP}-{version}"  # the build makes a new folder and never replaces one
-    home.build_app(project, "--out", bundle)
-    return bundle
 
 
 def publish(home, bundle, name):
@@ -145,6 +97,11 @@ def sign(home, bundle):
     return json.loads(home.run("sign-bundle", bundle, "--out", seal).splitlines()[-1]), seal
 
 
+def copy_to_sign(bundle, folder):
+    """A signed bundle holds its publisher's signed record. Another publisher signs a copy without it."""
+    shutil.copytree(bundle, folder, ignore=shutil.ignore_patterns("record.json"))
+
+
 def fingerprint(did):
     """The short form of a publisher's key, worked out from the publisher's identity and not asked from Home."""
     number = 0
@@ -208,7 +165,7 @@ with Case("CC-4") as case:
         _, other_bundle = publisher.new_app(OTHER, title="The other app")
 
         # 1. Follow the publisher, install its two apps and save a note in one of them.
-        bundle = build(publisher, project, "0.1.0", "write", {"content": "first note"})
+        bundle = build(publisher, project, "0.1.0", SAVE)
         catalog, entry = publish(publisher, bundle, APP)
         did = catalog["publisher_did"]
         other = publish(publisher, other_bundle, OTHER)[1]
@@ -222,7 +179,7 @@ with Case("CC-4") as case:
         home.trust_publisher({"signer_did": did}, APP)
         refresh(home, did, 3)
         first, told = install(home, bundle, entry)
-        assert f"{APP} 0.1.0" in told and "write on " + NOTE in told, f"the permissions were not shown: {told}"
+        assert f"{APP} 0.1.0" in told and 'write "note.txt" in its own folder.' in told, f"the permissions were not shown: {told}"
         other, _ = install(home, other_bundle, other)
         assert listed(home) == (first, "0.1.0"), f"Home lists {listed(home)}"
         old = home.open_from_launcher(APP, first)
@@ -233,7 +190,7 @@ with Case("CC-4") as case:
         home.frame(beside, "The other app")
 
         # 2. The publisher offers a new version. After a refresh it opens and still has the note.
-        bundle = build(publisher, project, "0.2.0", "read", {"max_bytes": 64})
+        bundle = build(publisher, project, "0.2.0", SHOW)
         entry = publish(publisher, bundle, APP)[1]
         refresh(home, did, 4)
         second = entry["bundle_cid"]
@@ -255,7 +212,7 @@ with Case("CC-4") as case:
         assert found.startswith("0.2.0 read ok") and "first note" in found, f"the note did not come back: {found}"
         stranger = case.home("stranger").install()
         twin = publisher.folder / "twin"
-        shutil.copytree(bundle, twin)
+        copy_to_sign(bundle, twin)
         edit_manifest(twin, version="0.9.0")
         signed, seal = sign(stranger, twin)
         home.trust_publisher(signed, APP)
@@ -269,7 +226,7 @@ with Case("CC-4") as case:
         assert seen.startswith("0.2.0 call refused") and "failed to read" in seen, \
             f"another publisher's app did not find its own empty folder: {seen}"
         nosy = publisher.folder / "nosy"
-        shutil.copytree(other_bundle, nosy)
+        copy_to_sign(other_bundle, nosy)
         edit_manifest(nosy, name="nosy-demo", asks=[{"resource": NOTE, "actions": ["read"]}])
         signed, seal = sign(stranger, nosy)
         accepted, cid = home.stage(nosy, seal)

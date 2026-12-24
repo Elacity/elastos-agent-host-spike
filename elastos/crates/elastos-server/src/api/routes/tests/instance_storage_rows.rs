@@ -69,6 +69,7 @@ impl GrantControl {
 }
 
 fn spawn_grants(home: &ProbeLaunch, control: Arc<GrantControl>) -> tokio::task::JoinHandle<()> {
+    let runtime = home.runtime.clone();
     let store = home.pending_store.clone();
     let manager = home.capability_manager.clone();
     tokio::spawn(async move {
@@ -88,8 +89,9 @@ fn spawn_grants(home: &ProbeLaunch, control: Arc<GrantControl>) -> tokio::task::
                 {
                     continue;
                 }
-                let token = manager.grant(
+                let token = manager.grant_for_principal_did(
                     pending.session_id.as_str(),
+                    runtime.bridge_principal_did(pending.session_id.as_str()),
                     pending.resource.clone(),
                     pending.action,
                     TokenConstraints::default(),
@@ -245,7 +247,7 @@ async fn replay(
             "type": "resource_invoke",
             "uri": uri,
             "operation": "write",
-            "token": token.to_base64().expect("the used grant encodes"),
+            "token": crate::app_grant_id::id_for_app(token).expect("the app's id"),
             "body": { "content": REPLAY, "if_revision": revision },
         }
     })
@@ -256,6 +258,7 @@ async fn replay(
         pending_store: home.pending_store.clone(),
         capsule_id: caller.to_string(),
         session_id: caller.to_string(),
+        principal_did: crate::agents::agent_did_for_principal(&home.data_dir, agent).unwrap(),
         principal_id: Some(agent.to_string()),
         manifest_capabilities: manifest,
         data_dir: Some(home.data_dir.clone()),
@@ -630,7 +633,11 @@ async fn two_runs_of_one_agent_at_once_keep_separate_storage_grants() {
     // not show that this token is still live. This read does not count a use.
     assert!(
         home.capability_manager
-            .can_still_validate_for_caller(&used.token, &used.session)
+            .can_still_validate_for_principal(
+                &used.token,
+                &used.session,
+                used.token.principal_did()
+            )
             .await,
         "the first run's storage grant is still live"
     );
@@ -747,6 +754,7 @@ async fn retained_plan_dispatch_after(end: InstanceEnd) {
         pending_store: home.pending_store.clone(),
         capsule_id: run.id.clone(),
         session_id: run.session_id.clone(),
+        principal_did: home.runtime.bridge_principal_did(&run.id),
         principal_id: Some(agent.clone()),
         manifest_capabilities: manifest,
         data_dir: Some(home.data_dir.clone()),
@@ -773,10 +781,7 @@ async fn retained_plan_dispatch_after(end: InstanceEnd) {
             assert_eq!(ended.status, "stopped");
         }
         InstanceEnd::Completed => {
-            let grants = super::grant_probe_requests(
-                home.pending_store.clone(),
-                home.capability_manager.clone(),
-            );
+            let grants = home.grant_probe_requests();
             let ended = home.wait_ended(&run.id).await;
             grants.abort();
             assert_eq!(ended.cause.as_deref(), Some("completed"), "{ended:?}");

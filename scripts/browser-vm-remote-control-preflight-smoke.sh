@@ -7,6 +7,9 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 socket_path="$tmp_dir/browser-vm-control.sock"
 stale_socket_path="$tmp_dir/stale-browser-vm-control.sock"
+mkdir -p "$tmp_dir/data/bin"
+# The preflight runs this Home's Node, never a Node found on the PATH.
+ln -s "$(command -v node)" "$tmp_dir/data/bin/node"
 
 python3 - "$stale_socket_path" <<'PY'
 import os

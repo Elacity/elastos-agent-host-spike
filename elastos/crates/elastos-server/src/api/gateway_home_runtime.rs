@@ -179,6 +179,15 @@ async fn launch_home_app(
 
     // Old Home bookmarks resolve to an installed manifest name before lookup.
     let target = home_launch_manifest_name(req.target.trim());
+    #[cfg(unix)]
+    if !is_trusted_home_shell_id(target) && crate::home_key_custody::apps_locked(&state.data_dir) {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "code":"home_locked", "error":"Unlock Home to open an app."
+            })),
+        ));
+    }
     if target.is_empty() || target == HOME_CAPSULE_ID {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -344,13 +353,12 @@ async fn launch_home_app(
         );
     }
     if let Some(service) = state.collaboration_discovery_service.as_ref() {
-        if let Some(authority) =
-            super::gateway_home_system::load_configured_contact_authority_for_context(
-                &state.data_dir,
-                &context,
-                Some(service),
-            )
-            .map_err(gateway_internal_error)?
+        if let Some(authority) = super::gateway_home_system::contact_authority_to_open_home(
+            &state.data_dir,
+            &context,
+            Some(service),
+        )
+        .map_err(gateway_internal_error)?
         {
             super::gateway_home_system::register_configured_contact_sync_for_context(
                 service,
@@ -429,6 +437,11 @@ async fn launch_home_app(
             Some(id.clone())
         }
     });
+
+    if capsule_id.is_some() {
+        // An app that was updated, or opened too early, is ready next time.
+        prepare_home_apps(&state.data_dir, &context);
+    }
 
     Ok(Json(HomeLaunchResponse {
         expires_at,
@@ -561,6 +574,7 @@ pub(super) fn home_targets_from_catalog(
             let typed_frame = crate::api::browser_capsules::is_typed_frame_contract(
                 capsule.runtime_abi.as_ref(),
                 capsule.bus_contract.as_deref(),
+                &capsule.wit_interfaces,
             );
             Some(HomeTargetSummary {
                 target: capsule.launch_target.clone()?,
@@ -891,6 +905,7 @@ async fn launch_runtime_home_target<'a>(
                     && crate::api::browser_capsules::is_typed_frame_contract(
                         manifest.runtime_abi.as_ref(),
                         manifest.bus_contract.as_deref(),
+                        &manifest.wit_interfaces,
                     ))
         })
     else {
@@ -1026,6 +1041,61 @@ where
         request["launch_selector"] = serde_json::json!(selector);
     }
     send(request).await
+}
+
+/// Has the running app Runtime prepare this Home's apps: first those in the
+/// person's own bar, then the ones they opened last, then the rest. It runs
+/// beside the request, and a failure only means that an app compiles when it
+/// is opened.
+pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenContext) {
+    let (data_dir, context) = (data_dir.to_path_buf(), context.clone());
+    tokio::spawn(async move {
+        let folders = data_dir.clone();
+        let paths = tokio::task::spawn_blocking(move || app_folders(&folders, &context));
+        let sent = async { send_prepare(&data_dir, paths.await?).await };
+        if let Err(err) = sent.await {
+            tracing::debug!(%err, "apps were not prepared");
+        }
+    });
+}
+
+fn app_folders(data_dir: &FsPath, context: &HomeLaunchTokenContext) -> Vec<PathBuf> {
+    let state = super::gateway_home_system::home_browser_state(data_dir, context);
+    let state = state.unwrap_or_default();
+    let bar = state
+        .layout
+        .as_ref()
+        .and_then(|layout| layout.get("taskbar"));
+    let bar = bar.and_then(|bar| bar.as_array()).into_iter().flatten();
+    let bar = bar.filter_map(|target| target.as_str().map(str::to_owned));
+    let apps = home_launch_targets(data_dir)
+        .into_iter()
+        .map(|app| app.target);
+    let mut seen = std::collections::HashSet::new();
+    let ordered = bar.chain(state.recent_targets.iter().cloned()).chain(apps);
+    ordered
+        .filter(|target| seen.insert(target.clone()))
+        .filter_map(|target| {
+            let folder = resolve_capsule_dir(data_dir, &target)?;
+            let manifest = crate::api::capsule_inventory::load_capsule_manifest(&folder, &target)?;
+            let app = manifest.is_component_capsule() && manifest.role.is_shell_launchable();
+            app.then_some(folder)
+        })
+        .collect()
+}
+
+async fn send_prepare(data_dir: &FsPath, paths: Vec<PathBuf>) -> anyhow::Result<()> {
+    let coords = load_live_runtime_coords(data_dir).await;
+    let coords = coords.ok_or_else(|| anyhow::anyhow!("runtime_unavailable"))?;
+    let client = home_launch_client()?;
+    let token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+    let url = format!("{}/api/capsules/prepare", coords.api_url);
+    let request = client
+        .post(url)
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    let answer = request.json(&serde_json::json!({ "paths": paths })).send();
+    answer.await?.error_for_status()?;
+    Ok(())
 }
 
 async fn send_runtime_capsule_launch(
@@ -2586,10 +2656,10 @@ fn home_local_service_offers(
         offers.push(HomeServiceOfferSummary {
             schema: "elastos.service.offer/v1".to_string(),
             offer_id: "local:provider:browser-exit".to_string(),
-            service_uri: "elastos://exit/browser".to_string(),
+            service_uri: "localhost://exit/browser".to_string(),
             service_kind: "remote_exit".to_string(),
             display_name: "Browser Exit node".to_string(),
-            provider_uri: Some("elastos://exit/*".to_string()),
+            provider_uri: Some("localhost://exit/*".to_string()),
             provider_label: "Exit provider".to_string(),
             policy_summary: "Can be offered to trusted people; Exit provider enforces destination policy, quotas, audit, and principal-scoped grants.".to_string(),
             status: "configured".to_string(),
@@ -2619,10 +2689,10 @@ fn home_local_service_offers(
         offers.push(HomeServiceOfferSummary {
             schema: "elastos.service.offer/v1".to_string(),
             offer_id: "local:provider:browser-engine".to_string(),
-            service_uri: "elastos://browser-engine/launch".to_string(),
+            service_uri: "localhost://browser-engine/launch".to_string(),
             service_kind: "browser_engine".to_string(),
             display_name: "Browser Engine".to_string(),
-            provider_uri: Some("elastos://browser-engine/*".to_string()),
+            provider_uri: Some("localhost://browser-engine/*".to_string()),
             provider_label: "Browser Engine Adapter".to_string(),
             policy_summary: policy_summary.to_string(),
             status: "configured".to_string(),
@@ -2643,10 +2713,10 @@ fn home_local_service_offers(
         offers.push(HomeServiceOfferSummary {
             schema: "elastos.service.offer/v1".to_string(),
             offer_id: super::MODEL_LOCAL_OFFER.to_string(),
-            service_uri: "elastos://model/offers".to_string(),
+            service_uri: "localhost://model/offers".to_string(),
             service_kind: super::MODEL_SERVICE_KIND.to_string(),
             display_name: "AI model".to_string(),
-            provider_uri: Some("elastos://model/*".to_string()),
+            provider_uri: Some("localhost://model/*".to_string()),
             provider_label: "Model provider".to_string(),
             policy_summary: "Share your local AI model with accepted contacts. Each request needs your approval in Inbox. Hosted connections stay private until you enable Share for that provider and model after the terms check. This Runtime decides every run and can revoke access.".to_string(),
             status: "configured".to_string(),
@@ -2679,7 +2749,7 @@ fn home_local_service_offers(
                 } else {
                     card.name
                 },
-                provider_uri: Some("elastos://model/*".to_string()),
+                provider_uri: Some("localhost://model/*".to_string()),
                 provider_label: card.processor,
                 policy_summary: card.terms_summary,
                 status: status.to_string(),
@@ -2723,10 +2793,10 @@ fn home_local_service_offers(
         offers.push(HomeServiceOfferSummary {
             schema: "elastos.service.offer/v1".to_string(),
             offer_id: "local:provider:object-storage".to_string(),
-            service_uri: "elastos://object/storage".to_string(),
+            service_uri: "localhost://object/storage".to_string(),
             service_kind: "object_storage".to_string(),
             display_name: "Object storage".to_string(),
-            provider_uri: Some("elastos://object/*".to_string()),
+            provider_uri: Some("localhost://object/*".to_string()),
             provider_label: "Object provider".to_string(),
             policy_summary: "Can back spaces and shares; Object provider enforces namespace grants before capsules read or write.".to_string(),
             status: "configured".to_string(),
@@ -2746,10 +2816,10 @@ fn home_local_service_offers(
         offers.push(HomeServiceOfferSummary {
             schema: "elastos.service.offer/v1".to_string(),
             offer_id: "local:provider:webspace-hosting".to_string(),
-            service_uri: "elastos://site/hosting".to_string(),
+            service_uri: "localhost://site/hosting".to_string(),
             service_kind: "webspace_hosting".to_string(),
             display_name: "Webspace hosting".to_string(),
-            provider_uri: Some("elastos://webspace/*".to_string()),
+            provider_uri: Some("localhost://webspace/*".to_string()),
             provider_label: "Webspace provider".to_string(),
             policy_summary: "Can publish selected site objects; Webspace provider enforces release, quota, and publication grants.".to_string(),
             status: "configured".to_string(),
@@ -3544,6 +3614,7 @@ mod tests {
         let now = now_ts();
         let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             principal_id: context.principal_id().to_string(),
             session_id: context.session_id.clone(),
             proof_binding_id: context.proof_binding_id.clone().unwrap(),

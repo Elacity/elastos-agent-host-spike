@@ -13,16 +13,19 @@ pub mod api;
 pub mod app_catalog;
 pub mod app_catalog_sync;
 pub(crate) mod app_data;
+pub(crate) mod app_grant_id;
 pub mod app_install;
 pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
+pub mod build_list;
 pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
+pub mod capability_summary;
 pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]
@@ -73,6 +76,8 @@ mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
 mod managed_tests;
+pub mod marketplace_capsule_discovery;
+pub mod marketplace_capsule_publish;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
@@ -83,6 +88,7 @@ mod start_census_tests;
 pub use component::{
     validate_component_imports, validate_component_imports_for_contract, ALLOWED_BUS_IMPORTS,
 };
+pub mod app_library;
 pub mod content;
 pub mod crypto;
 pub(crate) mod custody_consent;
@@ -98,6 +104,7 @@ pub mod custody_pool_setup;
 pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
+pub mod dev_host;
 pub mod dev_loader;
 pub mod did_route_resolver;
 pub mod documents;
@@ -106,13 +113,15 @@ pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
 pub mod home_audit;
-#[cfg(unix)]
 pub(crate) mod home_key_custody;
-#[cfg(unix)]
 pub use home_key_custody::{
-    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
-    PlatformKekAvailability,
+    probe_platform_kek, HomeKeyVault, HomePassphrase, HomeVaultPoisonedError,
+    PlatformKekAvailability, SecretKey32,
 };
+#[cfg(unix)]
+pub(crate) mod wallet_key_custody;
+#[cfg(unix)]
+pub use wallet_key_custody::{deliver_unlocked_home_key, lock_home_wallet, remember_wallet_bridge};
 pub mod host_lock;
 pub(crate) mod host_trust;
 pub mod remote_seal_source;
@@ -126,6 +135,8 @@ use elacity_access_gate::provider_access_gate;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
+#[cfg(all(debug_assertions, unix))]
+pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]
@@ -142,6 +153,7 @@ pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
+pub(crate) mod principal_did;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) use protected_content_elacity_metadata::rfc3339_utc;
@@ -169,6 +181,7 @@ pub mod runtime_control;
 #[path = "server_infra/home_startup.rs"]
 mod server_infra;
 pub mod setup;
+pub(crate) mod shared_files;
 pub mod shares;
 pub mod signature_envelope;
 pub mod sources;
@@ -183,23 +196,29 @@ mod supervisor_protocol;
 mod test_clock;
 #[cfg(all(test, unix))]
 mod test_support;
+pub mod third_party_install;
 pub mod tls_provider;
 pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+#[cfg(unix)]
+pub mod worker_load_home;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod worker_load_installed_tests;
+#[cfg(unix)]
+mod worker_resident;
 
 pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+#[cfg(test)]
+mod wire_u15_messaging_tests;
 
 pub mod config_file;
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn watch_reexec_fixture() {
-    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
-        assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
-    }
-}

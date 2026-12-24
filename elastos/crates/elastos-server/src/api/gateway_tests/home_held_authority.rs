@@ -132,6 +132,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-runtime/src/capability/manager.rs",
+        "grant",
+        "capability_manager.grant",
+        1,
+        mark("runtime-own", "capsule capability", "capsule", "A grant that names no person or agent is the same grant with no identity"),
+    ),
+    row(
+        "elastos-runtime/src/capability/manager.rs",
         "generate_and_persist_key",
         "SigningKey::generate",
         1,
@@ -164,6 +171,13 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
+        "elastos-server/src/agents.rs",
+        "write",
+        "load_or_create_did",
+        1,
+        mark("home-own", "device key", "owner", "Home signs the row that records which agent file is the current one"),
+    ),
+    row(
         "elastos-server/src/api/auth_gateway.rs",
         "btc_verify_for_wallet_link",
         "HomeLaunchTokenContext::resolved",
@@ -193,10 +207,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
-        "passkey_response_for_grant",
+        "bind_session",
         "issue_home_launch_token_for_auth_grant",
         2,
-        mark("delegated", "Home and System tokens", "person", "Sign-in mints Home and System tokens for the apps the grant names"),
+        mark("delegated", "Home and System tokens", "person", "Sign-in and recovery bind the session to its person and mint Home and System tokens for the apps the grant names"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
@@ -225,6 +239,13 @@ fn rows() -> Vec<HeldRow> {
         "require_carried_home_launch_token",
         1,
         mark("delegated", "passkey-add token", "person", "Adding a passkey requires the carried launch token"),
+    ),
+    row(
+        "elastos-server/src/api/auth_gateway.rs",
+        "full_recovery_bundle_import_inner",
+        "require_carried_home_launch_token",
+        1,
+        mark("delegated", "recovered Home token", "person", "Recovery reads which session it just made from that session's own token, to bind it to the restored Profile"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
@@ -1161,10 +1182,17 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/auth/recovery_archive_custody.rs",
-        "unlock",
+        "unlock_checked",
         "load_existing_did",
         1,
         mark("home-own", "device DID", "Home", "Home binds the wrapped recovery archive key to this device's DID"),
+    ),
+    row(
+        "elastos-server/src/capsule_publish_cmd.rs",
+        "signed",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home owner", "The owner's publish command names this device as the holder of the published app. The publisher's own key signs it"),
     ),
     row(
         "elastos-server/src/carrier_exit.rs",
@@ -1532,9 +1560,9 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request_with_launch",
+        "capability_token_response",
         "encode_bridge_capability_token",
-        3,
+        1,
         mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
     ),
     row(
@@ -1553,10 +1581,31 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime.rs",
+        "grant_frame_file",
+        "capability_manager.grant",
+        1,
+        mark("delegated", "file read capability", "requesting app", "Home grants the app read access to the one file the person chose if the app's manifest permits that read"),
+    ),
+    row(
+        "elastos-server/src/runtime.rs",
         "start_by_bundle",
         "LaunchHeld::new",
         1,
         mark("delegated", "launch handle", "launching app", "Home holds the launch handle until the start ends"),
+    ),
+    row(
+        "elastos-server/src/runtime_control.rs",
+        "home_says_it_is_open",
+        "bearer_auth",
+        1,
+        mark("home-own", "Home shell session", "elastos run", "The command asks the running Home whether it is open"),
+    ),
+    row(
+        "elastos-server/src/runtime_control.rs",
+        "take_back_questions",
+        "bearer_auth",
+        1,
+        mark("home-own", "client session", "elastos run", "The command that ends takes back what its app still asks"),
     ),
     row(
         "elastos-server/src/runtime_control.rs",
@@ -1672,6 +1721,27 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "The trust command reads this device's DID"),
+    ),
+    row(
+        "elastos-server/src/api/home_lock_gateway.rs",
+        "ask_managed",
+        "bearer_auth",
+        1,
+        mark("home-own", "managed Runtime shell token", "Home", "Home locks and unlocks its own managed Runtime with the shell token it attached"),
+    ),
+    row(
+        "elastos-server/src/security_cmd.rs",
+        "run_local_security",
+        "bearer_auth",
+        1,
+        mark("home-own", "operator shell token", "Home CLI", "The CLI changes key custody of its own running Home with the shell token it attached"),
+    ),
+    row(
+        "elastos-server/src/wallet_key_custody.rs",
+        "wallet_key_with_kek",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home binds the wrapped wallet key to the same device DID as the recovery archive"),
     ),
     // Upstream 2.0.2 sites (wallet sign-in, WalletConnect, custody pools,
     // the split protected-content runtime, Community status).
@@ -2121,19 +2191,22 @@ fn record_capability_grants(
     bodies: &[FnBody],
     label: &str,
 ) {
-    let needle = [".grant", "("].concat();
-    let mut from = 0;
-    while let Some(rel) = code[from..].find(&needle) {
-        let dot = from + rel;
-        let after = dot + needle.len();
-        from = after;
-        if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
-            continue;
+    // The second mints the same grant, bound to the identity it is for.
+    for name in [".grant", ".grant_for_principal_did"] {
+        let needle = [name, "("].concat();
+        let mut from = 0;
+        while let Some(rel) = code[from..].find(&needle) {
+            let dot = from + rel;
+            let after = dot + needle.len();
+            from = after;
+            if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
+                continue;
+            }
+            if code[after..].trim_start().starts_with(')') {
+                continue;
+            }
+            add_site(found, file, bodies, dot, label);
         }
-        if code[after..].trim_start().starts_with(')') {
-            continue;
-        }
-        add_site(found, file, bodies, dot, label);
     }
 }
 

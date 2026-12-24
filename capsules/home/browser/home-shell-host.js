@@ -1,3 +1,4 @@
+import { homeKeysWanted, manageHomeKeys } from "./home-keys.js";
 import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
 import {openWalletSigninEntry} from './wallet-signin-window.mjs?v=wallet-signin-2';
@@ -30,7 +31,7 @@ import {
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-1";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-app-title-picker-media-4";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -61,7 +62,7 @@ import {
   FORM_FACTOR_MESSAGE,
   applyPhoneViewport,
   bindKeyboardInsetRelay,
-} from "./home-keyboard-inset.js?v=home-20260924a";
+} from "./home-keyboard-inset.js?v=home-20261222a";
 import { createHomeLinkStatus } from "./home-link-status.js?v=home-20260924a";
 import {
   createHomeExternalLinkPrompt,
@@ -293,20 +294,31 @@ let refreshV2Frame = null;
 const homeV2Frame = document.getElementById("home-v2-frame");
 const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
-function showV2App(id) {
+function showV2App(id, title = "") {
   const next = typeof id === "string" ? id : "";
   const changed = next !== shownV2App;
   shownV2App = next;
   if (!homeV2Frame) return;
-  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
+    homeV2Frame.dataset.title = typeof title === "string" ? title : "";
+  } else {
+    delete homeV2Frame.dataset.app;
+    delete homeV2Frame.dataset.title;
+  }
+  if (changed) {
+    homeV2Frame.dataset.frameEpoch = String(Number(homeV2Frame.dataset.frameEpoch || 0) + 1);
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+    if (homeV2Frame.querySelector?.('[data-frame-part="body"]')) {
+      paintFrame(homeV2Frame, { revision: 0, nodes: [] });
+    }
+  }
+  if (shownV2App) {
     homeV2Frame.hidden = false;
     if (typeof refreshV2Frame === "function") refreshV2Frame();
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {
-    delete homeV2Frame.dataset.app;
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   }
@@ -338,6 +350,8 @@ function acceptDesktopEscape(context, data) {
 function onHomeV2FrameEscape(event) {
   if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
   if (!event || event.key !== "Escape") return;
+  // Let the open picker or confirmation receive its native cancel event.
+  if (homeV2Frame.querySelector?.("dialog[open]")) return;
   if (typeof event.preventDefault === "function") event.preventDefault();
   dismissHomeV2Frame();
 }
@@ -669,6 +683,15 @@ function handleHomeUiPreferenceMessage(event, context, data) {
     .catch((error) => replyToShellRequest(event, requestId, null, error));
 }
 
+// The owner sets the Home passphrase as the last step of setup and types it
+// after each restart. Everyone else keeps the page as it is.
+async function offerHomeKeys() {
+  const headers = { "x-elastos-home-token": getHomeAuthorityToken() };
+  const { passkeys } = await fetchJson("/api/auth/passkeys", { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+  if (!passkeys?.some(row => row.current === true && row.role === "admin")) return;
+  if (await homeKeysWanted()) await manageHomeKeys(reloadHomeShellHost);
+}
+
 async function showHostAuthGate(options = {}) {
   enterHostAuthGate();
   const personName = options?.preserveSignedProfileLabel ? currentSignedProfileDisplayName() : "";
@@ -742,7 +765,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     capsuleId &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
-    showV2App(capsuleId);
+    showV2App(capsuleId, launched.title);
   }
   return launched;
 }
@@ -765,6 +788,11 @@ function homeGuiCanOpenBrowser() {
 
 async function openTargetFromHomeGui(target, options = {}) {
   requireHomeGuiActive("open target");
+  // An app that was installed a moment ago is not in Home's list yet. Without
+  // it the desktop would refuse to open the app.
+  if (!targetById(shellState.currentSummary, target)) {
+    await refreshShellSummary().catch((error) => console.warn("home could not refresh its apps", error));
+  }
   postToActiveShell({
     type: "home:gui-command",
     command: "open-target",
@@ -1545,6 +1573,15 @@ function reloadHomeShellHost() {
   window.location.href = "/home/";
 }
 
+// Home may have just started again. If it has no page yet, or stops once more, a
+// reload ends on the browser's own error page, where nothing asks Home again. So
+// this page stays until Home has the new one, and asks Home again after a moment.
+async function reloadOnceHomeHasItsPage() {
+  const page = await fetch(window.location.pathname, { cache: "no-store", signal: AbortSignal.timeout(30_000) }).catch(() => null);
+  if (page?.ok) return reloadHomeShellHost();
+  requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
+}
+
 // The Runtime version that served this page's code. After an update the page,
 // the shell and every open window keep running the code they loaded until the
 // page reloads (Home's files are never cached, so one reload loads it all).
@@ -2202,6 +2239,10 @@ window.addEventListener("message", (event) => {
       return;
     }
     replyToShellRequest(event, requestId, true);
+    if (data.vault === true && context.targetId === HOME_GUI_SHELL_ID) {
+      void manageHomeKeys(reloadHomeShellHost);
+      return;
+    }
     showHostAuthGate({
       presentation: "prompt",
       preserveSignedProfileLabel: true,
@@ -2864,6 +2905,19 @@ function canDeliverTargetFromHomeMessage(context, target) {
   return !!policy && policy.has(target);
 }
 
+function isHomeLockedError(error) {
+  return Number(error?.status) === 423;
+}
+
+// A locked Home answers sign-in, unlock and command approval only. Closing the
+// prompt offers sign-in, so the owner can take over from another account.
+async function showLockedHome() {
+  document.body.dataset.homeAuthority = "signed";
+  document.body.dataset.homeStatus = "ready";
+  startHomeCliMintWatch();
+  await manageHomeKeys(reloadHomeShellHost, () => void showHostAuthGate({ presentation: "prompt" }));
+}
+
 async function boot() {
   document.body.dataset.homeStatus = "booting";
   let summary = null;
@@ -2885,6 +2939,10 @@ async function boot() {
   try {
     summary = await refreshShellSummary({ deferHomeGuiForBootHint });
   } catch (error) {
+    if (isHomeLockedError(error)) {
+      await showLockedHome();
+      return;
+    }
     if (isHomeAuthError(error)) {
       await showHostAuthGate();
       return;
@@ -2915,6 +2973,7 @@ async function boot() {
   });
   startShellTimers();
   startHomeCliMintWatch();
+  offerHomeKeys().catch((error) => console.warn("home keys check failed", error));
 }
 
 function startShellTimers() {
@@ -2958,6 +3017,8 @@ function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRES
     refreshShellSummary().then(() => {
       homeLink.reportSuccess();
     }).catch((error) => {
+      // Home locked behind this page. A reload shows only the unlock prompt.
+      if (isHomeLockedError(error)) return reloadOnceHomeHasItsPage();
       if (isHomeAuthError(error)) {
         showHostAuthGate().catch((unlockError) => {
           console.error("home unlock failed", unlockError);
@@ -3346,15 +3407,19 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal) => {
+  startHomeFrame(homeV2Frame, (signal, after) => {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ revision: 0, nodes: [] });
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+    const query = new URLSearchParams({ app });
+    if (after !== undefined) query.set("after", String(after));
+    return fetchJson("/api/apps/home/frame?" + query, { signal, cache: "no-store" });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
+    watchMedia: true,
     press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
     change: (body) => sendFrameInput("change", body),
+    picker: (body) => sendFrameInput("picker", body),
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;

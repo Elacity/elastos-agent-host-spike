@@ -24,7 +24,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://documents/document",
+          "resource": "localhost://documents/document",
           "operation": "open",
           "input_schema": {
             "schema": "elastos.documents.document-open/v1",
@@ -50,5 +50,5 @@
     "memory_mb": 24,
     "gpu": false
   },
-  "wit_world_sha256": "b44069204dfef01bf4031c872236e1c6114c3339dbc276a06626524bd287e1ba"
+  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
 }

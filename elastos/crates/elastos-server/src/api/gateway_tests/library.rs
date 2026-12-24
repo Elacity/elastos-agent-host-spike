@@ -10851,6 +10851,7 @@ async fn r4_runtime_custody_buy_loads_agent_profile() {
         schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: principal_id.clone(),
         proof_binding_id: agent.proof_binding_id.clone(),
         issued_at: now,
@@ -22984,8 +22985,7 @@ async fn ped_library_list_with_unparsable_auth_state_answers_without_the_file_pa
         "{answer}"
     );
 
-    let standalone =
-        crate::library::handle_object_provider_raw_request(home.dir.path(), &home.list_request());
+    let standalone = crate::library::test_object_request(home.dir.path(), &home.list_request());
     println!("PED-ANSWER unparsable, standalone provider entry: {standalone}");
     assert_eq!(standalone, ped_fixed_answer(), "{standalone}");
 }

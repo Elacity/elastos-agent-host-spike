@@ -4,7 +4,7 @@ use elastos_runtime::provider::{
     ProviderInvocation, ProviderInvocationTransport, ProviderRegistry, ProviderTransfer,
 };
 use elastos_wallet_contract::{
-    WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2,
+    WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2, WalletResultV2,
     MAX_INVOCATION_TTL_SECS, WALLET_BUS_OPERATION,
 };
 use rand::RngCore;
@@ -22,6 +22,15 @@ impl std::fmt::Display for WalletMetadataUnsupported {
     }
 }
 impl std::error::Error for WalletMetadataUnsupported {}
+
+#[derive(Debug)]
+pub(in crate::api) struct WalletLockedError;
+impl std::fmt::Display for WalletLockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wallet_locked")
+    }
+}
+impl std::error::Error for WalletLockedError {}
 
 /// Private Runtime adapter for authority-bound Wallet Bus v2 calls.
 pub(in crate::api) struct RuntimeWalletAdapter<'a> {
@@ -100,6 +109,9 @@ impl<'a> RuntimeWalletAdapter<'a> {
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Wallet provider response is missing status"))?;
         if status != "ok" {
+            if response.get("code").and_then(serde_json::Value::as_str) == Some("wallet_locked") {
+                return Err(WalletLockedError.into());
+            }
             if matches!(&request.operation, WalletProviderOperationV2::LinkVerifiedAccount { provider_id, wallet_peer_name, .. }
                 if provider_id.is_some() || wallet_peer_name.is_some())
                 && response.get("code").and_then(serde_json::Value::as_str)
@@ -117,8 +129,14 @@ impl<'a> RuntimeWalletAdapter<'a> {
             .get("data")
             .ok_or_else(|| anyhow::anyhow!("Wallet provider response is missing v2 data"))?;
         let bytes = serde_json::to_vec(data)?;
-        WalletProviderResponseV2::decode_for_request(&bytes, &request)
-            .map_err(|err| anyhow::anyhow!("invalid Wallet provider v2 response: {err}"))
+        let decoded = WalletProviderResponseV2::decode_for_request(&bytes, &request)
+            .map_err(|err| anyhow::anyhow!("invalid Wallet provider v2 response: {err}"))?;
+        if let WalletResultV2::Error { code, .. } = &decoded.result {
+            if code == "wallet_locked" {
+                return Err(WalletLockedError.into());
+            }
+        }
+        Ok(decoded)
     }
 }
 
@@ -163,6 +181,8 @@ mod tests {
         TransportFailure,
         MalformedEnvelope,
         StructuredProofError,
+        LockedEnvelope,
+        LockedResult,
         LegacyMetadata,
         StaleProtocol,
         MixedSchema,
@@ -228,6 +248,13 @@ mod tests {
             let mut response = serde_json::to_value(WalletProviderResponseV2::for_request(
                 &wallet_request,
                 match self.mutation {
+                    ResponseMutation::LockedEnvelope => {
+                        return Ok(serde_json::json!({"status":"error","code":"wallet_locked"}))
+                    }
+                    ResponseMutation::LockedResult => WalletResultV2::Error {
+                        code: "wallet_locked".into(),
+                        message: "Unlock the wallet first".into(),
+                    },
                     ResponseMutation::StructuredProofError => WalletResultV2::Error {
                         code: "invalid_proof".to_string(),
                         message: "EOA proof was rejected".to_string(),
@@ -240,6 +267,8 @@ mod tests {
             .map_err(|err| ProviderError::Provider(err.to_string()))?;
             match self.mutation {
                 ResponseMutation::None
+                | ResponseMutation::LockedResult
+                | ResponseMutation::LockedEnvelope
                 | ResponseMutation::StructuredProofError
                 | ResponseMutation::LegacyMetadata => {}
                 ResponseMutation::TransportFailure => unreachable!(),
@@ -465,6 +494,65 @@ mod tests {
                 .await
                 .unwrap_err();
         }
+    }
+
+    #[tokio::test]
+    async fn inbox_approval_reports_wallet_locked() {
+        let (registry, _) = test_registry(ResponseMutation::LockedResult).await;
+        let err = RuntimeWalletAdapter::new(&registry, &test_authority())
+            .invoke(WalletProviderOperationV2::ApproveAndSignManaged {
+                request_id: "approval:locked".into(),
+                reason: "Approved in Inbox".into(),
+            })
+            .await
+            .unwrap_err();
+        let response = super::super::inbox_error_response(err.context("approve wallet request"));
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "Wallet is closed. Open Home keys to see why.");
+    }
+
+    #[tokio::test]
+    async fn recovery_export_reports_wallet_locked() {
+        let (registry, _) = test_registry(ResponseMutation::LockedEnvelope).await;
+        let err = RuntimeWalletAdapter::new(&registry, &test_authority())
+            .invoke(WalletProviderOperationV2::ExportManagedRecoverySet {})
+            .await
+            .unwrap_err();
+        let response =
+            crate::api::auth_gateway::auth_error_response(err.context("export managed accounts"));
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "Wallet is closed. Open Home keys to see why.");
+    }
+
+    #[tokio::test]
+    async fn locked_envelope_returns_wallet_conflict() {
+        check_locked_response(ResponseMutation::LockedEnvelope).await;
+    }
+
+    #[tokio::test]
+    async fn locked_result_returns_wallet_conflict() {
+        check_locked_response(ResponseMutation::LockedResult).await;
+    }
+
+    async fn check_locked_response(mutation: ResponseMutation) {
+        let (registry, _) = test_registry(mutation).await;
+        let err = RuntimeWalletAdapter::new(&registry, &test_authority())
+            .invoke_with_runtime_fields(REQUEST_ID.to_string(), ISSUED_AT, list_accounts())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "wallet_locked");
+        let response = super::super::system_error_response(err.context("wallet action"));
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "Wallet is closed. Open Home keys to see why.");
     }
 
     #[tokio::test]

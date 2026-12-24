@@ -983,14 +983,29 @@ def add_engine(data, archive, model, unpinned=False):
 
 def plant_manifest(data):
     """After signing, someone with access to the Home folder changes the model provider's
-    manifest. The Runtime must keep to its own signed copy: with this one no engine could work."""
+    manifest. Home must refuse to start that provider. Returns how to undo the change."""
     planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
-    planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
+    # A manifest in good form that allows one file more: only its content tells it from the signed one.
+    planted["permissions"]["confinement"]["rights"][0]["rules"].append('(allow file-read* (literal "/etc/hosts"))')
     folder = data / "capsules" / PROVIDER
+    rights = folder.stat().st_mode & 0o7777 if folder.is_dir() else None
     folder.mkdir(exist_ok=True)
     folder.chmod(0o755)
-    (folder / "capsule.json").unlink(missing_ok=True)
-    (folder / "capsule.json").write_text(json.dumps(planted))
+    path, aside = folder / "capsule.json", data.parent / f"{PROVIDER}-capsule.json"
+    signed = path.is_file()
+    if signed:
+        path.rename(aside)  # the same file comes back, with its rights
+    path.write_text(json.dumps(planted))
+
+    def undo():
+        path.unlink()
+        if signed:
+            aside.rename(path)
+        if rights is None:
+            folder.rmdir()
+        else:
+            folder.chmod(rights)
+    return undo
 
 
 def stage(arguments, home, data):
@@ -1009,7 +1024,9 @@ def stage(arguments, home, data):
 
     def component(name, provides=None):
         binary = data / "bin" / name
-        info = {"install_path": f"bin/{name}", "checksum": "sha256:" + sha256(binary),
+        # The name in the release gives the program its signed record.
+        info = {"release_path": f"{name}-{key_platform}", "install_path": f"bin/{name}",
+                "checksum": "sha256:" + sha256(binary),
                 "size": binary.stat().st_size}
         entry = {"version": "0.1.0", "install_path": f"bin/{name}", "description": name, "platforms": {key_platform: info}}
         if provides:
@@ -1018,8 +1035,8 @@ def stage(arguments, home, data):
         return entry
 
     external = {"localhost-provider": component("localhost-provider", "localhost://*"),
-                "did-provider": component("did-provider", "elastos://did/*"), "shell": component("shell"),
-                PROVIDER: component(PROVIDER, "elastos://model/*")}
+                "did-provider": component("did-provider", "localhost://did/*"), "shell": component("shell"),
+                PROVIDER: component(PROVIDER, "localhost://model/*")}
     for page in PAGES:
         external[page] = {"version": "0.1.0", "install_path": f"capsules/{page}", "description": page,
                           "platforms": {key_platform: {"install_path": f"capsules/{page}"}}}
@@ -1037,7 +1054,6 @@ def stage(arguments, home, data):
     bundle_cid = records.stage_bundle_helper(built) if built.is_file() else None
     signer["sign_install"](home, data, runtime, lambda _: environment, freeze_installed=True, bundle_cid_bin=bundle_cid)
     version = helper["run"]([str(runtime), "--version"], environment, home).decode().strip().removeprefix("elastos ")
-    plant_manifest(data)
     private_port = 'carrier_bind_addr = "127.0.0.1:0"\n'
     (data / "config.toml").write_text(private_port)
     tail = data.relative_to(home)
@@ -1057,9 +1073,7 @@ def b64(data):
 
 class Home:
     def __init__(self, data, environment, log, wrapper=()):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+        self.port = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"]()
         self.origin, self.cookies, self.token = f"http://localhost:{self.port}", {}, None
         self.data, self.environment, self.log, self.wrapper = data, environment, log, wrapper
         self.child = None

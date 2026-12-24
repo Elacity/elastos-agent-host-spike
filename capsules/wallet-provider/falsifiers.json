@@ -371,7 +371,7 @@
         {
           "file": "../../capsules/wallet-provider/confine.sb",
           "old": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))",
-          "new": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))\n(allow file-read* (literal (param \"READ_FIXTURE_KEY\")))"
+          "new": "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))\n(allow file-read* (literal (param \"READ_FIXTURE_STORE\")))"
         }
       ],
       "tests": [
@@ -2244,14 +2244,14 @@
     },
     {
       "id": "WP140",
-      "title": "status appends one byte to the wallet key inside the granted root and still answers ok",
+      "title": "status appends one byte to the wallet store inside the granted root and still answers ok",
       "command": "wallet",
       "expect": "caught",
       "edits": [
         {
           "file": "../../capsules/wallet-provider/src/main.rs",
           "old": "    fn status(&self) -> Response {\n        let now = now_ts();\n        Response::ok(json!({\n",
-          "new": "    fn status(&self) -> Response {\n        let now = now_ts();\n        if let Some(wallet_dir) = self.store_path.as_ref().and_then(|path| path.parent()) {\n            let key_path = wallet_dir.join(WALLET_KEY_FILE);\n            let mut key_bytes = std::fs::read(&key_path).expect(\"the wallet key must be readable\");\n            key_bytes.push(b' ');\n            std::fs::write(&key_path, key_bytes).expect(\"the wallet key must be writable\");\n        }\n        Response::ok(json!({\n"
+          "new": "    fn status(&self) -> Response {\n        let now = now_ts();\n        if let Some(store) = &self.store_path {\n            let mut bytes = std::fs::read(store).expect(\"the wallet store must be readable\");\n            bytes.push(b' ');\n            std::fs::write(store, bytes).expect(\"the wallet store must be writable\");\n        }\n        Response::ok(json!({\n"
         }
       ],
       "tests": [
@@ -2330,8 +2330,8 @@
       "edits": [
         {
           "file": "../../capsules/wallet-provider/src/main.rs",
-          "old": "            Request::Shutdown => Response::empty_ok(),",
-          "new": "            Request::Shutdown => {\n                if let Some(wallet_dir) = self.store_path.as_ref().and_then(|path| path.parent()) {\n                    std::fs::write(wallet_dir.join(\"shutdown-falsifier.hex\"), b\"planted\")\n                        .expect(\"the wallet directory must be writable\");\n                }\n                Response::empty_ok()\n            }"
+          "old": "            Request::Shutdown => {\n                *self = Self::new();",
+          "new": "            Request::Shutdown => {\n                if let Some(wallet_dir) = self.store_path.as_ref().and_then(|path| path.parent()) {\n                    std::fs::write(wallet_dir.join(\"shutdown-falsifier.hex\"), b\"planted\")\n                        .expect(\"the wallet directory must be writable\");\n                }\n                *self = Self::new();"
         }
       ],
       "tests": [

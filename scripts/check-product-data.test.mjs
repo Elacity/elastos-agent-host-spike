@@ -109,6 +109,84 @@ test("v2.0.2 can stage first-party provider manifests before cutover", () => {
 });
 
 const clone = (value) => structuredClone(value);
+
+test("NS1 ordinary apps leave raw services to Runtime on both schemes", () => {
+  for (const scheme of ["localhost", "elastos"]) {
+    for (const path of ["ipfs/*", "net/*", "exit/*", "browser-engine/*", "object/*",
+      "NET?x", "IpFs#x", "/./ExIt/stream", "exit:1/open_stream", "net//../x"]) {
+      const uri = `${scheme}://${path}`;
+      for (const field of [{ capabilities: [uri] }, { permissions: { storage: [uri] } }]) {
+        assert.throws(() => validateCapsule({ ...manifests["archive-manager"], ...field }),
+          { message: `archive-manager: Runtime owns backend resource ${uri}` });
+      }
+    }
+  }
+  const valid = { ...manifests["archive-manager"], capabilities: [
+    "localhost://nets/*", "localhost://netApp/read", "localhost://Public/🦀:notes", "elastos://content/asset",
+  ] };
+  const original = clone(valid);
+  validateCapsule(valid);
+  assert.deepEqual(valid, original);
+});
+
+test("NS1 ordinary apps require a service or root name", () => {
+  for (const path of ["/", ".", "../net", "[::1]/net", "?net", "#exit"]) {
+    const uri = `localhost://${path}`;
+    assert.throws(() => validateCapsule({ ...manifests["archive-manager"], capabilities: [uri] }),
+      { message: `archive-manager: invalid resource name ${uri}` });
+  }
+  const key = { "localhost://net/*": "read" };
+  assert.throws(() => validateCapsule({ ...manifests["archive-manager"], capabilities: [key] }),
+    { message: "archive-manager: invalid capability resource [object Object]" });
+});
+
+test("NS1 shipped providers use local names", () => {
+  for (const value of Object.values(manifests)) {
+    const runtime = components.external[value.name]?.provider_runtime;
+    if (runtime) assert.equal(runtime.provides, value.provides, value.name);
+    if (value.role === "provider" && !["chain-provider", "availability-provider"].includes(value.name))
+      assert.match(value.provides, /^localhost:\/\//, value.name);
+  }
+});
+
+test("NS1 shell launches and Browser use local names", () => {
+  for (const name of ["home-gui", "home-cli"])
+    assert.equal(manifests[name].interfaces[0].methods.find(m => m.id === "capsule.open").resource, "localhost://capsules/*");
+  for (const item of ["page", "display", "exit", "profile", "wallet-bridge"])
+    assert.ok(manifests.browser.capabilities.includes(`localhost://browser/${item}`));
+});
+
+test("NS1 shipped contracts identify missing and non-string resources", () => {
+  for (const resource of [undefined, null, 42, "", { "localhost://capsules/*": true }]) {
+    const value = clone(manifests);
+    const method = value.marketplace.interfaces[0].methods.find(m => m.id === "content.use");
+    if (resource === undefined) delete method.resource;
+    else method.resource = resource;
+    assert.throws(() => validateContracts(value), { message: "marketplace: invalid resource URI" });
+    const browser = clone(manifests.browser);
+    browser.capabilities.push(resource);
+    assert.throws(() => validateContracts({ ...manifests, browser }), { message: "browser: invalid resource URI" });
+  }
+  const valid = clone(manifests);
+  valid.marketplace.interfaces[0].methods[0].description = "Select a model: 🦀";
+  const original = clone(valid);
+  validateContracts(valid);
+  assert.deepEqual(valid, original);
+});
+
+test("NS1 shipped contracts refuse a stale name in each resource field", () => {
+  for (const [name, field] of [
+    ["model-provider", m => m], ["did-provider", m => m.authority.capabilities[0]],
+    ["assistant", m => m.interfaces[0].methods[0]],
+  ]) {
+    const value = clone(manifests);
+    const row = field(value[name]);
+    const key = row.provides ? "provides" : "resource";
+    row[key] = row[key].replace("localhost:", "elastos:");
+    assert.throws(() => validateContracts(value), { message: `${name}: use localhost:// for ${row[key]}` });
+  }
+});
+
 const shellPublish = readFileSync(resolve(root, "scripts/publish-release.sh"), "utf8");
 const rustPublish = readFileSync(resolve(root, "elastos/crates/elastos-server/src/publish.rs"), "utf8");
 const publish = parsePublishData(shellPublish, rustPublish);

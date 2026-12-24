@@ -33,7 +33,8 @@ runs:
         esac
         directory="$RUNNER_TEMP/rust-compile-cache"
         mkdir -p "$directory"
-        curl -fsSL --connect-timeout 30 --max-time 120 --retry 3 \
+        curl -fsSL --connect-timeout 30 --max-time 120 \
+          --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 300 \
           "https://github.com/mozilla/sccache/releases/download/v0.18.0/$archive.tar.gz" \
           -o "$directory/$archive.tar.gz"
         echo "$digest  $directory/$archive.tar.gz" | "${checksum[@]}" -c -

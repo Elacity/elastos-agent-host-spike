@@ -1,13 +1,15 @@
 //! A host double for native tests of UI state and refusals.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use elastos_frame_rules::action_refusal;
 
 use crate::host::{
     check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
+    SHARED_FILE,
 };
-use crate::ui::Document;
+use crate::ui::{Block, Document};
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeHost {
@@ -18,8 +20,23 @@ pub struct FakeHost {
     pub bytes: Vec<u8>,
     pub deny_grants: bool,
     pub deny_present: bool,
+    /// Rights that have ended: a picture that uses one is refused.
+    pub ended: Vec<String>,
+    /// What each part of the app answers.
+    pub parts: BTreeMap<String, Vec<u8>>,
     grants: Vec<Grant>,
     presented: Vec<Document>,
+}
+
+/// Run a future of the app against [`FakeHost`], which answers at once.
+pub fn drive<T>(future: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll};
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("the app waits for something that FakeHost does not give"),
+    }
 }
 
 impl FakeHost {
@@ -29,6 +46,18 @@ impl FakeHost {
 
     pub fn grants(&self) -> &[Grant] {
         &self.grants
+    }
+
+    /// The person chose a file: the grant for an [`Event::FilePicked`](crate::Event).
+    pub fn hand_over_a_file(&mut self) -> String {
+        let id = format!("shared-file:{}", self.grants.len());
+        self.grants.push(Grant {
+            id: id.clone(),
+            resource: SHARED_FILE.into(),
+            actions: vec!["read".into()],
+            expires_at_ms: None,
+        });
+        id
     }
 
     pub fn presented(&self) -> &[Document] {
@@ -59,6 +88,16 @@ impl Bus for FakeHost {
         document: &'a Document,
     ) -> impl Future<Output = Result<(), HostError>> + 'a {
         std::future::ready(self.show(document))
+    }
+
+    fn run_part<'a>(
+        &'a mut self,
+        name: &'a str,
+        _input: &'a [u8],
+    ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a {
+        let answer = self.parts.get(name).cloned();
+        let missing = || HostError::NotFound(format!("the app has no part named {name}"));
+        std::future::ready(answer.ok_or_else(missing))
     }
 
     fn now_ms(&self) -> u64 {
@@ -135,6 +174,10 @@ impl FakeHost {
                 "the host refused the document".to_string(),
             ));
         }
+        let gone = |block: &Block| matches!(block, Block::Picture { grant, .. } if self.ended.contains(grant));
+        if document.blocks().iter().any(gone) {
+            return Err(HostError::Denied("the grant is closed".to_string()));
+        }
         self.presented.push(document.clone());
         Ok(())
     }
@@ -144,18 +187,6 @@ impl FakeHost {
 mod tests {
     use super::*;
     use crate::host::{check_rooted_uri, check_utf8_text};
-    use crate::ui::Block;
-    use std::task::{Context, Poll};
-
-    fn drive<T>(future: impl Future<Output = T>) -> T {
-        let mut future = std::pin::pin!(future);
-        let waker = std::task::Waker::noop();
-        let mut context = Context::from_waker(waker);
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("the fake host finishes in one poll"),
-        }
-    }
 
     #[test]
     fn fake_host_denies_grant_read_and_present() {

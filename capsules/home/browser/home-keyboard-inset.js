@@ -50,8 +50,20 @@ export function keyboardInset(view = window) {
 // take it, so the next change or load retries. Returns an unbind.
 export function bindKeyboardInsetRelay({ post, frame = null, view = window }) {
   let delivered = null;
+  // The app panel lies on this page, not in the shell's frame, so it reads the
+  // same height here, and keeps the field that is being typed in in sight.
+  const page = view.document;
+  let applied = null;
+  const apply = (inset) => {
+    if (inset === applied || !page?.documentElement?.style) return;
+    applied = inset;
+    page.documentElement.style.setProperty("--home-keyboard-inset", `${inset}px`);
+    const field = page.activeElement;
+    if (inset > 0 && field?.closest?.("#home-v2-frame")) field.scrollIntoView({ block: "nearest" });
+  };
   const relay = () => {
     const inset = keyboardInset(view);
+    apply(inset);
     if (inset !== delivered && post({ type: KEYBOARD_INSET_MESSAGE, inset })) {
       delivered = inset;
     }

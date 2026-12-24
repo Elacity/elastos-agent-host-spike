@@ -759,11 +759,13 @@ impl CollaborationDiscoveryService {
             };
         let mut registered = 0usize;
         for principal in crate::auth::active_passkey_principals(data_dir)? {
-            let Some(profile) = crate::collaboration_profile_authority::load_profile_authority(
+            let found = crate::collaboration_profile_authority::load_profile_authority(
                 data_dir,
                 &principal.principal_id,
                 &principal.localhost_root,
-            )?
+            );
+            let Some(profile) =
+                crate::principal_did::or_skip_person(&principal.principal_id, found)?
             else {
                 continue;
             };
@@ -4749,7 +4751,6 @@ pub(crate) mod tests {
     use super::*;
 
     use async_trait::async_trait;
-    use iroh::Watcher as _;
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -5247,6 +5248,18 @@ pub(crate) mod tests {
         .proof_binding_id
     }
 
+    /// Each of two nodes knows the address that the other has published.
+    pub(crate) async fn introduce(
+        a: &crate::carrier::CarrierNode,
+        b: &crate::carrier::CarrierNode,
+    ) {
+        use crate::carrier::tests::wait_for_direct_endpoint_addr;
+        a.memory_lookup
+            .add_endpoint_info(wait_for_direct_endpoint_addr(&b.endpoint).await);
+        b.memory_lookup
+            .add_endpoint_info(wait_for_direct_endpoint_addr(&a.endpoint).await);
+    }
+
     pub(crate) async fn direct_peer_pair(root: &Path) -> DirectPeerPair {
         let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
         let key_a = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
@@ -5319,11 +5332,9 @@ pub(crate) mod tests {
             .unwrap();
         // Seed each node's address book with the other's endpoint address so
         // peer resolution is deterministic instead of depending on live
-        // mDNS/DNS discovery latency.
-        let mut watch_a = node_a.endpoint.watch_addr();
-        let mut watch_b = node_b.endpoint.watch_addr();
-        node_a.memory_lookup.add_endpoint_info(watch_b.get());
-        node_b.memory_lookup.add_endpoint_info(watch_a.get());
+        // mDNS/DNS discovery latency. An endpoint can publish its address a
+        // moment after it is bound.
+        introduce(&node_a, &node_b).await;
         DirectPeerPair {
             key_a,
             key_b,
@@ -5589,6 +5600,7 @@ pub(crate) mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{label}:{now}"),
             session_id: format!("auth:{label}:{now}"),
+            principal_did: None,
             principal_id: identity.principal_id.clone(),
             proof_binding_id: identity.proof_binding_id.clone(),
             issued_at: now,
@@ -5693,12 +5705,7 @@ pub(crate) mod tests {
         assert_eq!(contacts_b.contacts().len(), 1);
         let conversation_id = contacts_a.contacts()[0].conversation_id().to_string();
         assert_eq!(conversation_id, contacts_b.contacts()[0].conversation_id());
-        node_a
-            .memory_lookup
-            .add_endpoint_info(node_b.endpoint.watch_addr().get());
-        node_b
-            .memory_lookup
-            .add_endpoint_info(node_a.endpoint.watch_addr().get());
+        introduce(&node_a, &node_b).await;
         DurableProfilePeerPair {
             trusted,
             identity_a,

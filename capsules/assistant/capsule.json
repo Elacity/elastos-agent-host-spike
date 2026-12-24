@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/offers",
+          "resource": "localhost://model/offers",
           "operation": "offers_list"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "privileged",
           "approval": "runtime_policy",
           "audit": "full",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_create"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_get"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_events"
         },
         {
@@ -61,7 +61,7 @@
           "risk": "privileged",
           "approval": "runtime_policy",
           "audit": "full",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_cancel"
         },
         {
@@ -70,7 +70,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "retention"
         },
         {
@@ -79,7 +79,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://capsules/*",
+          "resource": "localhost://capsules/*",
           "operation": "reclaim"
         }
       ]

@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{LocalLlamaFault, Offer, StartRefusal},
+    local_engine::{EngineHost, LocalLlamaFault, Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -14,7 +14,7 @@ use std::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, PermissionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -246,7 +246,7 @@ impl EngineOwner {
         tokio::spawn(actor(
             receiver,
             authority,
-            elastos_common::local_engine::host_memory,
+            EngineHost::THIS_MACHINE,
             active.clone(),
             engine_plan::Netns::default(),
         ));
@@ -463,10 +463,10 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     }
     Ok(ends)
 }
-fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, String> {
+fn engine_args(offer: &Offer, socket: &Path, virtual_mac: bool) -> Result<Vec<CString>, String> {
     offer
         .settings
-        .arguments(&offer.weight.path, socket, &offer.alias)
+        .launch_arguments(virtual_mac, &offer.weight.path, socket, &offer.alias)
         .iter()
         .map(|arg| {
             CString::new(arg.as_bytes())
@@ -508,7 +508,7 @@ fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefu
 fn launch(
     offer: Arc<Offer>,
     authority: &ProviderAuthority,
-    read_memory: elastos_common::local_engine::HostMemoryReader,
+    host: EngineHost,
     cancelled: &std::sync::atomic::AtomicBool,
     netns: engine_plan::Netns,
 ) -> Result<Running, StartRefusal> {
@@ -544,7 +544,7 @@ fn launch(
         &mut weight,
         offer.settings.context_size,
         offer.settings.parallel,
-        read_memory,
+        host.memory,
     )
     .map_err(StartRefusal::from)?;
     let bind_owner = engine_bind_dir()?;
@@ -571,7 +571,7 @@ fn launch(
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
             .with_home_data_dir(&offer.base),
-        args: engine_args(&offer, &socket)?,
+        args: engine_args(&offer, &socket, (host.virtual_mac)())?,
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -705,7 +705,7 @@ fn refuse_queued(
 async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
-    read_memory: elastos_common::local_engine::HostMemoryReader,
+    host: EngineHost,
     active: Arc<std::sync::atomic::AtomicUsize>,
     netns: engine_plan::Netns,
 ) {
@@ -911,7 +911,7 @@ async fn actor(
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
                         let worker_authority = authority.clone();
-                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, read_memory, &worker_cancelled, netns)), cancelled));
+                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, host, &worker_cancelled, netns)), cancelled));
                         waiters.push(reply);
                         continue;
                     }
@@ -967,7 +967,7 @@ async fn actor(
                     let failed = r.child.process.exit_watch().borrow().is_some();
                     let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
-                    let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); read_memory().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
+                    let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); (host.memory)().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
                     if failed || abandoned || expired || pressure {
                         let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
                         requeue = retry.then(|| r.offer.clone());

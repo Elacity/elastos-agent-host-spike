@@ -337,6 +337,22 @@ export function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
+  // Until the 3.0 release each package says the same as the one source, so a
+  // change reaches every app once.
+  const lines = (body) => body.split("\n").map((line) => line.replace(/\/\/.*/, "").trim())
+    .filter((line) => line && !line.startsWith("use elastos:core/types@") && line !== "use types.{bus-error, grant-id};");
+  const packages = { "core-0.1": Object.keys(v2RequiredInterfaces).filter((name) => !["ui", "modules"].includes(name)), "ui-0.2": ["ui"] };
+  for (const [folder, names] of Object.entries(packages)) {
+    const text = readFileSync(resolve(repoRoot, `elastos/wit/packages/${folder}/package.wit`), "utf8");
+    for (const name of names) {
+      assert.deepEqual(
+        lines(section(text, "interface", name)),
+        lines(section(v2Wit, "interface", name)),
+        `${folder} must say the same as the Bus v2 WIT about ${name}`,
+      );
+    }
+  }
+
   const messagingWitPath = resolve(
     repoRoot,
     "elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit",
@@ -349,12 +365,10 @@ export function checkBusWit() {
   checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
 
   // Guests import the eight world interfaces plus the types interface for the
-  // shared record and variant definitions, and the messaging service package.
+  // shared record and variant definitions. Messaging comes only with its own pin.
   // The componentize tool and the runtime validator must both carry that table.
   const expectedV2Table = [
     ...[...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`),
-    "elastos:messaging/types@0.1.0",
-    "elastos:messaging/inbox@0.1.0",
   ].sort();
   // The componentize binary and `elastos build-capsule` both include this module.
   // The allowlist lives here, so the gate has to read this file.

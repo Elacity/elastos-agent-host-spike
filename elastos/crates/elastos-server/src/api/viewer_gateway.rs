@@ -1067,21 +1067,34 @@ pub async fn home_launch_resident(
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+        // The Runtime answers when the app is ready or has failed.
         let client = super::gateway::home_launch_client()?;
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
-        let request = client
+        #[cfg(unix)]
+        let _launching = super::home_door::launching(&state.data_dir);
+        let launch = client
             .post(format!("{}/api/launch/resident", coords.api_url))
             .bearer_auth(shell)
             .header("x-elastos-home-token", grant)
             .json(&json!({"cid": request.cid}));
-        let (status, content_type, bytes) = match launch_answer(request).await {
+        let (status, content_type, bytes) = match launch_answer(launch).await {
             Ok(answer) => answer,
             Err(refusal) => return Ok(launch_refusal(refusal)),
         };
         if status == StatusCode::OK && !names_the_app(&bytes) {
             return Ok(super::gateway::launch_unconfirmed().into_response());
+        }
+        #[cfg(unix)]
+        if status.is_success() {
+            let launched: serde_json::Value = serde_json::from_slice(&bytes)?;
+            super::home_door::record_launch(
+                &state.data_dir,
+                launched["id"].as_str().unwrap_or_default(),
+                &request.cid,
+                &context,
+            );
         }
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
@@ -1392,6 +1405,7 @@ mod r4_root_tests {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
                 grant_id: "grant:r4-viewer".into(),
                 session_id: "session:r4-viewer".into(),
+                principal_did: None,
                 principal_id: AGENT_ID.into(),
                 proof_binding_id: proof_binding_id.clone(),
                 issued_at: now,

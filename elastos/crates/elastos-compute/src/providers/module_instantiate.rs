@@ -16,11 +16,12 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use wasmparser::{types::EntityType, ValType::*, Validator};
-use wasmtime::{Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
+use wasmtime::{Engine, Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
 
 const MAX_CHILD_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
 const PART_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
+const PART_MEMORIES: usize = 1;
 const PART_TABLES: usize = 4;
 const PART_TABLE_ELEMENTS: usize = 65536;
 /// What one running part can hold, taken from its app's memory limit.
@@ -39,6 +40,9 @@ pub struct ModuleBundle {
     pins: BTreeMap<String, [u8; 32]>,
     /// Each part compiles once per app start, so calls do not hold the compiler.
     compiled: Mutex<BTreeMap<String, Module>>,
+    /// Parts that no compiler took, with the reason. Only a worker, which gets
+    /// its programs ready made, knows of one before it is called.
+    refused: BTreeMap<String, String>,
     #[cfg(test)]
     compilations: std::sync::atomic::AtomicUsize,
 }
@@ -74,6 +78,7 @@ impl ModuleBundle {
             dependencies,
             pins,
             compiled: Mutex::default(),
+            refused: BTreeMap::new(),
             #[cfg(test)]
             compilations: Default::default(),
         })
@@ -81,6 +86,17 @@ impl ModuleBundle {
 
     pub fn is_empty(&self) -> bool {
         self.pins.is_empty()
+    }
+
+    /// These parts with the programs another worker made of them.
+    pub(super) fn ready_made(
+        mut self,
+        compiled: BTreeMap<String, Module>,
+        refused: BTreeMap<String, String>,
+    ) -> Self {
+        self.compiled = Mutex::new(compiled);
+        self.refused = refused;
+        self
     }
 
     pub fn parts(&self) -> impl Iterator<Item = (&str, &[u8])> {
@@ -151,6 +167,9 @@ pub(super) async fn verify_and_run(
     }
     // The name selects verified bytes, so it also selects their compiled form.
     let ready = bundle.compiled.lock().expect("parts").get(&name).cloned();
+    if let Some(why) = bundle.refused.get(&name) {
+        return Err(deny(why));
+    }
     let permit = match ready {
         Some(_) => None,
         None => {
@@ -204,7 +223,11 @@ fn compiled_part(
     Ok(module)
 }
 
-fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
+/// What every part must be: a core module that imports nothing and exports its
+/// memory, `alloc` and `run`. The build asks the same question as a start.
+pub fn check_part(bytes: &[u8]) -> Result<(), &'static str> {
+    // The engine of a start, with the WebAssembly features that it has.
+    let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -229,8 +252,33 @@ fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
     if !(memory && alloc && run) {
         return Err("invalid memory, alloc or run export");
     }
+    // What `run_child` gives a part. One that starts with more never starts.
+    let memories = (0..types.memory_count()).map(|index| types.memory_at(index));
+    let tables = (0..types.table_count()).map(|index| types.table_at(index));
+    let fits = types.memory_count() <= PART_MEMORIES as u32
+        && types.table_count() <= PART_TABLES as u32
+        && memories.into_iter().all(|memory| {
+            let page = 1u64 << memory.page_size_log2.unwrap_or(16);
+            let bytes = memory.initial.checked_mul(page);
+            bytes.is_some_and(|bytes| bytes <= PART_LINEAR_MEMORY as u64)
+        })
+        && tables
+            .into_iter()
+            .all(|table| table.initial <= PART_TABLE_ELEMENTS as u64);
+    if !fits {
+        return Err("more memory or tables than a part may have");
+    }
+    Module::validate(&engine, bytes).map_err(|_| "WebAssembly that Home does not run")
+}
+
+fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
-    Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")
+    compile_part(&engine, bytes)
+}
+
+pub(super) fn compile_part(engine: &Engine, bytes: &[u8]) -> Result<Module, &'static str> {
+    check_part(bytes)?;
+    Module::from_binary(engine, bytes).map_err(|_| "child compilation failed")
 }
 
 fn input_len(len: usize) -> Result<u32, &'static str> {
@@ -247,7 +295,7 @@ fn run_child(
     let limits = StoreLimitsBuilder::new()
         .memory_size(PART_LINEAR_MEMORY)
         .instances(1)
-        .memories(1)
+        .memories(PART_MEMORIES)
         .tables(PART_TABLES)
         .table_elements(PART_TABLE_ELEMENTS)
         .trap_on_grow_failure(true)
@@ -565,15 +613,16 @@ fn child_exports_and_allocation() {
 #[test]
 fn child_sandbox() {
     let run = |bytes: &[u8], input: &[u8]| execute(compile_child(bytes)?, input);
-    let call = |extra: &str, body: &str| {
-        let wat = format!(
+    let part = |pages: u32, extra: &str, body: &str| {
+        wat::parse_str(format!(
             r#"(module {extra}
-        (memory (export "memory") 16)
+        (memory (export "memory") {pages})
         (func (export "alloc") (param i32) (result i32) i32.const 0)
         (func (export "run") (param i32 i32) (result i64) {body}))"#
-        );
-        run(&wat::parse_str(wat).unwrap(), &[])
+        ))
+        .unwrap()
     };
+    let call = |extra: &str, body: &str| run(&part(16, extra, body), &[]);
     assert_eq!(run(b"bad", &[]), Err("invalid WebAssembly"));
     let check = |wat| run(&wat::parse_str(wat).unwrap(), &[]).unwrap_err();
     assert_eq!(check("(component)"), "expected a core module");
@@ -588,9 +637,32 @@ fn child_sandbox() {
     assert_eq!(call(import, ok), Err("child imports are forbidden"));
     assert_eq!(call("", ok).unwrap().len(), MAX_CHILD_OUTPUT_BYTES);
     let five = "(table 1 funcref)".repeat(5);
-    for extra in ["(memory 1)", "(table 65537 funcref)", &five] {
-        assert_eq!(call(extra, ok), Err("child could not start"));
+    let engine = ComponentProvider::engine().unwrap();
+    for (pages, extra) in [
+        (16, "(memory 1)"),
+        (16, "(table 65537 funcref)"),
+        (16, &*five),
+        (257, ""),
+    ] {
+        let bytes = part(pages, extra, ok);
+        // The check knows what the start allows, and the start allows no more.
+        assert_eq!(
+            check_part(&bytes),
+            Err("more memory or tables than a part may have")
+        );
+        let module = Module::from_binary(&engine, &bytes).unwrap();
+        assert_eq!(execute(module, &[]), Err("child could not start"));
     }
+    // Valid WebAssembly, with a feature that the engine of a start does not have.
+    let bytes = part(16, "(type (struct))", ok);
+    assert!(Validator::new().validate_all(&bytes).is_ok());
+    assert!(Module::from_binary(&engine, &bytes).is_err());
+    assert_eq!(
+        check_part(&bytes),
+        Err("WebAssembly that Home does not run")
+    );
+    let four = "(table 65536 funcref)".repeat(4);
+    assert!(run(&part(256, &four, ok), &[]).is_ok());
     let grow = "i32.const 241 memory.grow drop i64.const 0";
     for (body, why) in [
         ("i64.const 1048577", "child output exceeds 1048576 bytes"),

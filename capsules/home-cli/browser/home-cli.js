@@ -466,8 +466,11 @@ function retryHomeCliTerminalFromFallback() {
 }
 
 function showTerminalStartFailure(error, message) {
-  const refused = error?.status === 403;
-  showFallback(refused
+  const refused = error?.status === 409 || error?.status === 403;
+  const hasPassphrase = "This Home has a passphrase, so its terminal does not start.";
+  showFallback(refused && error.message === hasPassphrase
+    ? `${hasPassphrase} Return to the Desktop.`
+    : refused
     ? "Runtime refused web terminal access. The host operator can check developer mode and guest registration. Return to the Desktop."
     : message, {
     allowDesktopRecovery: true,

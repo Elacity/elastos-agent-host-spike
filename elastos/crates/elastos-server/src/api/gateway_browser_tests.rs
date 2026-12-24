@@ -186,7 +186,7 @@ fn test_browser_provider_resource_call_covers_net_exit_and_engine_open_chain() {
         }),
     )
     .expect("net stream call should be resource-shaped");
-    assert_eq!(net.resource, "elastos://net/stream");
+    assert_eq!(net.resource, "localhost://net/stream");
     assert_eq!(net.request["op"], "stream");
 
     let exit = browser_provider_resource_call(
@@ -200,7 +200,7 @@ fn test_browser_provider_resource_call_covers_net_exit_and_engine_open_chain() {
         }),
     )
     .expect("exit open_stream call should be resource-shaped");
-    assert_eq!(exit.resource, "elastos://exit/open_stream");
+    assert_eq!(exit.resource, "localhost://exit/open_stream");
     assert_eq!(exit.request["op"], "open_stream");
 
     let engine = browser_provider_resource_call(
@@ -237,20 +237,20 @@ fn test_browser_provider_resource_call_covers_net_exit_and_engine_open_chain() {
         }),
     )
     .expect("browser engine launch call should be resource-shaped");
-    assert_eq!(engine.resource, "elastos://browser-engine/launch");
+    assert_eq!(engine.resource, "localhost://browser-engine/launch");
     assert_eq!(engine.request["op"], "launch");
 }
 
 #[test]
 fn test_browser_provider_resource_call_covers_engine_page_operations() {
     let cases = [
-        ("page_status", "elastos://browser-engine/page/status"),
-        ("diagnostics", "elastos://browser-engine/page/diagnostics"),
-        ("input", "elastos://browser-engine/page/input"),
-        ("close_page", "elastos://browser-engine/close_page"),
+        ("page_status", "localhost://browser-engine/page/status"),
+        ("diagnostics", "localhost://browser-engine/page/diagnostics"),
+        ("input", "localhost://browser-engine/page/input"),
+        ("close_page", "localhost://browser-engine/close_page"),
         (
             "webrtc_signal",
-            "elastos://browser-engine/page/webrtc_signal",
+            "localhost://browser-engine/page/webrtc_signal",
         ),
     ];
 

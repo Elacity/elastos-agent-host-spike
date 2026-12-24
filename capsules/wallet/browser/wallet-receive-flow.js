@@ -5,40 +5,24 @@ export function createWalletReceiveFlow({
   fetchJson,
   flowRow,
   modalButton,
-  onQrReady = () => {},
   openFlowModal,
   openInfoModal,
   selectedOrDefaultAccount,
   shellHeaders,
   textNode,
 }) {
-  const accountQrCache = new Map();
-  const accountQrPending = new Set();
+  // One request per address: every sheet waits for the same answer.
+  const accountQrs = new Map();
 
   function qrForAccount(account) {
-    return accountQrCache.get(account.address) || "";
-  }
-
-  async function loadAccountQr(account) {
-    if (accountQrCache.has(account.address) || accountQrPending.has(account.address)) {
-      return;
-    }
-    accountQrPending.add(account.address);
-    try {
-      const qr = await fetchJson("/api/wallet/qr", {
+    if (!accountQrs.has(account.address)) {
+      accountQrs.set(account.address, fetchJson("/api/wallet/qr", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ address: account.address }),
-      });
-      const svg = qr.svg || "";
-      accountQrCache.set(account.address, svg);
-      onQrReady(account, svg);
-    } catch (_) {
-      accountQrCache.set(account.address, "");
-      onQrReady(account, "");
-    } finally {
-      accountQrPending.delete(account.address);
+      }).then((qr) => qr.svg || "", () => ""));
     }
+    return accountQrs.get(account.address);
   }
 
   function selectedOrAllAccounts() {
@@ -67,36 +51,33 @@ export function createWalletReceiveFlow({
   }
 
   async function renderReceiveAddress(account) {
-    openFlowModal("Receive", account.name, [
-      textNode("p", "Preparing QR.", "wallet-state"),
+    // The sheet is complete from the start and only the code is filled in, so
+    // Done stays where it is and a sheet that was closed stays closed.
+    const qrBox = document.createElement("div");
+    qrBox.className = "wallet-qr";
+    qrBox.append(textNode("p", "Preparing QR.", "wallet-state"));
+    const address = textNode("div", account.address, "wallet-qr-address");
+    const warningText = account.chain_namespace?.startsWith("eip155:")
+      ? "This EVM address can receive assets on supported EVM networks. Always choose the correct chain in the sending wallet."
+      : `Send only ${account.network} assets to this address. Other assets may be lost.`;
+    const warning = textNode(
+      "p",
+      warningText,
+      "wallet-flow-hint",
+    );
+    const copy = copyButton(account.address);
+    openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
+      modalButton("Done", closeModal),
     ]);
     try {
-      await loadAccountQr(account);
-      const qrBox = document.createElement("div");
-      qrBox.className = "wallet-qr";
-      qrBox.innerHTML = qrForAccount(account);
-      const address = textNode("div", account.address, "wallet-qr-address");
-      const warningText = account.chain_namespace?.startsWith("eip155:")
-        ? "This EVM address can receive assets on supported EVM networks. Always choose the correct chain in the sending wallet."
-        : `Send only ${account.network} assets to this address. Other assets may be lost.`;
-      const warning = textNode(
-        "p",
-        warningText,
-        "wallet-flow-hint",
-      );
-      const copy = copyButton(account.address);
-      openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
-        modalButton("Done", closeModal),
-      ]);
+      qrBox.innerHTML = await qrForAccount(account);
     } catch (error) {
       openInfoModal("Receive", String(error.message || error));
     }
   }
 
   return {
-    loadAccountQr,
     openReceiveFlow,
-    qrForAccount,
     renderReceiveAddress,
   };
 }

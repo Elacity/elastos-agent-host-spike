@@ -16,7 +16,7 @@
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
     <script src="./elastos-theme.js"></script>
     <link rel="stylesheet" href="./elastos-ui.css" />
-    <link rel="stylesheet" href="./style.css?v=home-web-access-1" />
+    <link rel="stylesheet" href="./style.css?v=home-web-access-app-panel-2" />
     <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-2" />
     <link rel="stylesheet" href="./wallet-signin-connection.css" />
   </head>
@@ -210,6 +210,17 @@
         </div>
       </section>
 
+      <dialog id="home-keys" class="home-prompt-card" aria-labelledby="keys-title">
+        <form method="dialog">
+          <h1 id="keys-title">Home keys</h1>
+          <label>Home passphrase <input type="password" required autocomplete="off"></label>
+          <label hidden>Repeat passphrase <input type="password" required disabled autocomplete="off"></label>
+          <p role="status"></p>
+          <label hidden><input type="checkbox" required disabled> I go on without a Recovery Kit for them</label>
+          <button class="home-prompt-button" disabled>Continue</button>
+          <button type="button" class="home-prompt-button home-prompt-button-secondary">Cancel</button>
+        </form>
+      </dialog>
       <dialog id="home-transaction" class="home-prompt-card" aria-labelledby="transaction-title">
         <h1 id="transaction-title">Continue to MetaMask?</h1>
         <p id="transaction-fields"></p>
@@ -276,6 +287,6 @@
       <p id="home-v2-frame-status" role="status"></p>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-web-access-1"></script>
+    <script type="module" src="./home-shell-host.js?v=home-frame-app-title-picker-media-4"></script>
   </body>
 </html>

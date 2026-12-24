@@ -23,17 +23,19 @@ installed() { # prefix package version
 }
 
 if [ "${1:-}" = inputs ]; then
+  # npm keeps its own checks; only a broken connection is tried again.
+  repeat=(python3 -I scripts/repeat-download.py)
   installed "$browser" playwright 1.60.0 ||
-    npm install --prefix "$browser" --no-save --package-lock=false playwright@1.60.0
+    "${repeat[@]}" npm install --prefix "$browser" --no-save --package-lock=false playwright@1.60.0
   if ! installed "$core" playwright-core 1.59.1 || ! installed "$core" node 24.21.0; then
-    npm install --prefix "$core" --no-save --package-lock=false playwright-core@1.59.1 node@24.21.0
+    "${repeat[@]}" npm install --prefix "$core" --no-save --package-lock=false playwright-core@1.59.1 node@24.21.0
   fi
   # The scripted wallet uses the same locked graph as the shipped adapter.
   if ! installed "$walletconnect" @walletconnect/sign-client 2.23.9 ||
       ! cmp -s scripts/walletconnect/package-lock.json "$walletconnect/package-lock.json"; then
     mkdir -p "$walletconnect"
     cp scripts/walletconnect/package.json scripts/walletconnect/package-lock.json "$walletconnect/"
-    npm ci --prefix "$walletconnect" --ignore-scripts --no-audit --no-fund
+    "${repeat[@]}" npm ci --prefix "$walletconnect" --ignore-scripts --no-audit --no-fund
   fi
   # Tests use both SDK pins; keep both browser builds in the shared cache.
   # The 1.60 pin installs the headless shell. Default headless launches use it.

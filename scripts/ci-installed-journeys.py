@@ -29,6 +29,28 @@ from typing import NamedTuple
 TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.py")))
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
 BOX = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
+SIGNING = runpy.run_path(str(Path(__file__).with_name("holder-canary-fixture.py")))
+PORTS = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))
+APP_WORKER = "elastos-component-worker"
+# Run as root. It answers with numbers, so the machine's language does not matter,
+# and with the path it saw even if the process ends right after.
+ROOT_LOOK = """
+import json, os, sys
+seen = {}
+try:
+    seen["path"] = os.readlink(sys.argv[1])
+    file = os.stat(sys.argv[1])
+    seen["file"] = [file.st_dev, file.st_ino]
+except OSError as error:
+    seen["errno"] = error.errno
+print(json.dumps(seen))
+"""
+# Home starts these from a private copy, and nothing else on Linux.
+COPIED_PROGRAMS = ("ipfs-provider", "kubo", "tunnel-provider", "cloudflared", "media-provider")
+# `elastos gateway` starts a second Runtime for its apps (runtime_control.rs). It has
+# this data folder inside the Home's, with its own private copies and its own copy
+# of the app worker. Every other program it starts from the Home's bin folder.
+APPS_RUNTIME = "managed-runtimes/home/home/.local/share/elastos"
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
 
 
@@ -172,6 +194,15 @@ def redacted_path(path):
     return "<path>/" + name if found and found[1].lower() in KEPT_PATH_SUFFIXES else "<path>"
 
 
+# Last lines of the two-Home browser journey kept for a failed mixed-version
+# arrangement. The fixture log is removed with the Homes, so the receipt holds
+# this bounded, redacted tail. 20 lines, 4096 bytes read from the end, 480
+# characters per line.
+BROWSER_LOG_TAIL_LINES = 20
+BROWSER_LOG_TAIL_BYTES = 4096
+BROWSER_LOG_TAIL_LINE_CHARS = 480
+
+
 def redact(text, roots=()):
     """Remove local paths, home folders and token-like values from text that
     leaves the runner (receipts and CI log lines)."""
@@ -191,6 +222,28 @@ def redact(text, roots=()):
     for pattern, replacement in REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def browser_log_tail(path, roots=()):
+    """Last lines of the browser journey log, bounded and redacted."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        if not path.is_file():
+            return []
+        with path.open("rb") as source:
+            if size > BROWSER_LOG_TAIL_BYTES:
+                source.seek(-BROWSER_LOG_TAIL_BYTES, os.SEEK_END)
+            data = source.read(BROWSER_LOG_TAIL_BYTES)
+            if size > BROWSER_LOG_TAIL_BYTES:
+                # The seek can land mid-line, after the leading slash of a path
+                # or after a secret key. Drop that cut first line before redaction.
+                _, sep, data = data.partition(b"\n")
+                data = data if sep else b""
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()[-BROWSER_LOG_TAIL_LINES:]
+    return [redact(line, roots)[:BROWSER_LOG_TAIL_LINE_CHARS] for line in lines]
 
 
 # Repair control answers name only these reasons. Paths and process details stay private.
@@ -279,7 +332,40 @@ FINITE_OBSERVER_MESSAGES = frozenset({
 })
 
 
+def public_program(path, data):
+    """Name a program for the CI log: its path in the Home's data folder, or only its
+    file name when it is elsewhere. A part that could be a key or an id is left out."""
+    if path is None:
+        return "an unknown program"
+    text = str(path)
+    path, data = Path(text.removesuffix(" (deleted)")), Path(os.path.realpath(data))
+    inside = path.is_relative_to(data)
+
+    def public(part):
+        if re.fullmatch("elastos-provider-[A-Za-z0-9]{6}", part):
+            return "elastos-provider-*"
+        return part if re.fullmatch(r"[A-Za-z0-9._+ -]{1,64}", part) and redact(part) == part else "<name>"
+
+    return (("" if inside else "outside Home: ")
+            + "/".join(map(public, path.relative_to(data).parts if inside else (path.name,)))
+            + (" (deleted)" if text.endswith(" (deleted)") else ""))
+
+
+class UnknownProgram(RuntimeError):
+    """The census refuses a program. The text is public: it is made here, from
+    names that public_program() lets through and a rule this file writes."""
+    def __init__(self, data, program, parent, rule):
+        super().__init__("finite journey child executable is outside installed artifacts: "
+                         f"{public_program(program, data)}, started by {public_program(parent, data)}: {rule}")
+
+
+PUBLIC_ERROR_TYPES[UnknownProgram] = "RuntimeError"
+
+
 def finite_observer_failure(phase, error, roots=()):
+    if type(error) is UnknownProgram:
+        # redact() takes a long path with a digit for a key; its parts are checked already.
+        return {"phase": redact(phase, roots), "type": PUBLIC_ERROR_TYPES[UnknownProgram], "message": error.args[0][:480]}
     message = (error.args[0] if type(error) is RuntimeError and len(error.args) == 1
                and type(error.args[0]) is str else None)
     if message not in FINITE_OBSERVER_MESSAGES:
@@ -294,8 +380,10 @@ def failure_suffix(failure):
     return f" ({failure['phase']}: {failure['type']}: {failure['message']})" if failure else ""
 
 
-def linux_process_identity(pid, proc=Path("/proc"), retained=None):
-    """Bind a live process by UID, kernel start tick and executable inode."""
+def linux_process_identity(pid, proc=Path("/proc"), retained=None, protected=None):
+    """Bind a live process by UID, kernel start tick and executable inode.
+
+    `protected` names the executable of a process that shows it to root only."""
     directory = proc / str(pid)
     stat = bounded_text(directory / "stat", 4096)
     fields = stat[stat.rfind(")") + 2:].split()
@@ -309,13 +397,28 @@ def linux_process_identity(pid, proc=Path("/proc"), retained=None):
         executable = (directory / "exe").resolve(strict=True)
         metadata = executable.stat()
         identity.update(executable=str(executable), device=metadata.st_dev, inode=metadata.st_ino)
+    except PermissionError:
+        if protected is None:
+            raise
+        identity.update(protected(identity))
     except FileNotFoundError:
         # A dead main thread can leave live siblings. The caller retains its
         # flags=0 pidfd and checks whole-process exit; state Z is no exit proof.
-        if identity["state"] != "Z" or retained is None or not same_birth(identity, retained):
+        # Home also removes a private copy that its program can still run from.
+        if (retained is None or not same_birth(identity, retained)
+                or identity["state"] != "Z" and not runs_retained_file(directory / "exe", retained)):
             raise
         identity.update({key: retained[key] for key in ("executable", "device", "inode")})
     return identity
+
+
+def runs_retained_file(link, retained):
+    """The kernel's link still leads to a removed file. It must be the one seen before."""
+    try:
+        metadata = os.stat(link)
+    except OSError:
+        return False
+    return (metadata.st_dev, metadata.st_ino) == (retained["device"], retained["inode"])
 
 
 def same_birth(left, right):
@@ -660,6 +763,85 @@ class FiniteRuntime:
             detail[key] = sample
         self.census_gap = detail
 
+    def protected_worker(self, identity):
+        """An app's process shows its executable to root only. Ask as root, and
+        accept nothing but the installed app worker: its path and its file.
+        Ask each time: a program that starts another in its place keeps its PID,
+        UID and start tick, so no earlier answer holds."""
+        if identity["uid"] != os.getuid():
+            raise RuntimeError("finite journey child UID differs")
+        link = f"/proc/{identity['pid']}/exe"
+        seen = json.loads(self.command(sys.executable, "-I", "-c", ROOT_LOOK, link))
+        # A path that was seen counts, also when the process ended after it.
+        if "path" in seen and Path(seen["path"]) not in self.app_workers():
+            raise self.unknown_program(identity, seen["path"], "it hides its file and is not the app worker")
+        if seen.get("errno") in (errno.ENOENT, errno.ESRCH):
+            raise FileNotFoundError(link)  # it ended; the caller asks its pidfd
+        if "errno" in seen:
+            raise OSError(seen["errno"], os.strerror(seen["errno"]), link)
+        try:
+            metadata = os.stat(seen["path"])
+        except FileNotFoundError:
+            raise self.unknown_program(identity, seen["path"], "the app worker is not installed there") from None
+        if seen["file"] != [metadata.st_dev, metadata.st_ino]:
+            raise self.unknown_program(identity, seen["path"], "it is not the app worker's installed file")
+        return {"executable": seen["path"], "device": metadata.st_dev, "inode": metadata.st_ino}
+
+    def data_folders(self):
+        """The Home's data folder, and that of the second Runtime it starts for its apps."""
+        data = Path(os.path.realpath(self.data))
+        return data, data / APPS_RUNTIME
+
+    def app_workers(self):
+        """The installed app worker, and the second Runtime's copy of it."""
+        return (self.data / "bin" / APP_WORKER).resolve(), self.data_folders()[1] / "bin" / APP_WORKER
+
+    def private_copies(self, executable):
+        """The installed programs that a private copy in this place can be: each copied provider is named `provider`."""
+        return [self.data / "bin" / name for folder in self.data_folders() for name in COPIED_PROGRAMS
+                if SIGNING["private_copy_of"](executable, self.data / "bin" / name, folder)]
+
+    def unknown_program(self, identity, program, rule):
+        parent = self.known.get(identity["parent"], {}).get("executable")
+        if parent is None:
+            try:
+                parent = os.readlink(f"/proc/{identity['parent']}/exe")
+            except OSError:
+                pass  # ended or hidden; the message says it is unknown
+        return UnknownProgram(self.data, program, parent, rule)
+
+    def checked_digest(self, identity):
+        """The digest of an accepted program. None: it is in an accepted place, but
+        its file is gone. Then the caller must see that the process has ended."""
+        executable = Path(identity["executable"])
+        try:
+            if self.accepted_program(identity["pid"], executable):
+                return digest(executable)
+        except FileNotFoundError:
+            return None
+        rule = ("its bytes are not those of the installed program"
+                if executable in self.app_workers() or self.private_copies(executable) else
+                "a private copy in another place or under another name" if "provider-copies" in executable.parts else
+                "not a place Home starts programs from")
+        raise self.unknown_program(identity, executable, rule)
+
+    def accepted_program(self, pid, executable):
+        """The unit's own helper, or an installed program."""
+        return (pid == int(self.binding["MainPID"]) and executable == Path(sys.executable).resolve()
+                or self.installed_program(executable))
+
+    def installed_program(self, executable):
+        """Installed bytes, in their own place or in the private copy Home makes to start them."""
+        if executable in self.app_workers():
+            platform = json.loads((self.data / "receipts/source-home-installation.json").read_text())["platform"]
+            worker = json.loads((self.data / "components.json").read_text())["external"][APP_WORKER]
+            return worker["platforms"][platform]["checksum"] == "sha256:" + digest(executable)
+        installed = self.private_copies(executable)
+        if installed:
+            sha = digest(executable)
+            return any(path.is_file() and digest(path) == sha for path in installed)
+        return is_installed_native(executable, self.data)
+
     def observe_once(self, require_runtime=True):
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                 or self.metric("pids.max") != "512"):
@@ -689,7 +871,7 @@ class FiniteRuntime:
         for pid in pids:
             retained = self.known.get(pid)
             try:
-                identity = linux_process_identity(pid, retained=retained)
+                identity = linux_process_identity(pid, retained=retained, protected=self.protected_worker)
             except FileNotFoundError:
                 if pid in self.fds and pidfd_exited(self.fds[pid]):
                     continue
@@ -710,6 +892,10 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey child UID differs")
             if retained and not same_birth(retained, identity):
                 raise RuntimeError("finite journey process identity changed")
+            # Every program seen is checked at once. Only after that can a process
+            # that has ended be left out below.
+            checked = [(identity, retained["exe_sha256"] if retained and same_process(retained, identity)
+                        else self.checked_digest(identity))]
             if pid not in self.fds:
                 if len(self.fds) >= 512:
                     raise RuntimeError("finite journey observed process bound exceeded")
@@ -722,14 +908,19 @@ class FiniteRuntime:
                         os.close(fd)
                         continue
                     try:
-                        rebound = linux_process_identity(pid, retained=identity)
+                        rebound = linux_process_identity(pid, retained=identity, protected=self.protected_worker)
                     except FileNotFoundError:
                         if pidfd_exited(fd):
                             os.close(fd)
                             continue
                         raise
-                    if not same_process(identity, rebound):
+                    # The same process can have started its program meanwhile.
+                    # Both programs count.
+                    if not same_birth(identity, rebound):
                         raise RuntimeError("finite journey process changed during pidfd binding")
+                    if not same_process(identity, rebound):
+                        checked.append((rebound, self.checked_digest(rebound)))
+                    identity = rebound
                 except BaseException:
                     os.close(fd)
                     raise
@@ -737,6 +928,12 @@ class FiniteRuntime:
             elif pidfd_exited(self.fds[pid]):
                 # A reused PID cannot become another owned process under this FD.
                 continue
+            gone = next((row for row, sha in checked if sha is None), None)
+            if gone:
+                # A private copy goes when its program ends.
+                if pidfd_exited(self.fds[pid], timeout=250):
+                    continue
+                raise self.unknown_program(gone, gone["executable"], "it runs, but its file or the installed one is gone")
             try:
                 membership = cgroup_membership(pid)
                 command = bounded_text(Path("/proc") / str(pid) / "cmdline", 8192).split("\0")
@@ -749,11 +946,8 @@ class FiniteRuntime:
             if "--internal-local-llama-guard" in command:
                 raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
-            native = is_installed_native(executable, self.data)
-            if not native and (pid != int(self.binding["MainPID"]) or executable != Path(sys.executable).resolve()):
-                raise RuntimeError("finite journey child executable is outside installed artifacts")
             if retained is None or not same_process(retained, identity):
-                identity["exe_sha256"] = digest(Path(identity["executable"]))
+                identity["exe_sha256"] = checked[-1][1]
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else
@@ -1313,9 +1507,8 @@ def cleanup_runtime(child, data, allow_group=True):
 
 
 def free_port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """The number is this journey's own until it ends, also while a Home is stopped."""
+    return PORTS["own_port"](kind)
 
 
 def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):
@@ -1756,7 +1949,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                 config.write(f'carrier_bind_addr = "127.0.0.1:{free_port(socket.SOCK_DGRAM)}"\n')
     subprocess.run(["node", "scripts/ci-model-package.mjs", str(package_data), str(data), str(inputs), str(evidence), *(["--model-repair"] if repair else [])],
                    env=environment, check=True)
-    sign_fixture_install(home, data)
+    # The lock step opens a file in Documents, and Home starts only an installed one.
+    sign_fixture_install(home, data, package_documents=True)
     record["fixture_package_receipt_sha256"] = digest(evidence / "package.json")
     record["fixture_components_sha256"] = digest(data / "components.json")
     cid = json.loads((evidence / "package.json").read_text())["cid"]
@@ -2354,6 +2548,13 @@ def observe_delivery_warnings(path, interval, blocking):
             r'direct delivery is unconfirmed; Home will retry', log[interval["start"]:]))
 
 
+def home_asks_passphrase(build):
+    """Whether this build's Home asks for a passphrase. Only a released one from before it may not."""
+    asks = 'id="home-keys"' in (Path(build.repo) / "capsules/home/browser/index.html").read_text()
+    assert asks or Path(build.repo).resolve() != Path(__file__).resolve().parents[1], "this Home must ask for a passphrase"
+    return asks
+
+
 @message_termination()
 def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None, bundle_cid_bin=None):
     """Installed Community and Direct journey. Topology belongs to setup, not assertions.
@@ -2557,6 +2758,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
                 launch(name)
             prove(start)
             browser_environment = dict(os.environ)
+            browser_environment["ELASTOS_TWO_HOME_PASSPHRASE"] = "asked" if home_asks_passphrase(home_build) else "none"
             if topology:
                 browser_environment["ELASTOS_TWO_HOME_NAMESPACES"] = json.dumps([topology.names[name] for name in ("a", "b", "c")])
                 browser_environment["ELASTOS_TWO_HOME_FAILURE_CHECK"] = "1"
@@ -2616,6 +2818,9 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         record["failure"] = observer_failure("two_home_messages", error, [str(root), str(home_build.home), str(node_build.home)])
         raise
     finally:
+        if browser is not None:
+            record["browser_log_tail"] = browser_log_tail(
+                root / "browser.private.log", [str(root), str(home_build.home), str(node_build.home)])
         record["process_cleanup"] = cleanup
         try:
             finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)

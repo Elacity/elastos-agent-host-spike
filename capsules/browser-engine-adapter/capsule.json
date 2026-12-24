@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://browser-engine/*",
+  "provides": "localhost://browser-engine/*",
   "authority": {
     "reason": "Defines the internal browser-engine adapter contract without exposing raw sockets, host browser APIs, wallet injection, filesystem access, or host internet access to app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://browser-engine/*",
+        "resource": "localhost://browser-engine/*",
         "actions": ["read", "write", "delete"],
         "operations": ["status", "readiness", "launch", "attach_stream", "close_page", "page_status", "diagnostics", "inspect", "input", "webrtc_signal"]
       }
@@ -35,11 +35,11 @@
       "methods": [
         {
           "id": "status",
-          "description": "Request status through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request status through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "status"
         },
         {
@@ -48,52 +48,52 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "readiness"
         },
         {
           "id": "launch",
-          "description": "Request launch through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request launch through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "launch",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "launch"
         },
         {
           "id": "attach_stream",
-          "description": "Request attach stream through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request attach stream through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "attach_stream"
         },
         {
           "id": "close_page",
-          "description": "Request close page through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request close page through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "close_page"
         },
         {
           "id": "page_status",
-          "description": "Request page status through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request page status through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "page_status"
         },
         {
           "id": "diagnostics",
-          "description": "Request diagnostics through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request diagnostics through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "diagnostics"
         },
         {
@@ -102,25 +102,25 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "inspect"
         },
         {
           "id": "input",
-          "description": "Request input through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request input through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "input"
         },
         {
           "id": "webrtc_signal",
-          "description": "Request webrtc signal through the browser-engine-adapter Runtime provider boundary for elastos://browser-engine/*.",
+          "description": "Request webrtc signal through the browser-engine-adapter Runtime provider boundary for localhost://browser-engine/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser-engine/*",
+          "resource": "localhost://browser-engine/*",
           "operation": "webrtc_signal"
         }
       ]

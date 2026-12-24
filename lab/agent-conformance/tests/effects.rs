@@ -5,7 +5,7 @@ mod probe;
 use agent_conformance::census;
 use agent_conformance::harness::ThrowawayHome;
 use agent_conformance::identity::{Observation, StagedProbe, MANIFEST};
-use agent_conformance::runtime::runtime_under_test;
+use agent_conformance::runtime::{app_worker_under_test, runtime_under_test, APP_WORKER};
 use agent_conformance::standin_runtime::{Caller as StandInCaller, Life, StandIn, Start};
 use common::signed_bundle::{SignedBundle, SHARED_NAME};
 use probe::{build_probe, Effect};
@@ -57,11 +57,7 @@ fn assert_refusal_as(
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
     let home = ThrowawayHome::new().unwrap();
     let client = ThrowawayHome::new().unwrap();
-    std::fs::write(
-        client.data().join("config.toml"),
-        include_bytes!("../fixtures/operator-config.toml"),
-    )
-    .unwrap();
+    common::write_client_home(&client).expect("install the client's app worker");
     let capsule = agent_conformance::identity::stage_probe(&client, &bytes, manifest, label)
         .expect("name the exact staged probe bundle");
 
@@ -296,11 +292,7 @@ fn exercise_read(effect: Effect, outcome: ReadOutcome, require_live_grants: bool
             .map(|_| {
                 let client = ThrowawayHome::new().unwrap_or_else(|reason| probe::skipped(reason));
                 client.guard(client.home(), client.data()).unwrap();
-                std::fs::write(
-                    client.data().join("config.toml"),
-                    include_bytes!("../fixtures/operator-config.toml"),
-                )
-                .unwrap();
+                common::write_client_home(&client).expect("install the client's app worker");
                 client
             })
             .collect()
@@ -455,6 +447,11 @@ fn exercise_read(effect: Effect, outcome: ReadOutcome, require_live_grants: bool
                 .unwrap()
                 .sha256
                 .clone(),
+            path: None,
+        },
+        Observation::Native {
+            role: APP_WORKER.into(),
+            sha256: app_worker_under_test().unwrap().sha256.clone(),
             path: None,
         },
     ]

@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 spec = importlib.util.spec_from_file_location("builder", Path(__file__).with_name("media-tools-build.py"))
 builder = importlib.util.module_from_spec(spec)
@@ -97,6 +97,33 @@ class SourcePinTest(unittest.TestCase):
             self.assertEqual(archive.extractfile(prefix + "COPYING").read(), b"fixture license\n")
             self.assertEqual(archive.extractfile(prefix + "configure").read(), b"#!/bin/sh\nexit 0\n")
             self.assertTrue(archive.getmember(prefix + "configure").mode & 0o111)
+        self.assertFalse(list(self.root.glob(".x264-source-*")))
+
+    def test_a_broken_fetch_is_repeated_and_a_wrong_commit_is_not(self):
+        real, fetches, broken = subprocess.run, [], [subprocess.CalledProcessError(128, "git"), subprocess.TimeoutExpired("git", 60)]
+
+        def run(command, **options):
+            if "fetch" in command:
+                fetches.append(command)
+                if broken:
+                    raise broken.pop(0)
+            return real(command, **options)
+
+        # The builder's own name for the module: subprocess waits with the same time.sleep.
+        with patch.object(builder.subprocess, "run", run), patch.object(builder, "time") as clock:
+            self.fetch()
+            self.assertEqual((len(fetches), clock.sleep.call_args_list), (3, [call(5), call(15)]))
+            self.archive.unlink()
+            fetches.clear()
+            with patch.object(builder, "X264_TREE", "0" * 40), self.assertRaisesRegex(ValueError, "commit or tree"):
+                self.fetch()
+            self.assertEqual(len(fetches), 1)
+            fetches.clear()
+            broken.extend([subprocess.CalledProcessError(128, "git")] * 4)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.fetch()
+            self.assertEqual(len(fetches), 3)
+        self.assertFalse(self.archive.exists())
         self.assertFalse(list(self.root.glob(".x264-source-*")))
 
     def test_wrong_tree_stops_before_archive_creation(self):

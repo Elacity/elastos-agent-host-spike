@@ -28,7 +28,8 @@ it when it starts. A command must not silently start a competing host.
 
 | Command | Class | Actual behavior |
 | --- | --- | --- |
-| `elastos`, `elastos home` | Managed user lane | Opens Home. `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
+| `elastos`, `elastos home` | Managed user lane | Opens Home, only on a Home without a passphrase (see the next row). `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
+| `elastos home`, `elastos chat`, `elastos capsule` with `--interactive` or `--lifecycle interactive`, `elastos serve` with `--capsule` or `--cid`, `elastos open` of shared content, `elastos run` with `--cid`, of a data folder or of a provider, on a Home with a passphrase | Refused | Only Home itself takes the passphrase, so these commands start nothing, whether Home is stopped, locked or open. They say to open Home with `elastos home --browser`, or, when it already runs, where its page is. Beside a Home of `elastos serve` they say to stop that one first. An app that this Home already has runs with `elastos run --bundle <cid>`. The rows below for these commands are about a Home without a passphrase. |
 | `elastos home --browser [--no-open]` | Service | Starts the local browser Home in the foreground. `--no-open` keeps the default browser closed; the installed controller retains this choice for update and restart recovery. The starter stays open while Home runs. See [app-window startup](INSTALL.md#install-from-the-publisher) for readiness and Undo. |
 | `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. |
 | `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. A coordinate file that fails the live check is removed. It does not start Home. |
@@ -37,6 +38,12 @@ it when it starts. A command must not silently start a competing host.
 | `elastos run --dev-unsigned-component <path>` | Operator lane | Requires a live operator runtime started with `elastos serve`, checked first. Starts an unsigned local Component only in a source or CI Home with `dev_mode=true`. An installed signed release refuses this path even when its config enables dev mode. A guest Bus call attaches to this Home's operator Runtime and uses the active manifest ceiling. |
 | `elastos run <path>` or `elastos run --cid <cid>`, microVM | Operator lane | Uses the operator runtime supervisor to launch and stop the microVM. |
 | `elastos run`, other manifest types or no manifest | Self-contained | Falls through to the local runner. This is outside the supported capsule-authoring contract. A non-Component WASM manifest is rejected. |
+| `elastos run` of an app, on a Home with a passphrase | Running Home | Asks the running Home whether it is open, before the start. A locked Home, or one that does not run, starts nothing, and the command says how to unlock it. While the app runs, the command asks Home every few seconds and ends the app when Home is locked or gone. An app of `elastos capsule` ends the same way. A Home without a passphrase is not asked. |
+| `elastos capsule init <name>` | Self-contained | Creates a Bus v2 app project with the app library in `lib/`, and names any tool that is missing. `--with-part` adds a part that the app runs. |
+| `elastos capsule build [dir]` | Self-contained | Compiles the project with its locked dependencies and writes a clean bundle to `dist/bundle`. `--replace` builds over an earlier build of the same app. Compiles the parts in `parts/` too, and signs an app with parts with this person's publisher key. |
+| `elastos capsule renew [dir]` | Self-contained | Replaces the project's copy of the app library and the interface with the ones of this elastos. Refuses a copy that was changed by hand. |
+| `elastos capsule sign [folder]` | Self-contained | Signs the bundle's CID with this person's publisher key, made at first use, and writes the signature beside the folder. Unavailable on Windows. |
+| `elastos capsule dev [bundle]` | Needs the installed app worker | Admits the signed bundle into a temporary store, runs it in that worker and shows it on a loopback address until Ctrl-C. Trusts only the key saved by `capsule sign` on this computer. Attaches to no Home and gives the app no providers. Unavailable on Windows. |
 | `elastos capsule <name>` with `--lifecycle interactive` or `--interactive` | Managed user lane | Reuses an active operator, managed Home, or managed Chat runtime recorded for the same data home. If none is recorded, it starts the managed Home runtime. Either option selects the interactive runtime path; `--interactive` also sets the capsule launch flag. |
 | `elastos capsule <name>` without an interactive option, Component | Operator lane | Resolves and installs through the operator runtime, then executes the Component locally with Runtime Bus authorization and waits for it. |
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
@@ -45,15 +52,36 @@ it when it starts. A command must not silently start a competing host.
 
 ### Home key custody
 
-Run `elastos security status` to check the running Home. For a legacy key,
-run `elastos security wrap-keys`, then `elastos security unlock`. Wrapping
-keeps the original key for the object provider. Status continues to report
-`legacy_plaintext_keys_present` while that file exists. Each unlock checks
-that the original and wrapped keys match.
+Setup of a new Home ends with a Home passphrase of 12 to 128 characters. Runtime
+then creates the Home keys and stores them only wrapped:
+`recovery-archive.key.enc` and `wallet-key.enc`. Runtime does not store the
+passphrase and cannot reset it. It cannot be changed yet.
 
-This build uses a passphrase of 12 to 128 characters. Passkey sign-in
-authorizes the owner. Automatic unlock with the macOS Keychain depends on
-the platform key backend and is deferred.
+An updated Home works as before with the keys it has until its owner sets a
+passphrase. The owner can answer "Later", and Inbox then reminds them at most
+once a week. Before the passphrase is set, Home names the people with private
+files here and asks about their Recovery Kits. In a terminal, answer with
+`--recovery-kit-saved` when everybody has the file, or `--without-recovery-kit`
+to go on without one. Home wraps both keys and reads them back before it removes
+the old files. If a step fails, Home goes on as before and says why. No key moves
+while an update is unfinished, or when Home cannot check for one. An update
+refuses when the wrapped key file is broken, because Home would not start after it.
+
+The owner locks and unlocks Home from **Home keys** in the ElastOS menu or with
+`elastos security lock` and `unlock`. While Home is locked, only signing in,
+unlocking and approving a command from this computer work. Running apps are
+stopped. Open terminals, live updates and Browser pages end. A Wallet that is
+stopped or damaged stays closed, `wallet_closed` says why, and the rest of Home
+still opens. A Home with a passphrase starts locked, and locks when the last owner signs out or the session
+ends. After a restart or power cut it waits until the owner unlocks it, also
+from another device. `elastos security wrap-keys` sets the passphrase from a
+terminal and leaves Home locked.
+
+A passkey approves each of these commands once the Home has an owner. Before
+that, and for a Home started with `elastos serve`, the command talks to the
+running process directly and `wrap-keys` leaves Home open.
+
+The macOS Keychain and the Linux Secret Service do not unlock Home in this build.
 
 Home locks when the last owner session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS`
 on the gateway to lock Home sooner when all owners are idle. A successful
@@ -97,7 +125,10 @@ start request creates no host process. The next request uses the current
 setting. Runtime checks existing web terminal sessions each second and closes
 them when the policy refuses access. It also checks the policy before each
 input message. Home CLI shows a refusal with host operator guidance and a
-Return to Desktop button. The host CLI `elastos home` remains available.
+Return to Desktop button. On a Home without a passphrase the host CLI
+`elastos home` remains available. On a Home with a passphrase neither of them
+starts (see the table above), and the web terminal says so, whatever the
+developer mode is. A terminal program that the host set does start.
 
 The host operator sets accepted public gateway authorities with
 `elastos config set gateway_allowed_hosts '["home.example.com"]'`, then restarts

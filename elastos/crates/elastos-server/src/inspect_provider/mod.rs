@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(response["data"]["mode"], "provider_resource");
         assert_eq!(
             response["data"]["capabilities"][0]["resource"],
-            "elastos://inspect/capsules"
+            "localhost://inspect/capsules"
         );
         assert_eq!(response["data"]["capabilities"][0]["actions"][0], "read");
         assert_eq!(response["data"]["execution"]["mode"], "preview_only");

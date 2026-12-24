@@ -226,14 +226,17 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
     let mut notifications = HomeNotificationsSummary::default();
     append_runtime_capability_notifications(
         &mut notifications,
+        std::path::Path::new("/no-such-home"),
+        "person:a",
         vec![RuntimeCapabilityPendingRequest {
             request_id: "cap-1".to_string(),
             agent_id: String::new(),
             session_id: String::new(),
+            principal_did: None,
             resource: "elastos://content/publish".to_string(),
             action: "execute".to_string(),
             requested_at: 42,
-            asking: Default::default(),
+            ..Default::default()
         }],
     );
 
@@ -296,12 +299,30 @@ impl CapabilityRuntime {
                             .await
                             .iter()
                             .map(|request_id| {
-                                json!({
+                                // `who:<identity>` asks who that person is, and
+                                // `app:<identity>` is another request of theirs.
+                                let mut row = json!({
                                     "request_id": request_id,
                                     "resource": "elastos://content/publish",
                                     "action": "execute",
                                     "requested_at": 42,
-                                })
+                                });
+                                if let Some(did) = request_id.strip_prefix("app:") {
+                                    row["principal_did"] = json!(did);
+                                } else if let Some(did) = request_id.strip_prefix("who:") {
+                                    row["principal_did"] = json!(did);
+                                    row["resource"] = json!("localhost://people/self/identity");
+                                    row["action"] = json!("read");
+                                } else if let Some(asked) = request_id.strip_prefix("files-of:") {
+                                    let (launch, root) = asked.split_once('|').unwrap();
+                                    row["session_id"] = json!(launch);
+                                    row["resource"] = json!(format!("{root}/Documents/*"));
+                                    row["action"] = json!("read");
+                                } else if let Some(root) = request_id.strip_prefix("files:") {
+                                    row["resource"] = json!(format!("{root}/Documents/*"));
+                                    row["action"] = json!("read");
+                                }
+                                row
                             })
                             .collect::<Vec<_>>();
                         AxumJson(json!({ "requests": requests }))
@@ -530,6 +551,200 @@ async fn test_capability_request_from_guest_launched_capsule_waits_for_admin() {
         StatusCode::OK
     );
     assert_eq!(*runtime.granted.lock().await, vec!["cap-guest".to_string()]);
+}
+
+/// "Who are you?" goes to the person whose app asks, admin or guest, and to
+/// nobody else. Every other request of a guest's app stays the admin's.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_each_person_alone_who_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    for (person, name) in [(&admin, "Admin"), (&guest, "Guest")] {
+        provision_signed_profile(dir, person, name);
+    }
+    let (admins, admin_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &admin);
+    let (guests, guest_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &guest);
+    assert_ne!(admins, guests);
+    let runtime = CapabilityRuntime::start(dir).await;
+    let count = |token: String| {
+        let app = app.clone();
+        async move {
+            let summary = get_json(&app, "null", "/api/apps/inbox/summary", &token).await;
+            capability_entry_count(&summary)
+        }
+    };
+    for (asked, theirs, other) in [
+        (&guests, &guest_inbox, &admin_inbox),
+        (&admins, &admin_inbox, &guest_inbox),
+    ] {
+        let who = format!("who:{asked}");
+        runtime.file_request(dir, &who).await;
+        assert_eq!(count(theirs.clone()).await, 1);
+        assert_eq!(count(other.clone()).await, 0);
+        let approve = format!("capability-approve-request:{who}");
+        let deny = format!("capability-deny-request:{who}");
+        for action in [&approve, &deny] {
+            let refused = inbox_capability_action(&app, other, action).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN);
+        }
+        assert!(runtime.pending.lock().await.contains(&who));
+        let answered = inbox_capability_action(&app, theirs, &approve).await;
+        assert_eq!(answered, StatusCode::OK);
+        assert_eq!(runtime.granted.lock().await.last(), Some(&who));
+    }
+    let request = format!("app:{guests}");
+    runtime.file_request(dir, &request).await;
+    assert_eq!(count(admin_inbox.clone()).await, 1);
+    // The guest reads who can allow it, and has nothing to press.
+    let summary = get_json(&app, "null", "/api/apps/inbox/summary", &guest_inbox).await;
+    let entries = summary["notifications"]["entries"].as_array().unwrap();
+    let mut waits = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "capability_request");
+    let entry = waits.next().unwrap();
+    assert!(waits.next().is_none());
+    assert!(entry["action_ref"].is_null(), "{entry}");
+    let body = entry["body"].as_str().unwrap();
+    assert!(
+        body.ends_with("The owner of this Home has to allow it."),
+        "{body}"
+    );
+    let approve = format!("capability-approve-request:{request}");
+    assert_eq!(
+        inbox_capability_action(&app, &guest_inbox, &approve).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        inbox_capability_action(&app, &admin_inbox, &approve).await,
+        StatusCode::OK
+    );
+}
+
+/// An app that asks for a person's own files asks that person. An admin of the
+/// Home neither sees nor answers it.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_each_person_alone_for_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let admin_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &admin);
+    let guest_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &guest);
+    let runtime = CapabilityRuntime::start(dir).await;
+    for (person, theirs, other) in [
+        (&guest, &guest_inbox, &admin_inbox),
+        (&admin, &admin_inbox, &guest_inbox),
+    ] {
+        let root = crate::auth::principal_stored_localhost_root(Some(dir), &person.principal_id);
+        let request = format!("files:{}", root.unwrap());
+        runtime.file_request(dir, &request).await;
+        for (inbox, seen) in [(theirs, 1), (other, 0)] {
+            let summary = get_json(&app, "null", "/api/apps/inbox/summary", inbox).await;
+            assert_eq!(capability_entry_count(&summary), seen, "{request}");
+        }
+        let approve = format!("capability-approve-request:{request}");
+        for action in [&approve, &format!("capability-deny-request:{request}")] {
+            let refused = inbox_capability_action(&app, other, action).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN);
+        }
+        assert!(runtime.pending.lock().await.contains(&request));
+        let answered = inbox_capability_action(&app, theirs, &approve).await;
+        assert_eq!(answered, StatusCode::OK);
+        assert_eq!(runtime.granted.lock().await.last(), Some(&request));
+    }
+}
+
+/// One person opens an app from Home, and it asks for the folder of another.
+/// The owner of the folder sees and answers that, as an admin and as a guest.
+/// Who opened the app reads that it waits, and has nothing to press.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_the_owner_of_a_folder_whoever_opened_the_app() {
+    use super::super::resident_launch::{approve, stage, stager};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let admin_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &admin);
+    let guest_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &guest);
+    approve(dir, true);
+    let cid = stage(&stager(dir).await, dir, "photos", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _home = crate::api::home_door::host(dir, registry);
+    let runtime = CapabilityRuntime::start(dir).await;
+    for (launch, opener, openers, owner, owners) in [
+        ("app-1", &admin, &admin_inbox, &guest, &guest_inbox),
+        ("app-2", &guest, &guest_inbox, &admin, &admin_inbox),
+    ] {
+        let context = HomeLaunchTokenContext::for_test(
+            opener.principal_id.clone(),
+            opener.session_id.clone(),
+            Some(opener.proof_binding_id.clone()),
+            opener.grant_id.clone(),
+            crate::auth::PrincipalKind::Human,
+        );
+        crate::api::home_door::record_launch(dir, launch, &cid, &context);
+        assert!(crate::api::home_door::opened_by(
+            dir,
+            launch,
+            &opener.principal_id
+        ));
+        let root = crate::auth::principal_stored_localhost_root(Some(dir), &owner.principal_id);
+        let root = root.unwrap();
+        for decision in ["approve", "deny"] {
+            let request = format!("files-of:{launch}|{root}/{decision}");
+            runtime.file_request(dir, &request).await;
+            let card = |summary: Value| {
+                let entries = summary["notifications"]["entries"].as_array().unwrap();
+                let id = format!("capability-request:{request}");
+                let mut cards = entries.iter().filter(|entry| entry["id"] == id);
+                let card = cards.next().cloned();
+                assert!(cards.next().is_none());
+                card.unwrap_or_else(|| panic!("{request} is not shown"))
+            };
+            let summary = |inbox| get_json(&app, "null", "/api/apps/inbox/summary", inbox);
+            let waits = card(summary(openers).await);
+            assert!(waits["action_ref"].is_null(), "{waits}");
+            let body = waits["body"].as_str().unwrap();
+            assert!(body.ends_with("That person has to allow it."), "{body}");
+            let asks = card(summary(owners).await);
+            assert!(!asks["action_ref"].is_null(), "{asks}");
+            assert!(asks["body"].as_str().unwrap().starts_with("photos "));
+            for tried in ["approve", "deny"] {
+                let action = format!("capability-{tried}-request:{request}");
+                let refused = inbox_capability_action(&app, openers, &action).await;
+                assert_eq!(refused, StatusCode::FORBIDDEN);
+            }
+            let action = format!("capability-{decision}-request:{request}");
+            let answered = inbox_capability_action(&app, owners, &action).await;
+            assert_eq!(answered, StatusCode::OK);
+            let settled = match decision {
+                "approve" => &runtime.granted,
+                _ => &runtime.denied,
+            };
+            assert_eq!(settled.lock().await.last(), Some(&request));
+            assert!(runtime.pending.lock().await.is_empty());
+        }
+    }
 }
 
 #[cfg(unix)]

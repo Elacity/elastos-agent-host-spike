@@ -43,8 +43,8 @@ ARG TARGETARCH
 # (also build-time only; the runtime stage gets just the extracted binary).
 # python3 + openssl sign this image's harness release (see the signing step
 # after the components.json stamp); neither reaches the runtime stage.
-RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends jq curl python3 openssl \
+RUN apt-get -o Acquire::Retries=5 update -qq \
+    && apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends jq curl python3 openssl \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep this verified input layer before source-dependent builds, so the
@@ -180,7 +180,9 @@ for pair in \
     strip --strip-all "${data_root}/bin/${name}"
     chmod 0700 "${data_root}/bin/${name}"
 done
-chmod 0700 "${data_root}/bin"
+# ipfs-provider starts only the kubo that the signed release names, from bin/.
+cp /tmp/kubo-binary "${data_root}/bin/kubo"
+chmod 0700 "${data_root}/bin/kubo" "${data_root}/bin"
 
 # libgcc_s.so.1 and libdl.so.2 live under an arch-triplet directory on
 # Debian (bookworm's rust base image); stage both at fixed, arch-independent
@@ -211,9 +213,11 @@ jq \
     --arg cs_custody "sha256:$(sha256sum "${data_root}/bin/custody-provider" | cut -d' ' -f1)" \
     --arg cs_ipfs "sha256:$(sha256sum "${data_root}/bin/ipfs-provider" | cut -d' ' -f1)" \
     --arg cs_chain "sha256:$(sha256sum "${data_root}/bin/chain-provider" | cut -d' ' -f1)" \
+    --arg cs_kubo "sha256:$(sha256sum "${data_root}/bin/kubo" | cut -d' ' -f1)" \
     --argjson sz_custody "$(stat -c %s "${data_root}/bin/custody-provider")" \
     --argjson sz_ipfs "$(stat -c %s "${data_root}/bin/ipfs-provider")" \
     --argjson sz_chain "$(stat -c %s "${data_root}/bin/chain-provider")" \
+    --argjson sz_kubo "$(stat -c %s "${data_root}/bin/kubo")" \
     '
       .external["custody-provider"].platforms[$platform].checksum = $cs_custody
       | .external["custody-provider"].platforms[$platform].size = $sz_custody
@@ -221,9 +225,14 @@ jq \
       | .external["ipfs-provider"].platforms[$platform].size = $sz_ipfs
       | .external["chain-provider"].platforms[$platform].checksum = $cs_chain
       | .external["chain-provider"].platforms[$platform].size = $sz_chain
+      # The image ships the program itself, not the archive a release takes it from.
+      | .external["kubo"].platforms[$platform] = {
+          "release_path": ("kubo-" + $platform), "install_path": "bin/kubo",
+          "checksum": $cs_kubo, "size": $sz_kubo
+        }
       | .profiles["custody-host"] = {
           "description": "Components installed on a slim standalone custody-host container (shard-holder plus the chain rights-evidence plane it settles releases against; no media/decrypt planes)",
-          "components": ["custody-provider", "ipfs-provider", "chain-provider"]
+          "components": ["custody-provider", "ipfs-provider", "chain-provider", "kubo"]
         }
     ' /src/components.json > "${data_root}/components.json"
 chmod 0600 "${data_root}/components.json"
@@ -322,17 +331,6 @@ RUN mkdir -p /home/custody/.local/share/elastos \
     && chown -R custody:custody /home/custody/.local/share \
     && chmod 0700 /home/custody/.local/share/elastos
 COPY --chown=root:root --chmod=0755 deploy/custody-host/entrypoint.sh /entrypoint.sh
-
-# kubo lands at a fixed, root-owned path outside the state volume entirely
-# -- never under /opt/elastos-image or the data root's bin/ -- so it needs
-# no entry in entrypoint.sh's image-vs-volume sync loop and survives an
-# image upgrade the same way entrypoint.sh itself does. ELASTOS_IPFS_KUBO_PATH
-# (find_kubo_binary's first, highest-priority lookup at
-# capsules/ipfs-provider/src/main.rs:1298) is baked directly into the image
-# rather than left to compose/docker-run -e, keeping the zero-required-env
-# restart contract this image already makes intact.
-COPY --from=builder --chown=root:root --chmod=0755 /tmp/kubo-binary /usr/local/bin/kubo
-ENV ELASTOS_IPFS_KUBO_PATH=/usr/local/bin/kubo
 
 USER custody
 WORKDIR /home/custody

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::protected_content_runtime::imported_media_tool;
 
 #[tokio::test]
 async fn protected_content_availability_publishes_status_refetches_and_verifies_exact_media() {
@@ -200,6 +202,71 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     fs::set_permissions(&probe, fs::Permissions::from_mode(0o500)).unwrap();
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, signed).unwrap();
     upgraded();
+    for name in ["ffmpeg", "ffprobe"] {
+        imported_media_tool(&data_dir, name)
+            .with_home_data_dir(&data_dir)
+            .verify_at_spawn()
+            .unwrap();
+    }
+}
+
+/// Every start is held to what setup imported: other bytes and a missing or
+/// foreign record refuse, and setup writes the record for an earlier import.
+#[cfg(unix)]
+#[test]
+fn a_media_tool_starts_only_as_setup_imported_it() {
+    let temp = safe_ancestor_tempdir();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("tools");
+    owner_only_dir(&source);
+    for name in ["ffmpeg", "ffprobe"] {
+        write_media_prerequisite(&source.join(name), name.as_bytes(), 0o700);
+    }
+    let import = || {
+        let trust = MediaToolsTrust::MustMatch;
+        prepare_runtime_media_provider_prerequisite(&data_dir, &source, trust).unwrap();
+    };
+    let check = |name: &str| {
+        imported_media_tool(&data_dir, name)
+            .with_home_data_dir(&data_dir)
+            .verify_at_spawn()
+    };
+    assert!(check("ffmpeg").is_err(), "nothing is imported yet");
+    import();
+    let root = data_dir.join("protected-content/media-provider");
+    let record = root.join("tools.sha256.json");
+    let kept = fs::read(&record).unwrap();
+    check("ffmpeg").unwrap();
+    check("ffprobe").unwrap();
+    assert!(check("other").is_err());
+
+    let tool = root.join("tools/ffprobe");
+    let write_tool = |bytes: &[u8]| {
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&tool, bytes).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o500)).unwrap();
+    };
+    write_tool(b"ffprobf");
+    check("ffmpeg").unwrap();
+    assert!(check("ffprobe").is_err(), "a changed tool of the same size");
+    write_tool(b"ffprobe");
+    check("ffprobe").unwrap();
+
+    for record_bytes in [None, Some(&b"{}"[..])] {
+        fs::remove_file(&record).unwrap();
+        if let Some(bytes) = record_bytes {
+            fs::write(&record, bytes).unwrap();
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let refused = check("ffmpeg").unwrap_err();
+        assert!(
+            refused.contains("elastos setup --with media-provider"),
+            "{refused}"
+        );
+        import();
+        assert_eq!(fs::read(&record).unwrap(), kept);
+        check("ffmpeg").unwrap();
+    }
 }
 
 #[cfg(unix)]

@@ -5852,6 +5852,7 @@ mod tests {
             data,
             elastos_runtime::auth::AuthSessionGrantV1 {
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+                principal_did: None,
                 principal_id: authorization.principal_id.clone(),
                 session_id: authorization.session_id.clone(),
                 proof_binding_id: authorization.proof_binding_id.clone().unwrap(),

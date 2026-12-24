@@ -96,7 +96,7 @@ fn load_capsule_manifest(
     if manifest.has_pinned_requirements() {
         bail!("pinned requirements need signed bundle admission");
     }
-    if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+    if manifest.uses_bounded_bus() {
         bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
     if manifest.name != name {
@@ -163,21 +163,25 @@ async fn run_component_capsule(
     let manifest_capabilities = manifest.resource_authority_bounds();
     let audit_data_dir = default_data_dir();
     let hostcall_handle = tokio::runtime::Handle::current();
+    let session = (api_url.clone(), client_token.clone());
+    let session = tokio::sync::OnceCell::new_with(Some(session));
+    let (calls, running) = crate::run_cmd::AppCalls::new(session.into());
     runtime.set_bridge_hostcall(std::sync::Arc::new(
         move |line, capsule_id, principal_id| {
-            let response = hostcall_handle
-                .block_on(
-                    elastos_server::resource_bridge::handle_remote_request_with_audit_dir(
-                        line,
-                        &api_url,
-                        &client_token,
-                        capsule_id,
-                        &manifest_capabilities,
-                        principal_id,
-                        Some(audit_data_dir.as_path()),
-                    ),
+            let call = async {
+                elastos_server::resource_bridge::handle_remote_request_with_audit_dir(
+                    line,
+                    &api_url,
+                    &client_token,
+                    capsule_id,
+                    &manifest_capabilities,
+                    principal_id,
+                    Some(audit_data_dir.as_path()),
                 )
-                .map_err(|err| err.to_string())?;
+                .await
+                .map_err(|err| err.to_string())
+            };
+            let response = crate::run_cmd::answer_while_running(&hostcall_handle, &running, call)?;
             serde_json::to_string(&response).map_err(|err| err.to_string())
         },
     ));
@@ -185,12 +189,19 @@ async fn run_component_capsule(
     let _term_env = ScopedTerminalEnv::capture();
     let _saved_termios = interactive.then(crate::runtime_control::enable_host_raw_mode_pub);
 
-    runtime
-        .run_local(&capsule_dir, Vec::new())
-        .await
-        .map_err(|e| anyhow!("Component capsule failed: {}", e))?;
+    let app = async {
+        let ran = runtime.run_local(&capsule_dir, Vec::new()).await;
+        ran.map_err(|e| anyhow!("Component capsule failed: {}", e))
+    };
+    let data_dir = default_data_dir();
+    let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
+    calls.end_with(app).await?;
 
     Ok(())
+}
+
+pub(crate) fn takes_the_terminal(lifecycle: &str, interactive: bool) -> bool {
+    interactive || lifecycle.trim().eq_ignore_ascii_case("interactive")
 }
 
 pub async fn run_capsule(
@@ -199,9 +210,10 @@ pub async fn run_capsule(
     lifecycle: String,
     interactive: bool,
 ) -> anyhow::Result<()> {
-    let interactive_surface = interactive || lifecycle.trim().eq_ignore_ascii_case("interactive");
+    let interactive_surface = takes_the_terminal(&lifecycle, interactive);
     let target_name = name.clone();
     let coords = runtime_for_capsule(interactive_surface).await?;
+    crate::runtime_control::refuse_start_while_home_is_locked(&default_data_dir()).await?;
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
 
     let client = elastos_server::tls_provider::reqwest_client();
@@ -385,6 +397,9 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("POST /api/capsules"), "{message}");
+        crate::build_cmd::pin_core(directory.path());
+        let err = load_capsule_manifest(directory.path(), "v2-app").unwrap_err();
+        assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
         write(
             "v1-app",
             elastos_common::ELASTOS_BUS_V1_CONTRACT,

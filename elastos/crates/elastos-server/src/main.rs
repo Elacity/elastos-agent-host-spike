@@ -9,6 +9,7 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+mod dev_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -114,6 +115,11 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "__update-controller") {
         return false;
     }
+    // The preview runs its app in this process and removes its own store on
+    // Ctrl+C, which only the terminal's foreground group receives.
+    if matches!(argv, [first, second, ..] if first == "capsule" && second == "dev") {
+        return false;
+    }
     !is_interactive_frontdoor_command(argv)
 }
 
@@ -160,7 +166,7 @@ enum Commands {
     /// Power-user path: run an arbitrary capsule from a local directory or IPFS
     /// CID, or host a native provider (e.g. `custody-provider`) standalone
     Run {
-        /// Capsule directory, or a native provider name or binary path
+        /// Capsule directory, or a signed native provider's name or installed bin path
         #[arg(required_unless_present_any = ["cid", "bundle"])]
         path: Option<PathBuf>,
 
@@ -181,7 +187,7 @@ enum Commands {
         )]
         bundle: Option<String>,
 
-        /// Additional native provider to host, by name or binary path (repeatable)
+        /// Additional signed native provider, by name or installed bin path (repeatable)
         #[arg(long = "with", value_name = "NAME_OR_PATH")]
         with: Vec<String>,
 
@@ -266,6 +272,11 @@ enum Commands {
     Publish {
         /// Path to capsule directory
         path: PathBuf,
+        /// Offer this app from your Home. Home signs a copy with your key and leaves the folder as it is
+        #[arg(long, requires = "key")]
+        bundle: bool,
+        #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
+        key: Option<PathBuf>,
     },
 
     /// Publish or refresh signed app catalogs
@@ -742,10 +753,59 @@ enum CapsuleSubcommand {
         /// Parent directory for the project (defaults to the current directory)
         #[arg(long)]
         dir: Option<PathBuf>,
+
+        /// Start with an app that runs a part of its own
+        #[arg(long)]
+        with_part: bool,
+    },
+
+    /// Replace a project's copy of the app library with the one of this elastos
+    Renew {
+        /// Capsule directory
+        #[arg(default_value = ".")]
+        dir: PathBuf,
     },
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build(build_cmd::BuildOptions),
+
+    /// Sign a built capsule with your own publisher key
+    Sign {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        folder: PathBuf,
+
+        /// Signature file to write, outside the folder (defaults to <FOLDER>.sig.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Print cid, signer_did, fingerprint and signature_file as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview a capsule you built and signed, on this computer only
+    Dev {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        bundle: PathBuf,
+
+        /// Signature file (defaults to <BUNDLE>.sig.json)
+        #[arg(long)]
+        signature: Option<PathBuf>,
+
+        /// Local port (defaults to any free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+
+        /// Print the address and what was verified as one JSON line
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Install a staged app in the running Home, or update to it
     Install {
@@ -1558,6 +1618,104 @@ async fn run() -> anyhow::Result<()> {
     run_cli(Cli::parse()).await
 }
 
+/// What a command does on a Home with a passphrase.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WithAPassphrase {
+    /// It starts no part of Home, or it is Home itself, which takes the passphrase.
+    AsAlways,
+    /// It runs an app, only while Home is open (`while_home_stays_open`).
+    WhileHomeIsOpen,
+    /// It would start parts of Home that nobody can unlock.
+    Refused,
+}
+
+/// The one table of commands. It names each of them, so a new command does not
+/// compile without its line here.
+fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
+    use WithAPassphrase::{AsAlways, Refused, WhileHomeIsOpen};
+    let refused_if = |starts_home: bool| if starts_home { Refused } else { AsAlways };
+    match command {
+        Commands::Home {
+            browser,
+            status,
+            json,
+            cli_launch_token,
+            ..
+        } => refused_if(!(*browser || *status || *json || *cli_launch_token)),
+        Commands::Chat { .. } => Refused,
+        Commands::Serve { capsule, cid, .. } => refused_if(capsule.is_some() || cid.is_some()),
+        // The pages of a person's own website are plain files.
+        Commands::Open { uri, .. } => refused_if(site_cmd::parse_public_site_uri(uri).is_none()),
+        // For `--cid` this process would start the provider that gets the app.
+        // A data folder and a stored provider are refused once `elastos run` has read what it got.
+        Commands::Run { path, cid, .. } => {
+            let provider = path.as_deref().is_some_and(run_cmd::names_a_provider);
+            match cid.is_some() || provider {
+                true => Refused,
+                false => WhileHomeIsOpen,
+            }
+        }
+        Commands::Capsule {
+            command: None,
+            lifecycle,
+            interactive,
+            ..
+        } => match capsule_cmd::takes_the_terminal(lifecycle, *interactive) {
+            true => Refused,
+            false => WhileHomeIsOpen,
+        },
+        Commands::Capsule {
+            command: Some(command),
+            ..
+        } => match command {
+            CapsuleSubcommand::Init { .. }
+            | CapsuleSubcommand::Renew { .. }
+            | CapsuleSubcommand::Build(_)
+            | CapsuleSubcommand::Sign { .. }
+            | CapsuleSubcommand::Dev { .. }
+            | CapsuleSubcommand::Install { .. }
+            | CapsuleSubcommand::Remove { .. } => AsAlways,
+        },
+        Commands::Inbox { .. }
+        | Commands::Keys(_)
+        | Commands::Sign { .. }
+        | Commands::Verify { .. }
+        | Commands::Publish { .. }
+        | Commands::Catalog(_)
+        | Commands::PublishRelease { .. }
+        | Commands::Share { .. }
+        | Commands::Content(_)
+        | Commands::Tls(_)
+        | Commands::UpdateController { .. }
+        | Commands::Config(_)
+        | Commands::CollaborationConfig(_)
+        | Commands::ProtectedContentConfig(_)
+        | Commands::Identity(_)
+        | Commands::Emergency(_)
+        | Commands::Security(_)
+        | Commands::Init { .. }
+        | Commands::BuildCapsule { .. }
+        | Commands::Attest { .. }
+        | Commands::Shares(_)
+        | Commands::Site(_)
+        | Commands::Webspace(_)
+        | Commands::Room(_)
+        | Commands::Node(_)
+        | Commands::SignPayload { .. }
+        | Commands::SignBundle { .. }
+        | Commands::StageBundle { .. }
+        | Commands::Gateway { .. }
+        | Commands::Setup { .. }
+        | Commands::Source(_)
+        | Commands::PrincipalRootMigrate { .. }
+        | Commands::PrincipalRootUpgrade { .. }
+        | Commands::PrincipalRootCleanup { .. }
+        | Commands::InstallRelease { .. }
+        | Commands::Version
+        | Commands::Update { .. } => AsAlways,
+    }
+}
+
 async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
@@ -1566,6 +1724,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: false,
         cli_launch_token: false,
     });
+    if with_a_passphrase(&command) == WithAPassphrase::Refused {
+        runtime_control::refuse_with_a_passphrase(&default_data_dir()).await?;
+    }
     if matches!(&command, Commands::Home { browser: true, .. }) {
         // A pending Home restart belongs to the retained controller; this execs it.
         elastos_server::update_controller::resume_restart_recovery()?;
@@ -1641,21 +1802,28 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
             let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
             let sources = sources::load_trusted_sources(&dir)?;
-            let source = sources
+            let named = sources
                 .sources
-                .iter()
-                .find(|s| s.publisher_dids.contains(&publisher))
-                .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?;
+                .into_iter()
+                .find(|s| s.publisher_dids.contains(&publisher));
+            let source = match named {
+                Some(source) => source,
+                None => elastos_server::app_install::publisher_source(&dir, &publisher)?
+                    .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?,
+            };
             let runtime = create_runtime(dir.join("storage")).await?;
             let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
-                &runtime, &dir, &publisher, source,
+                &runtime, &dir, &publisher, &source,
             )
             .await?;
             println!("{}", serde_json::json!({"sequence": sequence}));
             return Ok(());
         }
 
-        Commands::Publish { path } => {
+        Commands::Publish { path, key, bundle } => {
+            if let (true, Some(key)) = (bundle, key) {
+                return capsule_publish_cmd::signed(path, key);
+            }
             return capsule_publish_cmd::run_publish(path).await;
         }
 
@@ -1787,6 +1955,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             // The Runtime is made as `run` makes it, so the keys asked here
             // are the keys a start of this Home would ask.
             let data_dir = default_data_dir();
+            elastos_server::app_install::check_folder(&data_dir, &folder)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
             let staged =
                 elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, &folder, &signature)
@@ -1874,11 +2043,35 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
-            Some(CapsuleSubcommand::Init { name, dir }) => {
-                init_cmd::run_capsule_init(name, dir)?;
+            Some(CapsuleSubcommand::Init {
+                name,
+                dir,
+                with_part,
+            }) => {
+                init_cmd::run_capsule_init(name, dir, with_part)?;
             }
+            Some(CapsuleSubcommand::Renew { dir }) => init_cmd::run_capsule_renew(dir)?,
             Some(CapsuleSubcommand::Build(options)) => {
                 build_cmd::run_with_options(options)?;
+            }
+            Some(CapsuleSubcommand::Sign { folder, out, json }) => {
+                dev_cmd::run_sign(folder, out, json)?;
+            }
+            Some(CapsuleSubcommand::Dev {
+                bundle,
+                signature,
+                port,
+                no_open,
+                json,
+            }) => {
+                return dev_cmd::run_dev(dev_cmd::DevOptions {
+                    bundle,
+                    signature,
+                    port,
+                    no_open,
+                    json,
+                })
+                .await;
             }
             Some(CapsuleSubcommand::Install { cid }) => app_cmd::install(&cid).await?,
             Some(CapsuleSubcommand::Remove { name, publisher }) => {
@@ -2152,8 +2345,8 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
         )
     })?;
     verify_component_binary("tunnel-provider", &binary)?;
-    // tunnel-provider finds the installed cloudflared beside its own path.
-    let checked = checked_native_provider(&binary).with_sibling("cloudflared");
+    // The checked start pins cloudflared and places it beside the provider.
+    let checked = checked_native_provider(&binary);
     let bridge = provider::ProviderBridge::spawn(&checked, Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
@@ -2747,15 +2940,10 @@ pub(crate) async fn start_operator_public_share_tunnel(
     }
 }
 
-pub(crate) fn choose_local_open_addr(port: Option<u16>) -> anyhow::Result<String> {
-    if let Some(port) = port {
-        return Ok(format!("127.0.0.1:{}", port));
-    }
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(format!("127.0.0.1:{}", port))
+/// Without a chosen port the preview takes a free one as it binds and prints
+/// it, so no other program can take it in between.
+pub(crate) fn local_open_addr(port: Option<u16>) -> String {
+    format!("127.0.0.1:{}", port.unwrap_or(0))
 }
 
 async fn print_share_open_warnings(
@@ -2872,6 +3060,20 @@ pub(crate) async fn create_folder_runtime(
     create_runtime_with_vm(storage_path.as_ref(), false).await
 }
 
+/// Every app runs in its own worker process, never in this one.
+fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
+    #[cfg(unix)]
+    return elastos_server::worker_load_home::app_provider(data_dir);
+    // No confined worker exists on this system, so an app is refused here.
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        ComponentProvider::in_workers(Arc::new(|_, _| {
+            Box::pin(async { Err("it is not available on this system".into()) })
+        }))
+    }
+}
+
 async fn create_runtime_with_vm(
     path: &std::path::Path,
     _enable_vm: bool,
@@ -2910,7 +3112,7 @@ async fn create_runtime_with_vm(
     let runtime = Runtime::with_providers_and_component(
         storage,
         compute_providers,
-        Some(Arc::new(ComponentProvider::new())),
+        Some(Arc::new(app_component_provider(&data_dir))),
     );
     runtime
         .configure_home_capsule_admission(
@@ -3020,6 +3222,174 @@ mod tests {
         assert!(
             super::Cli::try_parse_from(["elastos", "capsule", "build", "--vendor", "v"]).is_err()
         );
+    }
+
+    mod with_a_passphrase {
+        use clap::{CommandFactory, Parser};
+        include!("../tests/fixtures/commands_with_a_passphrase.rs");
+
+        /// Commands without a row. The program gives each of their groups one rule.
+        const STARTS_NOTHING: &[&str] = &[
+            "catalog revoke",
+            "catalog refresh",
+            "content repair-worker",
+            "content status",
+            "tls regen",
+            "config set",
+            "collaboration-config generate-initial",
+            "collaboration-config generate-revision",
+            "collaboration-config verify",
+            "collaboration-config export-local-bootstrap-receipt",
+            "protected-content-config provision-custody-node",
+            "protected-content-config export-node-card",
+            "protected-content-config generate-custody-composition",
+            "protected-content-config verify-custody-composition",
+            "protected-content-config show-runtime-issuer",
+            "protected-content-config generate-chain-config",
+            "identity arm-owner",
+            "identity arm-owner-recovery",
+            "identity nickname get",
+            "identity nickname set",
+            "security status",
+            "security lock",
+            "security wrap-keys",
+            "security verify-audit",
+            "security sign-review",
+            "keys generate",
+            "keys node-id",
+            "shares history",
+            "shares delete-local",
+            "shares archive",
+            "shares unarchive",
+            "shares revoke",
+            "shares set-did",
+            "shares head",
+            "site stage",
+            "site publish",
+            "site releases",
+            "site channels",
+            "site history",
+            "site activate",
+            "site rollback",
+            "site bind-domain",
+            "site promote",
+            "site serve",
+            "webspace adapters",
+            "webspace register-adapter",
+            "webspace unregister-adapter",
+            "webspace check-adapter",
+            "webspace health",
+            "webspace mount",
+            "webspace unmount",
+            "webspace index",
+            "webspace refresh",
+            "webspace list",
+            "webspace resolve",
+            "webspace head",
+            "webspace cache-status",
+            "webspace cache",
+            "webspace sync-status",
+            "webspace sync",
+            "webspace fork",
+            "room pending",
+            "room approve",
+            "room deny",
+            "room open",
+            "room reset",
+            "node peer add",
+            "node peer list",
+            "node peer remove",
+            "node room show",
+            "node room pending",
+            "node room approve",
+            "node room deny",
+            "node room open",
+            "node status",
+            "node update",
+            "source add",
+            "source list",
+            "source show",
+            "source switch-channel",
+            "source verify",
+        ];
+
+        /// Every command of the parser that a person can run, by its full
+        /// name, with its flags.
+        fn walk<'a>(
+            command: &'a clap::Command,
+            name: Vec<&'a str>,
+            found: &mut Vec<(Vec<&'a str>, Vec<&'a str>)>,
+        ) {
+            if !command.has_subcommands() || !command.is_subcommand_required_set() {
+                let flags = command.get_arguments().filter_map(|arg| arg.get_long());
+                found.push((name.clone(), flags.collect()));
+            }
+            for next in command.get_subcommands() {
+                walk(next, [&name[..], &[next.get_name()]].concat(), found);
+            }
+        }
+
+        /// The full name of the command that a row runs.
+        fn name_of<'a>(cli: &clap::Command, row: &[&'a str]) -> Vec<&'a str> {
+            let mut command = cli;
+            let known = row.iter().map_while(|word| {
+                command = command.find_subcommand(word)?;
+                Some(*word)
+            });
+            known.collect()
+        }
+
+        /// The parser has no command without a row or a place on the list, and
+        /// a command that can start something has a row for each of its flags.
+        /// The program's own table says the same about each row.
+        #[test]
+        fn every_command_has_its_rule() {
+            use super::super::{Cli, Commands, WithAPassphrase};
+            let cli = Cli::command();
+            let (mut found, mut wrong) = (Vec::new(), Vec::new());
+            walk(&cli, Vec::new(), &mut found);
+            for (name, flags) in &found {
+                let rows = COMMANDS.iter().filter(|row| name_of(&cli, row.1) == *name);
+                let rows: Vec<_> = rows.collect();
+                let line = name.join(" ");
+                if STARTS_NOTHING.contains(&line.as_str()) != rows.is_empty() {
+                    wrong.push(format!(
+                        "`elastos {line}` needs a row or a place on the list"
+                    ));
+                }
+                if rows.iter().all(|(expect, _)| *expect == AsAlways) {
+                    continue;
+                }
+                for flag in flags.iter().map(|flag| format!("--{flag}")) {
+                    if !rows.iter().any(|(_, row)| row.contains(&flag.as_str())) {
+                        wrong.push(format!("`elastos {line} {flag}` has no row"));
+                    }
+                }
+            }
+            for line in STARTS_NOTHING {
+                if !found.iter().any(|(name, _)| name.join(" ") == *line) {
+                    wrong.push(format!("`elastos {line}` is no command"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            for (expect, row) in COMMANDS {
+                let line = std::iter::once(&"elastos").chain(row.iter());
+                let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{row:?} {e}"));
+                let command = cli.command.unwrap_or(Commands::Home {
+                    browser: false,
+                    no_open: false,
+                    status: false,
+                    json: false,
+                    cli_launch_token: false,
+                });
+                let rule = match expect {
+                    Refused => WithAPassphrase::Refused,
+                    RefusedOnceRead | WhileHomeIsOpen => WithAPassphrase::WhileHomeIsOpen,
+                    AsAlways => WithAPassphrase::AsAlways,
+                };
+                assert_eq!(super::super::with_a_passphrase(&command), rule, "{row:?}");
+            }
+        }
     }
 
     #[test]
@@ -3623,6 +3993,10 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
+        // The preview stays in the terminal's group; the other capsule commands do not.
+        let capsule = |word: &str| ["capsule", word].map(str::to_string);
+        assert!(!super::should_isolate_process_group(&capsule("dev")));
+        assert!(super::should_isolate_process_group(&capsule("build")));
         // Installer setup has stdin from /dev/null; a watched terminal still
         // keeps it in the foreground group so Ctrl+C stops it.
         assert_eq!(

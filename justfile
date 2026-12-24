@@ -178,11 +178,13 @@ verify:
     node scripts/run-node-tests.mjs scripts/home-keyboard-inset.test.mjs
     node scripts/run-node-tests.mjs scripts/home-capsule-layout.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-dock.test.mjs
+    node scripts/run-node-tests.mjs scripts/home-state-save-order.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-stage.test.mjs
     node scripts/run-node-tests.mjs scripts/home-sheet-handle.test.mjs
     node scripts/run-node-tests.mjs scripts/home-link-status.test.mjs
     node scripts/run-node-tests.mjs scripts/home-notification-text.test.mjs
     node scripts/run-node-tests.mjs scripts/home-app-refusal-window.test.mjs
+    node scripts/run-node-tests.mjs scripts/inbox-refusal-text.test.mjs
     node scripts/run-node-tests.mjs scripts/home-touch-long-press.test.mjs
     node scripts/run-node-tests.mjs scripts/home-fullscreen-toggle.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-home.test.mjs
@@ -228,6 +230,7 @@ product-ui-browser:
     node scripts/archive-product-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
+    node scripts/marketplace-third-party-install-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs
     node scripts/library-product-layout-smoke.mjs
     node scripts/library-menu-smoke.mjs
@@ -238,6 +241,7 @@ product-ui-browser:
     node scripts/system-window-policy-browser-smoke.mjs
     node scripts/chat-room-configured-layout-smoke.mjs
     node scripts/home-phone-layout-smoke.mjs
+    node scripts/home-frame-layout-smoke.mjs
     node scripts/wallet-product-layout-smoke.mjs
     node scripts/wallet-signin-browser-smoke.mjs
     node scripts/walletconnect-storage-smoke.mjs

@@ -697,6 +697,7 @@ impl Provider for CarrierServiceProvider {
 mod checked_start_tests {
     use super::CarrierServiceProvider;
     use elastos_runtime::provider::Provider;
+    use sha2::Digest;
     use std::path::{Path, PathBuf};
 
     const SERVICE: &str = "carrier-service";
@@ -722,13 +723,34 @@ printf '%s\n' '{"status":"ok"}'
     }
 
     fn install_signed(data: &Path, script: &[u8]) -> PathBuf {
-        let manifest = crate::setup::release_closure_tests::supervisor_carrier_manifest(SERVICE);
+        // Pack the Carrier record with the executable before signing the fixture.
+        let binary = service_path(data);
+        let folder = binary.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(script));
+        let publisher = crate::installed_release::tests::test_install_key();
+        let creator = crate::crypto::encode_signing_key_did(&publisher);
+        let record =
+            crate::bundle_start_tests::module_record(SERVICE, &creator, &digest, &publisher);
+        std::fs::write(folder.join("record.json"), record).unwrap();
+        let mut manifest =
+            crate::setup::release_closure_tests::supervisor_carrier_manifest(SERVICE);
+        manifest["provides"] = "elastos://carrier/*".into();
+        manifest["authority"] = serde_json::json!({
+            "reason": "Fixture for signed Carrier service start",
+            "capabilities": [{
+                "resource": "elastos://carrier/*",
+                "actions": ["execute"],
+                "operations": ["ping"]
+            }],
+            "audit_events": ["carrier.fixture"]
+        });
         crate::setup::release_closure_tests::install_supervisor_capsules(
             data,
             &[manifest],
             Some(script),
         );
-        service_path(data)
+        binary
     }
 
     fn provider(data: &Path, binary: &Path, requests: &Path) -> CarrierServiceProvider {
@@ -1531,18 +1553,22 @@ exec sleep 60
         assert!(service.bridge.io.lock().unwrap().is_none());
     }
 
+    /// The pipe says once that it has bytes, and has none when it is read. The
+    /// read waits again, still until its first deadline. The byte is there
+    /// before the wait begins, and the deadline of each wait is compared, so
+    /// that nothing here depends on how soon a thread runs.
     #[test]
     fn carrier_nonblocking_pipe_readiness_race() {
         use std::io::{Read as _, Write as _};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
 
         struct ReadinessRacePipe {
             fd: super::NonBlockingFd<std::io::PipeReader>,
             drain: super::NonBlockingFd<std::io::PipeReader>,
-            trigger: Option<mpsc::Sender<()>>,
-            wakeups: Arc<AtomicUsize>,
-            would_blocks_after_wakeup: Arc<AtomicUsize>,
+            write: std::io::PipeWriter,
+            deadlines: Vec<Option<Instant>>,
+            wakeups: usize,
+            would_blocks_after_wakeup: usize,
             just_woke: bool,
         }
 
@@ -1553,8 +1579,7 @@ exec sleep 60
                     self.just_woke = false;
                     if let Err(ref error) = result {
                         if error.kind() == std::io::ErrorKind::WouldBlock {
-                            self.would_blocks_after_wakeup
-                                .fetch_add(1, Ordering::SeqCst);
+                            self.would_blocks_after_wakeup += 1;
                         }
                     }
                 }
@@ -1562,75 +1587,57 @@ exec sleep 60
             }
         }
 
-        impl super::FrameRead for ReadinessRacePipe {
-            fn wait_readable(
-                &mut self,
-                deadline: Option<std::time::Instant>,
-            ) -> std::io::Result<()> {
-                let armed = self.trigger.take();
-                if let Some(tx) = armed.as_ref() {
-                    let _ = tx.send(());
+        impl super::FrameRead for &mut ReadinessRacePipe {
+            fn wait_readable(&mut self, deadline: Option<Instant>) -> std::io::Result<()> {
+                let first = self.deadlines.is_empty();
+                self.deadlines.push(deadline);
+                if first {
+                    self.write.write_all(b"x")?;
                 }
                 self.fd.wait_readable(deadline)?;
-                if armed.is_some() {
+                if first {
                     let mut byte = [0u8; 1];
                     assert_eq!(
                         self.drain.read(&mut byte).unwrap(),
                         1,
                         "synthetic wakeup byte must be drained before read"
                     );
-                    self.wakeups.fetch_add(1, Ordering::SeqCst);
+                    self.wakeups += 1;
                     self.just_woke = true;
                 }
                 Ok(())
             }
         }
 
-        let (read, mut write) = std::io::pipe().unwrap();
-        let drain = super::NonBlockingFd::new(read.try_clone().unwrap()).unwrap();
-        let fd = super::NonBlockingFd::new(read).unwrap();
-        let (trigger_tx, trigger_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        let wakeups = Arc::new(AtomicUsize::new(0));
-        let would_blocks = Arc::new(AtomicUsize::new(0));
-        let feeder = std::thread::spawn(move || {
-            if trigger_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .is_ok()
-            {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let _ = write.write_all(b"x");
-            }
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
-            drop(write);
-        });
-        let mut reader = super::SyncFrameReader::new(ReadinessRacePipe {
-            fd,
-            drain,
-            trigger: Some(trigger_tx),
-            wakeups: wakeups.clone(),
-            would_blocks_after_wakeup: would_blocks.clone(),
+        let (read, write) = std::io::pipe().unwrap();
+        let mut pipe = ReadinessRacePipe {
+            drain: super::NonBlockingFd::new(read.try_clone().unwrap()).unwrap(),
+            fd: super::NonBlockingFd::new(read).unwrap(),
+            write,
+            deadlines: Vec::new(),
+            wakeups: 0,
+            would_blocks_after_wakeup: 0,
             just_woke: false,
-        });
-        let start = std::time::Instant::now();
+        };
+        let start = Instant::now();
         let deadline = start + std::time::Duration::from_millis(400);
+        let mut reader = super::SyncFrameReader::new(&mut pipe);
         let error = super::read_carrier_line(&mut reader, deadline)
             .unwrap_err()
             .to_string();
         let elapsed = start.elapsed();
-        let _ = done_tx.send(());
         drop(reader);
-        feeder.join().unwrap();
         assert!(error.contains("timed out"), "{error}");
-        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
-        assert_eq!(would_blocks.load(Ordering::SeqCst), 1);
+        assert_eq!(pipe.wakeups, 1);
+        assert_eq!(pipe.would_blocks_after_wakeup, 1);
         assert!(
             elapsed >= std::time::Duration::from_millis(400),
             "{elapsed:?}"
         );
-        assert!(
-            elapsed < std::time::Duration::from_millis(560),
-            "{elapsed:?}"
+        assert_eq!(
+            pipe.deadlines,
+            [Some(deadline); 2],
+            "the second wait got a fresh deadline"
         );
     }
 }

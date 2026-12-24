@@ -782,9 +782,11 @@ async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
     // socket on each of the >120 rebuilds, so a per-rebuild leak still fails.
     assert_owned_socket_growth(before_sockets, after_sockets);
     assert!(rebuilt > 120, "rebuilds continue:{rebuilt}");
+    // One for this topic, and one for the notices of published apps, which
+    // every Home follows.
     assert_eq!(
         (lookups, receivers, senders),
-        (expected_lookups, 1, 1),
+        (expected_lookups, 2, 2),
         "owned state stays bounded"
     );
 }

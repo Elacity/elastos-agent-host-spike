@@ -1292,10 +1292,8 @@ class PrepushTests(unittest.TestCase):
                                         "PREPUSH_IGNORE_TERM": str(cargo_file)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 5
-            while not child_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(child_file.exists(), "TERM-resistant fixture did not start")
+            # File creation precedes write_text's write; contents signal readiness.
+            wait_for_pid(child_file)
             process.send_signal(signal.SIGTERM)
             time.sleep(0.2)
             process.send_signal(signal.SIGINT)
@@ -1325,10 +1323,7 @@ class PrepushTests(unittest.TestCase):
                                    env={**self.env, "PREPUSH_SLEEP": "1", "PREPUSH_DETACHED": str(child_file)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 5
-            while not child_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(child_file.exists(), "detached fixture did not start")
+            child = wait_for_pid(child_file)
             with (self.root / ".git/local-ai-heavy-build.lock").open("a+") as lease:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1336,7 +1331,6 @@ class PrepushTests(unittest.TestCase):
             _, error = process.communicate(timeout=7)
             self.assertNotEqual(process.returncode, 0)
             self.assertIn("received signal", error)
-            child = int(child_file.read_text())
             os.kill(child, 0)  # The deliberately detached fixture still runs.
             with (self.root / ".git/local-ai-heavy-build.lock").open("a+") as lease:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)

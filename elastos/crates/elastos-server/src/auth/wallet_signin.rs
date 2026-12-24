@@ -1348,6 +1348,7 @@ pub(crate) fn complete(
                 session_id: format!("auth:wallet:{}", random_secret_hex()),
                 grant_id: format!("grant:{}", random_secret_hex()),
                 principal_id: m.principal_id.clone(),
+                principal_did: None,
                 proof_binding_id: m.proof_binding_id.clone(),
                 issued_at: now,
                 expires_at: now + AUTH_SESSION_TTL_SECS,
@@ -2047,6 +2048,7 @@ pub(crate) mod tests {
             grant_id: format!("grant:{credential}"),
             session_id: format!("auth:{credential}"),
             principal_id: p.principal_id,
+            principal_did: None,
             proof_binding_id: p.proof_binding_id,
             issued_at: now,
             expires_at: now + 3600,
@@ -2132,6 +2134,28 @@ pub(crate) mod tests {
             ("unisat", "wallet-unisat"),
         ] {
             let f = fixture();
+            // The person has an identity, and their session holds it.
+            #[cfg(unix)]
+            let (f, person) = {
+                use std::os::unix::fs::PermissionsExt;
+                let (dir, who) = (f.data.path(), f.actor.principal_id.clone());
+                let owner_only = std::fs::Permissions::from_mode(0o700);
+                std::fs::set_permissions(dir, owner_only).unwrap();
+                store_test_principal_root_protection(dir, &who);
+                let profile = crate::collaboration_profile_authority::test_plant_profile_authority(
+                    dir,
+                    &who,
+                    &principal_localhost_root(&who),
+                    "Alice",
+                    None,
+                    now_ts(),
+                )
+                .unwrap();
+                let actor = crate::principal_did::bind_active(dir, &f.actor.session_id).unwrap();
+                let person = Some(profile.document().profile_did.clone());
+                assert_eq!(actor.principal_did, person);
+                (Fixture { actor, ..f }, person)
+            };
             let mut btc_key = [0u8; 32];
             btc_key[31] = 1;
             let btc_key = SigningKey::from_bytes((&btc_key).into()).unwrap();
@@ -2173,19 +2197,21 @@ pub(crate) mod tests {
             let legacy_complete = |b: &rc1::BeginResult| {
                 serde_json::from_value(proof(&b.ceremony_id, &b.message)).unwrap()
             };
+            let legacy_actor: super::super::rc1_fixture::AuthSessionGrantV1 =
+                serde_json::from_value(serde_json::to_value(&f.actor).unwrap()).unwrap();
             let b = rc1::begin(
                 f.data.path(),
                 ORIGIN,
                 "home-test",
                 legacy_input("add", ""),
-                Some(f.actor.clone()),
+                Some(legacy_actor.clone()),
             )
             .unwrap();
             let id = rc1::complete(
                 f.data.path(),
                 ORIGIN,
                 &legacy_complete(&b),
-                Some(&f.actor),
+                Some(&legacy_actor),
                 |_| Ok(()),
             )
             .unwrap()["method_id"]
@@ -2239,18 +2265,32 @@ pub(crate) mod tests {
                 ORIGIN,
                 "home-test",
                 legacy_input("remove", &id),
-                Some(f.actor.clone()),
+                Some(legacy_actor.clone()),
             )
             .unwrap();
             rc1::complete(
                 f.data.path(),
                 ORIGIN,
                 &legacy_complete(&b),
-                Some(&f.actor),
+                Some(&legacy_actor),
                 |_| Ok(()),
             )
             .unwrap();
-            assert!(list(f.data.path(), &f.actor).unwrap()["methods"]
+            // The old release saved the session without the identity. Back on
+            // this one, the person is still signed in and has it again.
+            #[cfg(unix)]
+            let actor = {
+                let (dir, session) = (f.data.path(), f.actor.session_id.clone());
+                let kept = load_active_session_grant(dir, &session, now_ts()).unwrap();
+                assert_eq!(kept.principal_id, f.actor.principal_id);
+                assert_eq!(kept.principal_did, None);
+                let actor = crate::principal_did::bind_active(dir, &session).unwrap();
+                assert_eq!(actor.principal_did, person);
+                actor
+            };
+            #[cfg(not(unix))]
+            let actor = f.actor.clone();
+            assert!(list(f.data.path(), &actor).unwrap()["methods"]
                 .as_array()
                 .unwrap()
                 .is_empty());
@@ -2262,14 +2302,14 @@ pub(crate) mod tests {
                 ORIGIN,
                 "home-test",
                 request,
-                Some(f.actor.clone()),
+                Some(actor.clone()),
             )
             .unwrap();
             let added = complete(
                 f.data.path(),
                 ORIGIN,
                 &serde_json::from_value(proof(&b.ceremony_id, &b.message)).unwrap(),
-                Some(&f.actor),
+                Some(&actor),
                 |_| Ok(()),
             )
             .unwrap();

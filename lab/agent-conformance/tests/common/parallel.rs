@@ -4,7 +4,6 @@ use super::{build_probe, common, stage_probe, Effect, EFFECT_RUN};
 use agent_conformance::harness::{Completion, Launch, RunningInstances, ThrowawayHome};
 use agent_conformance::identity::Observation;
 use agent_conformance::runtime::runtime_under_test;
-use std::fs;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -43,11 +42,7 @@ fn exercise(runaway: bool, require_reason: bool) -> Vec<Completion> {
         .enumerate()
         .map(|(index, home)| {
             home.guard(home.home(), home.data()).unwrap();
-            fs::write(
-                home.data().join("config.toml"),
-                include_bytes!("../../fixtures/operator-config.toml"),
-            )
-            .unwrap();
+            common::write_client_home(home).expect("install the client's app worker");
             let selected = if runaway && index == 0 { 4 } else { index };
             let effect = if selected == 4 {
                 Effect::Runaway
@@ -123,10 +118,8 @@ fn assert_results(completions: &[Completion], runaway: bool, require_reason: boo
                 "Runtime must report a failure, not a signal"
             );
             assert!(
-                stderr.contains("Component capsule failed:")
-                    && stderr.contains("Component lifecycle run failed:")
-                    && stderr.contains("error while executing at wasm backtrace:"),
-                "Runtime must report a lifecycle trap, not admission or attach failure"
+                stderr.contains("Component capsule failed: Compute error: worker execution limit"),
+                "Runtime must report the execution limit, not admission or attach failure"
             );
             if require_reason {
                 assert!(reason, "Runtime must expose the fuel exhaustion reason");
