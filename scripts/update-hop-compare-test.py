@@ -4893,10 +4893,12 @@ const currentPasskey = () => {
 const endless = () => ["reloads", "never_answers"].includes(corrupt);
 const endedByLoad = () =>
   new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
+// The page loads itself again under the look. This load is not counted yet.
+const loadUnderTheLook = () => { [cutLook, loading, uncounted] = [false, true, 2]; };
 const refreshCurrentHomeToken = () => {
   if (cutOff) {
-    // The page loads itself again under the look. This load is not counted yet.
-    [cutOff, loading, uncounted] = [corrupt === "reloads", true, 2];
+    loadUnderTheLook();
+    cutOff = corrupt === "reloads";
     throw endedByLoad();
   }
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
@@ -4910,7 +4912,7 @@ const existsSync = name => {
   if (name === "controller-next-updated.json" && approvals >= nextFrom && phrase && !nextLocked) {
     [nextLocked, locked, reloaded] = [true, true, false];
     // The page finds Home locked and loads itself again, at any moment.
-    [loading, cutOff, aborted] = [true, true, true];
+    [loading, cutLook, cutOff, aborted] = [true, true, true, true];
   }
   return name === (approvals >= nextFrom ? "controller-next-updated.json" : "controller-updated.json")
     && (approvals !== dropAt || now >= readyAt);
@@ -4935,16 +4937,27 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
     throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
   },
   on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
-  mainFrame: () => page, evaluate: async () => {
+  mainFrame: () => page, evaluate: async ask => {
+    const question = String(ask).includes("#home-keys");
+    if (question && cutLook) {
+      loadUnderTheLook();
+      throw endedByLoad();
+    }
     // The same load ends the first question about it too. The new page answers the next one.
-    if (endless()) check((now += 1000) < 100_000, "asked without end");
+    if (corrupt === "never_answers") check((now += 1000) < 100_000, "asked without end");
     if (uncounted && (corrupt === "never_answers" || --uncounted)) throw endedByLoad();
+    // Each load of a page that never stands still takes a second.
+    if (loading && corrupt === "reloads") check((now += 1000) < 100_000, "loaded without end");
     if (loading) navigated(page);
-    return homeUrl;
+    return question ? newPage && !loading : homeUrl;
   },
   waitForLoadState: async state => { check.equal(state, "domcontentloaded"); loading = false; },
   locator(selector) {
-    if (selector === "#home-keys") return {count: async () => newPage && !loading ? 1 : 0};
+    if (selector === "#home-keys") return {count: async () => {
+      // Playwright's count() gives no error when a load ends it. It says 0.
+      if (cutLook) loadUnderTheLook();
+      return newPage && !loading ? 1 : 0;
+    }};
     if (selector === "#home-publisher-trust-dismiss") return {click: async () => { trusted.push("closed"); }};
     if (selector === "#home-publisher-trust-prompt") return {
       getByText: text => ({waitFor: async () => {
@@ -4976,14 +4989,15 @@ function journeyStates() {
 }
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
-let navigated, loading = false, cutOff = false, uncounted = 0, aborted = false;
+let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
 let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
   return states.length === 1 ? states[0] : states.shift();
 };
-const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({evaluate: async () => {
+// A page that loads again has lost its windows before its load is counted.
+const capsuleFrameForTarget = () => missing() || loading ? null : ({locator: selector => ({evaluate: async () => {
   if (selector === "#runtime-update-apply") approvals++;
 }}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
@@ -5133,7 +5147,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
     check.equal(wallets, retry ? 12 : 8);
-    check.deepEqual([loading, cutOff, uncounted, aborted], [false, false, 0, false]);
+    check.deepEqual([loading, cutLook, cutOff, uncounted, aborted], [false, false, false, 0, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
     if (retry) console.log(JSON.stringify(rows));
