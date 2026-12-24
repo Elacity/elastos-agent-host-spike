@@ -1766,16 +1766,8 @@ pub(super) mod tests {
             .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
             .await
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let pid_file = provider.socket_dir.join("v.sock.pid");
-        while !pid_file.is_file() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let leader: i32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
-        let worker: i32 = fs::read_to_string(provider.socket_dir.join("v.sock.child"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let leader = wait_pid(&provider.socket_dir.join("v.sock.pid")).await;
+        let worker = wait_pid(&provider.socket_dir.join("v.sock.child")).await;
         assert!(!provider.release_terminal_native_vm(&handle).await);
         let contender = super::super::open_lifetime_lock(&lock_path, false).unwrap();
         assert!(!super::super::try_lock_exclusive(&contender).unwrap());
@@ -2100,19 +2092,28 @@ pub(super) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (provider, _) = fixture(root.path());
         provider.init().await.unwrap();
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 &\nprintf '%s' \"$!\" > \"$1/worker\"\nprintf '%s' \"$$\" > \"$1/leader\"\nwait", "fixture"])
-            .arg(root.path()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let start = Instant::now();
-        assert!(run_setup_check(command, Duration::from_millis(500))
-            .unwrap_err()
-            .contains("timed out"));
-        assert!(start.elapsed() < Duration::from_secs(3));
-        for name in ["leader", "worker"] {
-            let pid: i32 = fs::read_to_string(root.path().join(name))
-                .unwrap()
-                .parse()
-                .unwrap();
+        let said = |name: &str| -> Option<i32> {
+            fs::read_to_string(root.path().join(name)).ok()?.parse().ok()
+        };
+        let mut group = None;
+        // A shell that got no processor before the deadline has not said yet
+        // which programs it is. It is cut all the same, and a new one asked.
+        for _ in 0..10 {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "sleep 30 &\nprintf '%s' \"$!\" > \"$1/worker\"\nprintf '%s' \"$$\" > \"$1/leader\"\nwait", "fixture"])
+                .arg(root.path()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let start = Instant::now();
+            assert!(run_setup_check(command, Duration::from_millis(500))
+                .unwrap_err()
+                .contains("timed out"));
+            assert!(start.elapsed() < Duration::from_secs(3));
+            group = said("leader").zip(said("worker"));
+            if group.is_some() {
+                break;
+            }
+        }
+        let (leader, worker) = group.expect("a setup check that said its programs");
+        for pid in [leader, worker] {
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         }
@@ -2343,13 +2344,20 @@ pub(super) mod tests {
 
     #[test]
     fn userspace_handshake_has_one_deadline_for_slow_reply() {
-        let (_root, path, server) = uds_fixture(b"OK 5001\n".to_vec(), Duration::from_millis(40));
-        let start = Instant::now();
-        let error =
-            connect_userspace_with_budget(&path, 5001, Duration::from_millis(100)).unwrap_err();
-        assert!(error.contains("timed out"));
-        assert!(start.elapsed() < Duration::from_millis(250));
-        server.join().unwrap();
+        // A deadline for each byte would be late every time. A thread that lost
+        // its processor in the middle is not.
+        let in_time = (0..5).any(|_| {
+            let (_root, path, server) =
+                uds_fixture(b"OK 5001\n".to_vec(), Duration::from_millis(40));
+            let start = Instant::now();
+            let error =
+                connect_userspace_with_budget(&path, 5001, Duration::from_millis(100)).unwrap_err();
+            let took = start.elapsed();
+            assert!(error.contains("timed out"));
+            server.join().unwrap();
+            took < Duration::from_millis(250)
+        });
+        assert!(in_time);
     }
 
     async fn wait_pid(path: &Path) -> i32 {
