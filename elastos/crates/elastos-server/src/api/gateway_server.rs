@@ -123,14 +123,15 @@ pub(crate) struct GatewayListeners {
 }
 
 /// Home's open ports. A program that starts at this moment holds a copy of each
-/// open socket until it runs its own code, and Linux keeps a port in use while
-/// any copy listens. So Home stops the listening itself, in every copy: its
-/// next start gets the port at once. Dropped after Home's own copy. A socket that
-/// cannot be duplicated here goes without this aid.
-#[cfg(unix)]
+/// open socket until it runs its own code, and a port stays in use while any
+/// copy listens. So on Linux Home stops the listening itself when it stops, in
+/// every copy, and its next start gets the port at once. Dropped after Home's
+/// own copy. A socket that cannot be duplicated here goes without this aid.
+/// On a Mac a program gets no copy at all, see [`keep_from_new_programs`].
+#[cfg(target_os = "linux")]
 struct OpenPorts(Vec<std::os::fd::OwnedFd>);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl OpenPorts {
     fn of(listeners: &[TcpListener]) -> Self {
         use std::os::fd::AsFd as _;
@@ -141,7 +142,7 @@ impl OpenPorts {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for OpenPorts {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd as _;
@@ -151,6 +152,23 @@ impl Drop for OpenPorts {
         }
     }
 }
+
+/// macOS stops no listener in a copy: `shutdown` refuses one with ENOTCONN. But
+/// from macOS 27 on, a program that starts gets no copy of a socket with this
+/// flag, so the port is free as soon as Home closes it. An older macOS ignores
+/// the flag. There the copy goes when the program runs its own code, and a Home
+/// that starts before that asks for the port again, [`PORT_TRIES`] times in all.
+#[cfg(target_os = "macos")]
+fn keep_from_new_programs(port: &TcpListener) {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `port` is an open socket during this call.
+    unsafe { libc::fcntl(port.as_raw_fd(), libc::F_SETFD, NOT_IN_NEW_PROGRAMS) };
+}
+
+/// `FD_CLOFORK` of the macOS 27 `sys/fcntl.h`, which the libc crate does not
+/// name, and the flag that each socket here has already.
+#[cfg(target_os = "macos")]
+const NOT_IN_NEW_PROGRAMS: libc::c_int = 2 | libc::FD_CLOEXEC;
 
 // Another Home can claim the port between the browser probe and this bind.
 async fn bind_direct_gateway(
@@ -245,6 +263,8 @@ pub(crate) async fn bind_gateway(addr: &str) -> io::Result<GatewayListeners> {
                 error
             }
         })?;
+    #[cfg(target_os = "macos")]
+    listeners.iter().for_each(keep_from_new_programs);
     let addr = if addresses[0].port() == 0 {
         listeners[0].local_addr()?.to_string()
     } else {
@@ -262,7 +282,7 @@ pub(crate) async fn serve_gateway(
     on_ready: Option<fn(&str)>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let open_ports = OpenPorts::of(&listeners);
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
@@ -431,11 +451,11 @@ pub(crate) async fn serve_gateway(
             // Bound stream draining, then cancel the owned HTTP connections.
             connections.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
             // The server is asked first: it takes who already waits, then closes.
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             let server = async {
                 futures_util::future::join(&mut server, async { drop(open_ports) }).await.0
             };
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             let server = &mut server;
             server.await
         }
@@ -834,6 +854,85 @@ mod trusted_gateway_tests {
         .unwrap();
         std::net::TcpListener::bind(address).unwrap();
         drop(copy);
+    }
+
+    /// The same with a real program: it has begun and does not run its own code
+    /// before the port is looked at. In a process of its own, so that it holds
+    /// nothing of another test.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_stopped_home_frees_its_port_while_a_program_still_starts() {
+        use std::io::Read as _;
+        use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+        use std::process::Command;
+        const CHILD: &str = "ELASTOS_TEST_PORT_WHILE_A_PROGRAM_STARTS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        let free_at_once = true;
+        // Asked of a socket of the test, not of Home's.
+        #[cfg(target_os = "macos")]
+        let free_at_once = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            // SAFETY: `socket` is open during both calls.
+            unsafe {
+                libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, NOT_IN_NEW_PROGRAMS);
+                libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) == NOT_IN_NEW_PROGRAMS
+            }
+        };
+        let own = crate::supervisor::claim_lifecycle_tests::OwnGateway::new().await;
+        let root = tempfile::tempdir().unwrap();
+        let bound = bind_gateway(&own.addr).await.unwrap();
+        let address = bound.listeners[0].local_addr().unwrap();
+        let (mut begun, begins) = std::io::pipe().unwrap();
+        let (waits, go) = std::io::pipe().unwrap();
+        let fds = [go.as_raw_fd(), begins.as_raw_fd(), waits.as_raw_fd()];
+        let mut program = Command::new("true");
+        // SAFETY: the closure uses only descriptors that the new process holds.
+        unsafe {
+            program.pre_exec(move || {
+                let [go, begins, waits] = fds;
+                let mut byte = 0u8;
+                libc::close(go);
+                libc::write(begins, (&raw const byte).cast(), 1);
+                libc::read(waits, (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let program = std::thread::spawn(move || {
+            let ended = program.status();
+            drop((begins, waits));
+            ended
+        });
+        begun.read_exact(&mut [0]).unwrap();
+        serve_gateway(
+            bound,
+            None,
+            GatewayCollaborationContext::default(),
+            root.path().join("cache"),
+            root.path().to_owned(),
+            None,
+            assert_home_health(address),
+        )
+        .await
+        .unwrap();
+        let again = std::net::TcpListener::bind(address);
+        assert_eq!(again.is_ok(), free_at_once, "{again:?}");
+        drop((again, go));
+        assert!(program.join().unwrap().unwrap().success());
+        std::net::TcpListener::bind(address).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
