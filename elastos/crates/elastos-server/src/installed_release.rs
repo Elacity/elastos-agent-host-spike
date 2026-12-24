@@ -725,11 +725,11 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
 /// time on Linux ARM64 (musl), and 0.06 instead of 0.32 on an Apple processor.
 /// A development build gains as much.
 pub(crate) fn program_sha256(program: &mut impl Read) -> std::io::Result<String> {
-    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
-    let mut digest = match suite {
-        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider.start(),
-        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider.start(),
+    let sha256 = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
+        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider,
+        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider,
     };
+    let mut digest = sha256.start();
     let mut buffer = [0; 64 * 1024];
     loop {
         let read = program.read(&mut buffer)?;
