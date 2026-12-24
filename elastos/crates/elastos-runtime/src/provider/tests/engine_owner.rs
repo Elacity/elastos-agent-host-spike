@@ -2110,15 +2110,39 @@ async fn r9_warm_probe_starts_immediately_with_a_complete_timeout_budget() {
 
 #[tokio::test]
 async fn r9_launch_work_keeps_the_owner_responsive() {
-    static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Launch preparation is held until the test lets it go, so the order is
+    // certain: the actor must answer while that work is still held, and the
+    // work must not run on this test's (the actor's) executor thread.
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    static LEFT: AtomicBool = AtomicBool::new(false);
+    static ON_EXECUTOR: AtomicBool = AtomicBool::new(false);
+    static EXECUTOR: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            RELEASED.store(true, Ordering::SeqCst);
+        }
+    }
     fn slow_memory() -> Result<
         elastos_common::local_engine::HostMemory,
         elastos_common::local_engine::LocalLlamaFault,
     > {
-        ENTERED.store(true, std::sync::atomic::Ordering::Release);
-        std::thread::sleep(Duration::from_millis(400));
+        if EXECUTOR.get() == Some(&std::thread::current().id()) {
+            // Holding here would stop the executor itself; say so instead.
+            ON_EXECUTOR.store(true, Ordering::SeqCst);
+        } else {
+            ENTERED.store(true, Ordering::SeqCst);
+            while !RELEASED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        LEFT.store(true, Ordering::SeqCst);
         Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
     }
+    EXECUTOR.set(std::thread::current().id()).unwrap();
+    let release = Release;
     let mut fixture = Fixture::new();
     let (requests, receiver) = mpsc::channel(128);
     let owner = EngineOwner {
@@ -2136,12 +2160,12 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
     owner.refresh(&mut fixture.config).await.unwrap();
     let copy = owner.clone();
     let ensure = tokio::spawn(async move { copy.ensure("slot-a").await });
-    let before = Instant::now();
-    while !ENTERED.load(std::sync::atomic::Ordering::Acquire) {
+    while !ENTERED.load(Ordering::SeqCst) {
         assert!(
-            before.elapsed() < Duration::from_millis(200),
+            !ON_EXECUTOR.load(Ordering::SeqCst),
             "launch blocked the actor executor"
         );
+        assert!(!ensure.is_finished(), "ensure ended before launch work");
         tokio::task::yield_now().await;
     }
     let (reply, receive) = oneshot::channel();
@@ -2156,11 +2180,14 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
         .unwrap()
         .unwrap();
     assert!(
-        before.elapsed() < Duration::from_millis(200),
+        !LEFT.load(Ordering::SeqCst),
         "actor waited for blocking launch preparation"
     );
+    // Release(None) waits for the launch in progress, so let it go first.
+    drop(release);
     owner.release(None).await.unwrap();
     assert!(ensure.await.unwrap().is_err());
+    assert!(!ON_EXECUTOR.load(Ordering::SeqCst));
 }
 
 #[cfg(target_os = "linux")]
