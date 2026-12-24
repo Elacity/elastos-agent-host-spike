@@ -9,10 +9,14 @@ use elastos_runtime::auth::{AuthSessionGrantV1, ProofBinding};
 use elastos_server::{api::gateway::*, auth};
 use serde_json::{json, Value};
 use std::process::{Child, Command};
-use std::{env, fs, net::TcpListener, os::unix::process::CommandExt, time::Duration};
+use std::{env, fs, os::unix::process::CommandExt, time::Duration};
 
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
+#[path = "fixtures/copied_program.rs"]
+mod copied_program;
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 /// The guest's file. Its name must not outlive it either.
 const FILE: &str = "tax-return.pdf";
@@ -48,7 +52,7 @@ fn managed_serve_leaves_the_gateway_update_journal_to_its_owner() -> anyhow::Res
     let program = parent.join("program");
     fs::create_dir(&program)?;
     let binary = program.join("elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &binary)?;
+    copied_program::copy_program(env!("CARGO_BIN_EXE_elastos").as_ref(), &binary, 0o755);
     let journal = program.join(".elastos.update-journal.json");
     let record = json!({"schema":"elastos.install-transaction/v3","transaction_id":"a".repeat(32),
         "phase":"committed","binary_basename":"elastos","data_dir":parent,"entries":[]})
@@ -214,17 +218,20 @@ enum End {
     HostKilled,
 }
 
-/// Every file under `dir` that holds `needle` in its bytes or its name, links
-/// not followed. A file that vanished meanwhile holds nothing. Any other error
-/// fails the test, because a scan with a gap proves nothing.
-fn readable_copies(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
-    fn seen<T>(result: std::io::Result<T>) -> Option<T> {
-        match result {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("the scan has a gap: {error}"),
-        }
+/// What a scan of a Home that runs meanwhile reads. A file that vanished holds
+/// nothing. Any other error fails the test, because a scan with a gap proves
+/// nothing.
+fn seen<T>(result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("the scan has a gap: {error}"),
     }
+}
+
+/// Every file under `dir` that holds `needle` in its bytes or its name, links
+/// not followed.
+fn readable_copies(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for item in seen(fs::read_dir(dir)).into_iter().flatten() {
         let item = item.unwrap();
@@ -285,14 +292,16 @@ fn audit_names_no_file(events: &str) {
     assert!(!events.contains(FILE), "{events}");
 }
 
-/// Every file under `root`, by its path below it.
+/// Every file under `root`, by its path below it. Home removes the private copy
+/// of an ended program in its own time, so a folder can vanish meanwhile.
 fn tree(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
-        for item in fs::read_dir(dir).unwrap() {
+        for item in seen(fs::read_dir(dir)).into_iter().flatten() {
             let item = item.unwrap();
-            match item.file_type().unwrap().is_dir() {
-                true => walk(&item.path(), found),
-                false => found.push(item.path()),
+            match seen(item.file_type()).map(|kind| kind.is_dir()) {
+                Some(true) => walk(&item.path(), found),
+                Some(false) => found.push(item.path()),
+                None => {}
             }
         }
     }
@@ -558,7 +567,13 @@ fn run(launch: Launch, end: End) -> anyhow::Result<()> {
         fs::write(runtime_data.join("config.toml"), "dev_mode = true\n")?;
         app_worker::install_binary(&runtime_data);
     }
-    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    // Home answers a launch when the app has started, and a request has 3 s. So
+    // these tests start one Home and its app at a time, not all of them at once.
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
+    // The second start below needs the same port again.
+    let port = held_port::HeldPort::new();
+    let addr = port.addr();
     let mut server = cli(&format!("serve -a {addr} --storage-path storage"), managed);
     // A 3 s HTTP request fits inside the 60 s polling deadline.
     let client = reqwest::blocking::Client::builder()
@@ -601,6 +616,7 @@ fn run(launch: Launch, end: End) -> anyhow::Result<()> {
         .bearer_auth(&token)
         .json(&request)
         .send()?;
+    drop(starting);
     if matches!(launch, Launch::Everyday) {
         assert!(launched.status().is_success(), "{}", launched.text()?);
         assert!(!runtime_data.join("enclaves").exists());
@@ -960,7 +976,9 @@ fn installed_home(end: End) -> anyhow::Result<()> {
         let mut done = cli(args);
         assert!(wait(|| done.0.try_wait().unwrap()).success());
     }
-    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    // The passkeys belong to this address, also after a second start.
+    let port = held_port::HeldPort::new();
+    let addr = port.addr();
     let origin = format!("http://localhost:{}", addr.port());
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -1168,7 +1186,7 @@ fn installed_home(end: End) -> anyhow::Result<()> {
         .flat_map(|mark| readable_copies(&data, mark.as_bytes()))
         // The app worker is a program with the word "Visitor" in it. A kill can
         // leave the copy that ran. Only its exact bytes are left out.
-        .filter(|path| fs::read(path).unwrap() != app_worker::worker_binary())
+        .filter(|path| seen(fs::read(path)).is_some_and(|b| b != app_worker::worker_binary()))
         .map(|path| {
             let path = path.strip_prefix(&data).unwrap();
             // A kill can interrupt a save and leave its unfinished copy.

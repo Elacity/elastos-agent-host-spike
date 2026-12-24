@@ -4,13 +4,15 @@
 
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
-use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -183,17 +185,13 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
     std::fs::create_dir_all(&data_dir).unwrap();
     install_localhost_provider_fixture(&data_dir);
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = held_port::HeldPort::new();
     let mut guard = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_elastos"))
             .args([
                 "serve",
                 "--addr",
-                &format!("127.0.0.1:{port}"),
+                &port.addr().to_string(),
                 "--storage-path",
             ])
             .arg(&storage)

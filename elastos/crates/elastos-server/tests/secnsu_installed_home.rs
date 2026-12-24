@@ -24,6 +24,10 @@ use std::{
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
 use app_worker::WORKER;
+#[path = "fixtures/copied_program.rs"]
+mod copied_program;
+#[path = "fixtures/held_port.rs"]
+mod held_port;
 
 const PHRASE: &str = "  installed Home phrase  ";
 
@@ -94,8 +98,7 @@ fn publisher() -> ed25519_dalek::SigningKey {
 /// component list, signed by the publisher this Home trusts.
 fn sign_release(dir: &Path, components: &[u8], records: Vec<Value>) -> Result<()> {
     let program = dir.join("bin/elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &program)?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+    copied_program::copy_program(env!("CARGO_BIN_EXE_elastos").as_ref(), &program, 0o755);
     let program = program.canonicalize()?;
     let key = publisher();
     let sign = |payload: Value, domain: &str| -> Result<Vec<u8>> {
@@ -339,6 +342,7 @@ struct Gateway {
     dir: PathBuf,
     origin: String,
     log: Arc<Mutex<String>>,
+    _port: held_port::HeldPort,
 }
 
 impl Drop for Gateway {
@@ -374,11 +378,10 @@ impl Gateway {
     }
 
     fn run(home: &Path, dir: &Path, command: &str, ready: &str) -> Result<Self> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
+        let port = held_port::HeldPort::new();
+        let addr = port.addr();
         let mut child = Command::new(dir.join("bin/elastos"))
-            .args([command, "--addr", &format!("127.0.0.1:{port}")])
+            .args([command, "--addr", &addr.to_string()])
             .env("HOME", home)
             .env("XDG_DATA_HOME", home)
             .env("ELASTOS_CARRIER_NETWORK", "direct")
@@ -396,11 +399,13 @@ impl Gateway {
         let mut gateway = Self {
             child,
             dir: dir.to_owned(),
-            origin: format!("http://localhost:{port}"),
+            origin: format!("http://localhost:{}", addr.port()),
             log,
+            _port: port,
         };
         let start = Instant::now();
-        while !gateway.log().contains(ready) {
+        // `serve` says its line just before it listens, so the port has to answer too.
+        while !gateway.log().contains(ready) || std::net::TcpStream::connect(addr).is_err() {
             ensure!(
                 gateway.child.try_wait()?.is_none() && start.elapsed() < Duration::from_secs(90),
                 "Home did not start\n{}",
@@ -767,41 +772,61 @@ fn readable_forms(key: &[u8]) -> Vec<Vec<u8>> {
     ]
 }
 
+/// None when a file or folder of a Home that runs meanwhile is gone.
+fn unless_gone<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Every file in the data folder that holds one of `keys`. The programs and
-/// their private copies are left out; they existed before the keys.
+/// their private copies are left out; they existed before the keys. Home saves
+/// a file under another name first. So a folder in which a file is gone is read
+/// again, and what the file held is found under its last name.
 fn files_holding(dir: &Path, keys: &[&[u8]]) -> Result<Vec<String>> {
     let forms: Vec<Vec<u8>> = keys.iter().flat_map(|key| readable_forms(key)).collect();
-    let mut found = Vec::new();
+    let mut found = std::collections::BTreeSet::new();
     let mut folders = vec![dir.to_owned()];
     while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder)? {
+        let Some(entries) = unless_gone(fs::read_dir(&folder))? else {
+            ensure!(folder != dir, "the data folder is gone");
+            folders.extend(folder.parent().map(Path::to_owned));
+            continue;
+        };
+        for entry in entries {
             let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
+            let kind = unless_gone(entry.file_type())?;
+            if kind.is_some_and(|kind| kind.is_dir()) {
                 if entry.path() != dir.join("bin") && entry.file_name() != "provider-copies" {
                     folders.push(entry.path());
                 }
-            } else if kind.is_file() {
-                let bytes = fs::read(entry.path())?;
+            } else if kind.is_none_or(|kind| kind.is_file()) {
+                let Some(bytes) = unless_gone(fs::read(entry.path()))? else {
+                    folders.push(folder.clone());
+                    break;
+                };
                 if forms
                     .iter()
                     .any(|form| memchr::memmem::find(&bytes, form).is_some())
                 {
-                    found.push(entry.path().display().to_string());
+                    found.insert(entry.path().display().to_string());
                 }
             }
         }
     }
-    Ok(found)
+    Ok(found.into_iter().collect())
 }
 
 /// No file has a plaintext key's name, and both wrapped files are sound.
 fn assert_keys_wrapped(dir: &Path) -> Result<()> {
     fn walk(dir: &Path, found: &mut Vec<String>) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
+        // A folder that is gone holds no key. A name that was there counts.
+        for entry in unless_gone(fs::read_dir(dir))?.into_iter().flatten() {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
+            if unless_gone(entry.file_type())?.is_some_and(|kind| kind.is_dir()) {
                 walk(&path, found)?;
             } else if ["recovery-archive.key", "wallet-key.hex"]
                 .iter()

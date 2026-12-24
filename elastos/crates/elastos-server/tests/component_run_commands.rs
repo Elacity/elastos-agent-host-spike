@@ -471,7 +471,9 @@ fn home_that_answers(data_dir: &Path, app: &Path, open: Option<bool>) -> Says {
     home_that_listens(data_dir, app, open, std::sync::mpsc::channel().0)
 }
 
-/// The same Home, which also passes on the first line of every request.
+/// The same Home, which also passes on the first line of every request, and
+/// after the line of a question whether it is open the session that asked. Every
+/// session that is opened here has a token of its own.
 #[cfg(unix)]
 fn home_that_listens(
     data_dir: &Path,
@@ -489,7 +491,9 @@ fn home_that_listens(
     let mut said = serde_json::json!({"token": "shell", "status": "ok", "path": app,
         "capsules": [name], "externals": [], "request_id": "question"});
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for (count, stream) in listener.incoming().flatten().enumerate() {
+            said["token"] = serde_json::json!(format!("shell-{count}"));
+            let mut session = String::new();
             let mut request = BufReader::new(stream);
             let (mut line, mut length, mut asked) = (String::new(), 0, false);
             let mut first = String::new();
@@ -498,6 +502,9 @@ fn home_that_listens(
                     length = value.trim().parse().unwrap();
                 }
                 asked |= line.contains("/api/security/status");
+                if line.to_lowercase().starts_with("authorization:") {
+                    session = line.trim().to_string();
+                }
                 if first.is_empty() {
                     first = line.trim().to_string();
                 }
@@ -510,6 +517,9 @@ fn home_that_listens(
             // An app's question, which nobody answers.
             let question = first.contains("/api/capability/request");
             said["status"] = serde_json::json!(if question { "pending" } else { "ok" });
+            if asked {
+                first = format!("{first} {session}");
+            }
             let _ = heard.send(first);
             let open = *home_is_open.lock().unwrap();
             let status = match asked && open.is_none() {
@@ -778,7 +788,8 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
             (Some(None), silent),
             (None, "Home does not run any more, so this app has ended."),
         ] {
-            let open = home_that_answers(data_dir, &bundle, Some(true));
+            let (tell, heard) = std::sync::mpsc::channel();
+            let open = home_that_listens(data_dir, &bundle, Some(true), tell);
             let mut app = Command::new(env!("CARGO_BIN_EXE_elastos"))
                 .args(form)
                 .env("HOME", home.path())
@@ -788,9 +799,23 @@ fn an_app_from_the_command_line_ends_when_home_locks_or_goes_away() {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            // Longer than Home is left alone between two questions.
-            std::thread::sleep(Duration::from_secs(3));
-            if app.try_wait().unwrap().is_some() {
+            // A start asks Home in a new session each time. While the app runs,
+            // one session asks again and again. So when a session asks for the
+            // second time, the app was started and Home was asked meanwhile.
+            let limit = Instant::now() + Duration::from_secs(60);
+            let mut sessions = std::collections::HashSet::new();
+            let runs = loop {
+                match heard.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                    Ok(said) if !said.starts_with("POST /api/security/status ") => {}
+                    Ok(said) if sessions.insert(said.clone()) => {}
+                    said => break said.is_ok(),
+                }
+                if app.try_wait().unwrap().is_some() {
+                    break false;
+                }
+            };
+            if !runs || app.try_wait().unwrap().is_some() {
+                let _ = app.kill();
                 let ended = text(&app.wait_with_output().unwrap());
                 panic!("{form:?} ended early {ended}");
             }

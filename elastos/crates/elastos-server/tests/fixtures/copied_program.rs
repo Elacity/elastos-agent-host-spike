@@ -1,0 +1,15 @@
+//! A copy of a program that a test starts afterwards.
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// Copies `from` to `to` in a child process. A file that this process writes is
+/// also open in every child that another test starts meanwhile, until that child
+/// runs its own program, and Linux starts no program that is open for writing.
+/// Here only the short-lived `cp` has it open.
+pub fn copy_program(from: &Path, to: &Path, mode: u32) {
+    let copied = std::process::Command::new("/bin/cp")
+        .args([from, to])
+        .status();
+    assert!(copied.unwrap().success());
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).unwrap();
+}
