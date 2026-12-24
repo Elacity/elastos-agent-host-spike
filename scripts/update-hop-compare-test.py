@@ -22,7 +22,7 @@ import urllib.error
 import subprocess
 import shutil
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("observer", Path(__file__).with_name("update-hop-compare.py"))
@@ -3607,6 +3607,7 @@ class CliFixtureTests(unittest.TestCase):
             with patch.object(observer, "CLI_PREVIOUS_ORIGIN", origin), \
                  patch.object(observer, "CLI_PREVIOUS_ASSETS_ORIGIN", origin + "/releases/download"), \
                  patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer.time, "sleep"), \
                  patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
                 for fault in ("ok", "hash", "length", "chunked", "truncated", "github-404", "github-404-stale", "ipfs-error", "github-error"):
                     with self.subTest(fault=fault):
@@ -3636,6 +3637,11 @@ class CliFixtureTests(unittest.TestCase):
                             self.assertIn(github, reads)
                         if fault == "ok":
                             self.assertIn("/asset", reads)
+                        # Only a busy server and an answer that ends early are read again.
+                        for path, repeated in (("/ipfs/" + binary["cid"], "ipfs-error"), (github, "github-error"), ("/asset", "truncated")):
+                            if path in reads:
+                                self.assertEqual(reads.count(path), 5 if fault in (repeated, "truncated") and path != "/ipfs/" + binary["cid"]
+                                                 or fault == repeated else 1, (fault, path))
         finally:
             server.shutdown()
             server.server_close()
@@ -3695,6 +3701,7 @@ class CliFixtureTests(unittest.TestCase):
                  patch.object(observer, "cli_url_bytes", side_effect=effect if isinstance(effect, Exception) else None,
                               return_value=effect) as github, \
                  patch.object(observer, "cli_host_platform", return_value="aarch64-darwin"), \
+                 patch.object(observer.time, "sleep"), \
                  patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
                 if fault == "ok":
                     observer.cli_fetch_previous_release(cache, output)
@@ -3710,10 +3717,45 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_fetch_previous_release(cache, output)
                     self.assertFalse((cache / artifacts["binary"]["sha256"]).exists())
                     self.assertFalse(list(cache.glob("*.partial")))
-                github.assert_called_once_with(
+                # A busy server is asked five times. Wrong bytes and every other fault end it at once.
+                self.assertEqual(github.call_args_list, [call(
                     observer.CLI_PREVIOUS_ASSETS_ORIGIN + "/v" + release["version"] + "/elastos-aarch64-darwin",
-                    len(signed), item="elastos-aarch64-darwin")
+                    len(signed), item="elastos-aarch64-darwin")] * (5 if fault == "http-error" else 1))
                 self.assertFalse(any(path.startswith("/artifacts/") for path in reads))
+
+    def test_previous_release_download_is_read_again_only_after_a_broken_connection(self):
+        def answer(body, length=None):
+            response = io.BytesIO(body)
+            response.status, response.headers = 200, {"Content-Length": str(len(body) if length is None else length)}
+            return response
+
+        def status(code):
+            return urllib.error.HTTPError("https://example.com", code, "answer", {}, io.BytesIO())
+
+        # A reset while the body is read, a body that ends early, a reset at the start, a timeout, a busy server.
+        torn = answer(b"signed")
+        torn.read = Mock(side_effect=ConnectionResetError("reset by peer"))
+        for name, broken in (("reset", torn), ("early end", answer(b"sig", 6)), ("incomplete", http.client.IncompleteRead(b"s", 5)),
+                             ("refused", urllib.error.URLError(ConnectionResetError("reset by peer"))),
+                             ("timeout", TimeoutError("timed out")), ("busy", status(503))):
+            with self.subTest(broken=name), patch.object(observer.urllib.request, "build_opener") as build, \
+                 patch.object(observer.time, "sleep") as sleep:
+                build.return_value.open.side_effect = [broken, answer(b"signed")]
+                self.assertEqual(observer.cli_origin_bytes("/asset", 6), b"signed")
+                self.assertEqual((build.return_value.open.call_count, sleep.call_args_list), (2, [call(5)]))
+        with patch.object(observer.urllib.request, "build_opener") as build, patch.object(observer.time, "sleep") as sleep:
+            build.return_value.open.side_effect = ConnectionResetError("reset by peer")
+            with self.assertRaises(ConnectionResetError):
+                observer.cli_origin_bytes("/asset", 6)
+            self.assertEqual((build.return_value.open.call_count, sleep.call_count), (5, 4))
+        for name, refused in (("missing", status(404)), ("forbidden", status(403)), ("too long", answer(b"too long")),
+                              ("certificate", urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED]"))):
+            with self.subTest(refused=name), patch.object(observer.urllib.request, "build_opener") as build, \
+                 patch.object(observer.time, "sleep") as sleep:
+                build.return_value.open.side_effect = [refused, answer(b"signed")]
+                with self.assertRaises((OSError, ValueError)):
+                    observer.cli_origin_bytes("/asset", 6)
+                self.assertEqual((build.return_value.open.call_count, sleep.call_count), (1, 0))
 
     def test_previous_release_url_checks_response_bounds_and_closes_streams(self):
         for fault, body, headers, status, message in (

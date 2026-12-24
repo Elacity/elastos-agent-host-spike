@@ -63,8 +63,16 @@ def fetch_source(archive, url, digest, env=None):
         with tempfile.TemporaryDirectory(prefix=".x264-source-", dir=archive.parent) as temporary:
             git = ["git", "-C", temporary]
             subprocess.run([*git, "init", "--bare", "--quiet"], check=True, env=env)
-            subprocess.run([*git, "fetch", "--quiet", "--depth=1", url, X264_COMMIT], check=True, timeout=60,
-                           env=env)
+            for attempt in range(1, len(FETCH_BACKOFF) + 2):
+                try:
+                    subprocess.run([*git, "fetch", "--quiet", "--depth=1", url, X264_COMMIT], check=True, timeout=60,
+                                   env=env)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if attempt > len(FETCH_BACKOFF):
+                        raise
+                    time.sleep(FETCH_BACKOFF[attempt - 1])
+            # What came is checked once, after the fetch, and a wrong commit is not fetched again.
             commit = subprocess.check_output([*git, "rev-parse", "FETCH_HEAD"], text=True, env=env).strip()
             tree = subprocess.check_output([*git, "rev-parse", "FETCH_HEAD^{tree}"], text=True, env=env).strip()
             if commit != X264_COMMIT or tree != X264_TREE:

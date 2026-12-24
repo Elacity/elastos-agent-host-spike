@@ -1882,6 +1882,26 @@ def cli_previous_release(path, pin):
     return payload
 
 
+class BrokenDownload(ValueError):
+    """A download whose connection ended before its last byte."""
+
+
+def cli_again(read):
+    """Read again after a broken connection or a busy server, at most five times in all. The caller
+    compares the bytes with their pin after this, once: other bytes are not read again."""
+    for number in range(1, 6):
+        try:
+            return read()
+        except (OSError, BrokenDownload) as error:  # OSError: also urllib's errors and every timeout
+            refused = error.code not in (408, 429, 500, 502, 503, 504) if isinstance(error, urllib.error.HTTPError) \
+                else "CERTIFICATE_VERIFY_FAILED" in str(error)
+            if refused or number == 5:
+                raise
+            print(f"previous release download: try {number} of 5 failed: {error}", file=sys.stderr, flush=True)
+        time.sleep(5)
+    raise AssertionError("unreachable")
+
+
 def cli_url_bytes(url, limit, item=None):
     """Read bounded bytes through at most five redirects, preserving HTTPS."""
     label = item or url
@@ -1926,14 +1946,15 @@ def cli_url_bytes(url, limit, item=None):
                     need(int(length) <= limit, bound)
                 raw = response.read(limit + 1)
                 need(len(raw) <= limit, bound)
-                need(length is None or len(raw) == int(length), "previous release download " + label + " is truncated")
+                if length is not None and len(raw) != int(length):
+                    raise BrokenDownload("previous release download " + label + " is truncated")
             return raw
         except http.client.HTTPException as error:
-            raise ValueError("previous release download " + label + " failed: " + str(error)) from error
+            raise BrokenDownload("previous release download " + label + " failed: " + str(error)) from error
 
 
 def cli_origin_bytes(path, limit):
-    return cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path)
+    return cli_again(lambda: cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path))
 
 
 def cli_pin_previous_release(path=None):
@@ -2106,8 +2127,9 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
         need(signer_did in CLI_PREVIOUS_SOURCE_REPOSITORIES, "previous release signer has no source repository")
         remote = CLI_PREVIOUS_SOURCE_REPOSITORIES[signer_did]
         print("previous release source: " + signer_did + " -> " + remote + " @ " + source["commit"], file=sys.stderr, flush=True)
-        subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--depth=1", remote, source["commit"]],
-                       cwd=repository, check=True, timeout=300)
+        subprocess.run([sys.executable, "-I", str(repository / "scripts/repeat-download.py"), "--limit", "300", "--total", "600",
+                        "git", "fetch", "--quiet", "--no-tags", "--depth=1", remote, source["commit"]],
+                       cwd=repository, check=True)
         need(subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], cwd=repository, text=True).strip() == source["commit"],
              "previous release source fetch differs from its signed commit")
     need(subprocess.check_output(["git", "rev-parse", source["commit"] + "^{tree}"], cwd=repository, text=True).strip() == source["tree"],
@@ -2189,8 +2211,9 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
                 if error.code != 404 or not asset_name:
                     raise
                 try:
-                    raw = cli_url_bytes(f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
-                                        size or 1024 * 1024, item=asset_name)
+                    raw = cli_again(lambda: cli_url_bytes(
+                        f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
+                        size or 1024 * 1024, item=asset_name))
                 except urllib.error.HTTPError as asset_error:
                     asset_error.close()
                     # Canary releases can lack a GitHub tag. The seed bytes still need the signed size and hash.
