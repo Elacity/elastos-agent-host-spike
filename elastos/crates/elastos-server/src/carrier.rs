@@ -11715,7 +11715,8 @@ pub(crate) mod tests {
     const TEST_REQUEST_NONCE: &str = "fedcba9876543210fedcba9876543210";
     const NONCANONICAL_ALIAS_DID: &str = "did:key:z2DQYePVrytqCLfdq5VSDGtksAZC9NAt75iCed5WwSKKVXt";
 
-    #[tokio::test]
+    // The clock stands still while a task runs, so a late thread changes nothing.
+    #[tokio::test(start_paused = true)]
     async fn peer_did_ticket_answer_wait_outlasts_the_connect_budget() {
         let wait = carrier_ticket_answer_wait(1, Some(1_500), false).unwrap();
         assert!(
@@ -14243,8 +14244,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn carrier_configured_short_lived_bind_waits_for_port_release() {
-        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let bind_addr = occupied.local_addr().unwrap();
+        let bind_addr = port_of_this_process();
+        let occupied = std::net::UdpSocket::bind(bind_addr).unwrap();
         let releasing = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(occupied);
@@ -14348,8 +14349,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let address = wait_for_direct_endpoint_addr(&server).await;
-        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let bind_addr = occupied.local_addr().unwrap();
+        let bind_addr = port_of_this_process();
+        let occupied = std::net::UdpSocket::bind(bind_addr).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
@@ -15583,7 +15584,7 @@ pub(crate) mod tests {
         assert!(drain.task.lock().await.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn carrier_endpoint_drain_retains_task_when_close_waiter_is_cancelled() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
@@ -15700,6 +15701,109 @@ pub(crate) mod tests {
         })
         .await
         .expect("carrier test endpoint never published a direct address")
+    }
+
+    /// An address for a test that must name it before Home takes it. The system
+    /// gives a port of this range to nobody who asks for any free one, and each
+    /// test process has a part of its own. So nobody takes it in between.
+    pub(crate) fn port_of_this_process() -> std::net::SocketAddr {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        const PORTS: u16 = 128;
+        let first = 10_000 + (std::process::id() % 160) as u16 * PORTS;
+        loop {
+            let next = NEXT.fetch_add(1, Ordering::SeqCst);
+            assert!(next < PORTS, "this test process has used all its ports");
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], first + next));
+            if std::net::TcpListener::bind(addr).is_ok() && std::net::UdpSocket::bind(addr).is_ok()
+            {
+                return addr;
+            }
+        }
+    }
+
+    /// Home has closed its listener, or its datagram socket, at `addr`, and the
+    /// next one can have the port. The socket of this process must be gone by
+    /// now. A program that another test starts has a copy of it until its own
+    /// code runs; such a copy may go a moment later.
+    pub(crate) async fn port_is_let_go(addr: std::net::SocketAddr, datagrams: bool) {
+        #[cfg(unix)]
+        for open in std::fs::read_dir("/dev/fd").unwrap() {
+            use std::os::fd::FromRawFd as _;
+            let Ok(fd) = open.unwrap().file_name().to_str().unwrap().parse() else {
+                continue;
+            };
+            // Inspect without owning: the descriptor is never closed here.
+            let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+            let socket = std::mem::ManuallyDrop::new(socket);
+            // Only a stream socket has this option, and a listener has no peer.
+            let stream = socket.nodelay().is_ok();
+            let keeps_port = if datagrams {
+                !stream
+            } else {
+                stream && socket.peer_addr().is_err()
+            };
+            let open = keeps_port && socket.local_addr().is_ok_and(|bound| bound == addr);
+            assert!(!open, "{addr} is open");
+        }
+        let taken = || {
+            if datagrams {
+                std::net::UdpSocket::bind(addr).err()
+            } else {
+                std::net::TcpListener::bind(addr).err()
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(error) = taken() {
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{addr} is still taken"));
+    }
+
+    /// An open socket of this process is named at once. A copy in a program
+    /// that is held between its fork and its exec is waited for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_port_is_let_go_when_only_a_starting_program_had_a_copy() {
+        use futures_util::FutureExt as _;
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        for datagrams in [false, true] {
+            let addr = port_of_this_process();
+            let open: Box<dyn std::any::Any> = if datagrams {
+                Box::new(std::net::UdpSocket::bind(addr).unwrap())
+            } else {
+                Box::new(std::net::TcpListener::bind(addr).unwrap())
+            };
+            let named = std::panic::AssertUnwindSafe(port_is_let_go(addr, datagrams))
+                .catch_unwind()
+                .now_or_never();
+            assert!(named.expect("answered at once").is_err());
+
+            let (mut begun, mut begin) = std::io::pipe().unwrap();
+            let (mut held, mut let_go) = std::io::pipe().unwrap();
+            let program = std::thread::spawn(move || {
+                let mut program = std::process::Command::new("true");
+                unsafe {
+                    program.pre_exec(move || {
+                        begin.write_all(b"1")?;
+                        held.read_exact(&mut [0])
+                    });
+                }
+                program.status().unwrap()
+            });
+            begun.read_exact(&mut [0]).unwrap();
+            drop(open);
+            let free = port_is_let_go(addr, datagrams);
+            tokio::pin!(free);
+            assert!(futures_util::poll!(&mut free).is_pending());
+            let_go.write_all(b"1").unwrap();
+            free.await;
+            assert!(program.join().unwrap().success());
+        }
     }
 
     /// A stall that ends when the same part is read again. The fixture holds
@@ -23083,6 +23187,9 @@ pub(crate) mod tests {
                 .await
                 .insert(topic_name.clone(), test_topic_buffer([], 0));
         }
+        // From here the clock moves only while nobody works. A thread that gets
+        // the processor late does not count as waiting.
+        tokio::time::pause();
         let buffers = state.lock().await.buffers.clone();
         let ticket = holder_ticket.clone();
         let topic = topic_name.clone();
@@ -23103,7 +23210,7 @@ pub(crate) mod tests {
             Arc::downgrade(&registry),
             data_dir.path().to_path_buf(),
         );
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let response = provider
             .send_raw(&serde_json::json!({
                 "op": "fetch",
@@ -23169,6 +23276,9 @@ pub(crate) mod tests {
                 .or_default()
                 .insert("did:key:zNonHolder".to_string());
         }
+        // From here the clock moves only while nobody works. A thread that gets
+        // the processor late does not count as waiting.
+        tokio::time::pause();
         let buffers = state.lock().await.buffers.clone();
         let ticket = holder_ticket.clone();
         let topic = topic_name.clone();
@@ -23190,7 +23300,7 @@ pub(crate) mod tests {
             data_dir.path().to_path_buf(),
         )
         .with_discovery_wait(Duration::from_secs(4));
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let response = provider
             .send_raw(&serde_json::json!({
                 "op": "fetch",
@@ -23250,6 +23360,9 @@ pub(crate) mod tests {
                 .await
                 .insert(topic_name.clone(), test_topic_buffer([stale_message], 0));
         }
+        // From here the clock moves only while nobody works. A thread that gets
+        // the processor late does not count as waiting.
+        tokio::time::pause();
         let buffers = state.lock().await.buffers.clone();
         let ticket = live_ticket.clone();
         let topic = topic_name.clone();
@@ -23655,7 +23768,10 @@ pub(crate) mod tests {
             data_dir.path().to_path_buf(),
         )
         .with_discovery_wait(Duration::from_millis(400));
-        let started = std::time::Instant::now();
+        // From here the clock moves only while nobody works. A thread that gets
+        // the processor late does not count as waiting.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let response = provider
             .send_raw(&serde_json::json!({
                 "op": "fetch",
@@ -25461,7 +25577,10 @@ pub(crate) mod tests {
         for (seed, (case, holders, invoker, expected)) in (130u8..).zip(cases) {
             let (provider, invoker, _registry, _data_dir) =
                 availability_provider_with_announced_holders(seed, cid, holders, invoker).await;
-            let started = std::time::Instant::now();
+            // The clock moves only while nobody works. A thread that gets the
+            // processor late does not count as waiting.
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
             let response = provider.send_raw(&fetch(true)).await.unwrap();
             assert_eq!(response["code"], expected, "{case}: {response}");
             assert!(
@@ -25469,6 +25588,7 @@ pub(crate) mod tests {
                 "{case}: answered after {:?}",
                 started.elapsed()
             );
+            tokio::time::resume();
             let asked = invoker.requests.lock().await.len();
             assert_eq!(
                 asked,
@@ -25481,7 +25601,8 @@ pub(crate) mod tests {
         let (provider, _invoker, _registry, _data_dir) =
             availability_provider_with_announced_holders(140, cid, &[(76, "ticket:a")], refusing())
                 .await;
-        let started = std::time::Instant::now();
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let response = provider.send_raw(&fetch(false)).await.unwrap();
         assert_eq!(response["code"], "carrier_fetch_failed", "{response}");
         assert!(started.elapsed() >= Duration::from_secs(3));
@@ -26350,12 +26471,10 @@ pub(crate) mod tests {
         let key_path = dir.path().join("private-key.pem");
         std::fs::write(&cert_path, cert).unwrap();
         std::fs::write(&key_path, key).unwrap();
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let http = tcp.local_addr().unwrap();
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let discovery = udp.local_addr().unwrap();
-        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let carrier_bind = occupied.local_addr().unwrap();
+        let http = port_of_this_process();
+        let discovery = port_of_this_process();
+        let carrier_bind = port_of_this_process();
+        let occupied = std::net::UdpSocket::bind(carrier_bind).unwrap();
         let mut config = toml::Table::new();
         config.insert(
             "gateway_public_publisher_bootstrap".into(),
@@ -26380,8 +26499,6 @@ pub(crate) mod tests {
             toml::to_string(&config).unwrap(),
         )
         .unwrap();
-        drop(tcp);
-        drop(udp);
         let (sk, did) = elastos_identity::derive_did(&[230u8; 32]);
         let result = start_carrier_node_with_network(
             &sk,
@@ -26400,13 +26517,13 @@ pub(crate) mod tests {
         )
         .await;
         assert!(result.is_err(), "occupied Carrier port must fail startup");
-        // Both service ports must be free when the error is returned. No sleep
-        // and no retry can conceal a detached startup task.
-        let tcp = std::net::TcpListener::bind(http).expect("HTTP released before error");
-        let udp = std::net::UdpSocket::bind(discovery).expect("QAD released before error");
-        drop(tcp);
-        drop(udp);
+        // Home must have closed both service ports when the error is returned. No
+        // sleep and no retry can conceal a detached startup task: its socket is
+        // open in this process.
+        port_is_let_go(http, false).await;
+        port_is_let_go(discovery, true).await;
         drop(occupied);
+        port_is_let_go(carrier_bind, true).await;
         let restarted = start_carrier_node_with_network(
             &sk,
             &did,
@@ -26444,9 +26561,9 @@ pub(crate) mod tests {
             Some(discovery)
         );
         restarted.shutdown().await;
-        std::net::TcpListener::bind(http).expect("HTTP released after shutdown");
-        std::net::TcpListener::bind(portal).expect("captive portal released after shutdown");
-        std::net::UdpSocket::bind(discovery).expect("QAD released after shutdown");
+        port_is_let_go(http, false).await;
+        port_is_let_go(portal, false).await;
+        port_is_let_go(discovery, true).await;
     }
 
     #[tokio::test]
