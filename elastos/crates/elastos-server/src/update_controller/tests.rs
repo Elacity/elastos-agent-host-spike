@@ -12592,11 +12592,12 @@ async fn home_answers_and_opens_its_page_while_it_looks_at_its_apps_after_an_upd
             b"<!doctype html><p>Home</p>".to_vec()
         )
     );
-    wait_for_fixture("the repair did not end", || {
-        !signed_archive_repair_pending(&data)
+    // Home notes the end of the update when the repair's own thread is done.
+    wait_for_fixture("the update did not settle", || {
+        !home_update_unsettled(&data)
     })
     .await;
-    assert!(!home_update_unsettled(&data));
+    assert!(!signed_archive_repair_pending(&data));
 }
 
 /// The look before a repair finds each thing that a repair would change.
