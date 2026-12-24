@@ -2108,66 +2108,28 @@ async fn r9_warm_probe_starts_immediately_with_a_complete_timeout_budget() {
     );
 }
 
-#[tokio::test]
-async fn r9_launch_work_keeps_the_owner_responsive() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    // Launch preparation is held until the test lets it go, so the order is
-    // certain: the actor must answer while that work is still held, and the
-    // work must not run on this test's (the actor's) executor thread.
-    static ENTERED: AtomicBool = AtomicBool::new(false);
-    static RELEASED: AtomicBool = AtomicBool::new(false);
-    static LEFT: AtomicBool = AtomicBool::new(false);
-    static ON_EXECUTOR: AtomicBool = AtomicBool::new(false);
-    static EXECUTOR: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            RELEASED.store(true, Ordering::SeqCst);
-        }
-    }
-    fn slow_memory() -> Result<
-        elastos_common::local_engine::HostMemory,
-        elastos_common::local_engine::LocalLlamaFault,
-    > {
-        if EXECUTOR.get() == Some(&std::thread::current().id()) {
-            // Holding here would stop the executor itself; say so instead.
-            ON_EXECUTOR.store(true, Ordering::SeqCst);
-        } else {
-            ENTERED.store(true, Ordering::SeqCst);
-            while !RELEASED.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        LEFT.store(true, Ordering::SeqCst);
-        Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
-    }
-    EXECUTOR.set(std::thread::current().id()).unwrap();
-    let release = Release;
-    let mut fixture = Fixture::new();
-    let (requests, receiver) = mpsc::channel(128);
-    let owner = EngineOwner {
-        slots: Arc::new(RwLock::new(BTreeMap::new())),
-        requests,
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    };
-    tokio::spawn(actor(
-        receiver,
-        authority(),
-        plain(slow_memory),
-        owner.active.clone(),
-        Default::default(),
-    ));
-    owner.refresh(&mut fixture.config).await.unwrap();
-    let copy = owner.clone();
-    let ensure = tokio::spawn(async move { copy.ensure("slot-a").await });
-    while !ENTERED.load(Ordering::SeqCst) {
-        assert!(
-            !ON_EXECUTOR.load(Ordering::SeqCst),
-            "launch blocked the actor executor"
-        );
-        assert!(!ensure.is_finished(), "ensure ended before launch work");
-        tokio::task::yield_now().await;
-    }
+#[test]
+fn r9_launch_work_keeps_the_owner_responsive() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let test = std::panic::AssertUnwindSafe(|| runtime.block_on(launch_work_is_held()));
+    let outcome = std::panic::catch_unwind(test);
+    // A stuck launch thread must not hold back the failure it caused.
+    runtime.shutdown_background();
+    outcome.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+async fn launch_work_is_held() {
+    // The actor must answer while launch preparation is still held.
+    let HeldStart {
+        gate,
+        fixture: _fixture,
+        owner,
+        mut first,
+        ..
+    } = held_launch::<3>().await;
     let (reply, receive) = oneshot::channel();
     owner
         .requests
@@ -2180,14 +2142,13 @@ async fn r9_launch_work_keeps_the_owner_responsive() {
         .unwrap()
         .unwrap();
     assert!(
-        !LEFT.load(Ordering::SeqCst),
+        matches!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
         "actor waited for blocking launch preparation"
     );
     // Release(None) waits for the launch in progress, so let it go first.
-    drop(release);
+    drop(gate);
     owner.release(None).await.unwrap();
-    assert!(ensure.await.unwrap().is_err());
-    assert!(!ON_EXECUTOR.load(Ordering::SeqCst));
+    assert!(first.await.unwrap().is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -2418,10 +2379,10 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
 
 // Hold launch preparation without starting a confined child. Each test owns a
 // separate gate; Drop releases blocking work even if an assertion fails.
-static R18_ENTERED: [std::sync::atomic::AtomicUsize; 3] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
-static R18_RELEASED: [std::sync::atomic::AtomicBool; 3] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+static R18_ENTERED: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static R18_RELEASED: [std::sync::atomic::AtomicBool; 4] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
 struct HeldLaunch<const N: usize>;
 impl<const N: usize> Drop for HeldLaunch<N> {
     fn drop(&mut self) {
@@ -2431,6 +2392,8 @@ impl<const N: usize> Drop for HeldLaunch<N> {
 fn held_memory<const N: usize>(
 ) -> Result<elastos_common::local_engine::HostMemory, elastos_common::local_engine::LocalLlamaFault>
 {
+    // Panics on the actor's executor thread, which launch work must never hold.
+    tokio::runtime::Handle::current().block_on(async {});
     R18_ENTERED[N].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     while !R18_RELEASED[N].load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
@@ -2495,7 +2458,7 @@ async fn held_launch<const N: usize>() -> HeldStart<N> {
         }
     })
     .await
-    .unwrap();
+    .expect("launch work never reached the memory reader");
     HeldStart {
         gate: guard,
         fixture,
