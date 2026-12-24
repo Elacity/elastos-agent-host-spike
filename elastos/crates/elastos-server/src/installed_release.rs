@@ -723,6 +723,7 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
 /// not on ARM. Home reads the Runtime's program for each app page it checks. For
 /// 156 MB in a release build that takes 0.09 instead of 0.37 seconds of processor
 /// time on Linux ARM64 (musl), and 0.06 instead of 0.32 on an Apple processor.
+/// A development build gains as much.
 pub(crate) fn program_sha256(program: &mut impl Read) -> std::io::Result<String> {
     let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
     let mut digest = match suite {
