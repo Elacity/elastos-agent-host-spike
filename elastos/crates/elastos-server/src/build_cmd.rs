@@ -1182,14 +1182,6 @@ mod tests {
 
     use super::{run, WIT_FILE};
 
-    struct RestoreCwd(PathBuf);
-
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-
     /// A build reads PATH and HOME, which belong to the whole test program. So
     /// builds take turns, also with the tests that set another HOME.
     fn build_lock() -> tokio::sync::MutexGuard<'static, ()> {
@@ -1204,10 +1196,8 @@ mod tests {
 
     fn generated() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let restore = RestoreCwd(std::env::current_dir().unwrap());
-        std::env::set_current_dir(dir.path()).unwrap();
-        elastos_server::init::init_bus2_capsule("hello").unwrap();
-        drop(restore);
+        // The working folder belongs to every test of this program.
+        elastos_server::init::init_bus2_capsule_in(dir.path(), "hello").unwrap();
         let project = dir.path().join("hello");
         (dir, project)
     }
@@ -1854,19 +1844,17 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
         fs::write(root.join("deps/vendor-marker"), "vendored").unwrap();
         for tool in ["cargo", "rustc"] {
             let trap = bin.join(tool);
-            fs::write(
+            crate::test_support::write_from_child(
                 &trap,
                 r#"#!/bin/sh
 : > "$0.called"
 exit 1
 "#,
-            )
-            .unwrap();
-            fs::set_permissions(&trap, fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
         }
         let docker = bin.join("docker");
-        fs::write(&docker, FAKE_DOCKER).unwrap();
-        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&docker, FAKE_DOCKER, 0o755);
         let invoke_with = |pin: &str, extra: &[(&str, &str)]| {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
@@ -2683,10 +2671,7 @@ else:
     fn install_fake_cargo(core: &[u8]) -> FakeCargo {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("cargo");
-        std::fs::write(&script, FAKE_CARGO).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        crate::test_support::write_from_child(&script, FAKE_CARGO, 0o755);
         let core_path = dir.path().join("core.wasm");
         std::fs::write(&core_path, core).unwrap();
         let mut path = std::ffi::OsString::from(dir.path());
