@@ -1599,6 +1599,10 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     //
     // Most updates leave nothing to repair, and finding that out reads every
     // installed program. So look before taking the gate: pages open meanwhile.
+    // A look that finds a whole installation keeps the installation lock until
+    // the gate is taken, so nobody changes in between what it found. Any other
+    // answer is only a reason to repair, and the repair checks all of it again.
+    // Nobody waits for that lock while holding the gate: each attempt is short.
     #[cfg(unix)]
     let (_cutover_write, whole) = {
         let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
@@ -1607,12 +1611,12 @@ pub(crate) async fn repair_signed_archives_after_cutover(
                 let whole = installed_support_is_whole(data, binary, source).await?;
                 (Some(gate.write_owned().await), whole)
             }
-            None => (None, false),
+            None => (None, None),
         }
     };
     #[cfg(not(unix))]
-    let whole = false;
-    let repaired = !whole && repair_installed_support(data, binary, source).await?;
+    let whole = None::<()>;
+    let repaired = whole.is_none() && repair_installed_support(data, binary, source).await?;
     let boot = home_restart().boot.take_if(|boot| boot.data == data);
     Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
 }
@@ -1871,19 +1875,21 @@ async fn repair_installed_support(
     .await
 }
 
-/// True when [`repair_installed_support`] would change nothing.
+/// The installation lock when [`repair_installed_support`] would change nothing.
+/// That stays true for as long as the caller keeps the lock.
 #[cfg(unix)]
 async fn installed_support_is_whole(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<bool> {
-    let _writer = crate::install_transaction::InstallationGuard::acquire(
+) -> Result<Option<crate::install_transaction::InstallationGuard>> {
+    let writer = crate::install_transaction::InstallationGuard::acquire(
         binary
             .parent()
             .context("installed Runtime parent missing")?,
     )?;
-    crate::setup::installed_support_is_whole(data, binary, source).await
+    let whole = crate::setup::installed_support_is_whole(data, binary, source).await?;
+    Ok(whole.then_some(writer))
 }
 
 /// System Update and Undo admit the installed release only after repairing its own

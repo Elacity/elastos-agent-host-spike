@@ -12324,6 +12324,14 @@ async fn published_archives_keep_the_browser_gate_until_repair_finishes() {
         gate.try_read().is_err(),
         "repair did not queue on the original gate"
     );
+    // It found nothing to repair, and no other writer may change that before
+    // it has the gate.
+    let runtime = Path::new(&source.install_path).parent().unwrap();
+    let writer = || crate::install_transaction::InstallationGuard::acquire(runtime);
+    assert!(
+        signed_archive_repair_should_wait(&writer().err().expect("a writer got in")),
+        "what repair found did not hold until it had the gate"
+    );
     assert!(signed_archive_repair_pending(&data));
     drop(reader);
     tokio::time::timeout(Duration::from_secs(5), repair)
@@ -12586,7 +12594,10 @@ async fn a_look_finds_what_a_repair_would_change() {
     let data = fs::canonicalize(&home.data).unwrap();
     let source = installed_source(&data).unwrap();
     let binary = PathBuf::from(&source.install_path);
-    let whole = || installed_support_is_whole(&data, &binary, &source);
+    let whole = || async {
+        let writer = installed_support_is_whole(&data, &binary, &source).await?;
+        anyhow::Ok(writer.is_some())
+    };
     assert!(whole().await.unwrap());
 
     // An interrupted replacement left its folder beside the app.
@@ -12605,6 +12616,79 @@ async fn a_look_finds_what_a_repair_would_change() {
     // The updater of an earlier release keeps no archive of the app.
     take_home_archive(&data);
     assert!(!whole().await.unwrap());
+}
+
+/// Every name in a Home, with all that a page's check compares about it.
+fn names_and_stamps(folder: &Path, all: &mut std::collections::BTreeMap<PathBuf, [i64; 9]>) {
+    let state = fs::symlink_metadata(folder).unwrap();
+    all.insert(
+        folder.to_path_buf(),
+        [
+            state.dev() as i64,
+            state.ino() as i64,
+            state.nlink() as i64,
+            state.len() as i64,
+            i64::from(state.mode()),
+            state.mtime(),
+            state.mtime_nsec(),
+            state.ctime(),
+            state.ctime_nsec(),
+        ],
+    );
+    if state.is_dir() {
+        for entry in fs::read_dir(folder).unwrap() {
+            names_and_stamps(&entry.unwrap().path(), all);
+        }
+    }
+}
+
+/// Pages open while Home looks at its apps after an update. A page is refused
+/// when a file of its app changes between its check and its answer, also when
+/// only the file's link count or times change. So the look only reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_page_opens_during_two_hundred_looks_at_the_apps() {
+    let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+        "home",
+        home_capsule_archive(),
+    );
+    let data = fs::canonicalize(&home.data).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    // The first look makes the installation lock, which stays.
+    let first = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(first.unwrap().is_some());
+
+    // A change in this second could leave the times as they are.
+    crate::setup::wait_until_browser_stamps_are_stable(&data);
+    let (mut before, mut after) = Default::default();
+    names_and_stamps(&data, &mut before);
+    let second = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(second.unwrap().is_some());
+    names_and_stamps(&data, &mut after);
+    assert_eq!(before, after, "a look changed the installation");
+
+    let runtime = tokio::runtime::Handle::current();
+    let looked_at = data.clone();
+    let looks = tokio::task::spawn_blocking(move || {
+        for look in 0..200 {
+            let whole = installed_support_is_whole(&looked_at, &binary, &source);
+            assert!(runtime.block_on(whole).unwrap().is_some(), "look {look}");
+        }
+    });
+    let opened = (
+        axum::http::StatusCode::OK,
+        b"<!doctype html><p>Home</p>".to_vec(),
+    );
+    let mut pages = 0;
+    while !looks.is_finished() {
+        for route in ["/home/", "/home/index.html"] {
+            assert_eq!(page_of(&data, route).await, opened, "{route}, page {pages}");
+            pages += 1;
+        }
+    }
+    looks.await.unwrap();
+    println!("{pages} pages opened during 200 looks");
+    assert!(pages > 0, "no page was asked during the looks");
 }
 
 /// Repair writes `capsules/` while RestartArchives still owns the cutover gate.

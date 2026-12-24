@@ -4398,7 +4398,8 @@ fn installed_support_rows(
 }
 
 /// True when [`repair_installed_support`] would change nothing. This makes the
-/// same checks of every installed component and leaves each of them as it is.
+/// same checks of every installed component and only reads: pages open meanwhile,
+/// and a page is refused when a file of its app changes in any way.
 #[cfg(unix)]
 pub(crate) async fn installed_support_is_whole(
     data_dir: &Path,
@@ -4421,11 +4422,8 @@ pub(crate) async fn installed_support_is_whole(
     if !plan.is_empty() {
         return Ok(false);
     }
-    let context = FirstPartyCarrierContext::Runtime;
-    verify_kept_closures_before_refresh(
-        data_dir, &manifest, &platform, &plan, &records, home, context,
-    )
-    .await?;
+    let replaced = std::collections::BTreeSet::new();
+    verify_kept_release_closures(data_dir, None, &manifest, &replaced, &records).await?;
     Ok(true)
 }
 
@@ -5497,8 +5495,9 @@ fn refuse_unwritable_plan(plan: &[SupportUpdate<'_>], platform: &str) -> anyhow:
 
 /// Hardlink `source` onto `dest`. The closure walk refuses a symlink, so the
 /// overlay refuses one too. A directory is created and its children are linked.
+/// Without a `dest` this refuses the same names and writes nothing.
 #[cfg(unix)]
-fn hardlink_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
+fn hardlink_tree(source: &Path, dest: Option<&Path>) -> anyhow::Result<()> {
     let kind = fs::symlink_metadata(source)?.file_type();
     anyhow::ensure!(
         !kind.is_symlink(),
@@ -5506,10 +5505,13 @@ fn hardlink_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
         source.display()
     );
     if kind.is_dir() {
-        fs::create_dir(dest)?;
+        if let Some(dest) = dest {
+            fs::create_dir(dest)?;
+        }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            hardlink_tree(&entry.path(), &dest.join(entry.file_name()))?;
+            let into = dest.map(|dest| dest.join(entry.file_name()));
+            hardlink_tree(&entry.path(), into.as_deref())?;
         }
         return Ok(());
     }
@@ -5518,7 +5520,9 @@ fn hardlink_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
         "release overlay refuses a special file at {}",
         source.display()
     );
-    fs::hard_link(source, dest)?;
+    if let Some(dest) = dest {
+        fs::hard_link(source, dest)?;
+    }
     Ok(())
 }
 
@@ -5536,8 +5540,10 @@ fn discard_overlay_entry(path: &Path) -> anyhow::Result<()> {
 /// Stage wins when both trees have the same archive name. The installed cache
 /// keeps every digest the stage does not replace.
 #[cfg(unix)]
-fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(dest)?;
+fn merge_hardlinked_files(source: &Path, dest: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(dest) = dest {
+        fs::create_dir_all(dest)?;
+    }
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -5546,7 +5552,9 @@ fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
             "release archive cache holds a non-file at {}",
             entry.path().display()
         );
-        let into = dest.join(entry.file_name());
+        let Some(into) = dest.map(|dest| dest.join(entry.file_name())) else {
+            continue;
+        };
         if into.exists() {
             fs::remove_file(&into)?;
         }
@@ -5612,7 +5620,7 @@ fn passive_libexec_content(component: &Component, platform: &str) -> bool {
 #[cfg(unix)]
 fn copy_capsule_layer(
     source: &Path,
-    dest: &Path,
+    dest: Option<&Path>,
     replace: bool,
     release: &ComponentsManifest,
 ) -> anyhow::Result<()> {
@@ -5622,9 +5630,9 @@ fn copy_capsule_layer(
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
-        let into = dest.join(&name);
+        let into = dest.map(|dest| dest.join(&name));
         if name == ".archives" {
-            merge_hardlinked_files(&entry.path(), &into)?;
+            merge_hardlinked_files(&entry.path(), into.as_deref())?;
             continue;
         }
         let member =
@@ -5636,13 +5644,13 @@ fn copy_capsule_layer(
         if !member {
             continue;
         }
-        if into.exists() {
+        if let Some(into) = into.as_deref().filter(|into| into.exists()) {
             if !replace {
                 continue;
             }
-            discard_overlay_entry(&into)?;
+            discard_overlay_entry(into)?;
         }
-        hardlink_tree(&entry.path(), &into)?;
+        hardlink_tree(&entry.path(), into.as_deref())?;
     }
     Ok(())
 }
@@ -5659,8 +5667,8 @@ fn overlay_release_capsules(
     let overlay = tempfile::tempdir_in(data_dir)?;
     let dest = overlay.path().join("capsules");
     fs::create_dir(&dest)?;
-    copy_capsule_layer(&data_dir.join("capsules"), &dest, false, release)?;
-    copy_capsule_layer(&stage.join("capsules"), &dest, true, release)?;
+    copy_capsule_layer(&data_dir.join("capsules"), Some(&dest), false, release)?;
+    copy_capsule_layer(&stage.join("capsules"), Some(&dest), true, release)?;
     Ok(overlay)
 }
 
@@ -5670,10 +5678,14 @@ fn overlay_release_capsules(
 /// installed capsules overlaid by the staged tree. Planned artifacts were
 /// closed when they were extracted. A name the next release cannot resolve is
 /// refused when its capsule is part of the checked tree.
+///
+/// Without a stage nothing is replaced, so the installed capsules are judged
+/// where they are. A link to a file changes its link count and time, and a page
+/// that Home is opening then finds its own files changed.
 #[cfg(unix)]
 async fn verify_kept_release_closures(
     data_dir: &Path,
-    stage: &Path,
+    stage: Option<&Path>,
     new: &ComponentsManifest,
     artifacts: &std::collections::BTreeSet<String>,
     records: &crate::capsule_record::UpdateRecords,
@@ -5683,8 +5695,14 @@ async fn verify_kept_release_closures(
         .pins
         .as_deref()
         .ok_or(crate::capsule_record::UpdateRequired)?;
-    let overlay = overlay_release_capsules(data_dir, stage, new)?;
-    let store = overlay.path();
+    let overlay = match stage {
+        Some(stage) => Some(overlay_release_capsules(data_dir, stage, new)?),
+        None => {
+            copy_capsule_layer(&data_dir.join("capsules"), None, false, new)?;
+            None
+        }
+    };
+    let store = overlay.as_ref().map_or(data_dir, |overlay| overlay.path());
     for name in new.external.keys() {
         if name == browser_vm_image::NAME {
             continue;
@@ -5812,7 +5830,7 @@ async fn verify_kept_closures_before_refresh(
         .filter(|item| item.artifact)
         .map(|item| item.name.to_string())
         .collect();
-    verify_kept_release_closures(data_dir, stage.path(), new, &artifacts, records).await?;
+    verify_kept_release_closures(data_dir, Some(stage.path()), new, &artifacts, records).await?;
     Ok(without_storage)
 }
 
@@ -6228,7 +6246,7 @@ pub(crate) async fn stage_planned_update_support(
     });
     verify_kept_release_closures(
         data_dir,
-        stage.path(),
+        Some(stage.path()),
         &plan.manifest,
         &plan.artifacts,
         records,
