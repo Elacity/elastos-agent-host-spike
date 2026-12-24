@@ -55,5 +55,11 @@ child.on("close", (code, signal) => {
     try { writeSync(3, `${JSON.stringify({ type: "worker:signal", data: { signal } })}\n`); }
     catch (error) { if (error.code !== "EPIPE") throw error; }
   }
-  process.exitCode = browserRun.finish(code ?? 1);
+  // Too many relaunches fail the run beside whatever its tests say, so the supervisor hears of it.
+  const tooManyRelaunches = browserRun.finish(0) !== 0;
+  if (tooManyRelaunches && events === 3) {
+    try { writeSync(3, `${JSON.stringify({ type: "worker:relaunch-limit" })}\n`); }
+    catch (error) { if (error.code !== "EPIPE") throw error; }
+  }
+  process.exitCode = tooManyRelaunches ? 1 : code ?? 1;
 });

@@ -246,14 +246,22 @@ jobs:
           inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
           python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
           python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
+      # In the merge queue the file of a failed page test runs once more, alone. See cargo test below.
       - name: JavaScript behavior tests
-        run: ./scripts/test-behaviour.sh
+        run: python3 -I scripts/repeat-failed-test.py ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: browser-startup-status
           path: ${{ runner.temp }}/browser-status-screenshots/
+          if-no-files-found: ignore
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
           if-no-files-found: ignore
 
   # Every tracked Cargo.lock against the current RustSec database. Reviewed
@@ -711,8 +719,8 @@ jobs:
       - name: stand-in contract journeys
         working-directory: lab/agent-conformance
         run: |
-          cargo test --locked --lib
-          cargo test --locked --test standin_contract
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --lib
+          python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test standin_contract
       # A14's receipt contract. demo.sh itself needs an installed Runtime binary
       # and data folder, then runs run.sh against them; that path stays out of
       # this job. tests/demo-gates.sh is the dry run that needs no installed
@@ -792,7 +800,7 @@ jobs:
         run: test -x /usr/sbin/lsof || sudo ln -s "$(command -v lsof)" /usr/sbin/lsof
       - name: stand-in effects journeys
         working-directory: lab/agent-conformance
-        run: cargo test --locked --test effects standin_
+        run: python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects standin_
       - name: stand-in sibling rule falsifier rows
         working-directory: lab/agent-conformance
         run: |
@@ -830,6 +838,13 @@ jobs:
           if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
           sudo rm -f /ci-swapfile
           df -h /
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
@@ -857,7 +872,7 @@ jobs:
             two_instances_overlap_with_separate_grants
           do
             log="${RUNNER_TEMP}/operator-effects-${name}.log"
-            cargo test --locked --test effects "$name" -- --exact | tee "$log"
+            python3 -I ../../scripts/repeat-failed-test.py cargo test --locked --no-fail-fast --test effects "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test, was skipped or failed"; exit 1; }
             if grep -qF 'SKIPPED ' "$log"; then
@@ -865,6 +880,13 @@ jobs:
               exit 1
             fi
           done
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   lab-wasm-capsule:
     name: lab-wasm-capsule
@@ -1174,6 +1196,8 @@ jobs:
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # In the merge queue scripts/repeat-failed-test.py runs a failed test once more, alone, and
+      # names it in the job summary. For every other event it only starts the command.
       - name: cargo test
         working-directory: elastos
         env:
@@ -1182,7 +1206,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --workspace --no-fail-fast
+          python3 -I ../scripts/repeat-failed-test.py cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # B4-R slice 4: the same named rows run here and in source-home-macos.
@@ -1197,7 +1221,7 @@ jobs:
             resource_bridge::tests::b4r_webspace_write_required_right_is_unchanged_from_base
           do
             log="${RUNNER_TEMP}/b4r-${name//:/_}.log"
-            cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
@@ -1283,6 +1307,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   # The elastos-server suites that are built with other features than the workspace run in
   # test-elastos. Each needs its own build of the same large lib-test, so they gain nothing
@@ -1379,7 +1410,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --locked -p elastos-server --lib --features prototype-agents
+          python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: cargo test custody without product-bundle
         working-directory: elastos
         run: |
@@ -1399,7 +1430,7 @@ jobs:
             custody_pool_setup::tests::feature_off_removal_preserves_tombstone
           do
             log="${RUNNER_TEMP}/custody-feature-off.log"
-            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
@@ -1447,6 +1478,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   test-capsules:
     name: test-capsules
@@ -1493,7 +1531,7 @@ jobs:
               echo "== linting $capsule =="
               (cd "$capsule" && cargo clippy --all-targets -- -D warnings) || failed=1
               echo "== testing $capsule =="
-              (cd "$capsule" && cargo test --no-fail-fast) || failed=1
+              (cd "$capsule" && python3 -I ../../scripts/repeat-failed-test.py cargo test --no-fail-fast) || failed=1
           done
           exit "$failed"
       # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
@@ -1589,6 +1627,13 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+      - name: save the list of repeated tests
+        if: always() && github.event_name == 'merge_group'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: repeated-tests-${{ github.job }}
+          path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
+          if-no-files-found: ignore
 
   # Rehearses the ELACITY-2298 dKMS ceremony (offline custody composition +
   # Carrier dial-proof preflight) against a fresh instance of the

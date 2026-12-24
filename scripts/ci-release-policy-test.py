@@ -1792,7 +1792,8 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(second[:6], first[:6])
         self.assertEqual([title(step) for step in second[11:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
-                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
+                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential",
+                          "save the list of repeated tests"])
         allow = second[6]
         self.assertEqual(field(allow, "if"), "runner.environment == 'github-hosted'")
         self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
@@ -1847,7 +1848,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("        run: |\n" + join, named("lab-standin", "generated Bus v2 scaffold journey"))
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
         self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
-        self.assertEqual(order[-2:], [report, remove])
+        self.assertEqual(order[-3:], [report, remove, "save the list of repeated tests"])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
