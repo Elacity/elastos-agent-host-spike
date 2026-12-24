@@ -10,12 +10,24 @@ globalThis.document = {
   addEventListener() {},
 };
 globalThis.window = { innerWidth: 1440, innerHeight: 900, addEventListener() {}, matchMedia: () => ({ matches: false }) };
-const { desktopPositionForTarget, rememberRecentTarget, sendWaitingHomeState, setDesktopIconsVisible, shellState } =
-  await import("../capsules/home-gui/browser/shell-core.js");
+// The same address as in shell-windows.js, so both hold one shell state.
+const { desktopPositionForTarget, initializeRecentTargets, rememberRecentTarget, sendWaitingHomeState, setDesktopIconsVisible,
+  shellState } = await import("../capsules/home-gui/browser/shell-core.js?v=home-20261101d");
+const { cleanupBeforeUnload } = await import("../capsules/home-gui/browser/shell-windows.js");
+shellState.browserContextId = `browser:${"a".repeat(32)}`;
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
-// Home as the page meets it: each save is kept when the test lets it arrive.
+// Home as the page meets it: each save is kept when the test lets it arrive, a
+// layout or session not over a later one of the same browser. That Home itself
+// does so: test_home_browser_state_keeps_the_later_change_of_a_browser.
+function keep(kept, body) {
+  for (const [part, value] of Object.entries(body)) {
+    const [sent, last] = [value?.saved, kept[part]?.saved];
+    if (!(sent && last && sent.by === last.by && sent.at < last.at)) kept[part] = value;
+  }
+}
+
 function home(t, principalId = "person:one") {
   const targets = ["library", "wallet", "documents", "system"].map(target => ({ target, title: target, role: "app" }));
   shellState.currentSummary = { targets };
@@ -31,9 +43,10 @@ function home(t, principalId = "person:one") {
     sent += 1;
     underway.push({
       body: JSON.parse(init.body),
-      arrive() { Object.assign(kept, this.body); resolve(new Response("{}", { status: 200 })); },
+      arrive() { keep(kept, this.body); resolve(new Response(JSON.stringify(kept), { status: 200 })); },
       fail() { reject(new TypeError("Home did not answer")); },
     });
+    init.signal.addEventListener("abort", () => reject(init.signal.reason));
   }));
   return { kept, underway, sent: () => sent };
 }
@@ -57,7 +70,9 @@ test("Home keeps a person's last change, in whatever order saves under way arriv
       rememberRecentTarget("wallet");
       await settle(underway, take);
       assert.equal(kept.layout.desktopIconsVisible, false, "the icons stay hidden");
-      assert.deepEqual(kept.layout, JSON.parse(JSON.stringify(shellState.shellLayoutState)));
+      const { saved, ...layout } = kept.layout;
+      assert.deepEqual(layout, JSON.parse(JSON.stringify(shellState.shellLayoutState)));
+      assert.equal(saved.by, shellState.browserContextId);
       assert.deepEqual(kept.recent_targets, ["wallet"], "another part of the state is not lost");
       assert.equal(sent(), 2, "one save travels at a time, and the changes made meanwhile follow together");
     });
@@ -75,17 +90,62 @@ test("a save that fails does not hold back the next one", async t => {
   assert.equal(kept.layout.desktopIconsVisible, false);
 });
 
-test("a waiting change leaves with a page that closes", async t => {
-  const { underway } = home(t);
+test("a waiting change leaves with a page that closes, and an earlier save that arrives later does not replace it", async t => {
+  for (const [name, take] of [["oldest first", list => list.shift()], ["newest first", list => list.pop()]]) {
+    await t.test(name, async t => {
+      const { kept, underway } = home(t);
+      shellState.extraDesktops = ["desk-2"];
+      desktopPositionForTarget("library", 0);
+      setDesktopIconsVisible(false);
+      assert.equal(underway.length, 1);
+      cleanupBeforeUnload();
+      assert.equal(underway.length, 2);
+      assert.equal(underway[1].body.layout.desktopIconsVisible, false);
+      assert.deepEqual(underway[1].body.session.desktops, ["desk-2"]);
+      sendWaitingHomeState();
+      assert.equal(underway.length, 2, "nothing waits any more");
+      await settle(underway, take);
+      assert.equal(kept.layout.desktopIconsVisible, false, "the icons stay hidden");
+    });
+  }
+});
+
+test("a save that got no answer in time does not replace the next one when it still arrives", async t => {
+  const { kept, underway } = home(t);
+  const limits = [];
+  t.mock.method(AbortSignal, "timeout", limit => {
+    assert.equal(limit, 30_000);
+    limits.push(new AbortController());
+    return limits.at(-1).signal;
+  });
   desktopPositionForTarget("library", 0);
   setDesktopIconsVisible(false);
   assert.equal(underway.length, 1);
-  sendWaitingHomeState();
+  limits[0].abort(new DOMException("no answer in time", "TimeoutError"));
+  await turn();
   assert.equal(underway.length, 2);
-  assert.equal(underway[1].body.layout.desktopIconsVisible, false);
-  sendWaitingHomeState();
-  assert.equal(underway.length, 2, "nothing waits any more");
+  await settle(underway, list => list.pop());
+  assert.equal(kept.layout.desktopIconsVisible, false, "the icons stay hidden");
+});
+
+test("a change is later than what Home keeps, also after the clock was set back", async t => {
+  const { kept, underway } = home(t);
+  const saved = at => ({ by: shellState.browserContextId, at });
+  const later = Date.now() + 86_400_000;
+  // What Home keeps when the page opens...
+  const layout = { desktopIconsVisible: true, saved: saved(later) };
+  Object.assign(kept, { layout });
+  initializeRecentTargets({ ...shellState.currentSummary, browser_state: { principal_id: "person:one", layout } });
+  setDesktopIconsVisible(false);
   await settle(underway, list => list.shift());
+  assert.equal(kept.layout.desktopIconsVisible, false);
+  // ...and what another tab of this browser saved since, once Home answered.
+  kept.layout.saved = saved(later + 1000);
+  rememberRecentTarget("wallet");
+  await settle(underway, list => list.shift());
+  setDesktopIconsVisible(true);
+  await settle(underway, list => list.shift());
+  assert.equal(kept.layout.desktopIconsVisible, true);
 });
 
 test("a waiting change is never saved for another person", async t => {

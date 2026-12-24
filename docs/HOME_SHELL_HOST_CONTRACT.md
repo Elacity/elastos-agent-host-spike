@@ -74,6 +74,8 @@ capability, proof, launch fact, routing input, or authorization decision, and it
 is not added as a Runtime Home summary fact. The browser-state session payload
 stays in the principal’s browser-state.json file; Runtime encrypts writes after
 principal-root protection exists, and earlier writes can contain plain JSON.
+The saved layout and session carry the identifier and the time of the change, so
+an earlier change that arrives late does not replace a later one of that browser.
 The GUI neither reads nor writes browser storage and will not restore or persist a
 window session until this checked handoff succeeds.
 

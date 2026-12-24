@@ -14643,6 +14643,60 @@ async fn test_home_browser_state_isolated_by_verified_principal() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    let app = gateway_router(test_state(dir.path()));
+    let part = |name: &str, saved: serde_json::Value| json!({ "name": name, "windows": [{ "target": "system" }], "saved": saved });
+    let of = |by: &str, at: u64| json!({ "by": by, "at": at });
+    for (name, saved, kept) in [
+        ("later", of("browser:a", 2), "later"),
+        ("earlier, arrived last", of("browser:a", 1), "later"),
+        ("another browser", of("browser:b", 1), "another browser"),
+        ("its next", of("browser:b", 2), "its next"),
+        ("without a time", json!(null), "without a time"),
+    ] {
+        let (status, answer) = home_test_post_json(
+            &app,
+            "/api/apps/home/state",
+            &authority.home_token,
+            "http://localhost:61180",
+            json!({
+                "layout": part(name, saved.clone()),
+                "session": part(name, saved),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        let (_, stored) = home_test_get_json(
+            &app,
+            "/api/apps/home/state",
+            &authority.home_token,
+            "http://localhost:61180",
+        )
+        .await;
+        for state in [&answer, &stored] {
+            assert_eq!(state["layout"]["name"], kept, "{name}");
+            assert_eq!(state["session"]["name"], kept, "{name}");
+        }
+    }
+    // The later change closed the last window; the earlier one arrives after it.
+    for (windows, at) in [(json!([]), 2), (json!([{ "target": "system" }]), 1)] {
+        let (_, answer) = home_test_post_json(
+            &app,
+            "/api/apps/home/state",
+            &authority.home_token,
+            "http://localhost:61180",
+            json!({ "session": { "windows": windows, "saved": of("browser:c", at) } }),
+        )
+        .await;
+        assert_eq!(answer["session"]["windows"], json!([]), "{at}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_home_browser_state_read_fallbacks_do_not_overwrite_protected_state() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
