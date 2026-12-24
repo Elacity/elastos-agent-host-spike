@@ -333,8 +333,7 @@ fn checked_contract(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<St
     let mut pins = Vec::new();
     for id in manifest.wit_interfaces.keys() {
         let pkg = elastos_common::pinned_wit_package(id).expect("validated pin");
-        let folder = id.trim_start_matches("elastos:").replace('@', "-");
-        let path = format!("wit/{folder}/package.wit");
+        let path = pkg.project_path();
         let bytes = read_wit(&dir.join(&path), pkg.wit_bytes.len())
             .map_err(|e| anyhow::anyhow!("Cannot read {path} for {id} ({})", e.kind()))?;
         if bytes != pkg.wit_bytes {
@@ -404,7 +403,8 @@ fn encode_and_scan(core: &[u8], contract: &str, forbidden: &[String]) -> anyhow:
     if elastos_module_record::module_record_sections(core)? != 0 {
         return Err(elastos_module_record::ModuleRecordError::DuplicateRecordSection.into());
     }
-    let component = encode::componentize_core(core, Some(contract))?;
+    let component =
+        encode::componentize_core(core, Some(contract)).map_err(name_the_missing_pin)?;
     // The Runtime's own check, so a build never reports a component that Home would refuse.
     if contract == ELASTOS_BUS_V2_CONTRACT {
         elastos_server::validate_component_imports_for_contract(&component, contract)
@@ -412,6 +412,24 @@ fn encode_and_scan(core: &[u8], contract: &str, forbidden: &[String]) -> anyhow:
     }
     scan_forbidden_host_paths(&component, forbidden)?;
     Ok(component)
+}
+
+/// An app that uses an interface its manifest does not name: say what to add.
+fn name_the_missing_pin(error: anyhow::Error) -> anyhow::Error {
+    let said = error.to_string();
+    let import = said
+        .strip_prefix("component import ")
+        .and_then(|rest| rest.strip_suffix(" is not pinned"));
+    let packages = elastos_common::PINNED_WIT_PACKAGES;
+    let package = import.and_then(|name| packages.iter().find(|package| package.holds(name)));
+    let Some(id) = package.map(|package| package.pin_id) else {
+        return error;
+    };
+    let digest = elastos_common::wit_interface_sha256(id).expect("a pinned package");
+    anyhow::anyhow!(
+        "{said}. If the app needs it, add this line to wit_interfaces in capsule.json: \
+         \"{id}\": \"{digest}\""
+    )
 }
 
 /// Open each relative directory through its parent's handle. A source icon
@@ -1163,6 +1181,21 @@ fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
     anyhow::anyhow!("cargo {verb} failed: {detail}")
 }
 
+/// The project as it was before the interface packages: one file, one digest.
+/// The committed test program is built for that interface.
+#[cfg(test)]
+pub(crate) fn pin_whole(dir: &Path) {
+    let file = dir.join("capsule.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("wit_interfaces");
+    m["bus_contract"] = ELASTOS_BUS_V2_CONTRACT.into();
+    m["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+    std::fs::write(file, m.to_string()).unwrap();
+    std::fs::remove_dir_all(dir.join("wit")).unwrap();
+    std::fs::create_dir(dir.join("wit")).unwrap();
+    std::fs::write(dir.join(WIT_FILE), BUS_V2_WIT).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn pin_core(dir: &Path) {
     let file = dir.join("capsule.json");
@@ -1170,6 +1203,7 @@ pub(crate) fn pin_core(dir: &Path) {
     let keys = m.as_object_mut().unwrap();
     keys.remove("bus_contract");
     keys.remove("wit_world_sha256");
+    keys.remove("wit_interfaces");
     let id = "elastos:core@0.1";
     m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
     std::fs::write(file, m.to_string()).unwrap();
@@ -1199,6 +1233,7 @@ mod tests {
         // The working folder belongs to every test of this program.
         elastos_server::init::init_bus2_capsule_in(dir.path(), "hello").unwrap();
         let project = dir.path().join("hello");
+        super::pin_whole(&project);
         (dir, project)
     }
 
@@ -1247,6 +1282,10 @@ mod tests {
         let (_dir, project) = generated();
         super::pin_core(&project);
         let path = project.join("wit/core-0.1");
+        assert_eq!(
+            run(project.clone()).unwrap_err().to_string(),
+            "Cannot read wit/core-0.1/package.wit for elastos:core@0.1 (entity not found)"
+        );
         std::fs::create_dir(&path).unwrap();
         let file = path.join("package.wit");
         let wit = include_bytes!("../../../wit/packages/core-0.1/package.wit");
@@ -1255,6 +1294,30 @@ mod tests {
         std::fs::write(file, &wit[1..]).unwrap();
         let expected = "wit/core-0.1/package.wit does not match elastos:core@0.1";
         assert_eq!(run(project).unwrap_err().to_string(), expected);
+    }
+
+    #[test]
+    fn a_build_says_which_interface_is_missing_from_the_manifest() {
+        let named = |import: &str| {
+            let error = anyhow::anyhow!("component import {import} is not pinned");
+            super::name_the_missing_pin(error).to_string()
+        };
+        let digest = elastos_common::wit_interface_sha256("elastos:modules@0.1").unwrap();
+        assert_eq!(
+            named("elastos:modules/modules@0.1.0"),
+            format!(
+                "component import elastos:modules/modules@0.1.0 is not pinned. If the app needs \
+                 it, add this line to wit_interfaces in capsule.json: \
+                 \"elastos:modules@0.1\": \"{digest}\""
+            )
+        );
+        // No package holds these, so there is no line that would help.
+        for import in ["elastos:bus/ui@2.0.0", "wasi:cli/run@0.2.0"] {
+            assert_eq!(
+                named(import),
+                format!("component import {import} is not pinned")
+            );
+        }
     }
 
     #[test]
@@ -3342,6 +3405,7 @@ fail("unexpected cargo command " + command)
             std::env::set_var("CARGO_TARGET_DIR", "not-a-temporary-target");
             let _cargo = install_fake_cargo(&bus_v2_core());
             elastos_server::init::init_bus2_capsule("hello").unwrap();
+            super::pin_whole(Path::new("hello"));
             run(PathBuf::from("hello")).unwrap();
             let wasm = std::fs::read("hello/hello.component.wasm").unwrap();
             assert_eq!(&wasm[..8], b"\0asm\x0d\x00\x01\x00");
@@ -3389,6 +3453,7 @@ fail("unexpected cargo command " + command)
         if std::env::var_os(CHILD).is_some() {
             let _cargo = install_fake_cargo(&bus_v2_core());
             elastos_server::init::init_bus2_capsule("hello").unwrap();
+            super::pin_whole(Path::new("hello"));
             let project = std::fs::canonicalize("hello").unwrap();
             let scratch = project.join("scratch");
             std::fs::create_dir(&scratch).unwrap();

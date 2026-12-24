@@ -64,7 +64,12 @@ async fn resident_route_child() {
     let pending = Arc::new(PendingRequestStore::new(audit.clone()));
     let providers = Arc::new(ProviderRegistry::new());
     runtime
-        .set_provider_registry(providers, manager.clone(), pending.clone(), child.clone())
+        .set_provider_registry(
+            providers.clone(),
+            manager.clone(),
+            pending.clone(),
+            child.clone(),
+        )
         .await;
     let app = crate::api::server::build_router(crate::api::server::ServerConfig {
         runtime,
@@ -304,6 +309,94 @@ async fn two_process_home(
     (child, coords, stager)
 }
 
+/// A program that asks to read `right` as soon as it runs.
+fn asks_for(right: &str) -> Vec<u8> {
+    wat::parse_str(
+        include_str!("../../../../../tests/fixtures/components/v2-grant.wat")
+            .replace(
+                "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
+                right,
+            )
+            .replace("i32.const 57", &format!("i32.const {}", right.len()))
+            // Home takes a program's own calls only by the interface's names.
+            .replace(
+                "(import \"host\" ",
+                "(import \"elastos:bus/capabilities@2.0.0\" ",
+            )
+            .replace(
+                "(with \"host\" ",
+                "(with \"elastos:bus/capabilities@2.0.0\" ",
+            ),
+    )
+    .unwrap()
+}
+
+/// The owner of this Home has no Profile. An app of theirs, running in the
+/// other process, asks for their conversations. The card is theirs, and their
+/// yes ends the question.
+#[tokio::test]
+async fn an_app_can_ask_a_person_without_a_profile_for_their_conversations() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let owner = passkey_authority(root);
+    let inbox = app_token_for_authority(root, INBOX_CAPSULE_ID, &owner);
+    approve(root, false);
+    std::fs::write(
+        root.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+    let (_child, _coords, stager) = two_process_home(root).await;
+    let right = crate::provider_resource::ASSISTANT_WORKSPACE;
+    let manifest = v2_manifest("reader", json!([{"resource": right, "actions": ["read"]}]));
+    let cid = stage_app(&stager, root, manifest, asks_for(right)).await;
+    let app = gateway_router(test_state(root));
+    let opened = "/api/apps/home/launch/resident";
+    let (status, launched) = post_gateway(&app, opened, Some(&owner.home_token), &cid, false).await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    let cards = async || -> Vec<Value> {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri("/api/apps/inbox/summary")
+            .header("x-elastos-home-token", &inbox)
+            .body(Body::empty())
+            .unwrap();
+        let summary = app.clone().oneshot(request).await.unwrap().into_body();
+        let summary = axum::body::to_bytes(summary, usize::MAX).await.unwrap();
+        let mut summary: Value = serde_json::from_slice(&summary).unwrap();
+        let entries = summary["notifications"]["entries"].take();
+        let entries = entries.as_array().unwrap().iter();
+        let cards = entries.filter(|entry| entry["kind"] == "capability_request");
+        cards.cloned().collect()
+    };
+    let card = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(card) = cards().await.pop() {
+                break card;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the person is asked");
+    let key = crate::publisher_key::fingerprint(&key(139).verifying_key());
+    let says = format!(
+        "\"reader\" (publisher key {key}) wants to read your conversations with Assistant, \
+         with your drafts and notes."
+    );
+    assert_eq!(card["body"], says);
+    let answer = json!({"action_id": card["action_ref"]["action_id"]}).to_string();
+    let request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", &inbox)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(answer))
+        .unwrap();
+    let answered = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert!(cards().await.is_empty(), "the question is answered");
+}
+
 /// From the signed-in person who opens two apps, through the process that runs
 /// them, to the cards: each request carries the person's identity, and each
 /// card names its app. Nothing here sets that identity by hand.
@@ -321,24 +414,7 @@ async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
     .unwrap();
     let (_child, coords, stager) = two_process_home(root).await;
     let right = elastos_common::localhost::PERSON_IDENTITY_URI;
-    let asks = wat::parse_str(
-        include_str!("../../../../../tests/fixtures/components/v2-grant.wat")
-            .replace(
-                "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
-                right,
-            )
-            .replace("i32.const 57", &format!("i32.const {}", right.len()))
-            // Home takes a program's own calls only by the interface's names.
-            .replace(
-                "(import \"host\" ",
-                "(import \"elastos:bus/capabilities@2.0.0\" ",
-            )
-            .replace(
-                "(with \"host\" ",
-                "(with \"elastos:bus/capabilities@2.0.0\" ",
-            ),
-    )
-    .unwrap();
+    let asks = asks_for(right);
     let app = gateway_router(test_state(root));
     let mut ids = Vec::new();
     for name in ["first-app", "second-app"] {

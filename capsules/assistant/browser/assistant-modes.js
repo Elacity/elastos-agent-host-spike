@@ -3,6 +3,7 @@ import { getAgentWorkspaceSnapshot, setAssistantMode } from "./agent-harness.js?
 import { setAssistantWorkspaceField, getAssistantSession, ensureAssistantStudioSession, setAssistantSessionStudio, captureActiveSessionState, applyAssistantModeDraft } from "./agent-workspace.js";
 import { getHomeGuiLaunchToken, persistAgentWorkspaceNow, flushAgentWorkspace, bindWorkspaceMergeGuard } from "./harness-host.js";
 import { fetchModelOffers, unresolvedModelTurn } from "./agent-live.js";
+import { answerInProgress } from "./agent-stream.js";
 
 /* UI ≠ authority: a mode control is shown only when the Runtime backs it.
    Build is a saved label today (no run reads it), so its segment stays hidden;
@@ -144,7 +145,8 @@ export async function bindAssistantModes(saved = {}) {
   for (const session of getAgentWorkspaceSnapshot()?.sessions || []) {
     if (session.studio?.activeRun && !session.studio.activeRun.terminal) controllerFor(session);
   }
-  bindWorkspaceMergeGuard(() => !turnInProgress() &&
+  // Joining another window's chats replaces the records an answer is written into.
+  bindWorkspaceMergeGuard(() => !answerInProgress() && !turnInProgress() &&
     [...controllers.values()].every(({ app }) => !app.snapshot().modeSwitchDisabled || app.snapshot().activeRun?.status === "settlement_unknown"));
   draft.addEventListener("input", () => visibleController()?.setDraft(draft.value));
   offer.addEventListener("change", () => visibleController()?.setSelectedOfferId(offer.value));

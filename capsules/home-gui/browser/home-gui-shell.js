@@ -508,6 +508,7 @@ bindHomeGuiInteractions({
   },
   launchTarget: (target, query, options) =>
     requestHome("home:launch-target", { target, query, ...(options?.renewHomeToken ? { renewHomeToken: options.renewHomeToken } : {}) }, options),
+  lockScreen: () => requestHome("home:request-unlock", { lock: true }),
   homeKeys: () => requestHome("home:request-unlock", { vault: true }),
   signOut: () => requestHome("home:sign-out"),
 });

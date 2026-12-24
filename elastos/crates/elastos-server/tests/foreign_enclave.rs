@@ -8,6 +8,7 @@
 use elastos_runtime::auth::{AuthSessionGrantV1, ProofBinding};
 use elastos_server::{api::gateway::*, auth};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::{env, fs, os::unix::process::CommandExt, time::Duration};
 
@@ -105,21 +106,29 @@ fn managed_serve_leaves_the_gateway_update_journal_to_its_owner() -> anyhow::Res
         "{refused}"
     );
     assert!(abandoned.exists());
-    let copies = data.join("provider-copies");
-    let stale = copies.join("elastos-provider-ABC123");
-    fs::create_dir_all(&stale)?;
-    for dir in [&copies, &stale] {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    let marker = stale.join(".copy-live.lock");
-    fs::write(&marker, b"")?;
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+    let left = |root: &Path| -> anyhow::Result<PathBuf> {
+        let copies = root.join("provider-copies");
+        let stale = copies.join("elastos-provider-ABC123");
+        fs::create_dir_all(&stale)?;
+        for dir in [&copies, &stale] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let marker = stale.join(".copy-live.lock");
+        fs::write(&marker, b"")?;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+        Ok(marker)
+    };
+    let (own, marker) = (left(&data)?, left(&parent)?);
     drop(lock);
     let result = run(true)?;
     assert!(!abandoned.exists(), "{result}");
     assert!(
+        !own.exists(),
+        "a managed Runtime clears what its last run left under its own root"
+    );
+    assert!(
         marker.exists(),
-        "only the primary host recovers provider copies"
+        "only the primary host recovers its provider copies"
     );
     assert_eq!(fs::read_to_string(&journal)?, record);
     // The same environment cannot exempt a redirected data root.
@@ -775,8 +784,9 @@ async fn router_guest(
         Arc::new(MetricsManager::new()),
     ));
     let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+    let providers = Arc::new(ProviderRegistry::new());
     rt.set_provider_registry(
-        Arc::new(ProviderRegistry::new()),
+        providers.clone(),
         manager.clone(),
         pending.clone(),
         data.clone(),

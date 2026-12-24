@@ -7,7 +7,9 @@ use anyhow::anyhow;
 use super::*;
 
 mod audit_check;
-pub use audit_check::{check_home_audit, HomeAuditRecord};
+#[cfg(unix)]
+pub(crate) use audit_check::start_refusal;
+pub use audit_check::{check_home_audit, not_intact, HomeAuditRecord};
 pub(crate) use audit_check::{has_saved_state, saved_record};
 
 // The synchronous raw handler runs on one thread. Count attempted lookups
@@ -199,8 +201,41 @@ pub fn active_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<Principa
         .collect())
 }
 
+/// Whether another active passkey opens the account of this one.
+pub(crate) fn another_passkey(state: &AuthState, proof_binding_id: &str) -> bool {
+    let (own, others): (Vec<_>, Vec<_>) =
+        (state.principals.iter()).partition(|person| person.proof_binding_id == proof_binding_id);
+    let own = own.first().map(|person| &person.principal_id);
+    (others.into_iter()).any(|other| Some(&other.principal_id) == own && active_passkey(other))
+}
+
 pub fn guest_registration_enabled(data_dir: &Path) -> anyhow::Result<bool> {
     Ok(PrincipalView::read(data_dir)?.guest_registration_enabled())
+}
+
+/// Receiving belongs to the person, not to the passkey that was in use when it
+/// was set up: it goes on while any passkey of the same person is active.
+pub(crate) fn ensure_person_still_receives(
+    data_dir: &Path,
+    principal_id: &str,
+    proof_binding_id: &str,
+) -> anyhow::Result<()> {
+    let holds = |proof_binding_id: &str| {
+        let principal = load_principal_for_proof_binding(data_dir, proof_binding_id)?;
+        ensure_proof_binding_not_revoked(&principal)?;
+        anyhow::ensure!(
+            principal.principal_id == principal_id,
+            "this passkey belongs to another person"
+        );
+        Ok(())
+    };
+    let Err(first) = holds(proof_binding_id) else {
+        return Ok(());
+    };
+    active_passkey_principals(data_dir)?
+        .iter()
+        .find(|other| other.principal_id == principal_id)
+        .map_or(Err(first), |other| holds(&other.proof_binding_id))
 }
 
 pub fn load_principal_for_proof_binding(
@@ -218,18 +253,35 @@ pub fn load_principal_for_proof_binding(
     Ok(principal.clone())
 }
 
-/// A session decision requires both stores. Keep wallet grants separate from
-/// the verified Auth snapshot and look up its own grants first.
+/// Passkey sessions are in the verified Auth snapshot, wallet sessions in a
+/// store of their own. Only a wallet session depends on that store.
 struct SessionGrantView {
     verified: VerifiedAuth,
     wallet_sessions: Vec<StoredAuthSession>,
 }
 
 impl SessionGrantView {
-    fn read(data_dir: &Path) -> anyhow::Result<Self> {
+    /// For the decision about one session.
+    fn read(data_dir: &Path, session_id: &str) -> anyhow::Result<Self> {
         let verified = verify_ready(data_dir)?;
-        let wallet_sessions = wallet_signin::sessions(data_dir, verified.state())
-            .context("failed to read the wallet sign-in store")?;
+        let wallet_sessions = if session_id.starts_with("auth:wallet:") {
+            wallet_signin::sessions(data_dir, verified.state())
+                .context("failed to read the wallet sign-in store")?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            verified,
+            wallet_sessions,
+        })
+    }
+
+    /// Everybody who is signed in. A wallet store that cannot be read signs in
+    /// nobody, and the passkey sessions count as before.
+    fn read_all(data_dir: &Path) -> anyhow::Result<Self> {
+        let verified = verify_ready(data_dir)?;
+        let wallet_sessions =
+            wallet_signin::sessions(data_dir, verified.state()).unwrap_or_default();
         Ok(Self {
             verified,
             wallet_sessions,
@@ -252,7 +304,7 @@ pub(crate) fn owner_session_remains(
     data_dir: &Path,
     within_idle: impl Fn(&StoredAuthSession, u64) -> bool,
 ) -> bool {
-    let Ok(view) = SessionGrantView::read(data_dir) else {
+    let Ok(view) = SessionGrantView::read_all(data_dir) else {
         return false;
     };
     let now = now_ts();
@@ -283,7 +335,7 @@ pub fn load_active_session_grant(
     session_id: &str,
     now: u64,
 ) -> anyhow::Result<AuthSessionGrantV1> {
-    let view = SessionGrantView::read(data_dir)?;
+    let view = SessionGrantView::read(data_dir, session_id)?;
     let stored = view
         .sessions()
         .find(|stored| stored.grant.session_id == session_id)
@@ -305,21 +357,68 @@ pub fn load_active_session_grant(
     Ok(stored.grant.clone())
 }
 
+/// Whether this stored sign-in counts now.
+fn is_active(view: &SessionGrantView, dir: &Path, stored: &StoredAuthSession, now: u64) -> bool {
+    let grant = &stored.grant;
+    let by_wallet = grant.proof_binding_id.starts_with("proof:signin-wallet:");
+    stored.revoked_at.is_none()
+        && grant.expires_at > now
+        && quarantine_reason(view.verified.state(), &grant.principal_id).is_none()
+        && (!by_wallet
+            || wallet_signin::principal(dir, &grant.proof_binding_id)
+                .is_ok_and(|owner| owner.principal_id == grant.principal_id))
+}
+
 pub fn is_auth_session_active(data_dir: &Path, session_id: &str, now: u64) -> anyhow::Result<bool> {
-    let view = SessionGrantView::read(data_dir)?;
-    let active = view.sessions().any(|stored| {
-        stored.grant.session_id == session_id
-            && stored.revoked_at.is_none()
-            && stored.grant.expires_at > now
-            && quarantine_reason(view.verified.state(), &stored.grant.principal_id).is_none()
-            && (!stored
-                .grant
-                .proof_binding_id
-                .starts_with("proof:signin-wallet:")
-                || wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)
-                    .is_ok_and(|p| p.principal_id == stored.grant.principal_id))
-    });
-    Ok(active)
+    let view = SessionGrantView::read(data_dir, session_id)?;
+    let mut named = (view.sessions()).filter(|stored| stored.grant.session_id == session_id);
+    Ok(named.any(|stored| is_active(&view, data_dir, stored, now)))
+}
+
+/// What the sign-in record says of one sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignIn {
+    ActiveUntil(u64),
+    /// The person signed out in that window, or the sign-in ran out.
+    Over,
+    /// Somebody took it back.
+    Gone,
+}
+
+/// Whether this person is signed in somewhere, and what became of each of
+/// these sign-ins of theirs, by session and grant.
+pub(crate) fn sign_ins(
+    data_dir: &Path,
+    principal_id: &str,
+    asked: &[(String, String)],
+    now: u64,
+) -> anyhow::Result<(bool, Vec<SignIn>)> {
+    let view = SessionGrantView::read_all(data_dir)?;
+    let active: Vec<_> = view
+        .sessions()
+        .filter(|stored| stored.grant.principal_id == principal_id)
+        .filter(|stored| is_active(&view, data_dir, stored, now))
+        .map(|stored| &stored.grant)
+        .collect();
+    let audit = &view.verified.state().audit;
+    let of = |(session, grant): &(String, String)| {
+        let mut here = active.iter();
+        if let Some(found) = here.find(|a| a.session_id == *session && a.grant_id == *grant) {
+            return SignIn::ActiveUntil(found.expires_at);
+        }
+        let mut kept = view.sessions().filter(|s| s.grant.session_id == *session);
+        let ran_out = kept.any(|s| s.revoked_at.is_none() && s.grant.expires_at <= now)
+            || wallet_signin::ran_out(data_dir, session, now);
+        let left = audit.iter().any(|row| {
+            row.event_type == "auth.session.signed_out"
+                && row.session_id.as_deref() == Some(session)
+        });
+        match ran_out || left {
+            true => SignIn::Over,
+            false => SignIn::Gone,
+        }
+    };
+    Ok((!active.is_empty(), asked.iter().map(of).collect()))
 }
 
 /// Owner enrollment and recovery depend only on the verified Auth record.
@@ -368,7 +467,7 @@ pub(crate) fn confirmed_initial_profile_name(
     data_dir: &Path,
     grant: &AuthSessionGrantV1,
 ) -> anyhow::Result<Option<String>> {
-    let view = SessionGrantView::read(data_dir)?;
+    let view = SessionGrantView::read(data_dir, &grant.session_id)?;
     if !view.sessions().any(|s| {
         s.grant.grant_id == grant.grant_id
             && s.grant.session_id == grant.session_id
@@ -760,9 +859,18 @@ pub(crate) fn configured_principal_roots_ready(
         &[PrincipalRootProtectionV1],
     ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
 ) -> anyhow::Result<Vec<String>> {
+    #[cfg(unix)]
+    if protection_waits_for_unlock(data_dir)? {
+        // The sign-in records are still checked in full.
+        verify_ready(data_dir)?;
+        return Ok(vec![FINISHES_ON_UNLOCK.into()]);
+    }
     with_verified_snapshot(data_dir, |verified| {
         let declarations = declarations_from(verified.protections())?;
-        readiness_from_snapshot(data_dir, &declarations, verified)
+        let notices = readiness_from_snapshot(data_dir, &declarations, verified)?;
+        // Every file has its protection, however the last run ended.
+        note_protection_finished(data_dir)?;
+        Ok(notices)
     })
 }
 
@@ -910,6 +1018,24 @@ fn an_update_refuses_beside_a_broken_wrapped_key() {
     refused("a link");
 }
 
+/// The installer asks before it replaces Runtime, also for a Home without any
+/// protected folder: the step after the replacement would stop at this key.
+#[cfg(all(test, unix))]
+#[test]
+fn the_installer_stops_before_it_replaces_anything_beside_a_broken_wrapped_key() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    crate::auth::archive_custody::unlock_fixture(dir);
+    crate::HomeKeyVault::lock(dir);
+    let ask = || protection_can_finish(dir, |_| Ok(Vec::new()));
+    ask().unwrap();
+    let key = super::recovery_archive_key_path(dir)
+        .unwrap()
+        .with_extension("key.enc");
+    std::fs::write(&key, b"").unwrap();
+    assert_eq!(ask().unwrap_err().to_string(), KEY_BROKEN);
+}
+
 #[cfg(all(test, not(unix)))]
 pub(crate) fn archive_key_state(_: &Path) -> anyhow::Result<ArchiveKeyState> {
     Err(unsupported_on_this_platform())
@@ -971,6 +1097,180 @@ pub(super) fn roots_to_protect(
     }
     let notices = preflight.notices.iter().map(ToString::to_string).collect();
     Ok((notices, preflight.plans))
+}
+
+/// What the owner of a Home with a passphrase reads after such a stop.
+#[cfg(unix)]
+pub(crate) const FINISHES_ON_UNLOCK: &str = "Home was stopped while it protected some of your files. Unlock Home, and it finishes that first.";
+
+/// Stands from before a root gets its protection until its last file has it.
+/// Without it a stop in between would leave files that a start must refuse, and
+/// a Home with a passphrase could then never be unlocked to protect them.
+fn protection_note_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    Ok(super::auth_state_path(data_dir)?.with_file_name("principal-root-protection-started"))
+}
+
+pub(super) fn note_protection_started(data_dir: &Path) -> anyhow::Result<()> {
+    super::atomic_write(&protection_note_path(data_dir)?, b"")
+}
+
+pub(super) fn note_protection_finished(data_dir: &Path) -> anyhow::Result<()> {
+    let path = protection_note_path(data_dir)?;
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        removed => removed?,
+    }
+    super::sync_parent_directory(&path)
+}
+
+/// The note, or the journal of a run that stopped before there was a note. This
+/// takes no lock, so a caller may hold the one of the key folder.
+#[cfg(unix)]
+pub(crate) fn protection_was_stopped(data_dir: &Path) -> anyhow::Result<bool> {
+    let journal = super::principal_root_migration_journal_path(data_dir)?;
+    for path in [protection_note_path(data_dir)?, journal] {
+        match path.symlink_metadata() {
+            Ok(file) if file.is_file() => return Ok(true),
+            Ok(_) => anyhow::bail!("the record of a protection run is not a regular file"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+/// A locked Home gives nothing away, so it may start and wait for its key. A
+/// Home without a passphrase has its key and is told to finish at once.
+#[cfg(unix)]
+pub(crate) fn protection_waits_for_unlock(data_dir: &Path) -> anyhow::Result<bool> {
+    Ok(protection_was_stopped(data_dir)?
+        && readiness_scan_mode(data_dir)? == PrincipalRootScanMode::LockedReadiness)
+}
+
+/// Runs with the opened key, before Home counts as unlocked. It takes back or
+/// keeps what a stopped run left and then protects every file that still needs
+/// it. The note goes last, so a stop at any step starts this again. `go_on`
+/// answers with an error when the person no longer waits; one root's run, once
+/// begun, is still finished.
+#[cfg(unix)]
+pub(crate) fn finish_stopped_protection(
+    data_dir: &Path,
+    go_on: &dyn Fn() -> anyhow::Result<()>,
+    declarations_from: impl FnOnce(
+        &[PrincipalRootProtectionV1],
+    ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
+) -> anyhow::Result<()> {
+    if !protection_was_stopped(data_dir)? {
+        return Ok(());
+    }
+    let _object_guard = super::principal_root_object_mutation_lock(data_dir)
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let _lifecycle = super::lock_principal_root_lifecycle(data_dir)?;
+    go_on()?;
+    note_protection_started(data_dir)?;
+    go_on()?;
+    super::recover_principal_root_migration_journal(data_dir)?;
+    let verified = verify_ready(data_dir)?;
+    let declarations = declarations_from(verified.protections())?;
+    let plans = preflight_declared_principal_root_upgrade_with_state(
+        data_dir,
+        &declarations,
+        PrincipalRootScanMode::Plan,
+        verified.state(),
+    )?
+    .plans;
+    if !plans.is_empty() {
+        super::require_principal_root_migration_capacity(data_dir, plans.len())?;
+        let backups = data_dir.join("backups");
+        go_on()?;
+        super::ensure_safe_backup_parent(&backups)?;
+        let backup = backups.join(format!(
+            "principal-root-upgrade-{}-{:016x}",
+            super::now_ts(),
+            rand::random::<u64>()
+        ));
+        super::create_owner_only_dir(&backup)?;
+        for (index, plan) in plans.iter().enumerate() {
+            let digest = super::sha256_label(&serde_json::to_vec_pretty(plan)?);
+            let folder = backup.join(format!("root-{index:03}"));
+            go_on()?;
+            super::migrate_principal_root_objects_plan_locked(data_dir, plan, &digest, &folder)?;
+        }
+    }
+    go_on()?;
+    note_protection_finished(data_dir)
+}
+
+/// Whether an installer that replaces Runtime now can protect older files
+/// afterwards. A protection run that was interrupted is finished or taken back
+/// first: Home does not start beside it, and the installer would stop at it.
+/// Everything else is only read, so a refusal leaves every file as it was.
+#[cfg(unix)]
+pub(crate) fn protection_can_finish(
+    data_dir: &Path,
+    declarations_from: impl FnOnce(
+        &[PrincipalRootProtectionV1],
+    ) -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
+) -> anyhow::Result<()> {
+    if super::principal_root_migration_journal_path(data_dir)?
+        .symlink_metadata()
+        .is_ok()
+    {
+        // This process has no passphrase; the Home that is installed finishes.
+        anyhow::ensure!(!locked_for_an_update(data_dir)?, FINISHES_ON_UNLOCK);
+        let _host = crate::host_lock::acquire_host_process_lock(
+            data_dir,
+            "principal-root-upgrade",
+            "offline",
+        )?;
+        let _object_guard = super::principal_root_object_mutation_lock(data_dir)
+            .lock()
+            .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+        let _lifecycle = super::lock_principal_root_lifecycle(data_dir)?;
+        super::recover_principal_root_migration_journal(data_dir)?;
+    }
+    let _object_guard = super::principal_root_object_mutation_lock(data_dir)
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let _lifecycle = match share_principal_root_lifecycle(data_dir, false) {
+        Ok(held) => Some(held),
+        Err(error) if is_missing(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let (_as_saved, verified) = AsSaved::hold(data_dir)?;
+    let declarations = declarations_from(verified.protections())?;
+    // A broken key file stops the later step also where nothing is protected.
+    let mode = if locked_for_an_update(data_dir)? {
+        PrincipalRootScanMode::LockedReadiness
+    } else {
+        PrincipalRootScanMode::Plan
+    };
+    if declarations.is_empty() {
+        return Ok(());
+    }
+    let preflight = preflight_declared_principal_root_upgrade_with_state(
+        data_dir,
+        &declarations,
+        mode,
+        verified.state(),
+    )?;
+    if let Some(unencrypted) = preflight.unencrypted {
+        return Err(explain_locked_home(unencrypted.into()));
+    }
+    let retained = match std::fs::read_dir(super::principal_root_migration_cleanup_dir(data_dir)?) {
+        Ok(entries) => entries
+            .take(super::MAX_MIGRATION_CLEANUP_RECORDS + 1)
+            .try_fold(0usize, |count, entry| entry.map(|_| count + 1))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => return Err(error).context("failed to read the kept protection runs"),
+    };
+    if !preflight.plans.is_empty()
+        && retained + preflight.plans.len() > super::MAX_MIGRATION_CLEANUP_RECORDS
+    {
+        return Err(super::MigrationCleanupCapacityReached.into());
+    }
+    Ok(())
 }
 
 fn readiness_from_snapshot(
@@ -1056,6 +1356,31 @@ pub(super) fn scan_principal_root_with_protection(
     Ok(scan)
 }
 
+/// A stop during a write can leave an empty file. It holds nothing that needs
+/// protection, so a start names it and goes on. An upgrade still seals it.
+fn name_empty_files(data_dir: &Path, root: &str, scan: &mut super::PrincipalRootScan) {
+    for uri in take_empty_files(data_dir, scan) {
+        let damage = super::PrincipalRootObjectDamage::Empty;
+        let notice = super::PrincipalRootObjectNotice::new(data_dir, root, &uri, damage);
+        scan.notices.push(notice);
+    }
+}
+
+pub(super) fn take_empty_files(
+    data_dir: &Path,
+    scan: &mut super::PrincipalRootScan,
+) -> Vec<String> {
+    let (empty, other) = std::mem::take(&mut scan.plaintext)
+        .into_iter()
+        .partition(|uri| {
+            super::rooted_localhost_fs_path(data_dir, uri)
+                .and_then(|path| std::fs::symlink_metadata(path).ok())
+                .is_some_and(|file| file.is_file() && file.len() == 0)
+        });
+    scan.plaintext = other;
+    empty
+}
+
 pub(super) fn preflight_declared_principal_root_upgrade_with_state(
     data_dir: &Path,
     declarations: &[PrincipalRootUpgradeDeclarationV1],
@@ -1094,7 +1419,7 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
         let declaration = declared
             .get(&key)
             .ok_or_else(|| anyhow!("principal-root upgrade declaration disappeared"))?;
-        let scan = scan_principal_root_with_protection(
+        let mut scan = scan_principal_root_with_protection(
             data_dir,
             &declaration.principal_id,
             &declaration.localhost_root,
@@ -1102,6 +1427,9 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
             Some(&protection),
             mode,
         )?;
+        if mode != PrincipalRootScanMode::Plan {
+            name_empty_files(data_dir, &declaration.localhost_root, &mut scan);
+        }
         preflight.notices.extend(scan.notices);
         if !scan.selections.is_empty() {
             let plan = PrincipalRootMigrationPlanV1 {

@@ -76,6 +76,7 @@ pub(crate) const PINNED_INTERFACES: &[(&str, &[&str])] = &[
         ],
     ),
     ("elastos:ui@0.2", &["elastos:ui/ui@0.2.0"]),
+    ("elastos:modules@0.1", &["elastos:modules/modules@0.1.0"]),
     (
         "elastos:messaging@0.1",
         &[

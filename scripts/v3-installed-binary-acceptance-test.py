@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """The installed-program table must never turn a missing, silent, broken or hanging test into a PASS, nor
 give a PASS that the installed program did not earn."""
+import ast
+import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import runpy
@@ -150,11 +154,12 @@ class TableTest(unittest.TestCase):
     def test_every_check_has_a_row_and_nothing_passes_without_a_test(self):
         done, rows, result = self.table({})
         self.assertEqual(done.returncode, 0)
-        self.assertEqual(len({row["path"] for row in rows.values()}), 16)  # 15 paths and PERF-1
+        self.assertEqual(len({row["path"] for row in rows.values()}), 24)  # paths 1 to 19, 21 to 24 and PERF-1
         self.assertEqual(rows.pop("PERF-1")["state"], "NO RESULT")
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
-        self.assertIn("E2E-2 to E2E-5", done.stdout)
+        self.assertLessEqual({"E2E-1", "E2E-2", "E2E-3", "E2E-4"}, set(rows))
+        self.assertIn("E2E-5 (the update, by path 10)", done.stdout)
         self.assertEqual(result["passed"], [])
         self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
@@ -404,6 +409,251 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                          self.private.read_text())
         self.assertEqual(sorted(path.name for path in target.iterdir()), ["release", "triple"])  # its links are gone
 
+    def test_a_missing_browser_is_said_before_the_build(self):
+        home, script = self.root / "person", self.run_py.parent.parent / "v3-installed-binary-acceptance.sh"
+        programs = self.root / "programs"
+        for folder in (home, programs):
+            folder.mkdir()
+        (programs / "node").symlink_to("/bin/sh")
+
+        def asked(*paths, **more):
+            env = dict({"HOME": str(home), "PATH": f"{programs}:/usr/bin:/bin", "V3_START": "home",
+                        "V3_TREE": str(self.root / "tree")}, **more)
+            done = subprocess.run([sys.executable, str(self.run_py), "--ready",
+                                   *(word for path in paths for word in ("--path", str(path)))],
+                                  env=env, capture_output=True, text=True)
+            return done.returncode, done.stderr
+        code, said = asked(8, 12, 13)
+        self.assertEqual(code, 2)
+        self.assertIn("a browser library (ELASTOS_PLAYWRIGHT_MODULE), so these paths would give no result: 8, 13", said)
+        self.assertEqual(asked()[0], 2)  # without a choice every path runs
+        self.assertEqual(asked(12), (0, ""))
+        for more in ({"CI": "true"}, {"V3_START": "gateway"}):  # said, and the other checks go on
+            code, said = asked(13, **more)
+            self.assertEqual((code, "would give no result: 13" in said), (0, True))
+        # The script asks this first: nothing is built, and no result is written.
+        done = subprocess.run([str(script), "--tree", str(self.root / "tree"), "--path", "13", "--out", str(self.root / "early")],
+                              env=dict(HOME=str(home), PATH=f"{programs}:/usr/bin:/bin", V3_START="home"),
+                              capture_output=True, text=True)
+        self.assertEqual((done.returncode, (self.root / "early").exists()), (2, False), done.stderr)
+        # In its usual place it is found without a word, and the test gets it.
+        module = home / ".local/pw/node_modules/playwright-core/index.js"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        self.assertEqual(asked(13), (0, ""))
+        named = os.environ.pop("ELASTOS_PLAYWRIGHT_MODULE", None)
+        try:
+            state, private, _, _ = self.one(RAN + f"""assert os.environ["ELASTOS_PLAYWRIGHT_MODULE"] == {str(module)!r}
+  proven("fine")
+""", extra={"HOME": str(home)})
+        finally:
+            if named:
+                os.environ["ELASTOS_PLAYWRIGHT_MODULE"] = named
+        self.assertEqual(state, "PASS", private)
+
+    def runner(self):
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        return run
+
+    def test_each_usual_place_of_node_and_of_the_browser_library_is_found(self):
+        run, home, tree = self.runner(), self.root / "person", self.root / "tree"
+        cache, runner, inputs = home / ".cache/elastos-runtime", self.root / "runner", self.root / "inputs"
+
+        @contextlib.contextmanager
+        def machine(node=None, **more):
+            """A machine where only the folder `node` has a node, whatever this one has. None is a PATH without any."""
+            def which(name, path=None):
+                self.assertEqual(name, "node")
+                folders = (path or os.environ["PATH"]).split(os.pathsep)
+                return f"{node}/node" if str(node) in folders else None
+            with mock.patch.dict(os.environ, dict(HOME=str(home), PATH="/usr/bin:/bin", V3_START="home", **more), clear=True), \
+                    mock.patch.object(run.shutil, "which", which), contextlib.redirect_stderr(io.StringIO()) as said:
+                yield said
+
+        with machine("/usr/bin"):
+            self.assertEqual(run.node_program(), "/usr/bin/node")
+            self.assertIsNone(run.browser_module(tree))
+        # Each place of the library alone. An index.mjs beside it is not what the scripts can load.
+        behaviour = "browser/node_modules/playwright/index.js"
+        for place, more in ((home / ".local/pw/node_modules/playwright-core/index.js", {}),
+                            (cache / "behaviour" / behaviour, {}),
+                            (cache / "behaviour" / behaviour, {"BEHAVIOUR_INPUTS": "", "RUNNER_TEMP": ""}),
+                            (runner / "behaviour" / behaviour, {"RUNNER_TEMP": str(runner)}),
+                            (inputs / behaviour, {"RUNNER_TEMP": str(runner), "BEHAVIOUR_INPUTS": str(inputs)}),
+                            (tree / "elastos/tools/browser-playwright-engine/node_modules/playwright/index.js", {}),
+                            (self.root / "own/index.js", {"ELASTOS_PLAYWRIGHT_MODULE": str(self.root / "own/index.js")}),
+                            (self.root / "own/index.js", {"ELASTOS_PLAYWRIGHT_MODULE": (self.root / "own/index.js").as_uri()})):
+            with self.subTest(place=str(place), more=more), machine("/usr/bin", **more) as said:
+                place.parent.mkdir(parents=True, exist_ok=True)
+                place.with_suffix(".mjs").touch()
+                self.assertEqual((run.browser_module(tree), run.ready(tree, [13])), (None, 2))
+                self.assertIn("lacks a browser library (ELASTOS_PLAYWRIGHT_MODULE), so", said.getvalue())
+                place.touch()
+                self.assertEqual((run.browser_module(tree), run.ready(tree, [13])), (str(place), 0))
+                # A named one that is not there is not replaced by the one that is.
+                with mock.patch.dict(os.environ, ELASTOS_PLAYWRIGHT_MODULE=str(self.root / "gone.js")):
+                    self.assertEqual((run.browser_module(tree), run.ready(tree, [13])), (None, 2))
+                place.unlink()
+        module = self.root / "own/index.js"
+        module.touch()
+        for folder in (f"{home}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"):
+            with self.subTest(folder=folder), machine(folder, ELASTOS_PLAYWRIGHT_MODULE=str(module)):
+                self.assertEqual((run.node_program(), run.ready(tree, [13])), (f"{folder}/node", 0))
+        for number in run.BROWSER:
+            with machine(ELASTOS_PLAYWRIGHT_MODULE=str(module)) as said:
+                self.assertEqual((run.node_program(), run.ready(tree, [number])), (None, 2))
+                self.assertIn(f"lacks node, so these paths would give no result: {number}\n", said.getvalue())
+
+    def test_the_browser_steps_get_what_the_runner_found(self):
+        home, programs = self.root / "person", self.root / "programs"
+        node, module = home / ".local/bin/node", home / ".local/pw/node_modules/playwright-core/index.js"
+        for place in (node, module):
+            place.parent.mkdir(parents=True)
+            place.touch()
+        node.chmod(0o755)
+        programs.mkdir()  # a PATH with what the runner itself uses, and no node
+        for name in ("git", "ps", "lsof"):
+            if shutil.which(name):
+                (programs / name).symlink_to(shutil.which(name))
+        inside = CHECK + """import v3home
+  home = install(c); home.run("version")
+  proven(" ".join(map(str, (v3home.browser_node(), os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"),
+                            shutil.which("node"), home.env["PATH"], [name for name in home.env if name == "V3_NODE"]))))
+"""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ELASTOS_PLAYWRIGHT_MODULE", None)
+            path = str(programs)
+            for more, found in (({}, f"{node} {module}"),
+                                # What the shell says of these is asked again, never handed on as it is.
+                                ({"V3_NODE": "/gone/node"}, f"{node} {module}"),
+                                ({"ELASTOS_PLAYWRIGHT_MODULE": "/gone/index.js"}, "None None")):
+                state, private, _, _ = self.one(inside, extra=dict(more, HOME=str(home), PATH=path))
+                self.assertEqual(state, "PASS", private)
+                # The Homes under test see the PATH as it was: a node that only the test has is not theirs.
+                self.assertIn(f"{found} None {path} []", private)
+
+    def test_a_browser_step_without_node_or_library_is_never_a_pass(self):
+        """The function of each path that starts the browser, taken out of its file and run with nothing beside it."""
+        steps = {8: ("path-08-lock-and-keys.py", "on_the_page", 1), 9: ("path-09-messages-and-web.py", "in_a_browser", 3),
+                 11: ("app_journey.py", "in_browser", 4), 13: ("path-13-published-apps.py", "click_through", 2),
+                 15: ("path-15-files-and-images.py", "browser", 2), 16: ("path-16-documents-and-archives.py", "browser", 2),
+                 17: ("people_app.py", "in_browser", 4), 18: ("path-18-everyday-apps.py", "in_the_page", 1),
+                 19: ("path-19-wallet-browser-games-and-views.py", "browser", 2),
+                 **dict.fromkeys((21, 22, 23, 24), ("journey.py", "browser", 2))}  # they share one
+        self.assertEqual(tuple(steps), self.runner().BROWSER)
+        spec = importlib.util.spec_from_file_location("v3home_steps", SOURCE / "v3home.py")
+        v3home = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v3home)
+
+        class Started(Exception):
+            pass
+
+        def start(command, **_):
+            if command[0] == "openssl":  # path 9 reads the test's own key
+                return mock.Mock(stdout=b"key")
+            raise Started(command[0])
+        for number, (name, step, words) in steps.items():
+            code = ast.parse((SOURCE / name).read_text())
+            code.body = [part for part in ast.walk(code) if isinstance(part, ast.FunctionDef) and part.name == step]
+            self.assertEqual(len(code.body), 1, name)
+            space = dict(vars(v3home), v3home=v3home, base64=base64, APP="app", FILES={}, PHRASE=b"words", Preview=mock.MagicMock(),
+                         json=mock.Mock(), subprocess=mock.Mock(run=start, Popen=start))
+            exec(compile(code, name, "exec"), space)  # noqa: S102 - this repository's own file
+            given = [mock.MagicMock(folder=self.root / f"files-{number}", env={}, **{"passkey.count": 0, "passkey.id": b"id"}),
+                     *[mock.MagicMock() for _ in range(words - 1)]]
+            given[0].folder.mkdir()
+            for node, module in ((None, None), ("/the/node", None), (None, "/the/index.js"), ("/the/node", "/the/index.js")):
+                more = {key: value for key, value in (("V3_NODE", node), ("ELASTOS_PLAYWRIGHT_MODULE", module)) if value}
+                with self.subTest(path=number, **more), mock.patch.dict(
+                        os.environ, dict(HOME=str(self.root), V3_WORK=str(self.root), **more), clear=True):
+                    # A node on PATH does not count either: only what the runner found does.
+                    os.environ["PATH"] = str(self.root)
+                    (self.root / "node").touch(0o755)
+                    if node and module:
+                        with self.assertRaisesRegex(Started, "^/the/node$"):
+                            space[step](*given)
+                    elif number == 11:  # path-11 makes a NO RESULT of it
+                        self.assertIs(space[step](*given), False)
+                    else:
+                        with self.assertRaisesRegex((v3home.NoResult, v3home.Outside), "no(de)? "):
+                            space[step](*given)
+
+    def test_the_later_releases_of_path_10_are_built_ahead_and_once(self):
+        """Before the program itself, from this commit, with the next version; the one with the planted line from its copy."""
+        tree, target, tools = self.root / "tree", self.root / "target", self.root / "tools"
+        for folder in (tree / "elastos", tree / "scripts", tools):
+            folder.mkdir(parents=True)
+        (tree / "components.json").write_text('{"external": {}}')
+        (tree / "elastos/Cargo.toml").write_text('[workspace.package]\nversion = "3.0.0"\n')
+        (tree / "scripts/update-hop-compare.py").write_text("""import json, os, sys
+place, version = sys.argv[2], sys.argv[4]
+assert sys.argv[1] == "later-source" and version == "3.0.0"
+os.makedirs(place + "/never-ready-source/elastos")
+print(json.dumps({"version": "3.0.1"}))
+""")
+        commit = self.save()
+        (tools / "cargo").write_text("""#!/bin/sh
+echo "$ELASTOS_RELEASE_VERSION $(basename "$(dirname "$PWD")") $*" >> "$BUILDS"
+[ ! -e "$BUILDS.fails" ] || [ "$ELASTOS_RELEASE_VERSION" != 3.0.1 ] || exit 1
+case "$*" in *elastos-server*) name=elastos ;; *) name=bundle-cid ;; esac
+mkdir -p "$CARGO_TARGET_DIR/release"; file="$CARGO_TARGET_DIR/release/$name"; rm -f "$file"
+printf '#!/bin/sh\necho %s\n' "$ELASTOS_RELEASE_VERSION $PWD" > "$file"; chmod 755 "$file"
+echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$file'"}'
+""")
+        (tools / "cargo").chmod(0o755)
+        for path in self.run_py.parent.glob("path-*.py"):
+            path.unlink()
+        (self.run_py.parent / "path-10-a.py").write_text(USE + """with Case("UPG-1") as c:
+ with c.check("UPG-1") as proven:
+  folder = os.environ.get("V3_LATER")
+  c.used(__import__("hashlib").sha256((Path(os.environ["V3_BIN"]) / "elastos").read_bytes()).hexdigest(), "it")
+  proven(" / ".join((Path(folder) / name).read_text().split()[2] for name in ("next", "never-ready")) if folder else "none")
+""")
+        env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", CARGO_TARGET_DIR=str(target), RUNNER_TEMP=str(self.root),
+                   BUILDS=str(self.root / "builds"))
+        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE", "V3_LATER"):
+            env.pop(name, None)
+
+        def run(*options):
+            """(which programs were built for which version, what the test saw)"""
+            (self.root / "builds").write_text("")
+            self.private.unlink(missing_ok=True)
+            done = subprocess.run([str(self.run_py.parent.parent / "v3-installed-binary-acceptance.sh"), "--tree", str(tree), *options],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = [line.split() for line in (self.root / "builds").read_text().splitlines()]
+            seen = [line for line in self.private.read_text().splitlines() if line.startswith("UPG-1")] if self.private.is_file() else []
+            return [(row[0], row[1]) for row in rows if "elastos-server" in row], " ".join(seen)
+        test = ("--path", "10", "--out", str(self.root / "out"), "--private", str(self.private))
+        own, both = ("3.0.0", "tree"), [("3.0.1", "tree"), ("3.0.1", "never-ready-source")]
+        self.assertEqual(run("--build-only", "--path", "4")[0], [own])  # another path needs none
+        self.assertEqual(run("--build-only")[0], [*both, own])
+        self.assertEqual((target / "v3-later-quick/commit").read_text().strip(), commit)
+        built, seen = run(*test)
+        self.assertEqual(built, [own])
+        self.assertRegex(seen, "^UPG-1 +PASS +3.0.1 / 3.0.1$")
+        (tree / "more").write_text("a later commit")
+        self.save()
+        (self.root / "builds.fails").touch()  # what the last commit left is never used for this one
+        built, seen = run(*test)
+        self.assertEqual(built, [both[0], own])
+        self.assertRegex(seen, "^UPG-1 +PASS +none$")
+
+    def test_path_10_needs_a_program_that_can_be_an_update(self):
+        """A program that calls itself the published release, or one without the two later releases, says nothing."""
+        text = (SOURCE / "path-10-updates.py").read_text()
+        published = json.loads((HERE / "update-hop-previous-release.json").read_text())["version"]
+        for version, why in ((published, "still calls itself"), (published + "-dev", "still calls itself"),
+                             ("99.0.0", "the build step made no later releases")):
+            with self.subTest(version):
+                (self.root / "elastos").write_text(f"#!/bin/sh\necho elastos {version}\n")
+                done, rows, _ = self.table({"path-10-updates.py": text}, "--path", "10",
+                                           extra={"V3_TREE": str(HERE.parent), "V3_COMMIT": "", "V3_LATER": ""})
+                self.assertEqual(rows["UPG-1"]["state"], "NO RESULT", done.stderr)
+                self.assertIn(why, self.private.read_text())
+
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")
   stubborn = "trap '' TERM; while :; do sleep 0.2; done"
@@ -439,7 +689,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             rows = [dict({"check": check, "path": numbers[check], "state": states.get(check) or "NOT CONNECTED",
                           "ran": states.get(check) is not None, "test": "branch", "start": changes.get("start") or "home",
                           "test_file": f"scripts/v3-acceptance/path-{numbers[check]:02d}-x.py",
-                          "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
+                          "test_sha256": "a", "helpers": {"scripts/v3-acceptance/v3home.py": "b" * 64}},
+                         **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
                 "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
@@ -451,6 +702,22 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             if not done.returncode else {}
         return done, rows
 
+    def test_a_run_that_ended_early_names_fewer_helper_files(self):
+        home, page = "scripts/v3-acceptance/v3home.py", "scripts/page.mjs"
+        full, early = {home: "b" * 64, page: "c" * 64}, {home: "b" * 64}
+
+        def both(first, second, state="NO RESULT", **row):
+            return self.combine(("Linux-aarch64", {"CC-4": state}, {}, dict(row, helpers=first)),
+                                ("Darwin-arm64", {"CC-4": "PASS"}, {}, {"helpers": second}))
+        for used in (early, {}):  # one that found its port taken never started its test
+            with self.subTest(used):
+                done, rows = both(used, full, outside=["port"])
+                self.assertEqual((done.returncode, rows.get("CC-4")), (0, "NO RESULT"), done.stderr)
+        self.assertIn("another version of its test or of a helper", both(dict(early, **{page: "d" * 64}), full)[0].stderr)
+        self.assertIn("does not say which helper files", both({}, full, state="PASS")[0].stderr)
+        # A PASS that says it did not run is refused in words too, also when it says nothing about its files.
+        self.assertIn("refused: ", both(None, full, state="PASS", ran=False)[0].stderr)
+
     def test_a_check_closes_only_when_all_three_systems_pass(self):
         checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
         mac = dict(zip(checks, ("PASS", "PASS", "PASS", "PASS", None, None)))
@@ -459,7 +726,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-aarch64", arm, {}), ("Linux-x86_64", intel, {}))
         self.assertEqual([rows[check] for check in checks],
                          ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
-        self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", done.stdout)
+        self.assertIn("0 of 31 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", done.stdout)
         self.assertRegex(done.stdout, r"(?m)^KIT-2 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run$")
         self.assertRegex(done.stdout, r"(?m)^CC-1 .*Mac ARM64: not run; Linux ARM64: not run$")
         self.assertRegex(done.stdout, r"(?m)^CC-2 +NOT CONNECTED +not run +not run +not run$")
@@ -562,6 +829,16 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 self.assertEqual(row["state"], state, self.private.read_text())
                 self.assertIn("WEB-1/B, with the test's own servers, proves", row["reason"])
                 self.assertEqual(set(row["halves"]), {"WEB-1", "WEB-1/B"})
+        # A reason outside Home in one half says nothing about the other half, which may have found something out.
+        def part(kind):
+            return USE.replace("import Case", "import Outside, Case") + 'with Case("WEB-1") as c:\n' + "".join(
+                f' with c.check("{name}") as proven:\n  home = install(c); home.run("version")\n  {what}\n'
+                for name, what in (("WEB-1", 'raise Outside("service", "down")'), ("WEB-1/B", kind)))
+        for what, wanted in ((good, ["service"]), ('raise Outside("tool", "none")', ["service", "tool"]), (bad, None),
+                             (slow, None), ('raise NotConnected("no")', None)):
+            with self.subTest(what):
+                row = self.table({"path-09-a.py": part(what)}, "--path", "9")[1]["WEB-1"]
+                self.assertEqual(row.get("outside"), wanted, self.private.read_text())
         # The table of three systems: a half that is missing, or a word that is better than the worse half, is refused.
         systems = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
 
@@ -584,8 +861,80 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                         ("a second half with an unknown start", {"start": "home"}, {"start": "somehow"}))}}.items():
             with self.subTest(name):
                 self.assertIn("refused", result[0].stderr)
+        aside = told("NO RESULT", "NO RESULT", "NOT CONNECTED", outside=["service"])
+        self.assertIn("would set WEB-1 aside", aside[0].stderr)
         halved = {"halves": {"CC-4": {"state": "PASS", "start": "home"}}}
         self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, halved))[0].stderr)
+
+    def test_the_demo_script_says_what_each_journey_cannot_do_yet(self):
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        told = " ".join((HERE.parent / "docs/V3_DEMO.md").read_text().split())
+        steps = told.partition("## What to say about")[2].partition("## After the call")[0].lower()
+        for number, (_, checks) in run.PATHS.items():
+            for check in checks:
+                if check in run.JOURNEYS:
+                    self.assertIn(f"--path {number}", told, "the rehearsal leaves this journey out")
+                    self.assertIn(check.lower(), steps)
+                    for step, why in run.JOURNEYS[check].items():
+                        self.assertIn(why.lower(), steps, step)
+
+    def test_a_journey_is_never_better_than_its_worst_step(self):
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        steps = list(run.JOURNEYS["E2E-3"])
+        head = USE + 'import journey\nfrom v3home import NotConnected\nwith Case("E2E-3") as c:\n with c.check("E2E-3") as proven:\n'
+        start, sized = (head + f'  way = journey.Journey(c, "E2E-3"{more})\n' for more in ("", ', sizes=("desk", "phone")'))
+        used, end = '  install(c).run("version")\n', '  way.end(proven, "all of it")\n'
+
+        def row(*words, before=used, after=end):
+            """`words`: what happens in each step, in order."""
+            text = start + before + "".join(
+                f"  with way.step({name!r}):\n   {what}\n" for name, what in zip(steps, words)) + after
+            done, rows, result = self.table({"path-23-a.py": text}, "--path", "23")
+            self.assertEqual("E2E-3" in result["passed"], rows["E2E-3"]["state"] == "PASS")
+            return rows["E2E-3"], done.stdout
+        good, missing = "pass", 'raise NotConnected("a secret detail")'
+        every = [good] * len(steps)
+        told, _ = row(*every)
+        self.assertEqual((told["state"], set(told["steps"].values())), ("PASS", {"PASS"}), self.private.read_text())
+        # One that is not offered yet: the rest goes on, and the table says which one, and why in words of its own.
+        told, shown = row(*every[:1], missing, *every[2:])
+        self.assertEqual(told["state"], "NOT CONNECTED")
+        self.assertEqual(list(told["steps"].values()).count("PASS"), len(steps) - 1)
+        self.assertIn(f"NOT CONNECTED  {steps[1]}: {run.JOURNEYS['E2E-3'][steps[1]]}", shown)
+        self.assertNotIn("a secret detail", shown)
+        self.assertIn("a secret detail", self.private.read_text())
+        # One that breaks ends the journey, and what comes after it was not tried.
+        told, _ = row(*every[:2], 'assert False, "wrong"', *every[3:])
+        self.assertEqual((told["state"], list(told["steps"].values())[2:4]), ("FAIL", ["FAIL", "NO RESULT"]))
+        self.assertEqual(row(*every[:2], 'raise TimeoutError("slow")')[0]["state"], "NO RESULT")
+        # A step that the test left out, told twice, or proved without the installed program.
+        self.assertEqual(row(*every[:-1])[0]["state"], "NO RESULT")
+        again = f'  (Path(os.environ["V3_WORK"]) / "steps").open("a").write("E2E-3\\t" + {steps[0]!r} + "\\tPASS\\tagain\\n")\n'
+        self.assertEqual(row(*every, after=again + end)[0]["steps"][steps[0]], "NO RESULT")
+        self.assertEqual(set(row(*every, before="")[0]["steps"].values()), {"NO RESULT"})
+        # At two sizes the worse word counts, and one size alone is not enough.
+        for said, state in (((("desk", "PASS"), ("phone", "PASS")), "PASS"), ((("desk", "PASS"), ("phone", "FAIL")), "FAIL"),
+                            ((("desk", "PASS"),), "NO RESULT")):
+            text = sized + used + "".join(f"  way.tell({steps[0]!r}, {word!r}, 'why', {size!r})\n" for size, word in said)
+            rows = self.table({"path-23-a.py": text}, "--path", "23")[1]
+            self.assertEqual(rows["E2E-3"]["steps"][steps[0]], state, said)
+        # The table of three systems refuses a result that hides a step.
+        systems, whole = ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64"), dict.fromkeys(steps, "PASS")
+
+        def three(state, told):
+            return self.combine(*((name, {"E2E-3": state}, {}, {"steps": told}) for name in systems))
+        self.assertEqual(three("PASS", whole)[1]["E2E-3"], "PASS")
+        done, rows = three("NOT CONNECTED", dict(whole, **{steps[1]: "NOT CONNECTED"}))
+        self.assertEqual(rows["E2E-3"], "NOT CONNECTED", done.stderr)
+        self.assertIn(f"E2E-3, {steps[1]}: NOT CONNECTED on Linux ARM64, NOT CONNECTED on Linux x86-64", done.stdout)
+        for told in (None, {}, dict(whole, **{steps[1]: "FAIL"}), dict(whole, **{steps[1]: "FINE"}),
+                     {name: "PASS" for name in steps[1:]}):
+            self.assertIn("refused", three("PASS", told)[0].stderr, told)
+        self.assertIn("refused", self.combine((systems[0], {"CC-4": "PASS"}, {}, {"steps": whole}))[0].stderr)
 
     def test_only_a_reason_outside_home_is_marked_so(self):
         def row(ending, after=""):
@@ -757,6 +1106,62 @@ esac
   proven("refused")
 """, seconds=20)[0], state)
 
+    def test_path_2_notices_one_changed_program_that_home_does_not_refuse(self):
+        """The step for every native program, with a stand-in for Home. One program does not do what it should."""
+        helpers = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        for wrong, state in (
+                ("nothing", "PASS"), ("starts before", "FAIL"), ("silent before", "FAIL"), ("crashes before", "FAIL"),
+                ("takes a changed ffprobe", "FAIL"), ("a stranger runs", "FAIL"), ("starts for apps", "FAIL"), ("silent for apps", "FAIL"), ("crashes for apps", "FAIL"),
+                ("a new one that nobody starts", "FAIL"), ("stays away afterwards", "FAIL")):
+            with self.subTest(wrong):
+                self.assertEqual(self.one(helpers + RAN + f"""home, wrong, runs, starts = c.homes[0], {wrong!r}, [], []
+  first = {{"did-provider", "media-provider", "net-provider"}}
+  apps = {{"did-provider", "elastos-component-worker", "net-provider"}}
+  every = first | apps | {{"shell"}} | ({{"new-provider"}} if wrong.startswith("a new one") else set())
+  for name in every:
+      (home.data / "bin" / name).parent.mkdir(parents=True, exist_ok=True)
+      (home.data / "bin" / name).write_text("the file")
+  (home.data / "logs").mkdir()
+  def begin(names, when, log):
+      for name in sorted(names):
+          here = wrong.endswith(when) and name == "net-provider"
+          same = (home.data / "bin" / name).read_text() == "the file"
+          tools = [file for file in native_programs.MEDIA_TOOLS if name == "media-provider" and
+                   (home.data / "protected-content/media-provider/tools" / file).read_text()[-1] != "\\n"]
+          if tools and wrong != "takes a changed " + tools[0]:
+              log.open("a").write(f"Skipping media-provider: Error: {{tools[0]}} was refused: {{EXECUTABLE}}\\n")
+              continue
+          if same or here and wrong.startswith("starts"):  # it says that it refused the program and starts it all the same
+              if not (wrong.startswith("stays") and starts[2:] and name == "net-provider"):
+                  runs.append((name, 1, when == "for apps"))
+          if not same and not (here and wrong.startswith("silent")):
+              with log.open("a") as file:
+                  file.write(refusal(name, "bin/").replace(".*", "/h") + "\\n")
+                  file.write("panicked at x\\n" if here and wrong.startswith("crashes") else "")
+  def start():
+      if (home.data / "bin/net-provider").read_text() == "the file": starts.append(1)
+      begin(first, "before", home.folder / "home.log")
+      if wrong == "a stranger runs": runs.append(("/tmp/a-program", 1, False))
+  def open_app(*_):
+      begin(apps, "for apps", home.data / "logs/runtime.log")
+      return type("Reply", (), dict(status=200, json=dict(capsule_id="a")))
+  home.start, home.stop, home.enrol, home.post, home.port = start, runs.clear, lambda: None, open_app, 1
+  home.until, home.frame = (lambda sign, seconds=0: sign()), (lambda *_: None)
+  native_programs.listed = lambda home: dict.fromkeys(every)
+  native_programs.running, native_programs.left_out = (lambda *_: runs), (lambda *_: [])
+  native_programs.prove(home, open_app, changed_file, None, lambda name: refusal(name, "bin/"),
+                        EXECUTABLE)
+  proven("refused")
+""", seconds=20)[0], state)
+
+    def test_path_2_tries_every_local_name_of_the_product(self):
+        """A new name for something local fails here at once, and not only in the next installed run."""
+        code = ("import local_names as names\n"
+                "print(sorted(names.local_names() ^ {*names.SERVICES, *names.SYSTEM_ONLY}))")
+        said = subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True,
+                              env=dict(os.environ, PYTHONPATH=str(SOURCE), PYTHONDONTWRITEBYTECODE="1")).stdout
+        self.assertEqual(said.strip(), "[]")
+
     def test_the_refusals_of_path_2_are_the_words_of_the_product(self):
         """When somebody rewords one, this fails at once, and not only the next installed run."""
         text = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
@@ -765,6 +1170,61 @@ esac
         for sentence, file in json.loads(words).items():
             with self.subTest(sentence):
                 self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
+
+    def test_path_5_does_not_take_silent_servers_for_the_real_contract(self):
+        """Home says the same when the servers are silent, so then the step with the unknown item has no result."""
+        helpers = (SOURCE / "path-05-paid-content.py").read_text().split("\nwith Case(")[0]
+        reverted = '{"error":{"code":3,"message":"execution reverted"}}'
+        busy = '{"error":{"code":-32005,"message":"too many requests"}}'
+        # What each server answers this test about the unknown item before and after Home asks, and what Home then says.
+        for name, before, after, status, state in (
+                ("the contract", [reverted] * 2, [reverted] * 2, 503, "PASS"),
+                ("silent", ["", ""], ["", ""], 503, "NO RESULT"),
+                ("one server", [reverted, ""], [reverted, ""], 503, "NO RESULT"),
+                ("too busy", [busy] * 2, [busy] * 2, 503, "NO RESULT"),
+                ("silent until then", ["", ""], [reverted] * 2, 503, "NO RESULT"),
+                ("silent from then on", [reverted] * 2, ["", ""], 503, "NO RESULT"),
+                ("Home takes it for a no", [reverted] * 2, [reverted] * 2, 403, "FAIL")):
+            with self.subTest(name):
+                got, private, result, _ = self.one(helpers + RAN + f"""home, said_yet = c.homes[0], []
+  ROOT = Path({str(HERE.parent)!r})
+  wallet, urls = "0x" + "12" * 20, ["https://a.example", "https://b.example"]
+  class Person:
+      def __init__(self, *_): self.wallet = wallet
+      def __enter__(self): return self
+      def __exit__(self, *_): pass
+  class Watch:
+      def __init__(self, _): self.seen = set()
+      def __enter__(self): return self
+      def __exit__(self, *_): pass
+  open_free = allow_chain = settled = lambda *_: None
+  workers = lambda _: []
+  staged = lambda _home, name, *_, **__: name
+  home.install, home.start, home.stop, home.run = lambda: home, lambda: None, lambda: None, lambda *_: None
+  (home.data / "protected-content").mkdir(parents=True)
+  (home.data / "protected-content/chain-provider.json").write_text(json.dumps(dict(protected_content_network=dict(
+      chain_id=8453, rpc_url=urls[0], protected_content_market=dict(evidence_rpc_urls=urls,
+                                                                    authority_gateway_contract=GATEWAY)))))
+  real = [(503, "this Home has no rights check for chain base-mainnet"), (503, "the rights check is unavailable"),
+          (403, DENIED), (403, DENIED)]
+  def launch(app):
+      if app == "paid-real": status, text = real.pop(0)
+      else: status, text = {status}, "the chain could not confirm ownership"; said_yet.append(app)
+      return type("Reply", (), dict(status=status, text=text))()
+  home.launch = launch
+  def curl(command, **_):
+      call = json.loads(command[command.index("--data") + 1])["params"][0]
+      if call["data"] == LocalChain.call(wallet, 7): text = ({after!r} if said_yet else {before!r})[urls.index(command[-1])]
+      else: text = json.dumps(dict(result="0x" + "0" * 64))
+      return type("Done", (), dict(stdout=text))
+  subprocess = type("Programs", (), dict(run=staticmethod(curl)))
+  real_chain(home, b"")
+  assert said_yet, "Home was never asked"
+  proven("the contract")
+""")
+                self.assertEqual(got, state, private)
+                row = next(row for row in result["rows"] if row["check"] == "CC-4")
+                self.assertEqual(row.get("outside"), ["service"] if state == "NO RESULT" else None, private)
 
     def test_path_11_tells_the_machine_from_the_program(self):
         """A stand-in for the container engine. A machine that cannot run the builder is NO RESULT. It is asked once;
@@ -892,6 +1352,24 @@ esac
             [sys.executable, str(self.run_py), "--out", str(self.root / "out")], capture_output=True, text=True,
             env=dict(os.environ, V3_BIN=str(self.root), V3_START="door")).stderr)
 
+    def test_only_another_program_on_the_port_is_a_reason_outside_home(self):
+        """A Home that an earlier test left on the port is Home's own fault, and so is a port that nobody can explain."""
+        holds = ("other = subprocess.Popen([sys.executable, '-c', 'import socket, sys, time; "
+                 "held = socket.create_server((\\'127.0.0.1\\', int(sys.argv[1]))); time.sleep(60)', "
+                 "str(v3home.PERSON_PORT){more}], cwd='/'); one.until(lambda: not v3home.port_is_free(v3home.PERSON_PORT), 30)"
+                 "{then}\n  try: one.start()\n  finally: other.kill(); other.wait()")
+        for name, more, then, wanted in (
+                ("another program", "", "", ["port"]),
+                ("a Home", ", 'home --browser'", "", None),
+                ("an update controller", ", '__update-controller'", "", None),
+                ("a Home of these tests", ", '/x/elastos-v3-acceptance/p2-x/home'", "", None),
+                ("nobody says who", "", "; v3home.listeners = lambda _: set()", None)):
+            with self.subTest(name):
+                state, _, private, _ = self.start(holds.format(more=more, then=then), "home")
+                self.assertEqual(state, "NO RESULT", private)
+                row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+                self.assertEqual(row.get("outside"), wanted, private)
+
     def test_the_start_is_told_for_each_check(self):
         """A second Home that one check needs says nothing about the others of its path."""
         text = USE + """with Case("CORE-2", "SEC-CON-2") as c:
@@ -928,6 +1406,34 @@ esac
                                   extra={"V3_START": "home"})[1]
                 self.assertEqual((rows["CORE-2"]["start"], rows["SEC-CON-2"]["start"]), ("gateway", wanted),
                                  self.private.read_text())
+
+    def test_carrier_1_tells_only_of_its_own_homes(self):
+        """Path 9 as it is, with stand-ins for what its checks do: the checks before CARRIER-1 leave two Homes running,
+        one in the quick way and one that has the port of a person's start."""
+        self.start("one.start()")  # the stand-in program and its settings
+        port = (self.tests / "path-04-a.py").read_text().split("v3home.LIMIT = ")[1].split(",")[0]
+        helpers, checks = next(SOURCE.glob("path-09-*.py")).read_text().split("\nwith Case(")
+        text = helpers + f"""
+v3home.PERSON_PORT, v3home.LIMIT = {port}, 5
+def home(case, name, edit=None):
+    made = case.home(name)
+    made.elastos.parent.mkdir(parents=True)
+    shutil.copy2(Path(os.environ["V3_BIN"]) / "elastos", made.elastos)
+    (made.folder / "port").write_text("{port}")
+    return made
+def start(*homes, **env):
+    for one in homes:
+        one.start(env=env)
+    raise v3home.NotConnected("no")
+messages_to_people = lambda case: start(home(case, "quick"), OTHER="1")
+web_access = lambda case: start()
+own_servers = lambda case: start(home(case, "person"), KNOWN="1")
+connection_modules.two_homes.fixed_home, connection_modules.two_homes.join_homes = home, start
+connection_modules.people_app.record = lambda home: None  # these Homes have no apps
+with Case(""" + checks
+        rows = self.table({"path-09-a.py": text}, "--path", "9", extra={"V3_START": "home"})[1]
+        self.assertEqual([(rows[check]["state"], rows[check]["start"]) for check in ("BUS-2", "CARRIER-1")],
+                         [("NOT CONNECTED", "gateway"), ("NOT CONNECTED", "home+second")], self.private.read_text())
 
     def test_only_what_home_started_counts_as_its_child(self):
         """Neither the update controller nor Home itself, and nothing is left after a stop."""
@@ -1018,11 +1524,16 @@ esac
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
-        def every(main="main", again=True, systems=3, **changes):
+        def every(main="main", again=True, systems=3, early=None, **changes):
             if again:
                 self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home", "V3_BUILD": "shipped"})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
+            if early:  # one more run on the first system, which ended before its test could say anything
+                paths.append(self.root / "early.json")
+                rows = [dict(row, state="NO RESULT", outside=["port"], start="none", helpers=early) if row["ran"] else row
+                        for row in result["rows"]]
+                paths[-1].write_text(json.dumps(dict(result, platform="Darwin-arm64", rows=rows, passed=[])))
             for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:
                 paths.append(self.root / f"{system}.json")
                 rows = [dict(row, **changes) if row["ran"] else row for row in result["rows"]]
@@ -1031,16 +1542,45 @@ esac
                                    *map(str, paths)], capture_output=True, text=True)
         done = every()
         self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS +PASS", done.stderr)
-        self.assertIn("1 of 23 checks are closed", done.stdout)
+        self.assertIn("1 of 31 checks are closed", done.stdout)
         # The same, on main and with its own test, but without the third machine.
         done = every(systems=2)
         self.assertRegex(done.stdout, r"CC-4 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run", done.stderr)
-        self.assertIn("0 of 23 checks are closed. 0 pass", done.stdout)
+        self.assertIn("0 of 31 checks are closed. 0 pass", done.stdout)
         # A test that is not the one in the commit, and a main that nobody can find, close nothing.
         for changed in (every(test_sha256="a" * 64), every(test_file="scripts/v3-acceptance/path-04-other.py"),
                         every(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on all 3 +PASS +PASS +PASS", changed.stderr)
-            self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
+            self.assertIn("0 of 31 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
+        # Neither does a helper file: one that is imported, also by another helper, or one that is started. The runner notes
+        # them while the test runs, and the result names them.
+        for name, text in (("named_words.py", 'from deeper_words import WORDS\n'), ("deeper_words.py", 'WORDS = "fine"\n')):
+            (test.parent / name).write_text(text)
+        (test.parent.parent / "a-page.mjs").write_text("// a page\n")
+        test.write_text("import subprocess, v3home\nfrom named_words import WORDS\n"
+                        "subprocess.run(['/bin/cat', str(v3home.ROOT / 'scripts/a-page.mjs')], stdout=subprocess.DEVNULL)\n"
+                        + used + 'proven(WORDS)\n')
+        self.save(tree)
+        done = every()
+        self.assertRegex(done.stdout, r"CC-4 +closed", done.stderr)
+        row, = [row for row in json.loads((self.root / "out/v3-acceptance.json").read_text())["rows"] if row["ran"]]
+        parts = {name: hashlib.sha256((tree / name).read_bytes()).hexdigest() for name in (
+            "scripts/a-page.mjs", "scripts/v3-acceptance/deeper_words.py", "scripts/v3-acceptance/named_words.py")}
+        self.assertEqual({name: row["helpers"].get(name) for name in parts}, parts)
+        for name in parts:
+            with self.subTest(name):
+                other = every(again=False, helpers=dict(row["helpers"], **{name: "a" * 64}))
+                self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
+                self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
+        # Every run of a check counts for this, also one that was set aside and names a file that the others do not.
+        own = {"scripts/v3-acceptance/v3home.py": row["helpers"]["scripts/v3-acceptance/v3home.py"]}
+        self.assertRegex(every(again=False, early=own).stdout, r"CC-4 +closed")
+        other = every(again=False, early=dict(own, **{"scripts/not-in-the-commit.mjs": "a" * 64}))
+        self.assertRegex(other.stdout, r"CC-4 +passes on all 3", other.stderr)
+        self.assertIn("or a helper file of it, is not the one in this commit", other.stdout)
+        # Every test uses v3home.py, so a list without it, and an empty one, is no list.
+        for wrong in (None, {"scripts/a-page.mjs": None}, {"../a-page.mjs": "a" * 64}, {}, parts):
+            self.assertIn("does not say which helper files", every(again=False, helpers=wrong).stderr)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(used + 'proven("better")\n')
@@ -1091,9 +1631,9 @@ esac
             for machine in machines:
                 receipt = {"source": dict(source), "machine": f"{machine}, 8 cores, Some Processor", "gate_sha256": measured_by,
                            "gate_parts_sha256": dict(parts),
-                           "runtime_sha256": "sha256:" + "e" * 64,
+                           "runtime_sha256": "sha256:" + "e" * 64, "build": "shipped", "start": "home",
                            "helper_basis": "started by Home, running Documents", "packages": {"documents": 9},
-                           "rounds": [{"open_ms": 9, "idle": {"total": 9}, "not_running": [],
+                           "rounds": [{"start": "home", "open_ms": 9, "idle": {"total": 9}, "not_running": [],
                                        "idle_after_first_app": {"programs": [
                                            {"program": "elastos-component-worker", "bytes": 9}]}} for _ in range(5)],
                            "results": {name: {"values": [9], "counted": 9, "holds": True}
@@ -1144,6 +1684,10 @@ esac
                 ("one round", lambda r: r.update(rounds=r["rounds"][:1]), "NO RESULT"),
                 ("another tree", lambda r: r["source"].update(tree="d" * 40), "NO RESULT"),
                 ("no program", lambda r: r.update(runtime_sha256=None), "NO RESULT"),
+                ("a quick build", lambda r: r.update(build="quick"), "NO RESULT"),
+                ("a build that nobody names", lambda r: r.pop("build"), "NO RESULT"),
+                ("not a person's start", lambda r: r.update(start="gateway"), "NO RESULT"),
+                ("one round started otherwise", each("start")(["home", "second"]), "NO RESULT"),
                 ("another gate", lambda r: r.update(gate_sha256="d" * 64), "NO RESULT"),
                 ("a gate that does not say", lambda r: r.pop("gate_sha256"), "NO RESULT"),
                 ("another browser script", lambda r: r["gate_parts_sha256"].update(
@@ -1214,12 +1758,265 @@ esac
         self.assertEqual(rows["CORE-1"]["state"], "NOT CONNECTED")
         self.assertFalse(rows["CORE-1"]["ran"])
 
+    def helper(self, name):
+        """A shared helper of the path files, loaded as they load it."""
+        with mock.patch.object(sys, "path", [str(SOURCE), *sys.path]):
+            return importlib.import_module(name)
+
+    def rust(self):
+        """A folder with a stand-in for Rust, and the settings that lead to it."""
+        programs = self.root.resolve() / "rust/bin"
+        (programs.parent / "toolchains").mkdir(parents=True)
+        (programs / "cargo").parent.mkdir()
+        (programs / "cargo").write_text("#!/bin/sh\nexit 0\n")
+        (programs / "cargo").chmod(0o755)
+        return dict(os.environ, PATH=f"{programs}{os.pathsep}{os.environ['PATH']}", RUSTUP_HOME=str(programs.parent / "toolchains"))
+
+    def test_a_clean_machine_has_only_its_own_folder_and_rust(self):
+        """Every place that a developer's computer would not have is out of reach, and a box that shows one is no box."""
+        clean, v3home = self.helper("clean_machine"), self.helper("v3home")
+        with tempfile.TemporaryDirectory(prefix="clean-", dir=Path.home()) as near:
+            folder, ours = Path(near).resolve() / "developer", Path(near).resolve() / "checkout"
+            for place in (folder, ours):
+                place.mkdir()
+            (ours / "secret").write_text("ours")
+            with mock.patch.dict(os.environ, self.rust(), clear=True):
+                try:
+                    machine = clean.CleanMachine(folder, [ours, ours / "gone", SOURCE])
+                except v3home.Outside as why:  # some Linux machines forbid it; then nothing may count as clean
+                    self.assertTrue(str(why).startswith("[tool] ") and sys.platform != "darwin", why)
+                    return
+                with self.assertRaisesRegex(v3home.NoResult, "is still there"):
+                    clean.CleanMachine(folder, ["/usr/bin"])
+                (folder / "link").symlink_to(ours / "secret")
+                # On a Mac the names beside the folder can be seen, and no more than the names (CleanMachine.rules).
+                names = "checkout\ndeveloper\n" if sys.platform == "darwin" else "developer\n"
+                for command, wanted in ((f"cat '{ours}/secret'", ""), (f"cat '/..{ours}/secret'", ""), ("cat link", ""),
+                                        (f"ls '{near}'", names), (f"ls '{ours}'", ""), (f"ls -d '{ours}'", ""),
+                                        (f"echo x > '{ours}/new'", ""), ("echo x > mine; cat mine", "x\n"), ("pwd", f"{folder}\n"),
+                                        ("id -u", f"{os.getuid()}\n"), ("cargo && echo rust", "rust\n")):
+                    with self.subTest(command):
+                        done = subprocess.run([*machine.before(), "/bin/sh", "-c", command], cwd=folder, capture_output=True,
+                                              text=True, env=machine.environment("1.2.3"))
+                        self.assertEqual(done.stdout, wanted, done.stderr)
+                if sys.platform != "darwin":  # Home refuses a system in whose folders others may write
+                    done = subprocess.run([*machine.before(), "/bin/sh", "-c", "umask; stat -c '%a %n' / /home /usr/local"],
+                                          cwd=folder, capture_output=True, text=True, env=machine.environment("1.2.3"), umask=0o002)
+                    self.assertEqual(done.stdout.split(), "0002 755 / 755 /home 755 /usr/local".split(), done.stderr)
+                self.assertEqual([path.name for path in ours.iterdir()], ["secret"])
+                self.assertEqual((folder / "mine").read_text(), "x\n")
+                self.assertNotIn("CARGO_NET_OFFLINE", machine.environment("1.2.3"))
+
+    def test_a_preview_on_a_mac_is_judged_by_every_file_it_looks_at(self):
+        clean, v3home = self.helper("clean_machine"), self.helper("v3home")
+        machine = clean.CleanMachine.__new__(clean.CleanMachine)
+        machine.folder, machine.mac, machine.seen = Path("/Users/new/app"), True, self.root / "looked-at"
+        own = ["/Users/new/app/dist/capsule.json", "/usr/lib/x", "/Users/new", "/private/var/db/x"]
+        account = mock.patch.object(clean.pwd, "getpwuid", return_value=mock.Mock(pw_dir="/Users/me"))
+        account.start()
+        self.addCleanup(account.stop)
+        own.append("/Users/me/.CFUserTextEncoding")  # macOS itself reads this one file of the account, and no other
+        for more, wanted in (([], None), (["/Users/somebody/checkout/file"], AssertionError),
+                             (["/Users/me/.cargo/config.toml"], AssertionError),
+                             (["/Users/somebody/.CFUserTextEncoding"], AssertionError), (["/tmp/other"], AssertionError),
+                             (["/usr/local/lib/x"], AssertionError), (["/Users/new/application"], AssertionError)):
+            with self.subTest(more):
+                machine.seen.write_text("\n".join(own + more))
+                with contextlib.nullcontext() if wanted is None else self.assertRaisesRegex(wanted, "a clean machine does not have"):
+                    machine.judge(own[0])
+        for words in ("", "/usr/lib/x\n"):  # a list that was not kept says nothing
+            machine.seen.write_text(words)
+            with self.assertRaisesRegex(v3home.NoResult, "proves nothing"):
+                machine.judge(own[0])
+        if sys.platform == "darwin":  # the list itself, kept by a program that opens one file and asks for another
+            (self.root / "developer").mkdir()
+            with mock.patch.dict(os.environ, self.rust(), clear=True):
+                machine = clean.CleanMachine(self.root / "developer", [])
+            program = machine.folder / "looks"
+            subprocess.run(["cc", "-w", "-o", str(program), "-x", "c", "-"], check=True, text=True, input="""
+#include <fcntl.h>
+#include <sys/stat.h>
+int main(int n, char **words) { struct stat s; open(words[1], O_RDONLY); stat(words[2], &s); return 0; }""")
+            opened = machine.folder / "opened"
+            opened.touch()
+            for asked, wrong in (("/usr/lib/none", False), ("/Users/somebody/none", True)):
+                machine.seen.unlink(missing_ok=True)
+                subprocess.run([str(program), "opened", asked], check=True, cwd=machine.folder, env=dict(os.environ, **machine.notes()))
+                with self.assertRaises(AssertionError) if wrong else contextlib.nullcontext():
+                    machine.judge(opened)
+
+    def test_a_new_developer_brings_no_crates(self):
+        """The journey on a clean machine starts without crates, and ends with those that it fetched itself."""
+        journey = self.helper("app_journey")
+        machine = mock.Mock()
+
+        class Installed:  # what the tests of v3home look at is not asked again here
+            def __init__(self, folder):
+                self.folder = self.data = folder
+                self.elastos = folder / "elastos"
+
+            def install(self):
+                (self.folder / "bin").mkdir(parents=True)
+                (self.folder / "bin/elastos-component-worker").touch()
+
+        def fetch(_, folder, __):
+            (folder / "cargo/registry/cache/index").mkdir(parents=True)
+            (folder / "cargo/registry/cache/index/one.crate").touch()
+
+        def before(folder):
+            (folder / "cargo").mkdir()
+            return machine, {}
+        for clean, steps, wanted in ((lambda folder: (machine, {}), fetch, None),
+                                     (lambda folder: (machine, {}), lambda *_: None, "no crate was fetched"),
+                                     (before, fetch, "has crates"),
+                                     (lambda folder: (machine, {"CARGO_NET_OFFLINE": "true"}), fetch, "may not fetch any")):
+            with self.subTest(wanted), mock.patch.object(journey, "Home", Installed), \
+                    contextlib.nullcontext() if wanted is None else self.assertRaisesRegex(AssertionError, wanted):
+                journey.with_new_developer(steps, place=self.root, clean=clean)
+            self.assertEqual(list(self.root.glob("elastos-app-journey-*")), [])
+        machine.judge.assert_called_once()
+
+    def test_an_app_of_the_kit_must_be_the_one_on_record(self):
+        """The pinned builder's answer counts only with the pinned image and library, and only when it is the recorded app."""
+        sealed = self.helper("sealed_builder")
+        pin = json.loads(sealed.PIN.read_text())
+        good = dict(bundle_cid="bafy", component_sha256="c0", builder_image=pin["builder_image"],
+                    wasm_std_tree_sha256=pin["wasm_std_tree_sha256"])
+        (self.root / "record.json").write_text(json.dumps({"an-app": {"bundle_cid": "bafy", "component_sha256": "c0"}}))
+        project, elastos = self.root / "an-app", self.root / "elastos"
+        project.mkdir()
+        home = mock.Mock(env=self.rust(), elastos=elastos, folder=self.root)
+        for change, wanted in (({}, None), ({"bundle_cid": "bafz"}, "the record of every system"),
+                               ({"component_sha256": "c1"}, "the record of every system"),
+                               ({"builder_image": "another"}, "with builder_image"), ({"wasm_std_tree_sha256": "0"}, "with wasm_std"),
+                               ("no words", "Expecting value"), (None, "it will not")):
+            answer = json.dumps(dict(good, **change)) if isinstance(change, dict) else change
+            elastos.write_text(f"#!/bin/sh\necho '{answer}'\n" if answer else "#!/bin/sh\necho 'Error: it will not' >&2\nexit 1\n")
+            elastos.chmod(0o755)
+            with self.subTest(change), mock.patch.object(sealed, "RECORD", self.root / "record.json"), \
+                    mock.patch.dict(os.environ, home.env, clear=True), \
+                    contextlib.nullcontext() if wanted is None else self.assertRaisesRegex(AssertionError, wanted):
+                sealed.build(home, project)
+
     def test_the_path_files_are_all_there(self):
         """The owners of paths 1, 8, 9 and 13 to 15 bring those files with their own change. No other file may be missing."""
         numbers = [path.name[:7] for path in SOURCE.glob("path-*.py")]
         self.assertEqual(len(numbers), len(set(numbers)), "a path file is there twice")
         self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09", "path-13", "path-14", "path-15"},
-                         {f"path-{number:02d}" for number in range(1, 16)})
+                          {f"path-{number:02d}" for number in (*range(1, 20), *range(21, 25))})
+
+
+class SecretTest(unittest.TestCase):
+    """What paths 7 and 8 use to look for a secret on the disk and in memory. A form that it does not know would let a
+    copy pass."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        with mock.patch.object(sys, "path", [str(SOURCE), *sys.path]):
+            self.look = importlib.import_module("on_disk")
+            self.memory = importlib.import_module("locked_memory")
+
+    def test_a_secret_is_found_in_each_form_and_under_any_name(self):
+        key = bytes(range(100, 132))
+        plain, hexed, listed = base64.b64encode(key), key.hex().encode(), json.dumps(list(key)).encode()
+        copies = {"itself": b"before" + key + b"after", "hex": b"key=" + hexed, "upper": hexed.upper(),
+                  "after an odd letter": b"a" + hexed, "base64": plain, "inside base64": base64.b64encode(b"x" + key + b"yy"),
+                  "address": b"token_" + base64.urlsafe_b64encode(key).rstrip(b"="),
+                  "in lines": base64.encodebytes(bytes(40) + key + bytes(40)), "numbers": listed,
+                  "numbers in lines": json.dumps({"a": list(key)}, indent=2).encode(),
+                  "numbers in base64": base64.b64encode(listed), "hex in base64": base64.b64encode(hexed)}
+        known = self.look.windows(self.look.made_of([hashlib.sha256(key).hexdigest()]))
+        for what, content in copies.items():
+            with self.subTest(what):
+                (self.root / "any-name").write_bytes(content)
+                disk = self.look.Disk(self.root)
+                self.assertEqual(disk.find("key", self.look.holds(key)), ["any-name"])
+                self.assertEqual(disk.find("fingerprint", known), ["any-name"])
+        (self.root / "any-name").write_bytes(b"something else" * 100)
+        disk = self.look.Disk(self.root)
+        self.assertEqual(disk.find("key", self.look.holds(key)) + disk.find("fingerprint", known), [])
+        (self.root / hexed.decode()).mkdir()
+        self.assertEqual(disk.find("key", self.look.holds(key)), [hexed.decode()])
+
+    def test_a_file_that_changed_is_read_again(self):
+        file = self.root / "file"
+        file.write_text("old")
+        disk = self.look.Disk(self.root)
+        disk.older()
+        question = self.look.holds(b"secret")
+        self.assertEqual(disk.find("words", question), [])
+        kept = file.stat()
+        file.write_text("secret")
+        os.utime(file, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+        self.assertEqual(disk.find("words", question), ["file"])
+        self.assertEqual(disk.find("words", question), ["file"])  # a file that was found once is no clean file
+
+    def test_a_part_that_cannot_be_read_is_no_result(self):
+        closed = self.root / "closed"
+        closed.mkdir(mode=0)
+        self.addCleanup(closed.chmod, 0o700)
+        if os.access(closed, os.R_OK):
+            self.skipTest("this user may read everything")
+        with self.assertRaises(sys.modules["v3home"].NoResult):
+            self.look.Disk(self.root).find("words", self.look.holds(b"secret"))
+
+    def test_the_key_of_a_stored_file_is_known_when_it_is_seen(self):
+        aes = self.memory.aes(bytes(range(32)), bytes.fromhex("00112233445566778899aabbccddeeff"))
+        self.assertEqual(aes.hex(), "8ea2b7ca516745bfeafc49904b496089")  # FIPS 197, C.3
+        key, nonce, text = os.urandom(32), os.urandom(12), b"sixteen or more letters"
+        stream = self.memory.aes(key, nonce + bytes((0, 0, 0, 2)))
+        stored = b"ELENCF01\x01" + nonce + bytes(a ^ b for a, b in zip(stream, text)) + b"the rest"
+        right = self.memory.opens(stored, text)
+        self.assertTrue(right(key))
+        self.assertFalse(right(os.urandom(32)))
+
+    def test_only_locked_memory_is_named(self):
+        program = """import ctypes, mmap, sys
+system, size = ctypes.CDLL(None, use_errno=True), mmap.PAGESIZE
+page = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+place = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+for call in (lambda: 0, lambda: system.mlock(place, ctypes.c_size_t(size)),
+             lambda: system.minherit(place, ctypes.c_size_t(size), 2) if sys.platform == "darwin" else
+             system.madvise(place, ctypes.c_size_t(size), 10) or system.madvise(place, ctypes.c_size_t(size), 16),
+             lambda: system.munlock(place, ctypes.c_size_t(size))):
+    print(call(), place.value, flush=True)
+    sys.stdin.readline()
+"""
+        child = subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate)
+        seen = []
+        for _ in range(4):
+            code, place = map(int, child.stdout.readline().split())
+            self.assertEqual(code, 0)
+            seen.append(self.memory.locked(child.pid))
+            child.stdin.write("\n")
+            child.stdin.flush()
+        crash = None if self.memory.MAC else True
+        self.assertEqual(seen, [[], [(place, self.memory.PAGE, True, crash)],
+                                [(place, self.memory.PAGE, False, crash and False)], []])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux has processes that let nobody look")
+    def test_a_process_that_lets_nobody_look_still_tells_how_much_it_locked(self):
+        program = """import ctypes, mmap, sys
+system, page = ctypes.CDLL(None), mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+place = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+for call in (lambda: system.prctl(4, 0, 0, 0, 0), lambda: system.mlock(place, ctypes.c_size_t(mmap.PAGESIZE))):
+    print(call(), flush=True)
+    sys.stdin.readline()
+"""
+        child = subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate)
+        self.assertEqual(child.stdout.readline(), "0\n")
+        if os.access(f"/proc/{child.pid}/smaps", os.R_OK) and self.memory.regions_on_linux(child.pid) is not None:
+            self.skipTest("this user may look at every process")
+        self.assertEqual(self.memory.locked(child.pid), [])
+        child.stdin.write("\n")
+        child.stdin.flush()
+        self.assertEqual(child.stdout.readline(), "0\n")
+        with self.assertRaises(sys.modules["v3home"].NoResult):
+            self.memory.locked(child.pid)
 
 
 if __name__ == "__main__":

@@ -144,24 +144,6 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "attach_home_terminal_shell_identity",
-            "libc::fexecve",
-            "host process",
-            "protected resolved path+held descriptor",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "attach_home_terminal_shell_identity",
-            "libc::execve",
-            "host process",
-            "protected resolved path+held descriptor",
-            "P2-8",
-            1,
-        ),
-        row(
             "elastos-server/src/setup/verified_executable.rs",
             "attach_std",
             "libc::fexecve",
@@ -279,6 +261,27 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             1,
         ),
+        // The browser front is the running elastos program itself: the executing
+        // inode on Linux, the file that matches the mapped image on macOS. Who
+        // started Home checked those bytes.
+        row(
+            "elastos-server/src/api/browser_front.rs",
+            "start",
+            "command",
+            "the running elastos program as browser front; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/browser_front.rs",
+            "start",
+            "spawn()",
+            "the running elastos program as browser front; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
         // The re-execed elastos watcher installs its own Seatbelt profile and
         // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
         // CheckedExecutable copy built by macos_start. watch itself does not
@@ -317,24 +320,6 @@ fn rows() -> Vec<Row> {
             "Home app",
             "CID+DID+closure",
             "P2-2",
-            1,
-        ),
-        row(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "start_home_terminal_session",
-            "command",
-            "host process",
-            "admitted Runtime or OS-owned shell",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "start_home_terminal_session",
-            "spawn()",
-            "host process",
-            "admitted Runtime or OS-owned shell",
-            "P2-8",
             1,
         ),
         row(
@@ -2424,12 +2409,12 @@ fn a_bodiless_signature_does_not_take_the_next_body() {
 /// Each constructor is bound separately, including repeated debugfs/codesign calls.
 fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     let commands = source::vm_host_tools::COMMANDS;
-    assert_eq!(commands.len(), 16);
+    assert_eq!(commands.len(), 18);
     let discovered: usize = sources
         .iter()
         .map(|(file, text)| source::vm_host_tools::sites(file, text).len())
         .sum();
-    assert_eq!(discovered, 16, "VM host constructor count changed");
+    assert_eq!(discovered, 18, "VM host constructor count changed");
     for command in commands {
         let text = &sources[command.file];
         let at = vm_command_at(text, command.function, command.label);
@@ -2529,7 +2514,7 @@ fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
 }
 
 #[test]
-fn vm_host_tools_bind_all_sixteen_commands_and_fixed_paths() {
+fn vm_host_tools_bind_all_eighteen_commands_and_fixed_paths() {
     check_vm_host_tools(&source::production_sources());
 }
 

@@ -15,7 +15,7 @@ const pages = join(root, "capsules/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const publisher = "did:key:z6MkPublisher";
-const home = { trusted: false, asked: false, installed: false, number: 3, calls: [] };
+const home = { trusted: false, asked: false, installed: false, withdrawn: false, number: 3, calls: [] };
 
 const offer = () => ({
   bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
@@ -40,6 +40,7 @@ function answer(path, body) {
       home.asked = true;
       return [409, { code: "publisher_trust_required" }];
     }
+    if (home.withdrawn) return [400, { code: "offer_ended", message: null }];
     home.installed = true;
     return [200, { active_cid: "bafynotes" }];
   }
@@ -85,7 +86,7 @@ const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 try {
   for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
-    Object.assign(home, { trusted: false, asked: false, installed: false, number: 3, calls: [] });
+    Object.assign(home, { trusted: false, asked: false, installed: false, withdrawn: false, number: 3, calls: [] });
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -160,6 +161,14 @@ try {
     const removed = home.calls.find((call) => call.path === "/api/apps/marketplace/capsules/remove");
     assert.deepEqual(JSON.parse(removed.body), { publisher_did: publisher, app_name: "notes-demo", install_number: 3 });
     await row.waitFor();
+
+    // The publisher withdraws it while this page still shows it.
+    home.withdrawn = true;
+    await row.locator(".store-pill").click();
+    await app.getByText("This app is no longer offered.", { exact: true }).waitFor({ timeout: 10000 });
+    assert.equal(home.installed, false);
+    assert.equal(await row.locator(".store-pill").innerText(), "Install");
+    await shot("5-withdrawn");
     assert.deepEqual(errors, []);
     await page.close();
   }

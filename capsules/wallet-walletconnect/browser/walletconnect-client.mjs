@@ -20,6 +20,7 @@ export const walletConnectMessages = {
   pendingUnsupportedNetwork: id => `${unavailableNetwork(id)} Reject this request in Wallet.`,
   unapprovedNetwork: name => `This wallet connection has no approved account on ${name}. Select Connect wallet for a new QR code and choose the requested account and network.`,
   cancelled: 'Wallet connection cancelled.',
+  updateFinishing: 'WalletConnect continues when the update finishes.',
 };
 export const isWalletConnectNetwork = namespace => networks.has(Number(String(namespace).split(':')[1]));
 const approvedNetworks = provider => {
@@ -133,6 +134,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const permission = await waitFor(api('internet'),signal);
     latestPermission = permission;
     if (permission.status !== 'granted') throw Object.assign(muted('WalletConnect needs internet access. An admin of this Home can allow it in Inbox. Then select Connect wallet.'),{code:'permission'});
+    if (permission.update_finishing) throw Object.assign(muted(walletConnectMessages.updateFinishing),{code:'walletconnect_update_finishing'});
     if (activeRevision !== undefined && activeRevision !== config.walletconnect.storage_revision) {
       provider = undefined;
       await waitFor(retireAdapter(),signal);
@@ -256,7 +258,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       onPhase('permission',permission);
       await clearing;
     }
-    if (permission.status === 'granted' && !operation && !provider && !cleanupRequired && !restoring) {
+    if (permission.status === 'granted' && !permission.update_finishing && !operation && !provider && !cleanupRequired && !restoring) {
       const attempt = restoreAttempt = new AbortController();
       restoring = (async()=>{
         const options = await prepare(attempt.signal);

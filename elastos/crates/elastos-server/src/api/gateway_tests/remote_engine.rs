@@ -206,6 +206,12 @@ async fn remote_engine_invoke_refuses_closing_launch_without_status() {
     );
 }
 
+#[tokio::test]
+async fn a_served_page_does_not_keep_the_providers_open_or_late() {
+    let opened = remote_engine_launch_response(false, false).await.unwrap();
+    assert_eq!(opened["status"], "ok", "{opened}");
+}
+
 async fn remote_engine_launch_response(
     panic_launch: bool,
     missing_launch_status: bool,
@@ -265,7 +271,7 @@ async fn remote_engine_launch_response(
             .await
         }
     };
-    assert_eq!(call(prepare).await.unwrap()["status"], "ok");
+    assert_eq!(call(prepare.clone()).await.unwrap()["status"], "ok");
     provider.panic_launch.store(panic_launch, SeqCst);
     provider
         .missing_launch_status
@@ -285,7 +291,32 @@ async fn remote_engine_launch_response(
             .count(),
         1
     );
+    // The page is open. Only Home keeps its providers.
+    let opened = result.as_ref().is_ok_and(|page| page["status"] == "ok");
+    if opened {
+        assert_eq!(Arc::strong_count(&registry), 1);
+    }
     endpoint.close().await;
+    // The page's record goes with the connection to the contacts.
+    assert!(gateway_browser_remote::serves_pages(root.path()).await);
+    let (key, _) = generate_keypair();
+    let node = crate::carrier::start_carrier_node_with_registry(
+        &key,
+        &crate::crypto::encode_signing_key_did(&key),
+        root.path().to_path_buf(),
+        Some(Arc::downgrade(&registry)),
+    )
+    .await
+    .unwrap();
+    let mut carrier = crate::carrier::CarrierRuntimeService::new(node);
+    carrier.shutdown().await.unwrap();
+    assert!(!gateway_browser_remote::serves_pages(root.path()).await);
+    // A request that Home already had can still make a record after that.
+    if opened {
+        let _ = call(prepare).await;
+        assert!(gateway_browser_remote::serves_pages(root.path()).await);
+        assert_eq!(Arc::strong_count(&registry), 1);
+    }
     result
 }
 
@@ -616,7 +647,7 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     let mut cancel = race_base;
     cancel["op"] = json!("close_page");
     cancel["cancel_preparation"] = json!(true);
-    let cancelling = tokio::spawn(call(cancel));
+    let mut cancelling = tokio::spawn(call(cancel));
     timeout_in_home_time(Duration::from_secs(2), cancel_pause.entered.notified())
         .await
         .unwrap();
@@ -626,11 +657,24 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         .iter()
         .any(|r| r["op"] == "launch");
     cancel_pause.resume.notify_one();
-    let cancelled = timeout_in_home_time(Duration::from_secs(2), cancelling)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    // The cancel looks every 10 ms whether its listener is gone, and first waits
+    // for a lock that other tests use too. So the clock stands still, and the
+    // test moves it by one look at a time, up to the same 2 s. Each step has
+    // real time in which the machine can work.
+    let still = StillClock::new();
+    let limit = tokio::time::Instant::now() + Duration::from_secs(2);
+    let cancelled = loop {
+        let step = || std::thread::sleep(Duration::from_millis(50));
+        tokio::select! {
+            biased;
+            ended = &mut cancelling => break ended.unwrap().unwrap(),
+            _ = tokio::task::spawn_blocking(step) => {}
+        }
+        let now = tokio::time::Instant::now();
+        assert!(now < limit, "the cancel did not end in its time");
+        tokio::time::advance(Duration::from_millis(10)).await;
+    };
+    drop(still);
     assert!(
         early.is_err(),
         "captured launch crossed the cancellation admission lock"
@@ -935,6 +979,39 @@ pub(super) async fn exercise_consumer_http_remote_engine(
         std::net::TcpListener::bind(address)
             .expect("ingress remains closed after retirement retry"),
     );
+
+    // The person's sessions end while a page shows: its picture and sound
+    // close at once, and the page can still be closed.
+    let opened = request(
+        "POST",
+        "/api/apps/browser/open".into(),
+        json!({
+            "url":"https://example.com/", "adapter_id":adapter,
+            "viewport":{"width":1280,"height":720}, "display_mode":"webrtc_remote_display",
+            "guarantee_level":"mechanism_microvm"
+        }),
+    )
+    .await;
+    let page = opened["engine_page"]["page_id"].as_str().unwrap();
+    let address = ingress_address(&opened);
+    crate::api::gateway::end_holds_of_principal(gateway, principal)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while std::net::TcpStream::connect(address).is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the page still shows after this person's sessions ended");
+    let closed = request(
+        "POST",
+        format!("/api/apps/browser/pages/{page}/close"),
+        json!({"schema":"elastos.browser.close-request/v2",
+            "cleanup_id":opened["runtime_cleanup"]["id"]}),
+    )
+    .await;
+    assert_eq!(closed["closed"], true, "{closed}");
 }
 
 pub(super) async fn exercise_signed_remote_engine_carrier(

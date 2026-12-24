@@ -65,6 +65,12 @@ def one_line(text, limit=600):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def browser_node():
+    """The node that run.py found for the browser steps, or None when it found no node or no browser library. A step that
+    gets None has no result, never a pass."""
+    return os.environ.get("V3_NODE") if os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") else None
+
+
 def script(name):
     """Another script of this repository, as a module."""
     spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
@@ -245,6 +251,7 @@ class Home:
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
         self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
+        self.kubo = "exec sleep 86400"  # what the stand-in for kubo does when it should serve; see complete()
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -289,8 +296,8 @@ class Home:
 
     def complete(self):
         """A person's start refuses a release in which a part is missing. These tests build no kubo, so
-        ipfs-provider gets a stand-in that starts and does nothing. The model catalogue would have to be fetched, so
-        it is left out."""
+        ipfs-provider gets a stand-in that starts and does nothing, unless the test sets `kubo` before. The model
+        catalogue would have to be fetched, so it is left out."""
         place = self.data / "components.json"
         manifest = json.loads(place.read_text())
         manifest.pop("model_catalog", None)
@@ -298,7 +305,7 @@ class Home:
             program, folder = self.data / "bin/kubo", self.data / "capsules/kubo"
             program.write_text('#!/bin/sh\ncase "$1" in\n'
                                'init) mkdir -p "$IPFS_PATH" && echo "{}" > "$IPFS_PATH/config" ;;\n'
-                               'daemon) exec sleep 86400 ;;\nesac\n')
+                               f'daemon) {self.kubo} ;;\nesac\n')
             program.chmod(0o755)
             folder.mkdir(parents=True)
             shutil.copy(program, folder / "ipfs")
@@ -810,7 +817,10 @@ class Home:
 
     def allow_guests(self):
         """The owner lets visitors make an account here."""
-        reply = self.app("/api/apps/system/access/guest-registration", {"enabled": True})
+        change, system = {"enabled": True}, self.open_app("system")
+        proof = self.step_up("auth.account.guest-registration", change, app_token=system)
+        reply = self.app("/api/apps/system/access/guest-registration", change, token=system,
+                         headers={"x-elastos-step-up-token": proof})
         assert reply.status == 200, f"the owner cannot let visitors in: {reply}"
 
 

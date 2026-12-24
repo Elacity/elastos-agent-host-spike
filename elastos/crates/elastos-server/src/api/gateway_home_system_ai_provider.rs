@@ -692,6 +692,40 @@ pub(super) async fn system_approval_lens_revoke(
     }
 }
 
+/// The Inbox approval is one yes; the owner's list of web addresses is another.
+/// A Home from before that list has only the first one.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn approved_connection_state(
+    home: &std::path::Path,
+    connection: &serde_json::Value,
+) -> &'static str {
+    let allowed = connection["provider"]
+        .as_str()
+        .and_then(|provider| parse_provider(provider).ok())
+        .and_then(|provider| url::Url::parse(provider.chat_url()).ok())
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| crate::carrier_www::allows_host(home, &host));
+    if allowed {
+        "ready"
+    } else {
+        "web_access_required"
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn an_approved_connection_is_ready_only_with_web_access() {
+    let home = tempfile::tempdir().unwrap();
+    let connection = |provider: &str| serde_json::json!({ "provider": provider });
+    let state = |provider| approved_connection_state(home.path(), &connection(provider));
+    // A Home from before the owner was asked has no list.
+    assert_eq!(state("openrouter"), "web_access_required");
+    let hosts = vec!["openrouter.ai".to_string()];
+    crate::carrier_www::allow_hosts_if(home.path(), hosts, || Ok(true)).unwrap();
+    assert_eq!(state("openrouter"), "ready");
+    assert_eq!(state("venice"), "web_access_required");
+}
+
 pub(super) async fn system_ai_provider_get(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -702,8 +736,22 @@ pub(super) async fn system_ai_provider_get(
     match crate::api::ai_provider_status(&state.data_dir) {
         Ok(status) => {
             let mut result = serde_json::to_value(status).expect("serializable provider status");
-            result["can_change"] =
-                serde_json::json!(require_system_passkey_admin(&state.data_dir, &headers).is_ok());
+            let can_change = require_system_passkey_admin(&state.data_dir, &headers).is_ok();
+            result["can_change"] = serde_json::json!(can_change);
+            let data_dir = state.data_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                super::gateway_home_system::system_shared_models(&data_dir, can_change)
+            })
+            .await
+            {
+                Ok(Ok(lines)) => {
+                    result["shared_models"] = serde_json::json!(lines);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    result["shared_models_error"] =
+                        serde_json::json!(super::gateway_home_system::SHARED_MODELS_UNREADABLE);
+                }
+            }
             result["hosted_external_https"] = serde_json::json!(if cfg!(target_os = "macos") {
                 "consent_required"
             } else {
@@ -740,7 +788,9 @@ pub(super) async fn system_ai_provider_get(
                         Ok(egress_state) => {
                             connection["egress_approval_state"] = serde_json::json!(egress_state);
                             if egress_state == "approved" {
-                                connection["egress_state"] = serde_json::json!("ready");
+                                connection["egress_state"] = serde_json::json!(
+                                    approved_connection_state(&state.data_dir, connection)
+                                );
                             }
                         }
                         Err(_) => {
@@ -1081,6 +1131,28 @@ pub(super) async fn system_ai_provider_share(
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
+    if req.id.as_deref().map(str::trim) == Some(super::MODEL_LOCAL_OFFER) {
+        if req.enabled {
+            return system_error_response(ai_provider_request_error("sharing cannot start here"));
+        }
+        // Lock order: model_share_gate write, then the Services mutation lock
+        // inside stop_local_model_share. Same order as services_offer_update.
+        let _model_share_guard = super::gateway_model_service::model_share_gate()
+            .write()
+            .await;
+        let data_dir = state.data_dir.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            require_system_passkey_admin(&data_dir, &headers)?;
+            super::gateway_home_system::stop_local_model_share(&data_dir)?;
+            crate::api::ai_provider_status(&data_dir)
+        })
+        .await;
+        return match stopped {
+            Ok(Ok(status)) => Json(status).into_response(),
+            Ok(Err(err)) => system_error_response(err),
+            Err(_) => system_error_response(anyhow::anyhow!("Services state is unavailable")),
+        };
+    }
     let offer_id = match resolve_hosted_instance_id(
         &state.data_dir,
         req.id.as_deref(),
@@ -1092,17 +1164,24 @@ pub(super) async fn system_ai_provider_share(
     let _model_share_guard = super::gateway_model_service::model_share_gate()
         .write()
         .await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
-        return system_error_response(err);
-    }
-    match crate::api::set_hosted_offer_share(
-        &state.data_dir,
-        &offer_id,
-        req.enabled,
-        req.terms_ack.as_deref(),
-    ) {
-        Ok(status) => Json(status).into_response(),
-        Err(err) => system_error_response(err),
+    let data_dir = state.data_dir.clone();
+    let enabled = req.enabled;
+    let terms_ack = req.terms_ack.clone();
+    let hosted_offer_id = offer_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        require_system_passkey_admin(&data_dir, &headers)?;
+        crate::api::set_hosted_offer_share(
+            &data_dir,
+            &hosted_offer_id,
+            enabled,
+            terms_ack.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(err)) => system_error_response(err),
+        Err(_) => system_error_response(anyhow::anyhow!("Services state is unavailable")),
     }
 }
 

@@ -116,6 +116,7 @@ fn pending_request_view(record: InspectActionRequestRecord) -> Option<serde_json
     });
     if agent_plan {
         view["steps"] = serde_json::json!([record.request]);
+        view["requester_id"] = serde_json::json!(record.requester_id);
     }
     Some(view)
 }

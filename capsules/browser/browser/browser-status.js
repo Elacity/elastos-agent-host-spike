@@ -67,6 +67,9 @@ export function friendlyOpenError(error) {
   if (error?.payload?.code === "browser_internet_grant_required") {
     return "Internet access is off for Browser. Open Inbox to change it.";
   }
+  if (error?.payload?.code === "browser_update_finishing") {
+    return "Browser opens websites again when the update finishes.";
+  }
   const text = sanitizedErrorText(error);
   if (isAuthoritySessionError(error)) {
     return "Browser session expired. Reopening from Home...";

@@ -10,6 +10,8 @@ mod gateway_wallet_approvals;
 mod gateway_wallet_connectors;
 #[path = "gateway_wallet_prices.rs"]
 mod gateway_wallet_prices;
+#[path = "gateway_wallet_review.rs"]
+mod gateway_wallet_review;
 #[path = "gateway_wallet_send.rs"]
 pub(crate) mod gateway_wallet_send;
 
@@ -21,4 +23,5 @@ pub(crate) use gateway_wallet_connectors::{
     ensure_wallet_connector_configured, ensure_wallet_connector_configured_async,
 };
 pub(in crate::api::gateway) use gateway_wallet_prices::*;
+use gateway_wallet_review::*;
 pub(in crate::api::gateway) use gateway_wallet_send::*;

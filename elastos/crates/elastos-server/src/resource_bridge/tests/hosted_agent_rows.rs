@@ -448,7 +448,9 @@ fn demote_hosted_owner(data_dir: &std::path::Path, owner_id: &str) {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn agent_hosted_run_reaches_the_egress_broker_once() {
-    let home = hosted_agent_home(hosted_offer_tokens()).await;
+    let mut home = hosted_agent_home(hosted_offer_tokens()).await;
+    let stop = Arc::new(crate::resource_bridge::ActivationStopFlag::default());
+    home.ctx.stop = Some(stop.clone());
     let listed = model_invoke(
         &home.ctx,
         "offers_list",
@@ -523,6 +525,9 @@ async fn agent_hosted_run_reaches_the_egress_broker_once() {
         home.account.held_for_test(&home.agent_key),
         hosted_offer_tokens()
     );
+    // The run is on the record of the agent's stop. This model confirms no end,
+    // so the stop does not either.
+    assert!(!stop.model_runs.end().await);
     home.sink.abort();
 }
 

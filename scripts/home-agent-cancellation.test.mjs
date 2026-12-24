@@ -1201,7 +1201,7 @@ test("saved model_busy lastTurn shows Busy after restore", () => {
 });
 
 test("www refusals point to Web access when only the saved error code remains", () => {
-  const sentence = "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+  const sentence = "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.";
   assert.equal(controller.CARRIER_WWW_UNAVAILABLE_MESSAGE, sentence);
   // Refused before sending (403 refusal) and cut off mid-reply (stream marker)
   // both reach the page as carrier_www_unavailable and show one sentence.
@@ -1276,6 +1276,38 @@ test("actual session selection detaches without a cancellation", async () => {
   assert.equal(f.calls.filter((c) => c.op === "runs_cancel").length, 0);
 });
 
+test("the words of an answer are kept in the chat that asked, whichever chat is open", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  for (const end of ["left", "connection lost"]) {
+    const { ctx } = streamControllerFixture();
+    const lost = defer();
+    globalThis.fetch = async (url, init) => {
+      const op = new URL(url).pathname.split("/").pop();
+      if (op === "offers_list") return { ok: true, json: async () => ({ offers: [
+        { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext },
+      ] }) };
+      if (op === "runs_create") return { ok: true, json: async () => ({ run_id: "own-chat-run", sequence_cursor: 0, status: "running" }) };
+      assert.equal(op, "runs_events");
+      if (JSON.parse(init.body).after_sequence > 0) await lost.promise;
+      return { ok: true, json: async () => ({ schema: "elastos.model.run-events/v1", run_id: "own-chat-run", next_cursor: 1, has_more: true,
+        events: [{ sequence: 1, kind: "text_delta", data: { text: "Words so far" } }] }) };
+    };
+    await live.probeLiveInference({ force: true });
+    controller.startTurnForPrompt("fixture");
+    const own = ctx.sessions[0], other = ctx.sessions[1];
+    const until = async predicate => {
+      for (let i = 0; i < 100 && !predicate(); i += 1) await new Promise((done) => setTimeout(done, 20));
+    };
+    await until(() => controller.getLiveTurnCanonical().answer === "Words so far");
+    ctx.activeSessionId = other.id;
+    if (end === "left") controller.stopAgentStream({ cancelRun: false });
+    lost.reject(new TypeError(end));
+    await until(() => own.messages.length + other.messages.length > 1);
+    assert.deepEqual(own.messages.map((message) => message.text), ["fixture", "Words so far"], end);
+    assert.deepEqual(other.messages, [], end);
+  }
+});
+
 test("hydrated workspace uses the controller resume path and retains a real denial", async () => {
   const { ctx, status } = controllerFixture();
   ctx.turnBusy = false;
@@ -1337,6 +1369,25 @@ test("terminal unknown survives reload and permits an explicit new turn", async 
   assert.equal(ctx.sessions[0].lastTurn.state, "settlement_unknown");
   assert.ok(ctx.sessions[0].lastTurn.completedAt > 0);
   assert.equal(status.textContent, "Outcome unknown");
+});
+
+test("an answer that a lock of Home ended says so, before and after the unlock", async () => {
+  for (const [state, says, page] of [
+    ["stopped", /^This answer ended because Home was locked\.$/, { ok: true, json: async () => ({ events: [{ sequence: 1, kind: "cancelled", terminal: true,
+      data: { class: "cancelled", code: "home_locked", message: "Ended." } }], next_cursor: 1, has_more: false }) }],
+    ["settlement_unknown", /^Home is locked and is ending this answer\.$/, { ok: false, status: 423, json: async () => ({ code: "home_locked", error: "Unlock Home first." }) }],
+  ]) {
+    const { ctx, status } = controllerFixture();
+    ctx.turnBusy = false;
+    ctx.sessions[0].lastTurn = null;
+    controller.bindAgentStream(ctx, { streamEl: () => null, titleEl: () => null, persistAgentWorkspaceSoon() {} });
+    globalThis.fetch = async (url) => new URL(url).pathname.endsWith("/runs_create")
+      ? { ok: true, json: async () => ({ run_id: "locked-run", sequence_cursor: 0 }) } : page;
+    controller.startTurnForPrompt("a long question");
+    for (let i = 0; i < 200 && !status.textContent.includes("locked"); i += 1) await new Promise((done) => setTimeout(done, 5));
+    assert.match(status.textContent, says);
+    assert.equal(ctx.sessions[0].lastTurn.state, state);
+  }
 });
 
 test("actual composer preserves draft for missing runs and unknown acceptance until explicit new chat", async () => {
@@ -1635,13 +1686,14 @@ test("with no model the empty Assistant names the one step and opens Marketplace
   offers = null;
   await live.probeLiveInference({ force: true });
   assert.equal(live.getLiveInferenceState().endpointState, "unreachable");
-  assert.equal(hint(), "Private on this Home", "a failed model read never claims there is no model");
+  assert.equal(hint(), "", "a failed model read never claims there is no model, nor where messages would go");
   offers = { offers: [offer] };
   live.selectLiveOffer("missing");
   await live.probeLiveInference({ force: true });
   assert.equal(live.selectedLiveOffer(), null);
-  assert.equal(hint(), "Private on this Home", "a chosen model gone beside others keeps the model menu path");
+  assert.equal(hint(), "", "a chosen model gone beside others keeps the model menu path");
   live.selectLiveOffer("");
+  assert.equal(hint(), "Private on this Home", "a model on this Home says so");
   offers = { offers: [] };
   await live.probeLiveInference({ force: true });
   controller.showEmptyState();

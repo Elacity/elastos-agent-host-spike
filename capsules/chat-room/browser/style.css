@@ -91,6 +91,19 @@ p {
   line-height: 1.45;
 }
 
+/* How much Home keeps, above an open direct conversation. */
+.direct-keeps {
+  display: none;
+  flex: 0 0 auto;
+  padding: 0.45rem 0.85rem 0;
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
+  display: block;
+}
+
 .reconnect {
   flex: 0 0 auto;
   align-self: flex-start;

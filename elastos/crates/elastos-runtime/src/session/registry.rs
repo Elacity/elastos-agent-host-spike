@@ -171,6 +171,7 @@ impl SessionRegistry {
     }
 
     /// Get all active sessions (for debugging/admin)
+    #[cfg(test)]
     pub async fn list_sessions(&self) -> Vec<Session> {
         let sessions = self.sessions.read().await;
         sessions.values().cloned().collect()

@@ -250,7 +250,7 @@ would be; no `image-set()` variant.
   static line.
 - `shell-window-geometry.js` guards drag and resize on phone (focus still
   follows the touch); nothing is deleted, the desktop maths is unchanged.
-- The continuous-chrome windows (Wallet, Archive, GBA, connectors) already
+- The continuous-chrome windows (Wallet, GBA, connectors) already
   obey the stage through the generic phone `.window` rule.
 - Open: the window rises from the Dock in 200 ms (`phone-window-enter`,
   transform + opacity only); none under `prefers-reduced-motion`.
@@ -611,8 +611,8 @@ Escape, or picking an item closes it. It is bound by markup alone
 | Library | one header block: navigation row with the folder as title, Favorites as a sliding chip row; Search takes the navigation row; the icons/details toggle is two 44 px segments; status floats as a pill |
 | System | menu button on the leading edge, on the page title's line, leads the push drawer at every phone width |
 | Inbox | the filters (the phone bar has no app menu) return as a two-segment row above the list; the request list is as tall as its requests (capped at 40 dvh); the detail follows directly |
-| People | People, Profile and Public are a three-segment row above the content, as on a narrow window; 44 px buttons and 16 px fields |
-| Archive | 44 px Open archive and New ZIP |
+| People | Home renders the app's typed blocks in its panel, one task a screen with a way back; 44 px buttons and 16 px fields |
+| Archive | Home renders the list of items, a look into one item and the Extract controls as typed blocks; the web page is retired |
 | Assistant | a vendor-ui target, so the room lands the size class; composer controls, the field, header buttons and session rows are 44 px, with the composer chips keeping their 32 px paint |
 | Browser | the navigation row spans the stage (no traffic-light inset) with 44 px controls; a sticky status's Copy is a 44 px snackbar action |
 

@@ -538,27 +538,68 @@ impl HomeKeyVault {
     }
 
     /// Open the wrapped key without publishing it. The roots are checked with
-    /// this candidate before a wallet or another reader can use it.
+    /// this candidate before a wallet or another reader can use it. `go_on`
+    /// answers with an error when the person no longer waits.
     #[cfg(unix)]
-    pub(crate) fn wallet_candidate(dir: &Path, backend: impl HomeKekBackend) -> Result<Self> {
+    pub(crate) fn wallet_candidate(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         let dir = dir.canonicalize()?;
         let _guard = transition(&dir)?;
-        let (vault, directory) = crate::auth::archive_custody::unlock(&dir, backend, false, None)?;
+        go_on()?;
+        let (vault, directory) = crate::auth::recovery_archive_custody::unlock_checked(
+            &dir,
+            backend,
+            false,
+            Some(go_on),
+            None,
+        )?;
         // Readiness takes the directory lock itself. Only this task can use
         // the candidate until the session and audit pass.
         drop(directory);
-        CHECKING
-            .sync_scope(
-                (
-                    dir.clone(),
-                    vault.kek.clone(),
-                    vault.did.clone(),
-                    vault.archive.clone(),
-                ),
-                || crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir),
-            )
+        vault
+            .with_candidate(&dir, || {
+                crate::api::auth_gateway::finish_stopped_protection(&dir, go_on)?;
+                crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir)
+            })
             .context("Home could not finish the key check")?;
         Ok(vault)
+    }
+
+    /// For an unlock that does not go through [`Self::wallet_candidate`]: finish
+    /// a stopped protection run before it. Home is still locked for everybody
+    /// then. The caller holds no lock of the sign-in records or of the files;
+    /// that is why the unlock itself never does this.
+    #[cfg(unix)]
+    pub(crate) fn finish_stopped_protection(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<()> {
+        if crate::auth::reads::protection_was_stopped(dir)? {
+            Self::wallet_candidate(dir, backend, &|| {
+                ensure!(
+                    !cancel.is_some_and(CancellationFlag::is_cancelled),
+                    "Home unlock was cancelled"
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Only `body` can use this key; for every other reader Home stays locked.
+    #[cfg(unix)]
+    fn with_candidate<T>(&self, dir: &Path, body: impl FnOnce() -> T) -> T {
+        let keys = (
+            dir.to_path_buf(),
+            self.kek.clone(),
+            self.did.clone(),
+            self.archive.clone(),
+        );
+        CHECKING.sync_scope(keys, body)
     }
 
     #[cfg(unix)]
@@ -664,6 +705,7 @@ impl HomeKeyVault {
         CLOSINGS.send_modify(|count| *count += 1);
         #[cfg(unix)]
         crate::api::home_door::retire_all(dir);
+        crate::api::gateway::end_library_uploads(dir);
         removed
     }
 
@@ -867,8 +909,20 @@ pub(crate) async fn watch_sessions(
     home: PathBuf,
     registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
 ) {
+    // Seconds until an unfinished lock is tried again, and between tries.
+    let (mut left, mut pause) = (3u64, 3u64);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        // Also after a lock by hand: nobody may be there to try it again.
+        if !crate::wallet_key_custody::lock_is_unfinished(&home) {
+            (left, pause) = (3, 3);
+        } else if left > 1 {
+            left -= 1;
+        } else {
+            crate::wallet_key_custody::finish_lock_again(&home, registry.as_deref()).await;
+            pause = (2 * pause).min(60);
+            left = pause;
+        }
         if HomeKeyVault::is_unlocked(&home) {
             if let Err(error) =
                 crate::wallet_key_custody::lock_if_idle(&home, registry.clone(), None).await
@@ -941,6 +995,9 @@ pub(crate) fn record_home_audit(
     reason: &str,
     result: &str,
 ) -> Result<()> {
+    if matches!(event_type, "auth.home.keys_wrapped" | "auth.home.unlocked") {
+        crate::auth::recovery_archive_custody::mark_passphrase(dir);
+    }
     let mut id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
     crate::auth::append_audit_event(
@@ -985,7 +1042,7 @@ mod test_hooks {
             backend: impl HomeKekBackend,
             check: impl FnOnce() -> Result<String>,
         ) -> Result<()> {
-            Self::wallet_candidate(dir, backend)?.publish_wallet(dir, check)?;
+            Self::wallet_candidate(dir, backend, &|| Ok(()))?.publish_wallet(dir, check)?;
             Self::resume_startup(dir)
         }
     }

@@ -203,6 +203,7 @@ function observeTranscript(scroller, content) {
 /** Canonical live-turn buffers. The DOM is never the source of truth. */
 const liveTurnCanonical = {
   generation: 0,
+  sessionId: null,
   answer: "",
   reasoning: "",
   seq: 0,
@@ -266,6 +267,11 @@ export function getLiveTurnCanonical() {
 export function bindAgentStream(nextCtx, nextHost = {}) {
   ctx = nextCtx;
   host = nextHost;
+}
+
+/** True while this page writes an answer into its chat. */
+export function answerInProgress() {
+  return Boolean(ctx?.turnBusy);
 }
 
 export function clearStreamTimer() {
@@ -752,10 +758,16 @@ function renderMarkdownBlocks(raw) {
 
 // One sentence for a www refusal, before sending and mid-reply alike.
 export const CARRIER_WWW_UNAVAILABLE_MESSAGE =
-  "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+  "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.";
+
+const HOME_LOCKED_STATUS = "This answer ended because Home was locked.";
 
 export function formatStreamError(err) {
   const code = err?.code || "";
+  if (code === "home_locked") {
+    // The page cannot read here whether the answer has ended already.
+    return "Home is locked and is ending this answer.";
+  }
   if (code === "approval_required") {
     return "Approval pending. Your prompt is saved here. Review this connection in Inbox, then choose Continue request.";
   }
@@ -1012,11 +1024,6 @@ function commitAgentReply(session, answer, thinking = "", { partial = false, qui
   }
 }
 
-export function persistPartialAgentReply(text, thinking = "") {
-  const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
-  commitAgentReply(session, text, thinking, { partial: true, quiet: true });
-}
-
 export function setTitle(title) {
   const el = host.titleEl();
   if (el) {
@@ -1121,13 +1128,20 @@ export function drainFollowUpQueue() {
   startTurnForPrompt(next.text);
 }
 
+/** Where the messages of a chat go with this model. While Home does not know
+ * the model, it says nothing about that. */
+function messagesGoTo(offer) {
+  if (!offer) return "";
+  return offer.routeKind === "local" ? "Private on this Home" : `Your messages go to ${offer.selectionFacts.destination}`;
+}
+
 /** Without a model the hero names the one step that unlocks chat. Only a
  * successful read that found no usable model may say so: an unprobed or failed
  * read, or a chosen model that is unavailable beside others, keeps the usual
  * hero and the model menu path. */
 function paintEmptyModelHint(empty) {
   const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel();
-  empty.querySelector(".agent-harness-empty-sub").textContent = noModel ? NO_MODEL_STATUS : "Private on this Home";
+  empty.querySelector(".agent-harness-empty-sub").textContent = noModel ? NO_MODEL_STATUS : messagesGoTo(selectedLiveOffer());
   let get = empty.querySelector("[data-agent-get-model]");
   if (noModel && !get) {
     get = document.createElement("button");
@@ -1872,8 +1886,10 @@ export function stopAgentStream({ keepPartial = true, drainQueue = false, cancel
     return abortLiveChatStream();
   }
   streamFollowCleanup?.();
-  const detachedSession = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   const canon = getLiveTurnCanonical();
+  /* Only an answer that still grows is kept here, in the chat that asked for
+     it. A finished answer is in its chat already. */
+  const detachedSession = ctx.turnBusy ? ctx.sessions.find((s) => s.id === canon.sessionId) : null;
   detachLiveChatStream();
   clearStreamTimer();
   ctx.streamGeneration += 1;
@@ -1884,22 +1900,22 @@ export function stopAgentStream({ keepPartial = true, drainQueue = false, cancel
   setStreamStatus("");
   const thinking = host.streamEl()?.querySelector(".agent-thinking.is-streaming");
   const streaming = host.streamEl()?.querySelector(".agent-msg-agent.is-streaming");
-  /* Retain the detached session's partial text without changing the new view. */
+  const thinkingText = String(
+    canon.reasoning ||
+      thinking?.dataset.mdSource ||
+      thinkingBodyRaw(thinking?.querySelector(".agent-thinking-body")) ||
+      "",
+  ).trim();
+  const raw = String(
+    canon.answer || streaming?.querySelector(".agent-msg-body")?.dataset.mdSource || "",
+  ).trim();
+  /* The words are kept at once: a page that is hidden draws no next frame. */
+  if (keepPartial && (raw || thinkingText)) {
+    commitAgentReply(detachedSession, raw || thinkingText, thinkingText, {
+      partial: true, turn: detachedSession?.lastTurn,
+    });
+  }
   const reconcile = () => {
-    const thinkingText = String(
-      canon.reasoning ||
-        thinking?.dataset.mdSource ||
-        thinkingBodyRaw(thinking?.querySelector(".agent-thinking-body")) ||
-        "",
-    ).trim();
-    const raw = String(
-      canon.answer || streaming?.querySelector(".agent-msg-body")?.dataset.mdSource || "",
-    ).trim();
-    if (keepPartial && (raw || thinkingText)) {
-      commitAgentReply(detachedSession, raw || thinkingText, thinkingText, {
-        partial: true, turn: detachedSession?.lastTurn,
-      });
-    }
     if (ctx.streamGeneration !== detachedGeneration) return;
     if (thinking) {
       finishThinkingBlock(thinking, Number(thinking.dataset.startedAt) || Date.now());
@@ -2176,7 +2192,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
   setStreamStatus("");
   ensureJumpToLatest();
 
-  const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
+  let session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   let liveTurn = null;
   const t0 = Date.now();
   const timings = {
@@ -2223,6 +2239,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     return cachedReasoning;
   };
   liveTurnCanonical.generation = generation;
+  liveTurnCanonical.sessionId = session?.id;
   liveTurnCanonical.answer = "";
   liveTurnCanonical.reasoning = "";
   liveTurnCanonical.getAnswer = getAnswer;
@@ -2656,6 +2673,8 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     const persistTurn = (next) => {
       turn = next || turn;
       liveTurn = turn;
+      /* By its id: a save that joins another window's chats replaces the records. */
+      session = ctx.sessions.find((s) => s.id === session?.id);
       if (session) {
         session.lastTurn = cheapTurnSnapshot(turn);
       }
@@ -2916,6 +2935,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     progress.dispatch({
       type: stoppedEarly ? "GENERATION_STOPPED" : "GENERATION_DONE",
     });
+    if (result.homeLocked) setStreamStatus(HOME_LOCKED_STATUS);
     paintProgressView(progressEl, progress.getState(), {
       reasoning: thinking,
       reasoningVisible: ctx.reasoningVisible,
@@ -3111,7 +3131,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       return;
     }
     if (partialAnswer) {
-      persistPartialAgentReply(partialAnswer, partialThinking);
+      commitAgentReply(session, partialAnswer, partialThinking, { partial: true, quiet: true });
       settleStreamedReply(answerRow, session);
       answerRow?.classList.remove("is-streaming");
       paintAgentMessageBody(answerBody, partialAnswer, { streaming: false });

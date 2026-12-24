@@ -76,14 +76,43 @@ pub fn process_identity(pid: u32) -> io::Result<Option<String>> {
         Err(error) => return Err(error),
     };
     let start = linux_stat_start(&stat)?;
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|boot| boot.trim().to_owned())
-        .filter(|boot| !boot.is_empty());
-    Ok(Some(match boot {
+    Ok(Some(match boot_identity() {
         Some(boot) => format!("linux:{boot}:{start}"),
         None => format!("linux:{start}"),
     }))
+}
+
+/// Names this start of the computer: it stays until the computer starts again,
+/// also when its clock is set. `None` when the system does not say.
+#[cfg(target_os = "linux")]
+pub fn boot_identity() -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(boot.trim().to_owned()).filter(|boot| !boot.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+pub fn boot_identity() -> Option<String> {
+    let mut text = [0u8; 64];
+    let mut size = text.len();
+    // SAFETY: `text` is valid, writable and `size` bytes long; sysctl writes at
+    // most `size` bytes and updates it.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::ffi::CStr::from_bytes_until_nul(&text).ok()?;
+    let text = text.to_str().ok().filter(|text| !text.is_empty())?;
+    (result == 0).then(|| text.to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn boot_identity() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -142,7 +171,7 @@ pub fn macos_sysctl_birth(pid: u32) -> io::Result<Option<String>> {
     Ok(Some(format!("macos:{}:{}", start.tv_sec, start.tv_usec)))
 }
 
-/// The macOS libproc reads: the only `unsafe` in this module.
+/// The macOS process reads: the only `unsafe` here beside `boot_identity`.
 /// User-approved exception 2026-11-12 (ADV-04). Each read clears errno
 /// first and returns it as the call left it, so callers can tell an empty
 /// answer from a failure.
@@ -401,5 +430,22 @@ mod tests {
         assert!(!generation_gone(pid, &birth).unwrap());
         assert!(generation_gone(pid, "another-generation").is_err());
         assert!(process_identity(0).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn this_start_of_the_computer_keeps_the_name_the_system_gives_it() {
+        let said = if cfg!(target_os = "macos") {
+            std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.bootsessionuuid"])
+                .output()
+                .unwrap()
+                .stdout
+        } else {
+            std::fs::read("/proc/sys/kernel/random/boot_id").unwrap()
+        };
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(said.trim().len(), 36);
+        assert_eq!(boot_identity().as_deref(), Some(said.trim()));
     }
 }

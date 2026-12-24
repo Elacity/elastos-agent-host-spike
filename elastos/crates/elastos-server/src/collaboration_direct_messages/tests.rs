@@ -453,6 +453,255 @@ async fn production_entry_limit_prunes_one_expired_terminal_pair_before_write() 
         .unwrap());
 }
 
+/// How many stored messages each conversation holds.
+fn stored_per_conversation(store: &DirectMessageStore) -> BTreeMap<String, usize> {
+    let mut held = BTreeMap::new();
+    for record in store.records().unwrap() {
+        let envelope: SignedCollaborationMessage =
+            serde_json::from_slice(&record.envelope_bytes).unwrap();
+        *held.entry(envelope.payload.conversation_id).or_default() += 1;
+    }
+    held
+}
+
+/// A short conversation is the oldest in the store, a long one keeps growing,
+/// and a new one starts. The long one gives up its own oldest messages, for
+/// itself and for the new one; the short one keeps all of its messages.
+#[tokio::test]
+async fn a_full_store_makes_room_in_the_conversation_that_is_over_its_share() {
+    const HELD: usize = 12;
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now_ts())
+        .unwrap();
+    let store = context.message_store.as_ref();
+    let recipient = pair.profile_b.document().profile_did.clone();
+    let now = now_ts();
+    let old = now - DIRECT_MESSAGE_TTL_SECS - MAX_COLLABORATION_CLOCK_SKEW_SECS - 100;
+    let message = |conversation: &str, index: u64| {
+        test_message(
+            &pair,
+            &format!("request-{index:03}"),
+            conversation,
+            &recipient,
+            "text",
+            old,
+        )
+    };
+    let counts = |short: usize, long: usize, new: usize| {
+        [("talk-a", short), ("talk-b", long), ("talk-c", new)]
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| (name.to_string(), count))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut full_bytes = MAX_DIRECT_MESSAGE_STATE_BYTES;
+    // Once by the number of messages, then by their bytes.
+    for by_bytes in [false, true] {
+        clear_message_store(store);
+        let persist = |bytes: &[u8], at: u64| {
+            let (messages, limit) = if by_bytes {
+                (MAX_DIRECT_MESSAGES, full_bytes)
+            } else {
+                (HELD, MAX_DIRECT_MESSAGE_STATE_BYTES)
+            };
+            store
+                .persist_message_with_limits(bytes, false, at, messages, limit)
+                .unwrap();
+        };
+        for index in 0..3 {
+            persist(&message("talk-a", index), now + index);
+        }
+        let mut long = Vec::new();
+        for index in 0..20 {
+            long.push(message("talk-b", 100 + index));
+            persist(long.last().unwrap(), now + 10 + index);
+        }
+        assert_eq!(stored_per_conversation(store), counts(3, 9, 0));
+        for index in 0..2 {
+            persist(&message("talk-c", 200 + index), now + 40 + index);
+        }
+        assert_eq!(stored_per_conversation(store), counts(3, 7, 2));
+        let kept = store.records().unwrap();
+        for (index, bytes) in long.iter().enumerate() {
+            assert_eq!(
+                kept.iter().any(|record| record.envelope_bytes == *bytes),
+                index >= 13,
+                "message {index} of the long conversation"
+            );
+        }
+        full_bytes = serde_json::to_vec(&store.load().unwrap().unwrap())
+            .unwrap()
+            .len();
+    }
+}
+
+/// The store is full of old messages and one conversation is lively today:
+/// none of its own messages may go yet. It goes on, also over its share, and
+/// the room comes from the old messages of the fullest other conversation.
+#[tokio::test]
+async fn a_lively_conversation_goes_on_in_a_full_store() {
+    const HELD: usize = 12;
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now_ts())
+        .unwrap();
+    let store = context.message_store.as_ref();
+    let recipient = pair.profile_b.document().profile_did.clone();
+    let now = now_ts();
+    let old = now - DIRECT_MESSAGE_TTL_SECS - MAX_COLLABORATION_CLOCK_SKEW_SECS - 100;
+    let persist = |conversation: &str, index: usize, at: u64| {
+        let id = format!("request-{index:03}");
+        let message = test_message(&pair, &id, conversation, &recipient, "text", at);
+        store.persist_message_with_limits(
+            &message,
+            false,
+            now,
+            HELD,
+            MAX_DIRECT_MESSAGE_STATE_BYTES,
+        )
+    };
+    for index in 0..HELD {
+        let conversation = if index < 3 { "short" } else { "long" };
+        persist(conversation, index, old).unwrap();
+    }
+    for index in 0..6 {
+        persist("lively", 100 + index, now)
+            .unwrap_or_else(|error| panic!("message {index} of today: {error:#}"));
+    }
+    assert_eq!(
+        stored_per_conversation(store),
+        BTreeMap::from([
+            ("lively".to_string(), 6),
+            ("long".to_string(), 3),
+            ("short".to_string(), 3),
+        ])
+    );
+}
+
+/// One contact sends without a pause. Home takes a quarter of its store from
+/// them in one day; another contact and this person still get through, and
+/// the next day the first contact does too.
+#[tokio::test]
+async fn one_contact_cannot_fill_the_store_for_everybody() {
+    const HELD: usize = 8;
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let local_did = pair.profile_a.document().profile_did.clone();
+    let context = direct.context(&local_did, now_ts()).unwrap();
+    let store = context.message_store.as_ref();
+    let now = now_ts();
+    let incoming = |key: &SigningKey,
+                    profile: &VerifiedCollaborationProfileDocument,
+                    conversation: &str,
+                    index: usize,
+                    at: u64| {
+        prepare_direct_message(
+            key,
+            &pair.service_b.network_profile(),
+            profile,
+            DirectMessageIntent {
+                request_id: &format!("incoming-{index:03}"),
+                conversation_id: conversation,
+                recipient_profile_did: &local_did,
+                text: "text",
+            },
+            at,
+        )
+        .unwrap()
+    };
+    let flood = |messages: usize, bytes: usize| {
+        (0..HELD * 2)
+            .filter(|index| {
+                let message = incoming(
+                    &pair.key_b,
+                    &pair.profile_b,
+                    &pair.conversation_id,
+                    *index,
+                    now,
+                );
+                store
+                    .persist_message_with_limits(&message, true, now, messages, bytes)
+                    .is_ok()
+            })
+            .count()
+    };
+    let one = encode(&incoming(
+        &pair.key_b,
+        &pair.profile_b,
+        &pair.conversation_id,
+        0,
+        now,
+    ))
+    .len();
+    assert_eq!(flood(MAX_DIRECT_MESSAGES, HELD * one), HELD / 4);
+    clear_message_store(store);
+    assert_eq!(flood(HELD, MAX_DIRECT_MESSAGE_STATE_BYTES), HELD / 4);
+
+    let persist = |bytes: &[u8], incoming: bool, at: u64| {
+        store.persist_message_with_limits(bytes, incoming, at, HELD, MAX_DIRECT_MESSAGE_STATE_BYTES)
+    };
+    let carol_key = SigningKey::from_bytes(&[7; 32]);
+    let carol = crate::collaboration_profile_authority::signed_profile_document_for_test(
+        &SigningKey::from_bytes(&[8; 32]),
+        "Carol",
+        None,
+        1,
+        None,
+        now,
+        vec![crate::crypto::encode_signing_key_did(&carol_key)],
+    )
+    .unwrap();
+    persist(&incoming(&carol_key, &carol, "carol", 50, now), true, now).unwrap();
+    let reply = test_message(
+        &pair,
+        "reply",
+        &pair.conversation_id,
+        &pair.profile_b.document().profile_did,
+        "text",
+        now,
+    );
+    persist(&reply, false, now).unwrap();
+
+    let next_day = now + DIRECT_MESSAGE_TTL_SECS + MAX_COLLABORATION_CLOCK_SKEW_SECS + 1;
+    let next = incoming(
+        &pair.key_b,
+        &pair.profile_b,
+        &pair.conversation_id,
+        60,
+        next_day,
+    );
+    persist(&next, true, next_day).unwrap();
+    assert_eq!(store.records().unwrap().len(), HELD / 4 + 3);
+}
+
+/// Chat says how many direct messages Home keeps, with the limits Home uses.
+#[test]
+fn chat_says_how_much_home_keeps() {
+    let page = include_str!("../../../../../capsules/chat-room/browser/index.html");
+    let said = page
+        .lines()
+        .find(|line| line.contains("class=\"detail direct-keeps\""))
+        .expect("Chat says how many direct messages Home keeps");
+    let messages = format!(
+        "{},{:03}",
+        MAX_DIRECT_MESSAGES / 1000,
+        MAX_DIRECT_MESSAGES % 1000
+    );
+    for limit in [
+        format!("{messages} direct messages"),
+        format!("{} MB", MAX_DIRECT_MESSAGE_STATE_BYTES / 1024 / 1024),
+        format!("newest {MAX_DIRECT_MESSAGE_READ_RECORDS}"),
+    ] {
+        assert!(said.contains(&limit), "{limit}: {said}");
+    }
+}
+
 #[tokio::test]
 async fn renaming_yourself_does_not_stop_your_contacts_reaching_you() {
     // A person's identity is their Profile DID, and renaming does not move
@@ -635,6 +884,8 @@ async fn runtime_receiving_survives_browser_signout_and_expiry_while_sending_sto
     direct_b
         .inner
         .registry
+        .held()
+        .unwrap()
         .set_carrier_invoker(invoker.clone())
         .await;
 
@@ -864,6 +1115,69 @@ async fn revoking_the_passkey_stops_the_running_home_receiving() {
         1,
         "the refused message must not be persisted beside the accepted one"
     );
+}
+
+/// A person with two passkeys goes on receiving when one is revoked, whichever
+/// it is, and stops with the last one.
+#[tokio::test]
+async fn receiving_goes_on_while_one_passkey_of_the_person_is_active() {
+    use crate::collaboration_discovery_runtime::tests::{
+        direct_peer_pair, fixture_passkey_proof_binding,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pair = direct_peer_pair(temp.path()).await;
+    let home = pair.store_b.data_root();
+    let first = fixture_passkey_proof_binding(home, pair.store_b.principal_id(), "first");
+    let mut state = crate::auth::load_auth_state(home).unwrap();
+    let mut other = state
+        .principals
+        .iter()
+        .find(|principal| principal.proof_binding_id == first)
+        .unwrap()
+        .clone();
+    let mut passkey = other.proof_binding.passkey.clone().unwrap();
+    passkey.credential_id.push_str("-second");
+    other.proof_binding = elastos_runtime::auth::ProofBinding::passkey_webauthn(passkey);
+    other.proof_binding_id = other.proof_binding.id();
+    let second = other.proof_binding_id.clone();
+    state.principals.push(other);
+    crate::auth::save_auth_state(home, &state, None).unwrap();
+
+    let now = now_ts();
+    pair.registry_b
+        .unregister_sub_provider(DIRECT_MESSAGE_PROVIDER_SCHEME)
+        .await
+        .unwrap();
+    crate::provider_claims::unregister(
+        &pair.registry_b,
+        &crate::provider_claims::ClaimOwner::Builtin("collaboration-direct"),
+        DIRECT_MESSAGE_PROVIDER_SCHEME,
+    )
+    .await
+    .unwrap();
+    let direct = CollaborationDirectMessageService::new(
+        SigningKey::from_bytes(&pair.key_b.to_bytes()),
+        pair.service_b.network_profile(),
+        pair.registry_b.clone(),
+    )
+    .await
+    .unwrap();
+    direct
+        .register_runtime_owned_context(pair.store_b.clone(), pair.profile_b.clone(), &second)
+        .unwrap();
+    let device = pair.store_a.snapshot().unwrap().contacts()[0]
+        .remote_profile_did()
+        .to_string();
+    let arrives = |id: &str| {
+        let message = test_message(&pair, id, &pair.conversation_id, &device, id, now);
+        direct.receive(&message, &fixture_source_endpoint(&message), now)
+    };
+    arrives("both-active").unwrap();
+    crate::auth::revoke_passkey_binding(home, &second, now).unwrap();
+    arrives("one-revoked").expect("the person's other passkey is active");
+    crate::auth::revoke_passkey_binding(home, &first, now).unwrap();
+    let refused = arrives("both-revoked").unwrap_err().to_string();
+    assert!(refused.contains("revoked"), "{refused}");
 }
 
 #[tokio::test]
@@ -2271,6 +2585,48 @@ async fn persistence_rejects_invalid_messages_receipts_and_state_without_mutatio
     )
     .unwrap();
     assert_eq!(context_a.message_store.records().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn messages_of_one_second_stay_in_the_order_in_which_they_were_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let direct_a = pair.service_a.direct_message_service();
+    let direct_b = pair.service_b.direct_message_service();
+    let now = now_ts();
+    let mut written = Vec::new();
+    for number in 0..6 {
+        let (direct, profile) = match number % 2 {
+            0 => (&direct_a, &pair.profile_a),
+            _ => (&direct_b, &pair.profile_b),
+        };
+        let text = format!("line {number}");
+        let sent = direct
+            .send_text(
+                &profile.document().profile_did,
+                &format!("order-request-{number}"),
+                &pair.conversation_id,
+                &text,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, DirectDeliveryStatus::ReceiptSettled);
+        written.push(text);
+    }
+    for (direct, store, profile) in [
+        (&direct_a, &pair.store_a, &pair.profile_a),
+        (&direct_b, &pair.store_b, &pair.profile_b),
+    ] {
+        let shown: Vec<_> = direct
+            .message_summaries(store.as_ref(), profile, &pair.conversation_id, now)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(shown, written);
+    }
 }
 
 #[tokio::test]

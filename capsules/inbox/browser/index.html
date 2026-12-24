@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Inbox · ElastOS</title>
   <script src="./elastos-theme.js"></script>
+  <script src="./yes-no-sheet.js?v=yes-no-sheet-1"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
   <style>
     /* Inbox's own names map onto the shared tokens, so its layout rules below
@@ -636,6 +637,17 @@
       min-height: var(--el-touch-target);
       padding-inline: 14px;
     }
+
+    /* The panel shows no request beneath its list, so the list has all the height. */
+    html[data-inbox-presentation="rail"] .entry-split {
+      grid-template-rows: minmax(0, 1fr);
+    }
+
+    html[data-inbox-presentation="rail"] .entry-rows {
+      max-height: none;
+      border-bottom: 0;
+    }
+
     #browser-internet-confirm, #walletconnect-internet-confirm, #public-metadata-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
     #browser-internet-confirm::backdrop, #walletconnect-internet-confirm::backdrop, #public-metadata-confirm::backdrop {background:rgba(0,0,0,.3);}
     #browser-internet-confirm .entry-actions, #walletconnect-internet-confirm .entry-actions, #public-metadata-confirm .entry-actions {justify-content:flex-end;}
@@ -704,6 +716,6 @@
       <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=inbox-20261222d"></script>
+  <script src="./inbox.js?v=home-sixth-3"></script>
 </body>
 </html>

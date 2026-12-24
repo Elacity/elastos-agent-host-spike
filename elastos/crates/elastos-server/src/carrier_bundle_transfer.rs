@@ -279,8 +279,8 @@ async fn serve_in_pool<S: AsyncWrite + Unpin>(
     };
     let data = data_dir.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        let store = PublishedCapsuleStore::load(&data).ok()?;
-        if !store.cids.contains(&cid.to_string()) {
+        // Only what this Home offers now. A withdrawn app is handed to nobody.
+        if !offered(&data).contains(&cid.to_string()) {
             return None;
         }
         Some((slot, snapshot(&data, &cid).ok()?))
@@ -568,7 +568,7 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
 }
 
 /// The apps this Home offers now, by content ID.
-pub(super) fn offered(home: &Path) -> Vec<String> {
+pub(crate) fn offered(home: &Path) -> Vec<String> {
     let mut cids = PublishedCapsuleStore::load(home).map_or_else(|_| vec![], |store| store.cids);
     cids.retain(|id| {
         home.join(format!("marketplace-published/{id}.notice"))
@@ -628,6 +628,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::rename(home.join(format!("staging-{name}")), root.join(&cid)).unwrap();
         fs::write(root.join(format!("{cid}.sig.json")), b"sig").unwrap();
+        fs::write(root.join(format!("{cid}.notice")), b"{}").unwrap();
         cid.parse().unwrap()
     }
 
@@ -1151,6 +1152,7 @@ mod tests {
                 relay: None,
                 certificate: None,
                 lan_discovery: false,
+                module: None,
             },
             Some(([127, 0, 0, 1], 0).into()),
             &[],

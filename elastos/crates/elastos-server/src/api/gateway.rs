@@ -12,7 +12,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message as WebSocketMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{
     header::{
@@ -57,9 +56,12 @@ mod gateway_browser_internet;
 #[cfg(test)]
 #[path = "gateway_r3_stored_root_tests.rs"]
 pub(in crate::api) mod r3_stored_root_tests;
+#[cfg(unix)]
+pub(crate) use gateway_browser::browser_closed_with_home;
 pub(crate) use gateway_browser::gateway_browser_operator::{
     register_browser_operator_sessions, BrowserOperatorService,
 };
+pub(crate) use gateway_browser::gateway_browser_remote::forget_served_pages as forget_served_browser_pages;
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
 pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
@@ -83,6 +85,8 @@ mod gateway_guest_saves;
 mod gateway_home_agent;
 #[path = "gateway_home_cli_mint.rs"]
 mod gateway_home_cli_mint;
+#[path = "gateway_home_connection.rs"]
+mod gateway_home_connection;
 #[path = "gateway_home_external_link.rs"]
 mod gateway_home_external_link;
 #[path = "gateway_home_publisher_trust.rs"]
@@ -98,8 +102,6 @@ mod gateway_home_system_ai_provider;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "gateway_home_system_www.rs"]
 mod gateway_home_system_www;
-#[path = "gateway_home_terminal.rs"]
-mod gateway_home_terminal;
 #[path = "gateway_home_token.rs"]
 mod gateway_home_token;
 #[path = "gateway_home_update.rs"]
@@ -161,6 +163,7 @@ mod gateway_model_service;
 #[path = "gateway_update_notice.rs"]
 mod gateway_update_notice;
 pub(in crate::api) use gateway_model_service::deny_grant_and_settle as deny_model_grant_and_settle;
+pub(crate) use gateway_model_service::run_result_is_terminal;
 pub(crate) use gateway_model_service::{
     invoke as invoke_remote_model, model_grant_id, ModelServiceGrant, MODEL_AUTHORITY_TIMEOUT_CODE,
     MODEL_GRANT_SCHEMA, MODEL_GRANT_SCOPE, MODEL_GRANT_TTL_SECS, MODEL_LOCAL_OFFER,
@@ -186,6 +189,8 @@ mod gateway_public_ipfs;
 mod gateway_room;
 #[path = "gateway_server.rs"]
 mod gateway_server;
+#[path = "gateway_sharing.rs"]
+mod gateway_sharing;
 #[path = "gateway_site.rs"]
 mod gateway_site;
 #[path = "gateway_transaction_effects.rs"]
@@ -201,6 +206,10 @@ mod gateway_walletconnect;
 #[cfg(test)]
 #[path = "gateway_provider_proxy_tests/http_hosted.rs"]
 pub(crate) mod http_hosted_agent;
+// Only `home_door` asks it, and that is Unix too.
+#[cfg(unix)]
+#[path = "gateway_people_app.rs"]
+pub(crate) mod people_app;
 use gateway_agents::*;
 #[cfg(unix)]
 #[cfg(test)]
@@ -227,6 +236,8 @@ pub(in crate::api) use gateway_home_runtime::{
 pub(crate) use gateway_home_runtime::{is_wallet_connector_capsule_id, HOME_LAUNCH_LIMIT};
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;
+pub(crate) use gateway_walletconnect::cancel_principal_sockets as cancel_walletconnect_principal_sockets;
+pub(crate) use gateway_walletconnect::cancel_session_sockets as cancel_walletconnect_session_sockets;
 pub(crate) use gateway_walletconnect::clear_principal_storage as clear_walletconnect_principal_storage;
 pub(super) use gateway_walletconnect::connector_launch_authority as walletconnect_connector_launch_authority;
 pub(crate) use gateway_walletconnect::retire_inactive_attempts as retire_inactive_walletconnect_attempts;
@@ -251,13 +262,48 @@ pub(super) use gateway_home_runtime::{gateway_attach_runtime_token, load_live_ru
 pub(super) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
 pub(in crate::api) use gateway_home_system::drop_frame_shells_for;
 pub(crate) use gateway_home_system::drop_frame_shells_served_to;
+
+/// Ends every stream this session opened: Browser page streams and wallet
+/// relays. Sign-out and session revoke call this once.
+pub(crate) async fn end_holds_of_session(
+    state: &GatewayState,
+    principal: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    super::home_door::retire_ended(&state.data_dir);
+    gateway_browser_internet::cancel_session_instances(state, session_id).await;
+    cancel_walletconnect_session_sockets(state, principal, session_id).await
+}
+
+/// Ends every stream this person opened. Account removal, passkey revoke,
+/// and recovery call this once.
+pub(crate) async fn end_holds_of_principal(
+    state: &GatewayState,
+    principal: &str,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    super::home_door::retire_ended(&state.data_dir);
+    gateway_browser_internet::cancel_principal_instances(state, principal).await;
+    cancel_walletconnect_principal_sockets(state, principal).await
+}
+
+/// Ends Browser streams whose session already ended. Wallet-method removal
+/// and a cancelled wallet sign-in call this; another live session of the
+/// same person keeps its stream.
+pub(crate) async fn end_ended_browser_holds_of_principal(state: &GatewayState, principal: &str) {
+    #[cfg(unix)]
+    super::home_door::retire_ended(&state.data_dir);
+    gateway_browser_internet::cancel_ended_principal_instances(state, principal).await;
+}
+#[cfg(all(test, unix))]
+pub(in crate::api) use gateway_home_system::noting_extraction;
 pub(in crate::api) use gateway_home_system::profile_readiness_for_principal;
 use gateway_home_system::*;
 pub(crate) use gateway_home_system::{
     authorize_home_engine_preparation_cancellation, authorize_home_service_engine,
     authorize_home_service_exit, carrier_sender_did_is_contact_of, sync_runtime_services_mailboxes,
 };
-use gateway_home_terminal::*;
 #[cfg(test)]
 pub(super) use gateway_home_token::agent_launch_grants_minted_for_test;
 #[cfg(test)]
@@ -288,11 +334,11 @@ pub(super) use gateway_home_token::sign_direct_launch_for_test;
 pub(super) use gateway_home_token::verify_frame_principal;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
 pub(super) use gateway_home_token::{
-    home_browser_origin, home_launch_token_header, home_session_clear_cookie_header,
-    home_session_cookie_header, issue_home_launch_token_for_verified_grant,
-    issue_home_projection_launch_token_with_context, issue_home_resident_launch_token,
-    issue_launch_page_token, require_app_runtime_wallet_authority,
-    require_carried_home_launch_token, require_home_launch_token,
+    ensure_live_session_grant, ensure_live_stream_session, home_browser_origin,
+    home_launch_token_header, home_session_clear_cookie_header, home_session_cookie_header,
+    issue_home_launch_token_for_verified_grant, issue_home_projection_launch_token_with_context,
+    issue_home_resident_launch_token, issue_launch_page_token,
+    require_app_runtime_wallet_authority, require_carried_home_launch_token,
     require_home_launch_token_binding, require_home_launch_token_context,
     require_home_launch_token_for_any_app_context, require_home_launch_token_for_any_context,
     require_home_page_or_cli_launch_context, require_home_projection_launch_token_context,
@@ -363,7 +409,7 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, place_runtime_custody_listing_copies,
+    bus_model_provider_request, end_library_uploads, place_runtime_custody_listing_copies,
     resolve_runtime_custody_creator_publish_binding, runtime_custody_buy_via_gateway,
     runtime_custody_download_owned_copy_via_gateway, runtime_custody_publish_object_via_gateway,
     runtime_custody_publish_via_gateway, ResolvedProtectedContentMintReceipt,
@@ -382,9 +428,11 @@ pub use gateway_server::start_gateway_server;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
 pub use gateway_server::GatewayCollaborationContext;
 pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
+pub(crate) use gateway_server::{asking_again, port_retry_wait, PORT_TRIES};
 #[cfg(unix)]
 pub(crate) use gateway_server::{bind_gateway, serve_gateway};
-pub(crate) use gateway_server::{port_retry_wait, PORT_TRIES};
+pub(in crate::api) use gateway_sharing::answer as answer_sharing;
+pub(crate) use gateway_sharing::SharingCall;
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;
@@ -394,8 +442,8 @@ pub(crate) use gateway_wallet::{
 };
 
 /// A capsule this Home does not offer is absent everywhere: not served, not
-/// launchable and not in the catalog. Services is hidden until sharing moves
-/// into People; WalletConnect waits for an operator-pinned config.
+/// launchable and not in the catalog. WalletConnect waits for an
+/// operator-pinned config.
 // Async callers yield while synchronous inventory reads verify pinned assets.
 pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
@@ -406,14 +454,13 @@ pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
 }
 
 pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID
-        && ensure_wallet_connector_configured_async(data_dir, name)
-            .await
-            .is_ok()
+    ensure_wallet_connector_configured_async(data_dir, name)
+        .await
+        .is_ok()
 }
 
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID && ensure_wallet_connector_configured(data_dir, name).is_ok()
+    ensure_wallet_connector_configured(data_dir, name).is_ok()
 }
 pub(super) use gateway_wallet_adapter::{RuntimeWalletAdapter, WalletLockedError};
 
@@ -727,6 +774,8 @@ fn home_launch_token_context_from_parts(
 }
 const BROWSER_CAPSULE_ID: &str = "browser";
 const SERVICES_CAPSULE_ID: &str = "services";
+/// The app a person opens from System to see and change what they share.
+pub(crate) const SHARING_APP: &str = SERVICES_CAPSULE_ID;
 pub(crate) const SYSTEM_CAPSULE_ID: &str = "system";
 const SYSTEM_ROUTE: &str = "/apps/system/";
 const CHAT_ROOM_CAPSULE_ID: &str = "chat-room";
@@ -851,9 +900,6 @@ pub struct GatewayState {
     pub data_dir: PathBuf,
 }
 
-#[derive(Clone)]
-struct TrustedGatewayApiUrl(Arc<str>);
-
 pub(crate) fn is_trusted_home_shell_id(name: &str) -> bool {
     matches!(name, HOME_GUI_SHELL_ID | HOME_CLI_SHELL_ID)
 }
@@ -896,7 +942,7 @@ fn app_checker(dir: &FsPath) -> Option<Arc<elastos_compute::providers::Component
     }
 }
 
-async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
+pub(crate) async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
     use crate::runtime::Runtime;
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
@@ -907,6 +953,19 @@ async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::R
         .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
         .await?;
     Ok(runtime)
+}
+
+/// Home knows who asks for this install, so it can check their pass for a paid app.
+async fn installs_for(
+    runtime: &crate::runtime::Runtime,
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) {
+    if let Some(registry) = &state.provider_registry {
+        let home = home_launch_auth_data_dir(&state.data_dir);
+        let gate = crate::provider_access_gate(registry.clone(), home).await;
+        runtime.installs_for(context.principal_id(), gate).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -955,7 +1014,12 @@ async fn refresh_home_catalog(
                         RefreshError::Unavailable.to_string(),
                     )
                 }
-                None if error.to_string() == crate::app_install::NEEDS_HELPER => {
+                None if [
+                    crate::app_install::NEEDS_HELPER,
+                    crate::app_install::PAID_UPDATE,
+                ]
+                .contains(&error.to_string().as_str()) =>
+                {
                     (StatusCode::CONFLICT, error.to_string())
                 }
                 None => {
@@ -987,12 +1051,13 @@ async fn install_home_app(
         cid: request.cid.clone(),
         number,
     });
-    if AppChange::owner(change.as_ref(), &state.data_dir, &headers).is_err() {
+    let Ok(owner) = AppChange::owner(change.as_ref(), &state.data_dir, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
-    }
+    };
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
+        installs_for(&runtime, &state, &owner).await;
         app_install::install_approved_app(&runtime, &dir, &request.cid, request.number).await
     }
     .await;
@@ -1016,8 +1081,12 @@ async fn install_home_app(
         )
             .into_response(),
         Err(error)
-            if [app_install::SAME_NAME, app_install::NAME_TAKEN]
-                .contains(&error.to_string().as_str()) =>
+            if [
+                app_install::SAME_NAME,
+                app_install::NAME_TAKEN,
+                app_install::HOME_NAME,
+            ]
+            .contains(&error.to_string().as_str()) =>
         {
             (
                 StatusCode::CONFLICT,
@@ -1282,6 +1351,8 @@ fn gateway_routes(
         .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
     #[cfg(unix)]
     let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
+    #[cfg(test)]
+    let routes = routes.merge(gateway_sharing::over_http::routes());
     // The System app still reads and saves through its original URL.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let save_www = post(gateway_home_system_www::save)
@@ -1627,6 +1698,16 @@ fn gateway_routes(
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
+        .route(
+            "/api/apps/system/connection",
+            get(gateway_home_connection::read)
+                .post(gateway_home_connection::save)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/apps/system/connection/remove",
+            post(gateway_home_connection::remove).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/home/system/carrier-www", save_www.clone())
         .route("/api/apps/system/www-policy", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1672,10 +1753,6 @@ fn gateway_routes(
         .route(
             "/api/apps/system/wallet/approvals/:request_id/reject",
             post(system_wallet_approval_reject),
-        )
-        .route(
-            "/api/apps/system/wallet/approvals/:request_id/approve",
-            post(system_wallet_approval_approve),
         )
         .route("/api/apps/wallet/wallet/summary", get(wallet_app_summary))
         .route("/api/apps/wallet/wallet/inventory", get(wallet_inventory))
@@ -1735,6 +1812,10 @@ fn gateway_routes(
         .route(
             "/api/apps/wallet/wallet/managed-approvals/:request_id/approve",
             post(wallet_app_managed_approval_approve),
+        )
+        .route(
+            "/api/apps/wallet/wallet/send/review",
+            post(wallet_app_send_review),
         )
         .route(
             "/api/apps/wallet/wallet/send",
@@ -1957,35 +2038,6 @@ fn gateway_routes(
             post(home_shared_content_get),
         )
         .route(
-            "/api/apps/home-cli/terminal/contract",
-            get(home_cli_terminal_contract),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions",
-            post(home_cli_terminal_start),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions/:session_id/events",
-            get(home_cli_terminal_events),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions/:session_id/input",
-            get(home_cli_terminal_input_socket),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions/:session_id/resize",
-            post(home_cli_terminal_resize),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions/:session_id/intent",
-            post(home_cli_terminal_intent)
-                .layer(DefaultBodyLimit::max(HOME_TERMINAL_INTENT_MAX_BYTES)),
-        )
-        .route(
-            "/api/apps/home-cli/terminal/sessions/:session_id/close",
-            post(home_cli_terminal_close),
-        )
-        .route(
             "/api/esp/initialize",
             get(esp_descriptor).post(esp_initialize),
         )
@@ -2015,13 +2067,6 @@ fn gateway_routes(
             "/api/apps/marketplace/channel-access",
             post(marketplace_channel_access),
         )
-        // Reachable only with a Services token, which Home stops issuing while
-        // Services is hidden (0.8.0; see capsule_is_offered). The share and
-        // request backend stays: Inbox approval, grant use and revocation run on
-        // it, its tests set up grants through these routes, and the 0.8.1 People
-        // rework reuses it.
-        .route("/api/apps/services/summary", get(services_summary))
-        .route("/api/apps/services/offers", post(services_offer_update))
         .route("/api/apps/inbox/summary", get(inbox_summary))
         .route("/api/apps/inbox/actions", post(inbox_action))
         .route("/api/apps/people/summary", get(people_summary))
@@ -2260,12 +2305,7 @@ fn gateway_routes(
         )
         .route(
             "/api/viewers/:viewer/library-object",
-            get(super::viewer_gateway::viewer_library_object_get)
-                .post(super::viewer_gateway::viewer_library_object_post),
-        )
-        .route(
-            "/api/viewers/:viewer/library-roots",
-            get(super::viewer_gateway::viewer_library_roots_get),
+            get(super::viewer_gateway::viewer_library_object_get),
         )
         .route(
             "/api/viewers/:viewer/storage/:capsule/:scope/:name",
@@ -2304,7 +2344,6 @@ fn gateway_routes(
             state.data_dir.clone(),
             gateway_guest_saves::refuse_guest_saves,
         ))
-        .layer(Extension(TrustedGatewayApiUrl(Arc::from(gateway_api_url))))
         .layer(Extension(ReleaseReadGate::new()))
         .layer(axum::middleware::from_fn(refuse_content_api_resources))
         .layer(axum::middleware::from_fn_with_state(
@@ -2312,11 +2351,6 @@ fn gateway_routes(
             gateway_frontdoor::gateway_admission,
         ))
         .layer(Extension(frontdoor))
-        // Terminal policy also gates browser preflight before its early response.
-        .layer(axum::middleware::from_fn_with_state(
-            state.data_dir.clone(),
-            home_cli_terminal_access,
-        ))
         .layer(axum::middleware::from_fn(
             |request: axum::extract::Request, next: axum::middleware::Next| async move {
                 let keys = request.uri().path().starts_with("/api/auth/home/");
@@ -2662,6 +2696,8 @@ fn home_error_response(err: anyhow::Error) -> Response {
         || text.contains("conflicting Home launch-token")
         || text.contains("browser request has")
         || text.contains("auth session grant is not authorized")
+        || text.contains("auth session is not active")
+        || text.contains("auth session not found")
         || text.contains("duplicate Cookie headers")
         || text.contains("invalid Cookie header")
         || (text.starts_with("duplicate ") && text.ends_with(" cookies"))
@@ -2833,6 +2869,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     }
     let seal = slots.join(format!("{with_helper}.sig.json"));
     fs::copy(signed.signature_file, &seal)?;
+    fs::write(slots.join(format!("{with_helper}.notice")), b"{}")?;
     fs::write(app.join("capsule.json"), plain)?;
     // A developer publishes what the build made, or an app that they signed
     // before. Both are the same offer, and the folder stays as it is.
@@ -3011,6 +3048,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         let seal = slots.join(format!("{odd_cid}.sig.json"));
         fs::copy(signed_odd.signature_file, &seal)?;
         fs::rename(&odd, slots.join(&odd_cid))?;
+        fs::write(slots.join(format!("{odd_cid}.notice")), b"{}")?;
         crate::carrier::record_published_bundle(a, &odd_cid)?;
         let mut offer = published.clone();
         offer["payload"]["bundle_cid"] = json!(odd_cid);
@@ -3062,7 +3100,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let fail: crate::auth_state_files::AuthStateWriteHook =
         Box::new(|_| anyhow::bail!("the folder was not saved"));
     hooks.lock().unwrap().insert(ledger.clone(), fail);
-    let row = call(&buyer, "/install", published, 200).await?;
+    let row = call(&buyer, "/install", published.clone(), 200).await?;
     assert!(!hooks.lock().unwrap().contains_key(&ledger));
     assert_eq!(row["active_cid"], cid);
     assert!(b.join("capsules/by-cid").join(&cid).is_dir());
@@ -3096,6 +3134,12 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     assert!(notice.is_file());
     crate::app_catalog::publish_catalog_revocation(a, &cid, "A fault")?;
     assert!(!notice.exists());
+    // The other Home still shows it. Pressing Install there installs nothing.
+    let shown = call(&buyer, "", Value::Null, 200).await?;
+    assert_eq!(shown["capsules"][0]["bundle_cid"], cid);
+    let refused = call(&buyer, "/install", published, 400).await?;
+    assert_eq!(refused["code"], "offer_ended");
+    assert!(crate::app_install::list_installed_apps(b)?.is_empty());
     tokio::join!(publisher.1.shutdown(), buyer.1.shutdown());
     Ok(())
 }

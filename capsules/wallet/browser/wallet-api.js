@@ -14,6 +14,21 @@ export function readHomeOrigin() {
   return readQueryParam("home_origin");
 }
 
+/**
+ * Whether Home answered a request, also with a refusal. Without its answer --
+ * the connection broke, or something in between gave up -- nobody here knows
+ * whether Home did what was asked.
+ */
+export function homeAnswered(error) {
+  return /^request failed: (?!502\b|504\b)\d/.test(String(error?.message || ""));
+}
+
+/** Home's own words about a refusal, or "" when it sent none that a person can read. */
+export function homeSaid(error) {
+  const said = readText(error?.detail);
+  return /^[<{[]/.test(said) ? "" : said;
+}
+
 export function createWalletApi({ getHomeToken }) {
   const homeParentOrigin = readHomeOrigin();
 
@@ -22,7 +37,7 @@ export function createWalletApi({ getHomeToken }) {
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       const suffix = detail.trim() ? ` ${detail.trim()}` : ` ${response.statusText}`;
-      throw new Error(`request failed: ${response.status}${suffix}`);
+      throw Object.assign(new Error(`request failed: ${response.status}${suffix}`), { detail: detail.trim() });
     }
     return response.json();
   }

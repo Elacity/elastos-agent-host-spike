@@ -16,8 +16,8 @@
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
     <script src="./elastos-theme.js"></script>
     <link rel="stylesheet" href="./elastos-ui.css" />
-    <link rel="stylesheet" href="./style.css?v=home-web-access-app-panel-2" />
-    <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-2" />
+    <link rel="stylesheet" href="./style.css?v=home-view-frame-1" />
+    <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-4" />
     <link rel="stylesheet" href="./wallet-signin-connection.css" />
   </head>
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
@@ -33,6 +33,9 @@
           sandbox="allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts"
           allow="autoplay; fullscreen *"
         ></iframe>
+        <!-- A view that is a sealed app, such as Terminal. Home draws its screen. -->
+        <section id="home-view-frame" role="region" aria-live="off" aria-describedby="home-view-frame-status" hidden></section>
+        <p id="home-view-frame-status" role="status"></p>
         <section
           id="shell-host-recovery"
           class="shell-host-recovery"
@@ -107,6 +110,7 @@
           </fieldset>
           <div id="home-recovery-kit" hidden>
             <p class="home-unlock-copy">Recovery removes this account’s other passkeys and wallet sign-in methods.</p>
+            <p id="home-recovery-locked" class="home-unlock-copy" role="status" hidden></p>
             <label for="home-recovery-file">Recovery Kit</label>
             <input id="home-recovery-file" aria-label="Recovery Kit" class="home-unlock-input" type="file" accept=".json,application/json" />
             <label id="home-recovery-password-label" for="home-recovery-password" hidden>Recovery Kit password</label>
@@ -221,6 +225,16 @@
           <button type="button" class="home-prompt-button home-prompt-button-secondary">Cancel</button>
         </form>
       </dialog>
+      <dialog id="home-lock" class="home-prompt-card" aria-labelledby="home-lock-title" aria-describedby="home-lock-copy">
+        <form method="dialog">
+          <h1 id="home-lock-title">Lock Screen?</h1>
+          <p id="home-lock-copy">This signs you out and closes your open windows. Text you have not saved or sent is lost. Home may also ask for its passphrase when you sign in again.</p>
+          <div class="home-prompt-actions">
+            <button class="home-prompt-button home-prompt-button-secondary" autofocus>Cancel</button>
+            <button class="home-prompt-button" value="lock">Lock Screen</button>
+          </div>
+        </form>
+      </dialog>
       <dialog id="home-transaction" class="home-prompt-card" aria-labelledby="transaction-title">
         <h1 id="transaction-title">Continue to MetaMask?</h1>
         <p id="transaction-fields"></p>
@@ -287,6 +301,6 @@
       <p id="home-v2-frame-status" role="status"></p>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-frame-app-title-picker-media-4"></script>
+    <script type="module" src="./home-shell-host.js?v=home-sixth-1"></script>
   </body>
 </html>

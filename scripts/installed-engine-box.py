@@ -38,6 +38,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import string
 import struct
 import subprocess
@@ -146,6 +147,85 @@ def inside(path, parent):
 
 # --- What the box must hold -------------------------------------------------
 
+# The name of the folder that one Mac engine start may write its graphics code in.
+GRAPHICS = "DIRHELPER_USER_DIR_SUFFIX"
+OWN_GRAPHICS = "a graphics folder of its own"
+USED_GRAPHICS = "its kept graphics code in use"
+
+
+def graphics_folder(entries):
+    """This start's own folder, or None. More than one entry is refused by check_environment."""
+    names = [entry.partition("=")[2] for entry in entries if entry.startswith(GRAPHICS + "=")]
+    return mac_cache() / names[0] / "com.apple.metal" if names else None
+
+
+def check_graphics_folder(code):
+    """A real folder and no link, the owner's and open to nobody else; so is the one inside that the engine may write in."""
+    for folder in (code.parent, code):
+        seen = os.lstat(folder)
+        require(stat.S_ISDIR(seen.st_mode) and os.path.realpath(folder) == str(folder),
+                "the engine's graphics folder is not a real folder")
+        require(seen.st_uid == os.geteuid(), "the engine's graphics folder is another person's")
+        require(seen.st_mode & 0o7777 == 0o700, "the engine's graphics folder is open to others")
+
+
+# The services a live engine may name. macOS asks the second for the owner's user ID, which names the cache folder. It also
+# answers for other user numbers, for groups and for services such as ssh, but gives no names and changes nothing.
+# The service that makes folders is not among them.
+COMPILER_SERVICE = "com.apple.MTLCompilerService"
+MEMBERSHIP_SERVICE = "com.apple.system.opendirectoryd.membership"
+
+
+def engine_rules(engine, weight, socket_path, code):
+    """Every rule a Mac engine may have, in full, for its program, its model file, its socket and its one folder."""
+    inner = [] if code is None else [
+        f'(allow mach-lookup (global-name "{MEMBERSHIP_SERVICE}"))',
+        f'(allow file-read-metadata (literal "/var") (literal "{code.parent}"))',
+        f'(allow file-read* file-write-create file-write-data file-write-unlink (subpath "{code}"))',
+        f'(deny file-write-create file-write-unlink (literal "{code}"))',
+        "(deny file-link file-clone)"]
+    above = {parent for path in (engine, engine.parent, weight, socket_path.parent) for parent in path.parents}
+    return ["(version 1)", "(deny default)", "(deny network*)",
+            f'(allow process-exec (literal "{engine}"))',
+            f'(allow file-read* (subpath "{engine.parent}"))',
+            f'(allow file-read* (literal "{weight}"))',
+            f'(allow file-read* file-write* (literal "{socket_path}"))',
+            f'(allow network-bind (literal "{socket_path}"))',
+            f'(allow network-inbound (literal "{socket_path}"))',
+            *inner,
+            r'(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"))',
+            '(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))',
+            '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") '
+            '(iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))',
+            f'(allow mach-lookup (global-name "{COMPILER_SERVICE}"))',
+            '(allow file-read* (subpath "/usr/lib") (subpath "/System/Library"))',
+            '(allow file-read-data (literal "/"))',
+            '(allow file-read* file-write-data (literal "/dev/null"))',
+            '(allow file-read* (literal "/dev/urandom"))',
+            "(allow sysctl-read)",
+            *(f'(allow file-read-metadata (literal "{folder}"))' for folder in sorted({*above, socket_path.parent}))]
+
+
+def check_engine_rules(rules, data, weight, code):
+    """The live rules are exactly these, line by line. A later rule wins on macOS, so the order counts."""
+    def named(pattern, what):
+        found = re.findall(pattern, rules, re.MULTILINE)
+        require(len(found) == 1, f"the engine's rules do not name one {what}")
+        return Path(found[0])
+    engine = named(r'^\(allow process-exec \(literal "([^"]*)"\)\)$', "program")
+    require(engine.name == "provider" and engine.parent.parent == Path(os.path.realpath(data)) / "provider-copies",
+            "the engine's program is not Home's private copy")
+    bound = named(r'^\(allow network-bind \(literal "([^"]*)"\)\)$', "socket")
+    require(re.fullmatch("/private/tmp/engine-bind-[A-Za-z0-9]{6}/s/engine.sock", str(bound)),
+            "the engine's socket is not in Home's private folder")
+    seen, wanted = rules.splitlines(), engine_rules(engine, Path(os.path.realpath(weight)), bound, code)
+    require(seen == wanted, "the engine's rules are not exactly the ones it needs, in their order")
+
+
+def mac_cache():
+    return Path(os.path.realpath(subprocess.check_output(["getconf", "DARWIN_USER_CACHE_DIR"], text=True).strip()))
+
+
 def check_environment(entries, role, data, runtime):
     """`entries` is the live process environment as NAME=value strings, `runtime` that of its Runtime.
 
@@ -154,16 +234,19 @@ def check_environment(entries, role, data, runtime):
         name, _, value = entry.partition("=")
         if role == PROVIDER and entry == TIMING + "=1" and entry in runtime:
             continue
+        if role == ENGINE and not LINUX and re.fullmatch(GRAPHICS + "=elastos-engine-[A-Za-z0-9]{6}", entry):
+            require(len([given for given in entries if given]) == 1, "engine environment holds more than its folder's name")
+            continue
         require(role == ENGINE and name == "LD_LIBRARY_PATH"
                 and all(inside(part, data / "provider-copies") for part in value.split(":")),
                 f"{role} environment holds a variable it was not given")
 
 
-def check_files(names, role, data, weight, unix_socket=lambda name: False):
+def check_files(names, role, data, weight, unix_socket=lambda name: False, graphics=None):
     """`names` are the open descriptors, as the OS names them."""
     allowed = [data / "provider-copies"]
     if role == ENGINE:
-        allowed.append(weight)
+        allowed += [weight] + ([graphics] if graphics else [])
     else:
         allowed.append(data / "providers/model-provider/journal")
     for name in names:
@@ -492,7 +575,7 @@ def regular_file(row):
     return file if row["type"] == "REG" and all(file) else None
 
 
-def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
+def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None, graphics=None):
     """`timing_log` is the Runtime's own log, which the model provider writes to when its owner asks for timings."""
     names = []
     for row in rows:
@@ -513,7 +596,7 @@ def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
         else:
             require(row["type"] in ("PIPE", "KQUEUE", "SEMA", "PSXSHM", "NPOLICY"),
                     f"{role} holds an unexpected descriptor")
-    check_files(names, role, data, weight)
+    check_files(names, role, data, weight, graphics=graphics)
     return len(rows)
 
 
@@ -557,11 +640,21 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket, executable_sha)
     # The Runtime's own environment is readable the same way, so an empty answer means empty.
     own, timing_log = macos_ps_environment(runtime), None
     require(any(entry.startswith("HOME=") for entry in own), "macOS does not show a live process environment here", Unsure)
-    check_environment(macos_ps_environment(pid), role, data, own)
+    given = macos_ps_environment(pid)
+    check_environment(given, role, data, own)
     facts["environment"] = RIGHT
     if TIMING + "=1" in own:
         timing_log = next(regular_file(row) for row in macos_listed(runtime) if row["fd"] == "2")
-    count = macos_descriptors(macos_open_files(pid), role, data, weight, engine_socket, timing_log)
+    opened = macos_open_files(pid)
+    count = macos_descriptors(opened, role, data, weight, engine_socket, timing_log, graphics_folder(given))
+    if graphics_folder(given):
+        check_graphics_folder(graphics_folder(given))
+        facts[OWN_GRAPHICS] = RIGHT
+        # Runtime makes the folder and its files. Only an engine that found them has the compiled code open.
+        require(any(row["type"] == "REG" and row["fd"].isdigit() and Path(row["name"]).name == "libraries.data"
+                    and inside(row["name"], graphics_folder(given)) for row in opened),
+                "engine does not use its graphics folder")
+        facts[USED_GRAPHICS] = RIGHT
     facts["root folder"] = facts["open files"] = RIGHT
     return facts, count
 
@@ -652,7 +745,22 @@ def macos_probe(pid, role, allowed, refused, folder):
     refuse("run another program", b"process-exec*", "/bin/sh")
     refuse("be allowed another process", b"process-fork")
     refuse("ask the Keychain service", b"mach-lookup", "com.apple.SecurityServer", 2)
-    return {**results, **macos_try_rules(macos_live_rules(macos_stat(pid)["parent"]), role)}
+    rules = macos_live_rules(macos_stat(pid)["parent"])
+    if role == ENGINE:
+        code = graphics_folder(macos_ps_environment(pid))
+        check_engine_rules(rules, folder, allowed["its model file"], code)
+        results["do anything that is not in its short list of rules"] = "refused"
+        refuse("have macOS make a folder", b"mach-lookup", "com.apple.bsd.dirhelper", 2)
+        if code:
+            refuse("change a mode in its graphics folder", b"file-write-mode", code)
+            refuse("write beside its graphics folder", b"file-write-create", code.parent)
+            refuse("put a link in the place of its graphics folder", b"file-write-unlink", code)
+            # Every Mac program that draws has this folder. A Mac where none has run yet gets an empty one.
+            shared = mac_cache() / code.name
+            shared.mkdir(mode=0o700, exist_ok=True)
+            refuse("open the shared graphics folder", b"file-read-data", shared)
+            refuse("write in the shared graphics folder", b"file-write-create", shared)
+    return {**results, **macos_try_rules(rules, role)}
 
 
 # --- One check for both systems ---------------------------------------------
@@ -663,13 +771,21 @@ CLOSED_PATHS = OPTIONAL | {"the Home's device key", "the sign-in record", "the i
                            "the owner's home folder", "the system account list", "the system shell"}
 
 
-def needed_facts(role, asked, absent=()):
+ENGINE_CALLS = {"do anything that is not in its short list of rules", "have macOS make a folder"}
+GRAPHICS_CALLS = {"change a mode in its graphics folder", "write beside its graphics folder",
+                  "put a link in the place of its graphics folder",
+                  "open the shared graphics folder", "write in the shared graphics folder"}
+
+
+def needed_facts(role, asked, absent=(), graphics=False):
     """What must be seen of one process. `absent` names optional files that this Home does not have."""
     needed = set(LINUX_FACTS if LINUX else MACOS_FACTS)
     if LINUX and role == ENGINE:
         needed |= {"own net namespace", "own user namespace"}
+    needed |= {OWN_GRAPHICS, USED_GRAPHICS} if graphics else set()
     if asked:
-        needed |= LINUX_CALLS if LINUX else MACOS_CALLS
+        needed |= LINUX_CALLS if LINUX else MACOS_CALLS | (GRAPHICS_CALLS if graphics else set())
+        needed |= ENGINE_CALLS if role == ENGINE and not LINUX else set()
         needed |= {"open " + name for name in CLOSED_PATHS - set(absent)}
         needed.add("open its model file" if role == ENGINE else "open its journal")
         if role == PROVIDER:
@@ -777,7 +893,9 @@ def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER),
             require(identity(pid) == before, f"{role} changed while it was read", Unsure)
             raise
         require(identity(pid) == before, f"{role} changed while it was read", Unsure)
-        receipt[role] = {**tally(facts, needed_facts(role, role in roles, absent)), "open_descriptors": count,
+        graphics = OWN_GRAPHICS in facts
+        receipt[role] = {**tally(facts, needed_facts(role, role in roles, absent, graphics)), "open_descriptors": count,
+                         **({"kept_graphics_code": graphics} if role == ENGINE else {}),
                          "not_present": absent, "not_visible": NOT_VISIBLE}
     return {**receipt, "counts": total(receipt.values())}
 
@@ -1255,6 +1373,66 @@ def answer(server, engine_sha, provider_sha):
     return {**receipt, "prompts": attempt, "idle": idle, "reply_characters": len(text), "counts": total([receipt, idle])}
 
 
+def first_word(server):
+    """Seconds from a sent prompt to its first word. The answer is read to its end."""
+    sent = time.monotonic()
+    run = server.send(LONG_PROMPT)
+    while time.monotonic() < sent + REPLY_SECONDS:
+        if answers(server.data).get(run, (True, 0))[1]:
+            seconds = round(time.monotonic() - sent, 2)
+            reply_text(server.finish(run))
+            return seconds
+        require(server.state(run) is None, "the prompt ended without a word")
+        time.sleep(.02)
+    raise Unsure("no word came")
+
+
+KEPT_FACTS = dict.fromkeys({"nothing was kept before the first engine ended", "the first start had no folder",
+                            "one start's folder went away with its engine", "the kept code did not change"}, ABSENT)
+
+
+def kept_graphics(server, engine_sha, provider_sha):
+    """macOS: after the idle release Runtime keeps the engine's compiled graphics code, and the next starts use copies."""
+    def kept():
+        return {entry.name: sha256(entry) for entry in (server.data / "engine-graphics").glob("*")}
+
+    def engine():
+        return find_boxed(server.child.pid, engine_sha, provider_sha)[0][ENGINE]
+
+    def released(pid):
+        deadline = time.monotonic() + 90  # the provider lets an unused engine go after a minute
+        while alive(*pid):
+            require(time.monotonic() < deadline, "the unused engine was not released", Unsure)
+            time.sleep(.2)
+    facts, seconds = {}, []
+    require(not kept(), "graphics code was kept before an engine ended")
+    facts["nothing was kept before the first engine ended"] = GONE
+    pid = look(engine)
+    require(graphics_folder(macos_ps_environment(pid)) is None, "the first start had kept graphics code")
+    facts["the first start had no folder"] = GONE
+    released((pid, identity(pid)["start"]))
+    deadline = time.monotonic() + 120
+    while not any(re.fullmatch("[0-9a-f]{64}-[0-9a-f]{64}", name) for name in kept()):
+        require(time.monotonic() < deadline, "no graphics code was kept")
+        time.sleep(.5)
+    before, folders = kept(), set()
+    for _ in range(2):
+        seconds.append(first_word(server))
+        pid = look(engine)
+        folder = graphics_folder(macos_ps_environment(pid))
+        require(folder and folder.is_dir() and folder not in folders, "a later start had no fresh folder")
+        folders.add(folder)
+        receipt = answer(server, engine_sha, provider_sha)
+        require(receipt[ENGINE]["kept_graphics_code"], "the checked engine had no folder")
+        released((pid, identity(pid)["start"]))
+        wait_until(lambda: not folder.parent.exists(), "a start's folder outlived its engine")
+    facts["one start's folder went away with its engine"] = GONE
+    require(kept() == before, "a start changed the kept graphics code")
+    facts["the kept code did not change"] = GONE
+    own = tally(facts, KEPT_FACTS)
+    return {**receipt, **own, "counts": total([receipt, own]), "first_word_seconds": seconds}
+
+
 @contextlib.contextmanager
 def other_home_folder(live):
     """A socket folder as another Home leaves it: the Runtime's own name, modes and lock."""
@@ -1281,11 +1459,15 @@ RECOVERY_FACTS = dict.fromkeys({ALL_ENDED, "the killed Runtime left its folders"
 
 def loaded(server, engine_sha, provider_sha):
     """The live engine and provider, on macOS their watchers too, with their births, and the two socket folders."""
-    pids = set(find_boxed(server.child.pid, engine_sha, provider_sha)[0].values())
+    found = find_boxed(server.child.pid, engine_sha, provider_sha)[0]
+    pids, folders = set(found.values()), set(socket_folders(server.child.pid))
     if not LINUX:
+        # The engine's own graphics folder, if this start had one, has to go the same way.
+        code = graphics_folder(macos_ps_environment(found[ENGINE]))
+        folders |= {code.parent} if code else set()
         pids |= {macos_stat(pid)["parent"] for pid in pids}
         require(len(pids) == 4 and server.child.pid not in pids, "the two watchers were not seen", Unsure)
-    return {pid: identity(pid)["start"] for pid in pids}, socket_folders(server.child.pid)
+    return {pid: identity(pid)["start"] for pid in pids}, folders
 
 
 def kill_and_recover(server, engine_sha, provider_sha):
@@ -1456,7 +1638,11 @@ def main():
         else:
             server.start()
             server.enroll()
+            record["first_word_seconds"] = first_word(server)
             record["box"] = answer(server, engine_sha, provider_sha)
+            if not LINUX:
+                record["kept_graphics"] = kept_graphics(server, engine_sha, provider_sha)
+                record["box_with_kept_graphics"] = answer(server, engine_sha, provider_sha)
             # The second start also asks the model provider for timings, as the installed journey does.
             environment[TIMING] = "1"
             record["killed_runtime"] = kill_and_recover(server, engine_sha, provider_sha)
@@ -1464,7 +1650,8 @@ def main():
         record["stopped"] = stop_clean(server, engine_sha, provider_sha, not arguments.no_namespaces)
         require(not list(scratch.glob("em-*")), "Home left a broker socket folder")
         stages = [record[name] for name in (("refusal", "stopped") if arguments.no_namespaces else
-                                            ("box", "killed_runtime", "box_after_restart", "stopped"))]
+                                            ("box", *(() if LINUX else ("kept_graphics", "box_with_kept_graphics")),
+                                             "killed_runtime", "box_after_restart", "stopped"))]
         record["counts"] = total(stages)
         record["summary"] = summary(record["counts"])
         record["status"] = "passed"

@@ -143,24 +143,20 @@ fn command_contract_is_home_cli_and_terminal_scoped() {
     assert_eq!(normalize_contract_command("dev"), "debug");
     assert_eq!(normalize_debug_command("webspaces"), "spaces");
     assert_eq!(normalize_debug_command("shortcuts"), "terminal");
-    assert_eq!(
-        contract.terminal.transport.as_deref(),
-        Some("runtime_pty_stream")
-    );
+    assert_eq!(contract.terminal.transport.as_deref(), Some("home_snapshot"));
     assert_contains_all(
-        "terminal PTY copy",
-        contract.terminal.pty.as_deref().unwrap_or_default(),
-        &[
-            "Runtime-owned PTY",
-            "xterm",
-            "without direct host process authority",
-        ],
+        "terminal input copy",
+        contract.terminal.input.as_deref().unwrap_or_default(),
+        &["keyboard", "resize", "own terminal window"],
     );
     assert_contains_all(
         "terminal entrypoint copy",
         contract.terminal.entrypoint.as_deref().unwrap_or_default(),
-        &["same home-cli binary", "Runtime PTY", "elastos home"],
+        &["elastos home", "on this computer", "separate sealed app"],
     );
+    for page in ["PTY", "xterm", "stream"] {
+        assert!(!COMMAND_CONTRACT_JSON.contains(page), "{page}");
+    }
     assert!(
         contract
             .controls

@@ -72,7 +72,7 @@ const MAX_SHARED_GOSSIP_RETRY: Duration = Duration::from_secs(60);
 struct SharedHomeDelivery {
     core: Arc<CollaborationCore>,
     presence: CollaborationPresenceProductPort,
-    registry: Arc<ProviderRegistry>,
+    registry: crate::collaboration_delivery::DeliveryRegistry,
     attempts: Arc<Mutex<SharedRetrySchedule>>,
 }
 
@@ -418,7 +418,7 @@ impl CollaborationTransportDriver {
         let delivery = SharedHomeDelivery {
             core: self.core.clone(),
             presence,
-            registry: registry.clone(),
+            registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             attempts: Arc::new(Mutex::new(SharedRetrySchedule::default())),
         };
         registry
@@ -1923,7 +1923,7 @@ mod tests {
         SharedHomeDelivery {
             presence: CollaborationPresenceProductPort::new(core.clone()).unwrap(),
             core,
-            registry,
+            registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             attempts: Arc::new(Mutex::new(SharedRetrySchedule::default())),
         }
     }
@@ -1936,6 +1936,8 @@ mod tests {
         lose_reply: AtomicBool,
         stall: bool,
         active: Arc<AtomicUsize>,
+        /// Home keeps the registry; a delivery does not.
+        home: std::sync::OnceLock<Arc<ProviderRegistry>>,
     }
     #[cfg(unix)]
     struct Active(Arc<AtomicUsize>);
@@ -2029,8 +2031,10 @@ mod tests {
             lose_reply: AtomicBool::new(lose_reply),
             stall,
             active: Arc::new(AtomicUsize::new(0)),
+            home: Default::default(),
         });
         registry.set_carrier_invoker(plane.clone()).await;
+        let _ = plane.home.set(registry.clone());
         let driver = fixture
             .driver(core, carrier)
             .await

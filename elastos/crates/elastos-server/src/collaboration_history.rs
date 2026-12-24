@@ -58,7 +58,7 @@ pub(crate) struct CollaborationHistoryService {
 struct HistoryInner {
     product: CollaborationChatProductPort,
     presence: CollaborationPresenceProductPort,
-    registry: Arc<ProviderRegistry>,
+    registry: crate::collaboration_delivery::DeliveryRegistry,
     data_root: PathBuf,
     peers: Mutex<HistoryPeerRound>,
     cadence: Mutex<HistoryCadence>,
@@ -173,7 +173,7 @@ impl CollaborationHistoryService {
             inner: Arc::new(HistoryInner {
                 product,
                 presence,
-                registry: registry.clone(),
+                registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
                 data_root,
                 peers: Mutex::new(HistoryPeerRound::default()),
                 cadence: Mutex::new(HistoryCadence::default()),
@@ -1068,7 +1068,7 @@ mod tests {
         let service = CollaborationHistoryService::new(
             product.clone(),
             presence.clone(),
-            registry,
+            registry.clone(),
             root.path().to_path_buf(),
         )
         .await
@@ -1278,7 +1278,7 @@ mod tests {
         let service = CollaborationHistoryService::new(
             a.product.clone(),
             presence.clone(),
-            registry,
+            registry.clone(),
             a.root.path().to_path_buf(),
         )
         .await

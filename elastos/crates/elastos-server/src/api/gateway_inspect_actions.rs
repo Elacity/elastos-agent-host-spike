@@ -187,6 +187,39 @@ pub(super) fn append_inspect_action_notifications(
     }
 }
 
+/// What a plan does, in words for the person who decides. They are worked out
+/// from the stored step and only when they say all of it, so a step that asks
+/// for anything else has none. The exact step and its hash follow on the card.
+/// The agent chose the path and the text, so both stand in quotes.
+fn plain_plan(steps: &[serde_json::Value]) -> Option<Vec<String>> {
+    let [step] = steps else { return None };
+    let request = step["request"].as_object()?;
+    let whole = step.as_object()?.len() == 3 && request.len() == 2;
+    if !whole || step["scheme"] != "localhost" || step["operation"] != "write" {
+        return None;
+    }
+    let path = request.get("path")?.as_str()?;
+    let straight = |own: &&str| {
+        let odd = |part: &str| matches!(part, "" | "." | "..") || part.contains('%');
+        !own.split('/').any(odd)
+    };
+    let own = path.strip_prefix("localhost://UsersAI/self/");
+    let place = match own.filter(straight) {
+        Some(own) => format!("{own:?} in the agent's own folder"),
+        None => format!("{path:?}"),
+    };
+    let bytes = request.get("content")?.as_array()?.iter();
+    let bytes: Option<Vec<u8>> = bytes.map(|byte| byte.as_u64()?.try_into().ok()).collect();
+    let bytes = bytes?;
+    Some(vec![
+        format!("Writes: {place}. A file with this name is replaced."),
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => format!("Text: {text:?}"),
+            Err(_) => format!("Content: {} bytes that are no text", bytes.len()),
+        },
+    ])
+}
+
 /// One Inbox card for a pending agent plan: every stored step, the gate preview,
 /// the full binding hash and the exact binding the click sends back. The owner
 /// alone approves it; a writing step says it needs a fresh passkey.
@@ -211,7 +244,16 @@ fn append_agent_plan_notification(
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut lines = Vec::with_capacity(steps.len() + 2);
+    let agent = request
+        .get("requester_name")
+        .and_then(serde_json::Value::as_str);
+    let plain = plain_plan(&steps);
+    let title = match (agent, &plain) {
+        (Some(agent), Some(_)) => format!("{agent} asks to write a file"),
+        (Some(agent), None) => format!("{agent} asks you to approve a step"),
+        (None, _) => format!("Agent plan for {target}"),
+    };
+    let mut lines = plain.unwrap_or_default();
     for (index, step) in steps.iter().enumerate() {
         let step = serde_json::to_string(step).unwrap_or_default();
         lines.push(format!("Step {}: {step}", index + 1));
@@ -230,7 +272,7 @@ fn append_agent_plan_notification(
         id: format!("agent-plan-request:{request_id}"),
         source_app: INBOX_CAPSULE_ID.to_string(),
         kind: AGENT_PLAN_KIND.to_string(),
-        title: format!("Agent plan for {target}"),
+        title,
         body: lines.join("\n"),
         action_ref: Some(HomeNotificationActionSummary {
             app: INBOX_CAPSULE_ID.to_string(),
@@ -1886,6 +1928,77 @@ mod tests {
             "{}",
             card.body
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_to_write_a_file_is_told_in_plain_words_above_its_exact_step() {
+        let write = |path: &str, content: &[u8]| {
+            serde_json::json!({
+                "scheme": "localhost",
+                "operation": "write",
+                "request": { "path": path, "content": content },
+            })
+        };
+        let mine = "localhost://UsersAI/self/Documents/summary.md";
+        let step = write(mine, "Sold: 7\nWrites: \"nothing\"".as_bytes());
+        let request = |steps: serde_json::Value| {
+            serde_json::json!({
+                "kind": AGENT_PLAN_KIND, "request_id": "plan-1", "id": "component-1",
+                "requester_name": "Research helper", "steps": steps,
+                "request_binding": { "sha256": "ab".repeat(32) }, "created_at": 41,
+            })
+        };
+        let card = |steps: serde_json::Value| {
+            let mut shown = HomeNotificationsSummary::default();
+            append_inspect_action_notifications(&mut shown, vec![request(steps)]);
+            shown.entries.remove(0)
+        };
+        let told = card(serde_json::json!([step]));
+        assert_eq!(told.title, "Research helper asks to write a file");
+        // The agent's text stays one quoted line, so it cannot pass for the card's words.
+        let lines: Vec<_> = told.body.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                r#"Writes: "Documents/summary.md" in the agent's own folder. A file with this name is replaced."#,
+                r#"Text: "Sold: 7\nWrites: \"nothing\"""#,
+            ]
+        );
+        assert_eq!(lines[2], format!("Step 1: {step}"));
+        assert_eq!(
+            lines.last().copied(),
+            Some(format!("Binding sha256: {}", "ab".repeat(32)).as_str())
+        );
+        // Not its own folder, or not surely so: the card gives the whole address.
+        for path in [
+            "localhost://Users/self/Documents/a.md",
+            "localhost://UsersAI/self/../other/a.md",
+            "localhost://UsersAI/self/%2e%2e/a.md",
+        ] {
+            let told = card(serde_json::json!([write(path, b"x")]));
+            assert!(
+                told.body.starts_with(&format!("Writes: {path:?}. ")),
+                "{}",
+                told.body
+            );
+        }
+        let told = card(serde_json::json!([write(mine, &[0xff, 0])]));
+        assert!(told.body.contains("Content: 2 bytes that are no text"));
+        // What these words would not say in full is shown as it is.
+        let mut more = step.clone();
+        more["request"]["mode"] = serde_json::json!("append");
+        let mut other = step.clone();
+        other["operation"] = serde_json::json!("delete");
+        for steps in [
+            serde_json::json!([more]),
+            serde_json::json!([other]),
+            serde_json::json!([step, step]),
+        ] {
+            let told = card(steps);
+            assert_eq!(told.title, "Research helper asks you to approve a step");
+            assert!(told.body.starts_with("Step 1: "), "{}", told.body);
+        }
     }
 
     #[cfg(unix)]

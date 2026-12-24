@@ -24,9 +24,37 @@ fn custody(message: impl Into<String>) -> anyhow::Error {
 /// A Home that had a passphrase never goes on as if nothing had been locked.
 pub(crate) const KEY_LOST: &str = "This Home has a passphrase, but its key file ElastOS/System/Auth/recovery-archive.key.enc is missing. Put that file back from a backup, then start Home again. Home uses no other key in its place.";
 
+/// Written with the first audit row about the passphrase. The audit record
+/// keeps its last 512 rows only, so it forgets.
+const PASSPHRASE_MARK: &str = "home-passphrase-set";
+
+fn has_passphrase_mark(dir: &Path) -> Result<bool> {
+    let mark = recovery_archive_key_path(dir)?.with_file_name(PASSPHRASE_MARK);
+    match std::fs::symlink_metadata(mark) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(custody(error.to_string())),
+    }
+}
+
+/// A mark that cannot be written stops nothing. The next unlock tries again.
+pub(crate) fn mark_passphrase(dir: &Path) {
+    let marked = has_passphrase_mark(dir).and_then(|there| {
+        if !there {
+            let mark = recovery_archive_key_path(dir)?.with_file_name(PASSPHRASE_MARK);
+            write_secret_bytes_atomic(&mark, b"1\n")?;
+        }
+        Ok(())
+    });
+    if let Err(error) = marked {
+        tracing::warn!(%error, "Home could not note that it has a passphrase");
+    }
+}
+
 /// Whether private files exist, and whether this Home was ever opened with a
-/// passphrase. Setting it and every unlock are in the audit record, and the
-/// first unlock leaves the wallet key in its wrapped file only.
+/// passphrase. A mark says so. Before the first unlock with this version the
+/// audit record can say it, and the first unlock leaves the wallet key in its
+/// wrapped file only.
 fn history(dir: &Path) -> Result<(bool, bool)> {
     let verified = crate::auth::reads::verify_ready(dir).map_err(|e| custody(e.to_string()))?;
     let recorded = verified.state().audit.iter().any(|row| {
@@ -35,7 +63,8 @@ fn history(dir: &Path) -> Result<(bool, bool)> {
             "auth.home.keys_wrapped" | "auth.home.unlocked"
         )
     });
-    let passphrase = recorded || crate::wallet_key_custody::only_wrapped(dir);
+    let passphrase =
+        recorded || has_passphrase_mark(dir)? || crate::wallet_key_custody::only_wrapped(dir);
     Ok((!verified.protections().is_empty(), passphrase))
 }
 

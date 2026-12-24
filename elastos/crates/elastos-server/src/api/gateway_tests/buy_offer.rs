@@ -580,6 +580,47 @@ async fn buy_offer_retries_a_reverted_buy_at_unchanged_terms_as_a_new_attempt() 
     );
 }
 
+/// The chain refuses a payment, because the address used its number for
+/// another one meanwhile. That payment can never be made, so the attempt ends
+/// and Buy starts a new one. While the number is free, the attempt waits.
+#[tokio::test]
+async fn buy_offer_ends_an_attempt_whose_payment_number_was_used() {
+    for allowance in [false, true] {
+        let env = buy_env().await;
+        let body = if allowance {
+            buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+        } else {
+            native_buy_body()
+        };
+        let (_, first) = env.buy_offer(body.clone()).await;
+        let asked = first["buy_progress"]["stage"].clone();
+        env.wallet.complete_latest_transaction_approval().await;
+        env.chain.lock().unwrap().refuses_payments = true;
+        env.buy_offer(body.clone()).await;
+        // The address made one payment before this one: its number is free.
+        env.chain.lock().unwrap().used_numbers = Some("0x1");
+        for _ in 0..3 {
+            let (_, waiting) = env.buy_offer(body.clone()).await;
+            assert_eq!(
+                waiting["buy_progress"]["stage"], "chain_settlement",
+                "{waiting}"
+            );
+        }
+        let dead = env.market_purchase().unwrap();
+
+        env.chain.lock().unwrap().used_numbers = Some("0x2");
+        let (_, ended) = env.buy_offer(body.clone()).await;
+        assert_eq!(ended["status"], "error", "{ended}");
+        assert_eq!(ended["buy_progress"], Value::Null, "{ended}");
+        assert!(env.market_purchase().is_none(), "the attempt is over");
+
+        let (_, fresh) = env.buy_offer(body).await;
+        assert_eq!(fresh["buy_progress"]["stage"], asked, "{fresh}");
+        assert_ne!(env.market_purchase().unwrap().attempt_id, dead.attempt_id);
+        assert_eq!(env.wallet_transaction_requests().await, 2);
+    }
+}
+
 /// R21's other half: an attempt still waiting on the Wallet is alive. The
 /// chain's terms moving does not retire it -- the contract enforces the
 /// recorded terms, so a late approval can never charge different ones. A press
@@ -1101,6 +1142,49 @@ async fn buy_offer_restarts_same_item_after_expired_handoff() {
             .find(|a| a["request_id"] == old_id)
             .unwrap();
         assert_eq!(old["status"], "expired");
+    }
+}
+
+/// Home sent a stage of the purchase and stopped before the purchase knew.
+/// Then that payment left Home's list and Wallet's history. No press asks for
+/// it again, and the attempt stays, so no other attempt pays instead.
+#[tokio::test]
+async fn buy_offer_never_asks_again_for_a_sent_stage_that_left_the_list() {
+    for allowance in [false, true] {
+        let env = buy_env().await;
+        let body = if allowance {
+            buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+        } else {
+            native_buy_body()
+        };
+        env.buy_offer(body.clone()).await;
+        let before = env.market_purchase().unwrap();
+        env.wallet.complete_latest_transaction_approval().await;
+        env.buy_offer(body.clone()).await;
+        assert!(
+            crate::protected_content_market::update_runtime_market_purchase(
+                env._dir.path(),
+                &before
+            )
+            .unwrap()
+        );
+        drop_sent_payments_for_test(&env.state, &env.authority.principal_id);
+        env.wallet.approvals.lock().await.clear();
+
+        for _ in 0..2 {
+            let (_, refused) = env.buy_offer(body.clone()).await;
+            assert_eq!(
+                refused["approval_closed"]["reason"], "maybe_sent",
+                "{refused}"
+            );
+            assert_eq!(
+                refused["message"],
+                crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE
+            );
+            assert_eq!(env.wallet_transaction_requests().await, 0);
+            let kept = env.market_purchase().unwrap();
+            assert_eq!(kept.attempt_id, before.attempt_id);
+        }
     }
 }
 

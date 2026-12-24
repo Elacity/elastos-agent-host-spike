@@ -37,8 +37,8 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
     use Why::*;
     let bridge = "elastos-runtime/src/provider/bridge.rs";
     let watcher = "elastos-runtime/src/provider/child_macos.rs";
+    let front = "elastos-server/src/api/browser_front.rs";
     let os_entry = "elastos-runtime/src/provider/os_entry.rs";
-    let terminal = "elastos-server/src/api/gateway_home_terminal.rs";
     let carrier_service = "elastos-server/src/carrier_service.rs";
     let publish = "elastos-server/src/publish.rs";
     let control = "elastos-server/src/runtime_control.rs";
@@ -78,6 +78,8 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         ),
         (os_entry, "macos_sandbox_command", "command", CallerAdmitted),
         (os_entry, "macos_launch", "spawn()", CallerAdmitted),
+        (front, "start", "command", CallerAdmitted),
+        (front, "start", "spawn()", CallerAdmitted),
         (watcher, "macos_start", "command", CallerAdmitted),
         (watcher, "macos_start", "spawn()", CallerAdmitted),
         (watcher, "watch", "command", CallerAdmitted),
@@ -106,30 +108,6 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             "start",
             "vm.start",
             CallerAdmitted,
-        ),
-        (
-            terminal,
-            "attach_home_terminal_shell_identity",
-            "libc::fexecve",
-            OperatingSystem,
-        ),
-        (
-            terminal,
-            "attach_home_terminal_shell_identity",
-            "libc::execve",
-            OperatingSystem,
-        ),
-        (
-            terminal,
-            "start_home_terminal_session",
-            "command",
-            OperatingSystem,
-        ),
-        (
-            terminal,
-            "start_home_terminal_session",
-            "spawn()",
-            OperatingSystem,
         ),
         (
             "elastos-server/src/api/gateway_server.rs",

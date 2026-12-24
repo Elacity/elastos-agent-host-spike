@@ -317,7 +317,7 @@ pub(in crate::api::gateway) async fn wallet_app_managed_approval_approve(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
-    Json(input): Json<WalletApprovalApproveRequest>,
+    Json(input): Json<WalletManagedApproveRequest>,
 ) -> Response {
     let launch =
         match require_home_launch_token_binding(&state.data_dir, &headers, &[WALLET_CAPSULE_ID]) {
@@ -352,9 +352,14 @@ pub(in crate::api::gateway) async fn wallet_app_external_approval_approve(
         Err(err) => return system_error_response(err),
     };
     let context = authority.home_launch_context();
-    let reason = input
-        .reason
-        .unwrap_or_else(|| "Approved in Wallet".to_string());
+    let WalletApprovalApproveRequest {
+        reason,
+        step_up_token,
+    } = input;
+    // A page may send a passkey proof. An external wallet signs by itself, so
+    // the proof is neither needed nor spent here.
+    drop(step_up_token);
+    let reason = reason.unwrap_or_else(|| "Approved in Wallet".to_string());
     match approve_external_wallet_request(
         &state,
         &state.data_dir,

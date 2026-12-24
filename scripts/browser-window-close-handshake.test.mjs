@@ -985,7 +985,11 @@ function homeLaunchHarness() {
   const shown = [];
   const context = vm.createContext({
     createHomeAuthorityCheck: () => () => true, showV2App: id => shown.push(id),
-    HOME_GUI_SHELL_ID: "home-gui", SYSTEM_APP_ID: "system",
+    homeLockSignal: () => new AbortController().signal, homeHostLocked: false,
+    HOME_GUI_SHELL_ID: "home-gui", HOME_CLI_SHELL_ID: "home-cli", SYSTEM_APP_ID: "system",
+    UNLISTED_WINDOW_TARGETS: new Set(), v2Openings: 0, v2Newest: 0, v2Closings: 0,
+    v2LaunchTurn: Promise.resolve(), AbortController, AbortSignal,
+    V2_LAUNCH_DEADLINE_MS: numericConstant(homeShellHostSource, "V2_LAUNCH_DEADLINE_MS"),
     HOME_GUI_REQUEST_TIMEOUT_MS: numericConstant(homeGuiShellSource, "HOME_GUI_REQUEST_TIMEOUT_MS"),
     pendingRequests: new Map(), pendingWindowLaunches: new Map(), windowHooks: {},
     HOME_AGENT_TARGET_ID: "assistant", shellState: { currentSummary: {} }, currentSummary: {},
@@ -1169,7 +1173,8 @@ test("an immediate launch refusal explains the cause and cancels the opening not
     ["access_no_wallet", "You need the pass for this app. Add the wallet that holds it to Home."],
     ["access_sign_in", "Sign in to open this app."],
     ["access_unchecked", "Home could not check your pass right now. Try again."],
-    ["access_not_supported", "This Home cannot check the pass for this app."],
+    ["access_web", "Home may not ask for your pass yet. An owner can allow it in System > Models > Web access."],
+    ["access_not_supported", "This Home cannot check the pass for this app. Your pass is not affected. If paid apps are turned off in this Home, its owner can turn them on: run `elastos config set protected_content true`, then start Home again. If that changes nothing, this Home cannot open the app."],
     ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_too_large: this app is too large to open; its program is over 24 MiB",
       "This app is too large to open."],
     ["runtime launch failed (400 Bad Request): Compute error: component is larger than the 8388608 byte limit",

@@ -122,6 +122,8 @@ pub(crate) const HEAL_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Charge, spend, and standing checks wait this long for the agent file lock.
 pub(crate) const CHARGE_LOCK_WAIT: Duration = Duration::from_secs(2);
 const RECHECK_LOCK_WAIT: Duration = Duration::from_millis(100);
+/// How often a reader without the lock starts again because the file moved.
+const MAX_READ_TRIES: u32 = 16;
 pub(crate) const NO_OWNER: &str = "agent record names no owner";
 const NOT_OUR_FORM: &str = "agent file holds a field or value this Runtime does not write";
 const UNKNOWN_SCHEMA: &str = "agent file schema is unknown";
@@ -593,6 +595,12 @@ fn verify_agent_file_floor(
     let chain =
         crate::auth::reads::AuditChainView::read(data_dir).map_err(|_| SIGN_IN_CANNOT_READ)?;
     verify_agent_file_floor_rows(data_dir, chain.rows(), loaded)
+}
+
+/// Whether the agent file is no longer the one that was read.
+fn agent_file_moved(data_dir: &Path, seen: Option<&[u8]>) -> anyhow::Result<bool> {
+    let now = read_agent_file(data_dir, &agent_file_path(data_dir)?);
+    Ok(now.is_ok_and(|now| now.as_deref() != seen))
 }
 
 fn windows_agent_file_refused() -> bool {
@@ -1290,28 +1298,43 @@ fn open_or_unreadable(
     // The sign-in loader hands agents through too. The sign-in file itself
     // holds none, and every rule below compares this file with the records
     // that file holds, so agent records are left out here.
-    let Ok(owner_file) = crate::auth::load_owner_principals(data_dir) else {
-        return Ok(Err(SIGN_IN_CANNOT_READ));
-    };
-    let owner_file: Vec<PrincipalRecord> = owner_file
-        .into_iter()
-        .filter(|record| {
-            record.kind != PrincipalKind::Agent
-                && record.proof_binding.kind != ProofBindingKind::AgentAdmission
-        })
-        .collect();
-    let (mut file, raw_bytes) = match load_with_bytes(data_dir, &owner_file)? {
-        LoadedAgentFile::Missing => {
-            if let Err(reason) = verify_agent_file_floor(data_dir, None) {
-                return Ok(Err(reason));
+    let mut tries = 0;
+    let (owner_file, loaded, replay) = loop {
+        let Ok(owner_file) = crate::auth::load_owner_principals(data_dir) else {
+            return Ok(Err(SIGN_IN_CANNOT_READ));
+        };
+        let owner_file: Vec<PrincipalRecord> = owner_file
+            .into_iter()
+            .filter(|record| {
+                record.kind != PrincipalKind::Agent
+                    && record.proof_binding.kind != ProofBindingKind::AgentAdmission
+            })
+            .collect();
+        let loaded = load_with_bytes(data_dir, &owner_file)?;
+        #[cfg(all(test, unix))]
+        tests::run_between_reads();
+        let seen = match &loaded {
+            LoadedAgentFile::Missing => None,
+            LoadedAgentFile::Loaded(file, bytes) => Some((&**file, bytes.as_slice())),
+            LoadedAgentFile::Unavailable(reason) => return Ok(Err(reason)),
+        };
+        match verify_agent_file_floor(data_dir, seen) {
+            Ok(replay) => break (owner_file, loaded, replay),
+            // A reader holds no lock, so a write can land between its two
+            // reads. Only a file that stood still is judged by the record.
+            Err(_)
+                if !for_write
+                    && tries < MAX_READ_TRIES
+                    && agent_file_moved(data_dir, seen.map(|(_, bytes)| bytes))? =>
+            {
+                tries += 1;
             }
-            (AgentRecordsFile::unwritten(), None)
+            Err(reason) => return Ok(Err(reason)),
         }
+    };
+    let (mut file, raw_bytes) = match loaded {
+        LoadedAgentFile::Missing => (AgentRecordsFile::unwritten(), None),
         LoadedAgentFile::Loaded(file, bytes) => {
-            let replay = match verify_agent_file_floor(data_dir, Some((&file, &bytes))) {
-                Ok(replay) => replay,
-                Err(reason) => return Ok(Err(reason)),
-            };
             // Readers see the signed total. Finish the charge under the existing
             // agent lock before handing its sequence to any writer, including Stop.
             if let Some(recovered) = replay {

@@ -1,0 +1,14 @@
+// Modular package for the parts an app brings along, each one named by its
+// signature. It says the same as the modules interface in
+// elastos/wit-bus-v2/elastos-bus-v2.wit until ElastOS 3.0 is released. After
+// that release it is frozen: a change gets a new version beside it.
+
+package elastos:modules@0.1.0;
+
+interface modules {
+  use elastos:core/types@0.1.0.{bus-error};
+  record module-input { name: string, bytes: list<u8> }
+  record bundle-inputs { root: list<u8>, dependencies: list<module-input>, trusted-creators: list<string> }
+  inputs: func() -> result<bundle-inputs, bus-error>;
+  instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;
+}

@@ -31,10 +31,58 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(65);
 // peer first, then the two-object limit under one lock. Never hold it over I/O.
 static READS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
-struct ReadSlot((PathBuf, String));
+pub(super) struct ReadSlot((PathBuf, String));
+
+/// How a Home before 3.0 asks for a shared file: one reply with all of it. It
+/// takes the same read capacity as a file stream, and no second copy in memory.
+/// That Home never asks for more than a shared file may have.
+pub(super) fn asks_for_one_reply(data: &serde_json::Value) -> bool {
+    let request = &data["request"];
+    data["transfer"] == "stream"
+        && request["local_only"] == true
+        && request.get("bounded_read").is_none()
+        && request["whole_max_bytes"].as_u64().is_some_and(|max| {
+            (1..=crate::content::HOME_SHARED_CONTENT_MAX_BYTES as u64).contains(&max)
+        })
+}
+
+pub(super) async fn write_one_reply(
+    send: &mut (impl AsyncWrite + Unpin),
+    reply: serde_json::Value,
+) -> Result<()> {
+    let (parts, mut ready) = tokio::sync::mpsc::channel(1);
+    let writing = tokio::task::spawn_blocking(move || {
+        let mut line = std::io::BufWriter::with_capacity(CHUNK_SIZE, Parts(parts));
+        serde_json::to_writer(&mut line, &reply)?;
+        std::io::Write::write_all(&mut line, b"\n")?;
+        std::io::Write::flush(&mut line)
+    });
+    while let Some(part) = ready.recv().await {
+        timeout(IDLE_TIMEOUT, send.write_all(&part)).await??;
+    }
+    Ok(writing.await??)
+}
+
+/// Hands on what is written, one part at a time. The writer ends with the reader.
+struct Parts(tokio::sync::mpsc::Sender<Vec<u8>>);
+
+impl std::io::Write for Parts {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // A long string of the reply arrives here in one piece.
+        let part = &bytes[..bytes.len().min(CHUNK_SIZE)];
+        self.0
+            .blocking_send(part.to_vec())
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 impl ReadSlot {
-    fn reserve(home: &Path, peer: &str) -> Result<Self, &'static str> {
+    pub(super) fn reserve(home: &Path, peer: &str) -> Result<Self, &'static str> {
         let mut active = READS.lock().unwrap_or_else(|e| e.into_inner());
         let key = (home.to_path_buf(), peer.to_owned());
         if active.contains(&key) {

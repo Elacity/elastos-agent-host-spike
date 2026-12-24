@@ -1,6 +1,7 @@
 import {
   contentCid,
   escapeHtml,
+  outsideNameHtml,
   formatBytes,
   formatTime,
   hasCapability,
@@ -8,6 +9,7 @@ import {
   inTrash,
   isBlockedObject,
   isDirectory,
+  isLink,
   isProtectedContent,
   isSharingBroken,
   isWebSpaceUri,
@@ -18,7 +20,7 @@ import {
   publishedCid,
   visibilityContract,
   viewerOptions,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
 
 export function createLibraryDialog({
   allVisible,
@@ -37,14 +39,15 @@ export function createLibraryDialog({
   // General shows what a person can read or act on, omitting a row rather
   // than showing "-"; Details keeps the one address and content ID.
   function showProperties(object) {
-    const file = !isDirectory(object);
+    const link = isLink(object);
+    const file = !isDirectory(object) && !link;
     const trashed = inTrash(object);
     const blocked = isBlockedObject(object);
     const generalRows = [["Name", object.name]];
     if (pathCrumbs(roots(), object.uri).length > 1) {
       generalRows.push(["Location", placePath(parentUri(object.uri))]);
     }
-    generalRows.push(["Type", file ? object.mime || "File" : "Folder"]);
+    generalRows.push(["Type", link ? "Link" : file ? object.mime || "File" : "Folder"]);
     if (file) {
       const viewers = viewerOptions(object).map((viewer) => viewer.label || viewer.id);
       generalRows.push(["Opens with", viewers.join(", ") || "No installed app"]);
@@ -531,7 +534,7 @@ export function createLibraryDialog({
           <form data-protect-and-list-form aria-describedby="protect-and-list-summary protect-and-list-hint">
             <div>
               <p class="eyebrow">Protect and List</p>
-              <h2 id="protect-and-list-title" data-protect-and-list-object>${escapeHtml(object.name || "File")}</h2>
+              <h2 id="protect-and-list-title" data-protect-and-list-object>${outsideNameHtml(object.name || "File")}</h2>
               <p class="subtitle">Protect and list this file. Review the listing terms before you submit them.</p>
             </div>
             <label class="dialog-field">
@@ -566,13 +569,40 @@ export function createLibraryDialog({
     const price = String(form.elements?.price?.value || "").trim();
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = copies && price
-      ? `Protect ${objectName} and request a listing for ${copies} ${copies === "1" ? "copy" : "copies"} at ${price} base units each.`
-      : `Protect ${objectName}, then create one listing with the copies and price shown here.`;
+    elastosSheet.fill(summary, ["Protect ", { name: objectName }, copies && price
+      ? ` and request a listing for ${copies} ${copies === "1" ? "copy" : "copies"} at ${price} base units each.`
+      : ", then create one listing with the copies and price shown here."]);
   }
 
-  function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {
-    return confirmDecision({ eyebrow: "Confirm", title, message, confirmLabel, confirmClass: "btn-danger", targetUris });
+  function confirmDestructive({ title, message, messageHtml, confirmLabel, targetUris = [] }) {
+    return confirmDecision({
+      eyebrow: "Confirm",
+      title,
+      message,
+      messageHtml,
+      confirmLabel,
+      confirmClass: "btn-danger",
+      targetUris,
+    });
+  }
+
+  // `there` are the items whose names new files would take. The answer is
+  // "replace", "both" or, for Cancel, "".
+  async function askSameName(there) {
+    const names = there.map((object) => object.name);
+    const s = names.length === 1 ? "" : "s";
+    const replace = there.every((object) => !isDirectory(object) && hasCapability(object, "trash"));
+    const answer = await confirmDecision({
+      eyebrow: "Upload",
+      titleHtml: s ? `${names.length} of these names are already there` : `&quot;${outsideNameHtml(names[0])}&quot; is already there`,
+      message: `${replace ? `Replace moves the old file${s} to Trash. ` : ""}Keep both gives the new file${s} another name.`,
+      lines: s ? [{ html: compactNames(names.map(outsideNameHtml)), attribute: "data-same-names" }] : [],
+      otherLabel: replace ? "Replace" : "",
+      confirmLabel: "Keep both",
+      confirmClass: "btn-primary",
+      targetUris: [],
+    });
+    return answer === "other" ? "replace" : answer ? "both" : "";
   }
 
   // A file no installed app opens is offered as a download, never as text.
@@ -580,6 +610,7 @@ export function createLibraryDialog({
     return confirmDecision({
       eyebrow: "Open",
       title: object.name || "File",
+      titleHtml: outsideNameHtml(object.name || "File"),
       message: "No app in Home opens this kind of file. Download it to open it with an app on this computer.",
       confirmLabel: "Download",
       confirmClass: "btn-primary",
@@ -592,15 +623,16 @@ export function createLibraryDialog({
   function confirmPublish({ files, excluded = [] }) {
     const names = files.map((object) => object.name || object.uri);
     const lines = [];
-    if (files.length > 1) lines.push({ text: compactNames(names), attribute: "data-publish-files" });
+    if (files.length > 1) lines.push({ html: names.map((name) => outsideNameHtml(name)).join(", "), attribute: "data-publish-files" });
     if (excluded.length) {
       lines.push({
-        text: `Not included: ${compactNames(excluded.map((object) => `${object.name || object.uri} (${publishExclusionReason(object)})`))}`,
+        html: `Not included: ${excluded.map((object) => `${outsideNameHtml(object.name || object.uri)} (${escapeHtml(publishExclusionReason(object))})`).join(", ")}`,
         attribute: "data-publish-excluded",
       });
     }
     return confirmDecision({
       title: files.length === 1 ? `Share "${names[0]}" with your contacts?` : `Share ${files.length} files with your contacts?`,
+      titleHtml: files.length === 1 ? `Share ${outsideNameHtml(names[0])} with your contacts?` : "",
       message: PUBLISH_CONFIRM_BODY,
       lines,
       confirmLabel: "Share",
@@ -646,7 +678,18 @@ export function createLibraryDialog({
     input?.select();
   }
 
-  function confirmDecision({ eyebrow = "", title, message, lines = [], confirmLabel, confirmClass, targetUris }) {
+  function confirmDecision({
+    eyebrow = "",
+    title,
+    titleHtml,
+    message,
+    messageHtml,
+    lines = [],
+    otherLabel = "",
+    confirmLabel,
+    confirmClass,
+    targetUris,
+  }) {
     hideMenu();
     hideDialog();
     decisionTargetUris = targetUris;
@@ -656,12 +699,13 @@ export function createLibraryDialog({
         <div class="dialog-card">
           <div>
             ${eyebrow ? `<p class="eyebrow">${escapeHtml(eyebrow)}</p>` : ""}
-            <h2>${escapeHtml(title)}</h2>
-            <p class="subtitle">${escapeHtml(message)}</p>
-            ${lines.map(({ text, attribute }) => `<p class="subtitle" ${attribute}>${escapeHtml(text)}</p>`).join("")}
+            <h2>${titleHtml || escapeHtml(elastosSheet.clean(title))}</h2>
+            <p class="subtitle">${messageHtml ?? escapeHtml(elastosSheet.clean(message))}</p>
+            ${lines.map(({ text, html, attribute }) => `<p class="subtitle" ${attribute}>${html ?? escapeHtml(elastosSheet.clean(text))}</p>`).join("")}
           </div>
           <div class="button-row">
             <button class="btn" type="button" data-dialog-close>Cancel</button>
+            ${otherLabel ? `<button class="btn" type="button" data-dialog-other>${escapeHtml(otherLabel)}</button>` : ""}
             <button class="btn ${confirmClass}" type="button" data-dialog-confirm>${escapeHtml(confirmLabel)}</button>
           </div>
         </div>
@@ -727,8 +771,9 @@ export function createLibraryDialog({
     });
 
     dialog.addEventListener("click", (event) => {
-      if (event.target.closest("[data-dialog-confirm]")) {
-        resolveDialogDecision(true);
+      const other = event.target.closest("[data-dialog-other]");
+      if (other || event.target.closest("[data-dialog-confirm]")) {
+        resolveDialogDecision(other ? "other" : true);
         hideDialog();
         return;
       }
@@ -761,6 +806,7 @@ export function createLibraryDialog({
   }
 
   return {
+    askSameName,
     bindDialogEvents,
     confirmDestructive,
     confirmPublish,

@@ -533,6 +533,7 @@ impl WalletProvider {
         self.store.default_accounts.retain(|default| {
             !(default.principal_id == principal_id && default.account_id == account_id)
         });
+        end_requests_of_removed_accounts(&mut self.store, now);
         if let Err(err) = self.save() {
             return Response::error("storage_error", err);
         }

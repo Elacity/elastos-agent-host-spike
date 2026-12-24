@@ -192,7 +192,7 @@ pub(in crate::api::gateway) async fn browser_wallet_bridge_payload(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     authority: &RuntimeWalletAuthority,
-    launch_token: Option<&str>,
+    wallet_key: Option<&str>,
     approval_origin: Option<&str>,
 ) -> serde_json::Value {
     let summary = system_wallet_accounts_summary(state, authority).await;
@@ -247,7 +247,7 @@ pub(in crate::api::gateway) async fn browser_wallet_bridge_payload(
         "read_url": read_url,
         "transaction_broadcast_url": transaction_broadcast_url,
         "approval_status_url": approval_status_url,
-        "home_token": launch_token,
+        "home_token": wallet_key,
         "authority": "runtime_mediated",
     })
 }
@@ -267,6 +267,15 @@ fn browser_wallet_bridge_origin(origin: Option<&str>) -> Option<String> {
         return Some(format!("http://localhost:{port}"));
     }
     Some(origin.to_string())
+}
+
+/// Home's port in the addresses that the machine is told, when they name this
+/// computer.
+pub(in crate::api::gateway) fn browser_wallet_home_port(origin: Option<&str>) -> Option<u16> {
+    let origin = url::Url::parse(&browser_wallet_bridge_origin(origin)?).ok()?;
+    browser_wallet_bridge_host_is_loopback(origin.host_str()?)
+        .then(|| origin.port_or_known_default())
+        .flatten()
 }
 
 fn browser_wallet_bridge_host_is_loopback(host: &str) -> bool {

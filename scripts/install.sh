@@ -125,7 +125,7 @@ show_help() {
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
     echo "  --uninstall           Remove the Runtime and its components; keep your data"
-    echo "  --remove-data         With --uninstall, also delete your identity, wallets and files"
+    echo "  --remove-data         With --uninstall, also delete your identity, wallets, publisher key and files"
     echo "  --help                Show this help"
     echo ""
     echo -e "${BOLD}What gets installed:${NC}"
@@ -603,7 +603,9 @@ def home_controller(pid, data_dir):
 def stop_owned_process(pid, expected, binary, prefixes=PREFIXES):
     if not matches_command(expected, binary, prefixes):
         raise ValueError("Runtime process does not match the selected binary and command")
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    # Home closes its keys, its files and its helpers in order, which can take a
+    # controller 12 seconds. Ending it by force before that skips the closing.
+    for sig, tenths in ((signal.SIGTERM, 200), (signal.SIGKILL, 20)):
         current = process_snapshot(pid)
         if current is None:
             return
@@ -613,7 +615,7 @@ def stop_owned_process(pid, expected, binary, prefixes=PREFIXES):
             os.kill(pid, sig)
         except ProcessLookupError:
             return
-        for _ in range(20):
+        for _ in range(tenths):
             current = process_snapshot(pid)
             if current is None:
                 return
@@ -1420,7 +1422,7 @@ uninstall_installation() {
         || die "Close this installation's Runtime and retry; nothing was removed"
     if [[ "$remove_data" == true ]]; then
         warn "Deleting $(display_path "$data_dir"): your identity, wallets, recovery material and files"
-        warn "A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files."
+        warn "A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files, nor the publisher key if you publish apps."
     fi
     uninstall_files remove "$install_dir" "$data_dir" "$remove_data" \
         || die "Uninstall did not finish; run it again after fixing the reason above"
@@ -1807,7 +1809,8 @@ info "Verifying and upgrading configured protected roots while Runtime is stoppe
 # The receipt stays in the backup directory; the terminal gets one line.
 "${INSTALL_DIR}/elastos" principal-root-upgrade \
     --data-dir "${DATA_DIR}" \
-    --backup-dir "${PRINCIPAL_ROOT_BACKUP_DIR}" >/dev/null
+    --backup-dir "${PRINCIPAL_ROOT_BACKUP_DIR}" >/dev/null \
+    || die "ElastOS ${RELEASE_VERSION} is installed, but the check of your protected files did not finish, so Home may not start yet. The reason is above. Your files were not deleted. Remove the reason, then run this installer again."
 ok "Protected roots are ready"
 ok "Saved trusted source config to $(display_path "${DATA_DIR}/sources.json")"
 ok "Saved verified release inputs for Runtime setup and updates"

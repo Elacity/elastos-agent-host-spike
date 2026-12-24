@@ -2,26 +2,30 @@
   "schema": "elastos.capsule/v1",
   "name": "archive-manager",
   "version": "0.2.0",
-  "description": "Browse and extract supported archive contents through Library",
+  "description": "See what is inside an archive and copy files out of it",
   "role": "viewer",
-  "window_policy": "hybrid",
+  "window_policy": "single",
   "type": "wasm",
-  "runtime_abi": "elastos.runtime-projection/v1",
-  "bus_contract": "elastos.runtime-projection/v1",
-  "execution": "web-projection",
-  "projections": ["web", "facts", "affordances", "gates"],
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "execution": "component",
   "author": "elastos",
-  "entrypoint": "browser/index.html",
-  "icon": "browser/icons",
+  "entrypoint": "archive-manager.component.wasm",
+  "icon": "icons",
+  "asks": [
+    { "resource": "elastos://object/archive_entries", "actions": ["read"] },
+    { "resource": "elastos://object/archive_preview_entry", "actions": ["read"] },
+    { "resource": "elastos://object/archive_extract_entries", "actions": ["write"] }
+  ],
   "interfaces": [
     {
       "id": "elastos.archive.viewer",
       "version": "0.5.0",
-      "description": "Archive browsing and extraction through Library and object-provider facts",
+      "description": "What is inside an archive, and copies of what the person chooses",
       "methods": [
         {
           "id": "archive.open",
-          "description": "Open an archive object through the Runtime viewer route",
+          "description": "Open an archive from Library",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
@@ -60,7 +64,7 @@
         },
         {
           "id": "entry.extract",
-          "description": "Extract an archive entry into a Runtime-owned object namespace",
+          "description": "Copy items into a folder of the person, after they confirmed it",
           "risk": "write",
           "approval": "user",
           "audit": "event",
@@ -70,11 +74,9 @@
       ]
     }
   ],
-  "requires": [
-    { "name": "object-provider", "kind": "capsule" }
-  ],
   "resources": {
     "memory_mb": 24,
     "gpu": false
-  }
+  },
+  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
 }

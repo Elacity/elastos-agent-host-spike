@@ -1,4 +1,4 @@
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -210,6 +210,7 @@ mod library_transfer;
 
 pub(crate) use self::creator_publish::*;
 pub(crate) use self::custody_buy::*;
+pub(crate) use self::library_transfer::end_library_uploads;
 pub(super) use self::library_transfer::*;
 
 /// One pay token the deployment offers, as the capsule describes it.

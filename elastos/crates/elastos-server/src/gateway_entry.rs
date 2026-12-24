@@ -22,7 +22,24 @@ pub async fn run_gateway(
 
 pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
     elastos_server::update_controller::enter_browser_home(no_open).await?;
-    let port = elastos_server::update_controller::BROWSER_HOME_PORT;
+    open_home(
+        no_open,
+        elastos_server::update_controller::BROWSER_HOME_PORT,
+    )
+    .await
+}
+
+async fn open_home(no_open: bool, port: u16) -> anyhow::Result<()> {
+    // A source Home keeps its terminal, so `main` has no listener for it. A stop
+    // during the start is kept from here on, and the start ends in order.
+    #[cfg(unix)]
+    {
+        let mut stop = elastos_server::stop_request::StopSignals::listen()?;
+        tokio::spawn(async move {
+            stop.recv().await;
+            elastos_server::stop_request::note_stop();
+        });
+    }
     // The controller checks before it starts Home; a source Home and an update
     // restart are checked here, after the earlier Home has stopped.
     // The cutover probe returns before the listen socket, so it does not need
@@ -117,6 +134,45 @@ mod tests {
 
     pub(super) fn record_open(url: &str) {
         OPENED.with_borrow_mut(|opened| opened.push(url.into()));
+    }
+
+    /// Ctrl+C while a Home from source is being set up: it ends by itself and is
+    /// never reported ready.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_home_stopped_during_its_setup_ends_before_it_is_ready() {
+        use tokio::signal::unix::{signal, SignalKind};
+        const CHILD: &str = "ELASTOS_SOURCE_HOME_STOPPED";
+        if std::env::var_os(CHILD).is_some() {
+            elastos_server::tls_provider::install_process_provider().unwrap();
+            // The process survives the signal, so only Home can act on it.
+            let _kept = signal(SignalKind::interrupt()).unwrap();
+            let lock = elastos_server::sources::default_data_dir().join("host-process.lock");
+            std::thread::spawn(move || {
+                while !lock.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // SAFETY: a signal to this test's own process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+            });
+            super::open_home(true, 0).await.unwrap();
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let name =
+            "gateway_entry::tests::a_source_home_stopped_during_its_setup_ends_before_it_is_ready";
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", name, "--nocapture"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env(CHILD, "1")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(45), child.output());
+        let output = output.await.expect("Home went on after the stop").unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        assert!(!said.contains("Home: http"), "{said}");
     }
 
     #[test]

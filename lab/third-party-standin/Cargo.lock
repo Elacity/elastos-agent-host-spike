@@ -769,7 +769,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elastos-auth"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64",
  "bitcoin",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-common"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64",
  "errno",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-compute"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "elastos-common",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-frame-rules"
-version = "2.0.2"
+version = "3.0.0"
 
 [[package]]
 name = "elastos-guest"
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-module-record"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-namespace"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-provider-fence"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "libc",
  "tokio",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-runtime"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

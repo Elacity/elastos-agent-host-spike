@@ -949,3 +949,66 @@ test("Unpublish distinguishes confirmed mixed results from an unknown result", a
     assert.equal(status, `Stopped sharing ${notes.length} items. ${result} Copies others downloaded stay with them.`);
   }
 });
+
+test("A link is shown and deleted, and a copy says how many links it left out", async () => {
+  const statuses = [];
+  const calls = [];
+  const link = { uri: "localhost://Users/me/Documents/way", name: "way", kind: "link", revision: "rev:link:1", capabilities: ["rename", "move", "trash", "properties"] };
+  const folder = { uri: "localhost://Users/me/Documents/album", name: "album", kind: "directory", revision: "rev:1" };
+  let selected = [folder];
+  const actions = makeActions({
+    downloadObjectRaw: async () => assert.fail("a link was read"),
+    openTarget: () => assert.fail("a link was opened"),
+    providerApi: async (op, body) => {
+      calls.push([op, body.uri]);
+      return op === "copy" ? { links_left_out: 2 } : { links_left_behind: 1 };
+    },
+    selectedObjects: () => selected,
+    setStatus: (status) => statuses.push(status),
+    state: { clipboard: { op: "", uris: [] } },
+  });
+
+  await actions.openObject(link);
+  assert.equal(statuses.pop(), "This is a link. Library does not open links. Open the file or folder where it really is.");
+  await actions.trashObject(link);
+  assert.equal(statuses.pop(), "Moved way to Trash. 1 link stayed in the old folder.");
+  await actions.restoreObject(link);
+  assert.equal(statuses.pop(), "Restored way. 1 link stayed in the old folder.");
+  await actions.copySelectedObjectsTo("localhost://Users/me/Pictures");
+  assert.equal(statuses.pop(), "Copied 1 item. 2 links were not copied.");
+  selected = [link];
+  await actions.copySelectedObjectsTo("localhost://Users/me/Pictures");
+  assert.deepEqual(calls, [["trash", link.uri], ["restore", link.uri], ["copy", folder.uri]]);
+});
+
+test("A restore says that an item without a known place is in Documents", async () => {
+  const shown = [];
+  const item = (name, trash) => ({
+    name, uri: `localhost://Users/me/.Trash/${name}`, revision: "rev:1", metadata: trash ? { trash: {} } : {},
+  });
+  const known = item("known.txt", true);
+  const lost = item("lost.txt", false);
+  // The listing says nothing of its old place, but Home knows it.
+  const quiet = item("quiet.txt", false);
+  let selected = [known, lost];
+  const actions = makeActions({
+    // A reload of the folder clears the line, so what is said comes after it.
+    loadCurrentFolder: async () => shown.push(""),
+    providerApi: async (_op, { uri }) => ({
+      object: { uri: uri.replace(".Trash", uri === quiet.uri ? "Pictures" : "Documents") },
+    }),
+    selectedObjects: () => selected,
+    setStatus: (status) => shown.push(status),
+  });
+  await actions.restoreObject(known);
+  assert.equal(shown.at(-1), "Restored known.txt.");
+  await actions.restoreObject(lost);
+  assert.equal(shown.at(-1), "Restored lost.txt to Documents.");
+  await actions.restoreObject(quiet);
+  assert.equal(shown.at(-1), "Restored quiet.txt.");
+  await actions.restoreSelectedObjects();
+  assert.equal(shown.at(-1), "Restored 2 items, 1 of them to Documents.");
+  selected = [quiet];
+  await actions.restoreSelectedObjects();
+  assert.equal(shown.at(-1), "Restored 1 item.");
+});

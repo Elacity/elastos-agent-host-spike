@@ -13,12 +13,14 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 
 import v3home
+from app_interfaces import whole_interface
 from app_workers import WORKER, Watch, workers
-from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest
+from v3home import ROOT, Case, NoResult, NotConnected, confined
 
 facts = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))
 
@@ -63,23 +65,33 @@ def one_new(home, known):
 
 
 def pinned_app(home, name):
-    """An app without the app library that names the interface packages it uses one by one."""
+    """A new app, whose source uses the interface packages without the app library."""
     home.run("capsule", "init", name)
     project = home.folder / name
     (project / "src/lib.rs").write_text(PINNED_APP)
-    pins = {}
-    for folder, package in (("core-0.1", "elastos:core@0.1"), ("ui-0.2", "elastos:ui@0.2")):
-        (project / "wit" / folder).mkdir(parents=True)
-        wit = ROOT / "elastos/wit/packages" / folder / "package.wit"
-        shutil.copyfile(wit, project / "wit" / folder / "package.wit")
-        pins[package] = hashlib.sha256(wit.read_bytes()).hexdigest()
-    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins)
+    home.build_app(project)
+    return project / "dist/bundle"
+
+
+def whole_app(home, name="notes-demo"):
+    """The same app for the whole interface, which its manifest names by one digest. It has a title of its own."""
+    home.run("capsule", "init", name)
+    project = home.folder / name
+    whole_interface(project)
+    head, code = PINNED_APP.split("});", 1)
+    assert "elastos:core/core@0.1.0" in head, "the first lines of the app are not where this test looks for them"
+    for pinned, whole in (("elastos::ui::ui", "elastos::bus::ui"), ("elastos::core::", "elastos::bus::"),
+                          (PINNED_TITLE, WHOLE_TITLE)):
+        assert pinned in code, f"the app no longer has {pinned}"
+        code = code.replace(pinned, whole)
+    (project / "src/lib.rs").write_text('wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });' + code)
     home.build_app(project)
     return project / "dist/bundle"
 
 
 # Each app shows its own title, so a screen says which program drew it.
 PINNED_TITLE = "Pinned starter"
+WHOLE_TITLE = "Whole starter"
 
 PINNED_APP = '''wit_bindgen::generate!({
     path: ["wit/core-0.1", "wit/ui-0.2"],
@@ -156,8 +168,7 @@ with Case("CORE-3") as case:
     record_documents(home)
     home.start()
     home.enrol()
-    _, bundle = home.new_app()
-    accepted, cid = home.install_app(bundle)
+    accepted, cid = home.install_app(whole_app(home))
     taken, pinned = home.install_app(pinned_app(home, "pinned-demo"), "pinned-demo")
     with case.check("CORE-3") as proven:
         assert accepted, f"the app was refused: {cid}"
@@ -202,8 +213,10 @@ with Case("CORE-3") as case:
         second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
-        titles = [PINNED_TITLE in json.dumps(shown["nodes"]) for shown in (last_screen, screen)]
-        assert titles == [False, True], "the second app is not the one with pinned interfaces"
+        titles = [[title for title in (WHOLE_TITLE, PINNED_TITLE) if title in json.dumps(shown["nodes"])]
+                  for shown in (last_screen, screen)]
+        assert titles == [[WHOLE_TITLE], [PINNED_TITLE]], \
+            f"not one app with the whole interface and then one with pinned interfaces: {titles}"
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"
@@ -211,6 +224,16 @@ with Case("CORE-3") as case:
             seen = facts["look"]({"the first app": lost, "the second app": kept}, home.data, digest)
         except facts["NotSeen"] as unseen:
             raise NoResult(f"not seen: {unseen}") from unseen
+        # A box by name is not enough: what each worker must not do is tried, or asked of the system, one by one.
+        home.ok("/api/apps/home/state", {"layout": {"note": "the owner's own"}})
+        kept_note = next((home.data / "Users").rglob("browser-state.json"))
+        other_program = home.data / "capsules/documents/documents.component.wasm"
+        try:
+            denied = facts["refusals"]({"the first app": lost, "the second app": kept}, home.data, kept_note, other_program)
+        except facts["NotSeen"] as unseen:
+            raise NoResult(f"not seen: {unseen}") from unseen
+        assert set(workers(home)) == {lost, kept}, "a worker ended or came while it was asked what it may do"
+        screen = press(second, screen, "Presses: 2")
 
         os.kill(lost, signal.SIGKILL)
         assert home.until(lambda: lost not in dict(home.children()), 60), "the killed worker is still there"
@@ -227,7 +250,7 @@ with Case("CORE-3") as case:
         assert refused.status == 409, f"a press on the lost app answered {refused}"
         assert recorded(home, second)[0] == "running", "the other app ended too"
         # The other app is alive: its guest answers one more press.
-        press(second, screen, "Presses: 2")
+        press(second, screen, "Presses: 3")
         assert set(workers(home)) == {kept}, "the other app's worker process changed"
         assert home.get("/healthz").status == 200, "Home stopped when an app's worker was killed"
         # What Home's page asks for after a person signs in. Home then prepares the apps in its launcher.
@@ -241,7 +264,9 @@ with Case("CORE-3") as case:
         compiler, running = prepared.split()
         assert not compiler and len(running) == 1, "Documents was prepared, and is compiled again when it opens"
         # The second app pins its interfaces one by one, the first names a whole contract.
-        proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "
+        proven("each app runs in its own confined worker; killing one app's worker "
                "ends that app only, and the other app still answers a press. An app is compiled by a worker of its "
                "own that ends: at the press when it was opened too early, once for the same app, and before the press "
-               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen))
+               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen)
+               + ("; the system says that both workers may not: " if sys.platform == "darwin" else
+                  "; tried in both workers, and refused: ") + denied)

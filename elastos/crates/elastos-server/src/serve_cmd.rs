@@ -150,7 +150,7 @@ pub async fn run_serve(
                     let manifest_data = manifest_data.to_vec();
                     let admitted_cid = admission.cid().to_owned();
 
-                    let vm_provider = CrosvmProvider::new(CrosvmConfig::default())
+                    let vm_provider = CrosvmProvider::new(CrosvmConfig::default(), elastos_server::setup::verify_guest_kernel)
                         .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
                     vm_provider
                         .init()
@@ -421,7 +421,10 @@ pub async fn run_serve(
             return crate::serve_web_capsule(runtime, folders, &addr, false, None).await;
         }
 
-        let infra = crate::setup_server_infrastructure(&runtime).await?;
+        let setup = crate::setup_server_infrastructure(&runtime);
+        let Some(infra) = elastos_server::stop_request::setup_or_stop(setup).await? else {
+            return Ok(());
+        };
         let collaboration_context = infra.collaboration_context.clone();
         let mut collaboration_service = infra.collaboration_service;
         let mut carrier_service = infra.carrier_service;

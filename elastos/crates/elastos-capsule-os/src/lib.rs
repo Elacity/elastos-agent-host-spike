@@ -15,8 +15,8 @@ pub mod fake;
 
 pub use app::{run, App, Event, Events};
 pub use host::{
-    check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
-    WholeRead, SHARED_FILE,
+    check_rooted_uri, check_utf8_text, Bus, Call, Grant, HostError, IdentityContext, News,
+    RuntimeInfo, WholeRead, ANSWER_MAX, SHARED_FILE,
 };
 pub use ui::{
     fits_as_picture, Block, Card, Choice, Confirmation, Control, Document, Item, Span, StatusBadge,

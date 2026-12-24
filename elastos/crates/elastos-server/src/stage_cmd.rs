@@ -8,7 +8,6 @@
 //! nothing this command did.
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use elastos_bundle_identity::{
@@ -81,11 +80,19 @@ pub async fn run_staged_folder_expected(
     args: Vec<String>,
     expected_cid: Option<&LabCid>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-    let cid = match expected_cid {
-        Some(asked) => bundle_named_by_asked(folder, asked)?.to_string(),
-        None => bundle_cid(folder)?,
-    };
+    let cid = named_bundle(folder, expected_cid)?.to_string();
     runtime.run_by_bundle(data_dir, &cid, args, None).await
+}
+
+/// The name of the stored bundle that a start of `folder` uses.
+pub(crate) fn named_bundle(
+    folder: &Path,
+    expected_cid: Option<&LabCid>,
+) -> Result<LabCid, BundleRefusal> {
+    match expected_cid {
+        Some(asked) => bundle_named_by_asked(folder, asked),
+        None => staged_bundle(folder).map(|bundle| bundle.cid()),
+    }
 }
 
 /// A CID lookup has room for one extra `_elastos_object.json`. The signed payload
@@ -233,36 +240,16 @@ async fn stage_bundle_observed(
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
-    let (id, signer) = (cid.to_string(), &accepted.signer_did);
-    crate::app_install::check_staging_publisher(data_dir, &id, signer)?;
-    let slot = bundle_slot(data_dir, &cid);
-    let files_written = if fs::symlink_metadata(&slot).is_ok() {
-        // A slot is written whole, once, under its own name. One that does
-        // not recompute to that name is not repaired and not replaced.
-        let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
-            Ok(found) if found.cid() == cid => None,
-            Ok(found) => Some(found.cid().to_string()),
-            Err(refusal) => Some(refusal.to_string()),
-        };
-        if let Some(found) = found {
-            return Err(BundleRefusal::SlotDiffers {
-                cid: cid.to_string(),
-                found,
-            }.into());
-        }
-        false
-    } else {
-        write_slot(&slot, &cid, &bundle)?;
-        true
-    };
+    let files_written = !stored_whole(data_dir, &cid, &accepted.signer_did)?;
+    if files_written {
+        write_slot(&bundle_slot(data_dir, &cid), &cid, &bundle)?;
+    }
 
     // The signature that was just checked goes beside the slot, replacing
     // any earlier one in one step.
     let signature_path = bundle_signature_path(data_dir, &cid);
-    let mut file = tempfile::NamedTempFile::new_in(parent_of(&signature_path)?).map_err(store)?;
-    file.write_all(&accepted.file).map_err(store)?;
-    file.persist(&signature_path)
-        .map_err(|error| store(error.error))?;
+    elastos_common::durable_file::replace(&signature_path, &accepted.file, Some(0o600))
+        .map_err(store)?;
 
     Ok(files_written)
     };
@@ -285,6 +272,29 @@ async fn stage_bundle_observed(
         files_written,
         empty_folders: report.empty_folders,
     })
+}
+
+/// Whether the store already holds `cid` whole. Refuses what no approval of
+/// `signer` changes: files that are installed from another publisher, and a
+/// slot that holds something else. Writes nothing.
+pub(crate) fn stored_whole(data_dir: &Path, cid: &LabCid, signer: &str) -> anyhow::Result<bool> {
+    crate::app_install::check_staging_publisher(data_dir, &cid.to_string(), signer)?;
+    let slot = bundle_slot(data_dir, cid);
+    if fs::symlink_metadata(&slot).is_err() {
+        return Ok(false);
+    }
+    // A slot is written whole, once, under its own name. One that does
+    // not recompute to that name is not repaired and not replaced.
+    let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
+        Ok(found) if found.cid() == *cid => return Ok(true),
+        Ok(found) => found.cid().to_string(),
+        Err(refusal) => refusal.to_string(),
+    };
+    Err(BundleRefusal::SlotDiffers {
+        cid: cid.to_string(),
+        found,
+    }
+    .into())
 }
 
 /// Write the checked bytes to the new slot of `cid`: into a temporary folder
@@ -314,8 +324,17 @@ fn write_slot(slot: &Path, cid: &LabCid, bundle: &CheckedBundle) -> Result<(), B
             found: written.cid().to_string(),
         });
     }
+    // A slot under its name is never repaired, so its files are on the disk
+    // before the name is.
+    #[cfg(unix)]
+    crate::setup::sync_tree(staging.path()).map_err(store)?;
+    elastos_common::durable_file::step().map_err(store)?;
     // After the rename the temporary folder's own clean-up finds nothing.
-    fs::rename(staging.path(), slot).map_err(store)
+    fs::rename(staging.path(), slot).map_err(store)?;
+    elastos_common::durable_file::step().map_err(store)?;
+    #[cfg(unix)]
+    crate::setup::sync_path(store_dir).map_err(store)?;
+    Ok(())
 }
 
 fn parent_of(path: &Path) -> Result<&Path, BundleRefusal> {
@@ -855,6 +874,50 @@ mod tests {
         );
     }
 
+    /// Power goes at every step while a bundle gets its slot and its signature.
+    /// The slot is whole or not there, and the same command then finishes.
+    #[tokio::test]
+    async fn a_stop_while_a_bundle_is_stored_never_spoils_its_slot() {
+        let publisher = key(1);
+        for steps in 0.. {
+            assert!(steps < 20, "the slot has no place to stop it");
+            let home = Home::trusting(&[&publisher], false).await;
+            let signature = home.write("app.sig.json", &signed(CID_A, &publisher));
+            let source = fixture("web-app");
+            let mut staging = Box::pin(home.stage(&source, &signature));
+            // The writes happen in one go on this thread, after the last wait.
+            let done = loop {
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                let poll = elastos_common::durable_file::stop_after(steps, || {
+                    std::future::Future::poll(staging.as_mut(), &mut context)
+                });
+                match poll {
+                    Some(std::task::Poll::Pending) => tokio::task::yield_now().await,
+                    Some(std::task::Poll::Ready(done)) => break Some(done),
+                    None => break None,
+                }
+            };
+            drop(staging);
+            let slot = home.store().join(CID_A);
+            if slot.exists() {
+                assert_eq!(bundle_cid(&slot).unwrap(), CID_A, "step {steps}");
+            }
+            let again = home.stage(&source, &signature).await.unwrap();
+            assert_eq!(again.cid, CID_A);
+            assert_eq!(files_of(&slot), files_of(&source));
+            let names = [CID_A.to_string(), format!("{CID_A}.sig.json")];
+            // A stop can leave the second file of the helper; nothing reads it.
+            let mut stored = home.store_names();
+            stored.retain(|name| !name.starts_with('.'));
+            assert_eq!(stored, names, "step {steps}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert_eq!(steps, 6);
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_signature_stages_nothing_whatever_dev_mode_says() {
         let (publisher, stranger) = (key(1), key(7));
@@ -1212,7 +1275,7 @@ mod tests {
         // walk, so they add no site of their own.
         assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all twenty-four calls: the bundle verifiers,
+        // The same budget binds all twenty-five calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -1224,8 +1287,9 @@ mod tests {
         }
         // Trusted standalone admission adds its root walk. The preview snapshot
         // checks its copied bytes with the same bounded walk. A release child
-        // adds its folder walk and the comparison with its kept archive.
-        assert_eq!(closure_walks, 24, "the closure walks the server makes");
+        // adds its folder walk and the comparison with its kept archive. A
+        // connection module adds the walk of its slot at each load.
+        assert_eq!(closure_walks, 25, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

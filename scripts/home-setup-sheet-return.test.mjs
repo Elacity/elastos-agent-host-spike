@@ -143,3 +143,37 @@ test("The Updates step opens System at About, where updates are installed", () =
   assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { query: { settings: "about" } }]]));
   assert(f.classes.has("is-yielded"), "the card stays as the way back");
 });
+
+test("the reminder names what a Recovery Kit gives back, and no other key", () => {
+  const f = fixture();
+  let told;
+  f.context.rememberChromeNotification = (notice) => { told = notice.body; };
+  f.context.rememberSetupReminder();
+  assert.match(told, / It restores your identity and wallet keys if you lose this device\. /);
+});
+
+test("A kit that lacks something on this Home is called out of date, not a first setup", () => {
+  const f = fixture();
+  const reminders = [];
+  const lead = { textContent: "" };
+  f.context.recoveryButton.setAttribute = () => {};
+  f.context.recoveryButton.classList = { toggle() {} };
+  Object.assign(f.context, { titleNode: null, recoveryStep: null, goalSteps: [], leadNode: lead,
+    rememberChromeNotification: (entry) => reminders.push(entry) });
+  vm.runInContext(functionSource(setup, "renderSetupSheet"), f.context);
+  const read = () => {
+    f.context.renderSetupSheet(f.summary);
+    f.context.rememberSetupReminder();
+    return [lead.textContent, reminders.at(-1).title, reminders.at(-1).body];
+  };
+  f.summary.identity.recovery_readiness.reason = "recovery_kit_missing";
+  const first = read();
+  assert.equal(first[0], "Save your Recovery Kit to finish setting up Home.");
+  assert.equal(first[1], "Save your Recovery Kit");
+  f.summary.identity.recovery_readiness.reason = "recovery_kit_outdated";
+  assert.deepEqual(read(), [
+    "Save a new Recovery Kit. Your last one does not have everything on this Home.",
+    "Save a new Recovery Kit",
+    "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off this device.",
+  ]);
+});

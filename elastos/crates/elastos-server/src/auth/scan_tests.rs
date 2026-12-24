@@ -729,3 +729,515 @@ fn a_fresh_root_with_no_key_and_no_activation_is_ready() {
     verify_auth_audit_chain_ready(data_dir.path()).unwrap();
     assert!(!elastos_identity::device_key_path(data_dir.path()).exists());
 }
+
+/// Power goes at every moment of a first save and of a later one. Home starts
+/// after each, and the name holds the old text, the new text or nothing.
+#[cfg(unix)]
+#[test]
+fn a_stop_during_any_save_never_keeps_home_from_starting() {
+    use elastos_common::durable_file::stop_after;
+    let home = Home::new("person:local:scan-power-cut");
+    let write = if_absent_writer(&home);
+    for (relative, old) in [
+        ("Documents/first.txt", None),
+        ("Documents/later.txt", Some(&b"old"[..])),
+    ] {
+        for steps in 0.. {
+            assert!(steps < 20, "the save has no place to stop it");
+            if let Some(old) = old {
+                home.write_envelope(relative, old);
+            } else {
+                let _ = std::fs::remove_file(home.path(relative));
+            }
+            let done = stop_after(steps, || write(relative, b"new", old.is_none()));
+            home.ready().unwrap();
+            let present = home.path(relative).exists();
+            let now = present.then(|| home.open(relative).unwrap());
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps >= 4);
+                assert_eq!(now.unwrap(), b"new");
+                break;
+            }
+            assert!(now.as_deref() == old || now.as_deref() == Some(b"new"));
+        }
+    }
+}
+
+/// The real save: a first one with `create_only`, a later one that replaces.
+#[cfg(unix)]
+fn if_absent_writer(home: &Home) -> impl Fn(&str, &[u8], bool) -> anyhow::Result<()> + '_ {
+    |relative, bytes, first| {
+        let (uri, path) = (home.uri(relative), home.path(relative));
+        let (data, person) = (home.data_dir(), home.principal_id.as_str());
+        if first {
+            return write_principal_root_object_if_revision(
+                data,
+                person,
+                &home.localhost_root,
+                &uri,
+                &path,
+                bytes,
+                PrincipalRootObjectPrecondition::Absent,
+            );
+        }
+        write_principal_root_object(data, person, &home.localhost_root, &uri, &path, bytes)
+    }
+}
+
+/// A protection run that stopped after its files were replaced. `phase` is what
+/// its journal had reached.
+#[cfg(unix)]
+fn stopped_protection_run(
+    phase: PrincipalRootMigrationJournalPhaseV1,
+) -> (Home, PrincipalRootMigrationJournalV1) {
+    let home = Home::new("person:local:scan-cut-receipt");
+    home.write("Documents/note.txt", b"old text");
+    let fault = PrincipalRootMigrationTestFault::CrashAfterCommit(0);
+    inject_principal_root_migration_test_fault(home.data_dir(), fault);
+    // One root's run on its own: the command around it would take the
+    // stopped run back at once, as no stopped program can.
+    let mode = PrincipalRootScanMode::Plan;
+    let declarations = home.declarations();
+    let preflight = preflight_declared_principal_root_upgrade(home.data_dir(), &declarations, mode);
+    let plan = preflight.unwrap().plans.remove(0);
+    let digest = sha256_label(&serde_json::to_vec_pretty(&plan).unwrap());
+    let backup = home.backup_dir();
+    create_owner_only_dir(backup.parent().unwrap()).unwrap();
+    migrate_principal_root_objects_plan_locked(home.data_dir(), &plan, &digest, &backup)
+        .unwrap_err();
+    let path = principal_root_migration_journal_path(home.data_dir()).unwrap();
+    let mut journal: PrincipalRootMigrationJournalV1 =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    journal.phase = phase;
+    write_principal_root_migration_journal(home.data_dir(), &journal).unwrap();
+    (home, journal)
+}
+
+/// The installer asks this before it replaces Runtime. Before, it met the
+/// stopped run only afterwards and left Home between two versions.
+#[cfg(unix)]
+#[test]
+fn the_installer_settles_a_stopped_protection_run_before_it_replaces_anything() {
+    use crate::api::auth_gateway::verify_roots_can_be_protected;
+    use PrincipalRootMigrationJournalPhaseV1::{Committed, Committing};
+    for phase in [Committing, Committed] {
+        let (home, _) = stopped_protection_run(phase);
+        assert!(home.ready().is_err() && home.journal_exists());
+        // A running Home keeps its files; the installer is refused then.
+        let data = home.data_dir();
+        let running = crate::host_lock::acquire_host_process_lock(data, "gateway", "test").unwrap();
+        verify_roots_can_be_protected(data).unwrap_err();
+        assert!(home.journal_exists());
+        drop(running);
+        verify_roots_can_be_protected(data).unwrap();
+        assert!(!home.journal_exists());
+        // The step after the replacement now has nothing in its way.
+        home.upgrade(&data.join("backups/principal-root-upgrade-next"))
+            .unwrap();
+        home.ready().unwrap();
+        assert_eq!(home.open("Documents/note.txt").unwrap(), b"old text");
+    }
+}
+
+/// The step after the replacement needs the folder of the kept runs. If it
+/// cannot be read, the installer says so while nothing is replaced yet.
+#[cfg(unix)]
+#[test]
+fn the_installer_stops_before_it_replaces_anything_beside_an_unreadable_run_folder() {
+    use crate::api::auth_gateway::verify_roots_can_be_protected;
+    let home = Home::new("person:local:scan-run-folder");
+    home.write("Documents/note.txt", b"old text");
+    let folder = principal_root_migration_cleanup_dir(home.data_dir()).unwrap();
+    std::fs::write(&folder, b"a file in its place").unwrap();
+    let error = verify_roots_can_be_protected(home.data_dir()).unwrap_err();
+    assert!(
+        error.to_string().contains("kept protection runs"),
+        "{error}"
+    );
+    std::fs::remove_file(&folder).unwrap();
+    verify_roots_can_be_protected(home.data_dir()).unwrap();
+}
+
+/// A stop while the receipt of a finished protection run is written, in this
+/// version and in an older one that wrote it in place. The next run finishes.
+#[cfg(unix)]
+#[test]
+fn a_cut_receipt_never_blocks_the_next_protection_run() {
+    use elastos_common::durable_file::stop_after;
+    let stopped_run = || stopped_protection_run(PrincipalRootMigrationJournalPhaseV1::Committed);
+    let again = |home: &Home| home.data_dir().join("backups/principal-root-upgrade-again");
+    let finish = |home: &Home, what: &str| {
+        assert!(home.journal_exists(), "{what}");
+        let error = home.upgrade(&again(home)).unwrap_err().to_string();
+        assert!(
+            error.starts_with("recovered an incomplete"),
+            "{what}: {error}"
+        );
+        home.ready().unwrap();
+        assert_eq!(home.open("Documents/note.txt").unwrap(), b"old text");
+    };
+    for steps in 0.. {
+        assert!(steps < 20, "the receipt has no place to stop it");
+        let (home, _) = stopped_run();
+        if stop_after(steps, || home.upgrade(&again(&home))).is_some() {
+            assert!(steps >= 4);
+            break;
+        }
+        finish(&home, &format!("step {steps}"));
+    }
+    for part in [0, 1, 40] {
+        let (home, journal) = stopped_run();
+        let receipt = principal_root_migration_receipt_from_journal(&journal);
+        let whole = serde_json::to_vec_pretty(&receipt).unwrap();
+        let path = journal
+            .backup_dir
+            .join(PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE);
+        write_owner_only_new_file(&path, &whole[..part]).unwrap();
+        finish(&home, &format!("{part} bytes"));
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+    }
+    // Another file in its place is no cut receipt.
+    let (home, journal) = stopped_run();
+    let path = journal
+        .backup_dir
+        .join(PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE);
+    write_owner_only_new_file(&path, b"something else").unwrap();
+    let error = home.upgrade(&again(&home)).unwrap_err().to_string();
+    assert!(error.contains("receipt changed unexpectedly"), "{error}");
+}
+
+/// A Recovery Kit brings the protection to a Home that has none yet. An empty
+/// file of an older version does not stop it; one byte that is not protected does.
+#[cfg(unix)]
+#[test]
+fn an_empty_old_file_does_not_stop_the_import_of_a_recovery_kit() {
+    let kit = Home::new("person:local:scan-import");
+    let new = tempfile::tempdir().unwrap();
+    store_test_human_principal(new.path(), &kit.principal_id);
+    let path = rooted_localhost_fs_path(new.path(), &kit.uri("Documents/cut.txt")).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let import = || {
+        begin_declarative_principal_root_protection_activation_with_candidate(
+            new.path(),
+            &kit.protection,
+            PrincipalKind::Human,
+            &kit.data_key,
+            &kit.declarations()[0].inventory,
+        )
+        .map(drop)
+    };
+    std::fs::write(&path, b"").unwrap();
+    import().unwrap();
+    std::fs::write(&path, b"x").unwrap();
+    assert!(import()
+        .unwrap_err()
+        .is::<PrincipalRootMigrationRequiredV1>());
+}
+
+/// An older version could leave an empty file under the real name.
+#[cfg(unix)]
+#[test]
+fn an_empty_file_of_an_older_version_is_named_and_home_starts() {
+    let home = Home::new("person:local:scan-empty-file");
+    home.write("Documents/cut.txt", b"");
+    let notices = home.ready().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0],
+        "Documents/cut.txt is empty. Home may have been stopped while it was saved. Save it \
+         again, or move it out of your Home's data folder to clear this notice."
+    );
+    // One byte is something to protect, and a start still refuses that.
+    home.write("Documents/note.txt", b"x");
+    let error = home.ready().unwrap_err();
+    let outcome = error
+        .downcast_ref::<PrincipalRootMigrationRequiredV1>()
+        .unwrap();
+    assert_eq!(outcome.examples, vec!["Documents/note.txt".to_string()]);
+    // The upgrade seals both.
+    assert_eq!(home.upgrade(&home.backup_dir()).unwrap().object_count, 2);
+    assert_eq!(home.open("Documents/cut.txt").unwrap(), b"");
+    assert!(home.ready().unwrap().is_empty());
+}
+
+/// A Home with a passphrase loses power at every step while it first protects
+/// an owner's files, and again at every step while it finishes that.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod stopped_with_a_passphrase {
+    use super::super::*;
+    use crate::gateway_cmd::verify_ready_after_prepare;
+    use crate::HomeKeyVault;
+    use elastos_common::durable_file::stop_after;
+    use zeroize::Zeroizing;
+
+    const OWNER: &str = "person:local:stopped-with-a-passphrase";
+    const FILES: [(&str, &[u8]); 2] = [("a.txt", b"the first text"), ("b.txt", b"the second")];
+
+    fn unprotected_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        crate::auth::archive_custody::unlock_fixture(home.path());
+        store_test_human_principal(home.path(), OWNER);
+        for (name, text) in FILES {
+            let path = file(home.path(), name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        home
+    }
+
+    /// The operator's command: it finishes, and then it unlocks.
+    fn unlock(dir: &Path) -> anyhow::Result<()> {
+        let phrase = Zeroizing::new("test Home passphrase".to_owned());
+        HomeKeyVault::finish_stopped_protection(dir, phrase, None)?;
+        HomeKeyVault::unlock_for_test(dir)
+    }
+
+    fn uri(name: &str) -> String {
+        format!("{}/Documents/{name}", principal_localhost_root(OWNER))
+    }
+
+    fn file(dir: &Path, name: &str) -> PathBuf {
+        rooted_localhost_fs_path(dir, &uri(name)).unwrap()
+    }
+
+    /// As Home does it: choose the files, store the protection, protect them.
+    fn protect(dir: &Path) -> anyhow::Result<()> {
+        let root = principal_localhost_root(OWNER);
+        let inventory =
+            crate::api::auth_gateway::principal_root_protected_object_inventory(dir, &root);
+        let start = || {
+            begin_declarative_principal_root_protection_activation_migrating_plaintext(
+                dir, OWNER, &root, &inventory,
+            )
+        };
+        let mut started = start()?;
+        if load_principal_root_protection(dir, OWNER, &root)?.is_none() {
+            // The test's own store takes the lock that Home holds here.
+            drop(started);
+            store_test_principal_root_protection(dir, OWNER);
+            started = start()?;
+        }
+        if !started.plaintext_objects.is_empty() {
+            migrate_principal_root_plaintext_objects_under_activation(
+                &started.guard,
+                dir,
+                OWNER,
+                &root,
+                started.plaintext_objects,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The names an owner sees, without second files that a stop left.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(file(dir, "x").parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn bytes(dir: &Path) -> Vec<Option<Vec<u8>>> {
+        let journal = principal_root_migration_journal_path(dir).unwrap();
+        let files = FILES.map(|(name, _)| file(dir, name));
+        files
+            .iter()
+            .chain([&journal])
+            .map(|path| std::fs::read(path).ok())
+            .collect()
+    }
+
+    fn assert_protected(dir: &Path, what: &str) {
+        for (name, text) in FILES {
+            let path = file(dir, name);
+            assert_ne!(std::fs::read(&path).unwrap(), text, "{what}: {name}");
+            let root = principal_localhost_root(OWNER);
+            let read = read_principal_root_object(dir, OWNER, &root, &uri(name), &path).unwrap();
+            assert_eq!(read, text, "{what}: {name}");
+        }
+        assert_eq!(names(dir), FILES.map(|(name, _)| name), "{what}");
+        assert!(!reads::protection_was_stopped(dir).unwrap(), "{what}");
+    }
+
+    #[test]
+    fn every_stop_ends_with_every_file_protected_once() {
+        for steps in 0.. {
+            assert!(steps < 200, "the run has no end");
+            let home = unprotected_home();
+            let dir = &home.path().canonicalize().unwrap();
+            let done = stop_after(steps, || protect(dir));
+            HomeKeyVault::lock(dir);
+            verify_ready_after_prepare(dir).unwrap_or_else(|error| panic!("{steps}: {error:#}"));
+            let before = bytes(dir);
+            let wrong = Zeroizing::new("another passphrase".to_owned());
+            HomeKeyVault::unlock_with_kek(dir, wrong).unwrap_err();
+            assert_eq!(bytes(dir), before, "{steps}");
+            if steps % 6 == 0 {
+                for again in 0.. {
+                    assert!(again < 200, "the finish has no end");
+                    let opened = stop_after(again, || unlock(dir));
+                    if let Some(opened) = opened {
+                        opened.unwrap();
+                        break;
+                    }
+                    assert!(!HomeKeyVault::is_unlocked(dir), "{steps}/{again}");
+                    verify_ready_after_prepare(dir)
+                        .unwrap_or_else(|error| panic!("{steps}/{again}: {error:#}"));
+                }
+            } else {
+                // The way of the page: a candidate that nobody else can use yet.
+                let phrase = Zeroizing::new("test Home passphrase".to_owned());
+                HomeKeyVault::wallet_candidate(dir, phrase, &|| Ok(())).unwrap();
+                assert!(!HomeKeyVault::is_unlocked(dir));
+                HomeKeyVault::unlock_for_test(dir).unwrap();
+            }
+            let root = principal_localhost_root(OWNER);
+            if load_principal_root_protection(dir, OWNER, &root)
+                .unwrap()
+                .is_none()
+            {
+                // It stopped before there was any protection to finish.
+                assert_eq!(names(dir), FILES.map(|(name, _)| name));
+                protect(dir).unwrap();
+            }
+            assert_protected(dir, &format!("step {steps}"));
+            HomeKeyVault::lock(dir);
+            verify_ready_after_prepare(dir).unwrap();
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 20, "{steps}");
+                break;
+            }
+        }
+    }
+
+    /// The owner reads one sentence, and only while it is true. The installer
+    /// says the same and changes nothing.
+    #[test]
+    fn a_locked_home_says_that_it_will_finish() {
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        let said = || {
+            crate::api::home_lock_gateway::home_lock_status(dir)
+                .unwrap()
+                .protection_stopped
+        };
+        // Steps enough to store the protection and to write the journal.
+        assert!(stop_after(12, || protect(dir)).is_none());
+        assert_eq!(said(), None, "an open Home has nothing to wait for");
+        HomeKeyVault::lock(dir);
+        assert_eq!(said().as_deref(), Some(reads::FINISHES_ON_UNLOCK));
+        let notices =
+            crate::api::auth_gateway::verify_configured_principal_roots_ready(dir).unwrap();
+        assert_eq!(notices, [reads::FINISHES_ON_UNLOCK]);
+        let before = bytes(dir);
+        let refused = crate::api::auth_gateway::verify_roots_can_be_protected(dir).unwrap_err();
+        assert_eq!(refused.to_string(), reads::FINISHES_ON_UNLOCK);
+        assert_eq!(bytes(dir), before);
+        unlock(dir).unwrap();
+        HomeKeyVault::lock(dir);
+        assert_eq!(said(), None);
+    }
+
+    /// The person went away: nothing on the disk changes, and the next unlock
+    /// finishes.
+    #[test]
+    fn a_cancelled_unlock_leaves_the_stopped_run_as_it_is() {
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        assert!(stop_after(12, || protect(dir)).is_none());
+        HomeKeyVault::lock(dir);
+        let before = bytes(dir);
+        let go_on = || anyhow::bail!("Home unlock was cancelled");
+        let error = crate::api::auth_gateway::finish_stopped_protection(dir, &go_on).unwrap_err();
+        assert_eq!(error.to_string(), "Home unlock was cancelled");
+        let cancelled = crate::home_key_custody::CancellationFlag::new();
+        cancelled.cancel();
+        let phrase = Zeroizing::new("test Home passphrase".to_owned());
+        HomeKeyVault::finish_stopped_protection(dir, phrase, Some(&cancelled)).unwrap_err();
+        assert_eq!(bytes(dir), before);
+        assert!(reads::protection_was_stopped(dir).unwrap());
+        unlock(dir).unwrap();
+        assert_protected(dir, "after a cancelled unlock");
+    }
+
+    /// The person goes away at any later moment: Home stays locked, and the
+    /// next unlock finishes.
+    #[test]
+    fn an_unlock_can_be_cancelled_before_each_of_its_steps() {
+        for asked in 0.. {
+            assert!(asked < 50, "the unlock has no end");
+            let home = unprotected_home();
+            let dir = &home.path().canonicalize().unwrap();
+            assert!(stop_after(12, || protect(dir)).is_none());
+            HomeKeyVault::lock(dir);
+            let answers = std::cell::Cell::new(asked);
+            let go_on = || {
+                anyhow::ensure!(answers.get() > 0, "Home unlock was cancelled");
+                answers.set(answers.get() - 1);
+                Ok(())
+            };
+            let phrase = Zeroizing::new("test Home passphrase".to_owned());
+            let opened = HomeKeyVault::wallet_candidate(dir, phrase, &go_on);
+            assert!(!HomeKeyVault::is_unlocked(dir), "{asked}");
+            if opened.is_ok() {
+                // Around the key calculation, and then before the note, the
+                // journal, the copies, the one root and the end.
+                assert_eq!(asked, 7);
+                HomeKeyVault::unlock_for_test(dir).unwrap();
+                assert_protected(dir, "nobody cancelled");
+                break;
+            }
+            assert!(reads::protection_was_stopped(dir).unwrap(), "{asked}");
+            verify_ready_after_prepare(dir).unwrap_or_else(|error| panic!("{asked}: {error:#}"));
+            unlock(dir).unwrap();
+            assert_protected(dir, &format!("cancelled after {asked}"));
+        }
+    }
+
+    /// Some callers unlock while they hold the lock of the files. The unlock
+    /// itself must come back then, also beside a stopped run.
+    #[test]
+    fn an_unlock_comes_back_while_its_caller_holds_the_file_lock() {
+        let home = unprotected_home();
+        let dir = home.path().canonicalize().unwrap();
+        assert!(stop_after(12, || protect(&dir)).is_none());
+        HomeKeyVault::lock(&dir);
+        let (send, done) = std::sync::mpsc::channel();
+        let held = dir.clone();
+        std::thread::spawn(move || {
+            let _files = principal_root_object_mutation_lock(&held).lock().unwrap();
+            let _lifecycle = lock_principal_root_lifecycle(&held).unwrap();
+            let unlocked = HomeKeyVault::unlock_for_test(&held);
+            send.send(unlocked.map_err(|error| format!("{error:#}")))
+        });
+        done.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the unlock waits for a lock that its own caller holds")
+            .unwrap();
+        // It only unlocked: the run is still there for the next one to finish.
+        assert!(reads::protection_was_stopped(&dir).unwrap());
+    }
+
+    /// Without a passphrase the start still refuses, as before.
+    #[test]
+    fn without_a_passphrase_a_stopped_run_still_stops_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        assert!(stop_after(12, || protect(dir)).is_none());
+        assert!(principal_root_migration_journal_path(dir).unwrap().exists());
+        // The same Home with its plain key, as one that never set a passphrase.
+        let archive = HomeKeyVault::archive_key(dir).unwrap();
+        HomeKeyVault::lock(dir);
+        let plain = recovery_archive_key_path(dir).unwrap();
+        std::fs::remove_file(plain.with_extension("key.enc")).unwrap();
+        std::fs::write(&plain, archive.as_ref()).unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = verify_ready_after_prepare(dir).unwrap_err().to_string();
+        assert!(error.contains("migration is incomplete"), "{error}");
+    }
+}

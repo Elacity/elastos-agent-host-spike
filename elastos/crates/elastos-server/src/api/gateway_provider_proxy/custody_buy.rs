@@ -737,6 +737,19 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     Declined,
     /// The external handoff expired; the person must check their wallet.
     HandoffExpired,
+    /// Signed, and it can never be mined: its number went to another payment.
+    NumberUsed,
+}
+
+impl RuntimeCustodyPurchaseStageOutcome {
+    /// Whether this attempt is over. A new purchase gets its own effect; the
+    /// old effect stays closed.
+    pub(in crate::api::gateway) const fn ends_attempt(&self) -> bool {
+        matches!(
+            self,
+            Self::Declined | Self::HandoffExpired | Self::NumberUsed
+        )
+    }
 }
 
 pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
@@ -751,6 +764,14 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
                 == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
         {
             return Ok(RuntimeCustodyPurchaseStageOutcome::HandoffExpired);
+        }
+        // The attempt stays: a new one would pay for the same item again.
+        Err((_, message))
+            if message == crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE =>
+        {
+            return Err(anyhow::Error::new(RuntimeCustodyApprovalClosed::new(
+                RuntimeCustodyApprovalClosedReason::MaybeSent,
+            )));
         }
         Err(error) => return Err(purchase_unavailable!()(error)),
     }
@@ -795,6 +816,15 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
                 == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
         {
             return Ok(RuntimeCustodyPurchaseStageOutcome::HandoffExpired);
+        }
+        Err((_, message))
+            if message == super::gateway_transaction_effects::TRANSACTION_NUMBER_USED =>
+        {
+            tracing::warn!(
+                effect_id = %request.effect_id,
+                "runtime custody purchase: the payment can never be mined; its number is used"
+            );
+            return Ok(RuntimeCustodyPurchaseStageOutcome::NumberUsed);
         }
         // Signed and sent, and the Chain's sources have not seen it yet. Asking
         // again reconciles the same transaction; nothing is signed or sent.
@@ -851,7 +881,10 @@ pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
     line: u32,
 ) -> anyhow::Error {
     match outcome {
-        RuntimeCustodyPurchaseStageOutcome::Confirmed(_) => purchase_unavailable_missing!()(),
+        // A payment that can never be mined is the plain failure, as a
+        // reverted one is.
+        RuntimeCustodyPurchaseStageOutcome::Confirmed(_)
+        | RuntimeCustodyPurchaseStageOutcome::NumberUsed => purchase_unavailable_missing!()(),
         RuntimeCustodyPurchaseStageOutcome::AwaitingApproval => runtime_custody_buy_progress(
             crate::protected_content_runtime::RuntimeCustodyBuyProgress::awaiting_approval(
                 stage,
@@ -1522,13 +1555,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         let approval_completion = match approval_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                // A declined or expired handoff ends this attempt. A new
-                // purchase gets its own effect; the old effect stays closed.
-                if matches!(
-                    outcome,
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
-                ) {
+                if outcome.ends_attempt() {
                     retire_runtime_listing_attempt(state, &purchase)?;
                 } else {
                     purchase.updated_at = crate::auth::now_ts();
@@ -1571,11 +1598,7 @@ pub(crate) async fn runtime_custody_buy_via_gateway(
         let buy_completion = match buy_completion {
             RuntimeCustodyPurchaseStageOutcome::Confirmed(completion) => *completion,
             outcome => {
-                if matches!(
-                    outcome,
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                        | RuntimeCustodyPurchaseStageOutcome::HandoffExpired
-                ) {
+                if outcome.ends_attempt() {
                     retire_runtime_listing_attempt(state, &purchase)?;
                 } else {
                     purchase.updated_at = crate::auth::now_ts();

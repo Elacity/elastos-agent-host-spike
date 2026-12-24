@@ -98,6 +98,8 @@ class FakeElement {
       : { firstElementChild: null };
   }
 
+  get ownerDocument() { return globalThis.document; }
+
   get src() { return this._src; }
 
   set src(value) {
@@ -624,9 +626,13 @@ globalThis.fetch = async (url, init = {}) => {
         title: "UniSat",
       });
     }
-    if (["library", "archive-manager"].includes(body?.target)) {
-      return jsonResponse({ attach_kind: "iframe", target: body.target, title: body.target === "library" ? "Library" : "Archive",
-        route: `/apps/${body.target}/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=${body.target}-token` });
+    if (body?.target === "library") {
+      return jsonResponse({ attach_kind: "iframe", target: body.target, title: "Library",
+        route: `/apps/library/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=library-token` });
+    }
+    if (body?.target === "archive-manager") {
+      return jsonResponse({ attach_kind: "component", target: body.target, title: "Archive",
+        route: "", launch_status: "launched", capsule_id: body.target });
     }
     throw new Error(`unexpected launch target: ${body?.target || "missing"}`);
   }
@@ -1882,7 +1888,7 @@ assert(
 );
 
 let consent = false, handoffError = null, liveToken = "metamask-token";
-const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"browser",expires_at:4e9,
+const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"bro\u202Ewser",expires_at:4e9,
   transaction:{chain_id:20,from:metamaskAddress,to:"0x"+"3".repeat(40),value:"0x1",data:"0x",gas_limit:"0x5208",gas_price:"0x3b9aca00",nonce:"0x1"}};
 const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token="metamask-token")=>{
   const before=injectedProviderCalls.length;
@@ -1901,6 +1907,7 @@ await tick();
 window.top={postMessage:data=>sendChildMessage("null",walletFrameWindow,data)};
 requestsNode.children[0].children[1].children[0].onclick(); await tick();
 assert(requestsNode.children[0].children[0].children.at(-1).textContent===elementForSelector("#transaction-fields").textContent,"Wallet and Home show the same fields");
+assert(/^App bro\uFFFDwser · Chain 20\n/.test(elementForSelector("#transaction-fields").textContent),"Home shows a direction mark in the app name as a sign");
 assert(prompt.open && !approve.disabled && !consent,"Home needs explicit confirmation");
 metamaskFrame.source.closed = failMetaMaskLaunch = true;
 approve.onclick({isTrusted:true}); await tick();

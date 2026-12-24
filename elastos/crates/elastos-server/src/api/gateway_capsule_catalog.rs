@@ -806,9 +806,9 @@ async fn dispatch_capsule_launch_affordance(
                 "launch target not found".to_string(),
             )
         })?;
-    if catalog_target.revoked == Some(true) {
+    if let Some(code) = catalog_target.closed_because() {
         let cause = catalog_target.description.clone();
-        return Err((StatusCode::FORBIDDEN, "bundle_revoked", cause));
+        return Err((StatusCode::FORBIDDEN, code, cause));
     }
     if !catalog_target.launchable {
         return Err((
@@ -858,6 +858,7 @@ async fn dispatch_capsule_launch_affordance(
         context,
         None,
         active_cid,
+        None,
     ))
     .await?
     .map_err(|err| {
@@ -1535,6 +1536,18 @@ mod tests {
         }
     }
 
+    /// Terminal, the Home view that is a sealed app.
+    fn write_view(data_dir: &std::path::Path) {
+        let manifest = include_str!("../../../../../capsules/home-cli/capsule.json");
+        write_capsule_json(
+            data_dir,
+            "home-cli",
+            serde_json::from_str(manifest).unwrap(),
+        );
+        let program = data_dir.join("capsules/home-cli/home-cli.component.wasm");
+        fs::write(program, b"\0asm").unwrap();
+    }
+
     fn write_capsule_json(data_dir: &std::path::Path, name: &str, manifest: serde_json::Value) {
         activate_test_capsule(data_dir, name);
         let dir = data_dir.join("capsules").join(name);
@@ -1562,7 +1575,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         write_capsule(data_dir.path(), "home", "app", "wasm");
         write_capsule(data_dir.path(), "home-gui", "shell", "wasm");
-        write_capsule(data_dir.path(), "home-cli", "shell", "wasm");
+        write_view(data_dir.path());
         write_capsule(data_dir.path(), "marketplace", "app", "wasm");
         write_capsule(data_dir.path(), "documents", "viewer", "wasm");
         write_capsule(data_dir.path(), "object-provider", "provider", "microvm");
@@ -1594,29 +1607,8 @@ mod tests {
             .filter(|capsule| capsule.role == CapsuleRole::Shell && capsule.launchable)
             .map(|capsule| capsule.name.as_str())
             .collect::<Vec<_>>();
-        // The browser terminal needs host developer mode, so Terminal is
-        // offered only once it is on.
-        assert_eq!(launchable_shells, vec!["home-gui"]);
-        fs::write(
-            data_dir.path().join("config.toml"),
-            "developer_mode = true\n",
-        )
-        .unwrap();
-        let developer_shells = capsule_catalog_summary(data_dir.path())
-            .capsules
-            .into_iter()
-            .filter(|capsule| capsule.role == CapsuleRole::Shell && capsule.launchable)
-            .map(|capsule| capsule.name)
-            .collect::<Vec<_>>();
-        // An absent auth store means guests are disabled, so developer mode
-        // offers home-cli. When that read is refused, the policy keeps the
-        // terminal hidden.
-        let expected_developer_shells = if cfg!(unix) {
-            vec!["home-cli".to_string(), "home-gui".to_string()]
-        } else {
-            vec!["home-gui".to_string()]
-        };
-        assert_eq!(developer_shells, expected_developer_shells);
+        // Terminal is a sealed app and needs no developer mode.
+        assert_eq!(launchable_shells, vec!["home-cli", "home-gui"]);
         let marketplace = catalog
             .capsules
             .iter()

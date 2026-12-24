@@ -61,3 +61,102 @@ for (const namespace of ['eip155:20', 'eip155:8453']) {
     } finally {globalThis.document = savedDocument;}
   });
 }
+
+test("Delete address isolates the outside account name", async () => {
+  const account = {
+    account_id: "acct",
+    chain_namespace: "eip155:20",
+    address: "0x1234",
+    name: "invoice_\u202Efdp.exe",
+    network: "This Home",
+  };
+  let opened;
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      return {
+        tag,
+        className: "",
+        style: {},
+        textContent: "",
+        children: [],
+        attributes: new Map(),
+        setAttribute(name, value) { this.attributes.set(name, String(value)); },
+        append(...nodes) { this.children.push(...nodes); },
+      };
+    },
+  };
+  try {
+    const actions = createWalletAccountActions({
+      buildViewAccounts: () => [account],
+      getSelectedAccountId: () => "acct",
+      flowRow: (title, detail, action) => ({ title, detail, action }),
+      openFlowModal: (title, _detail, nodes) => { opened = { title, nodes }; },
+      modalButton: () => ({}),
+      shellHeaders: (headers) => headers,
+      closeModal() {},
+    });
+    await actions.onAccountClick({
+      target: { closest: () => ({ dataset: { walletAccountMenu: "acct" } }) },
+      stopPropagation() {},
+    });
+    await opened.nodes.find((row) => row.title === "Delete address").action();
+    const warning = opened.nodes[0];
+    const isolated = warning.children.find((child) => child.tag === "bdi");
+    assert.equal(opened.title, "Delete address");
+    assert.equal(isolated.textContent, "invoice_\uFFFDfdp.exe");
+    assert.equal(isolated.attributes.get("dir"), "auto");
+    assert.equal(isolated.style.unicodeBidi, "isolate");
+    assert.equal(account.name.includes("\u202E"), true, "the stored name keeps its marks");
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+test("a new or imported address asks for a new Recovery Kit until the person closes it", async (t) => {
+  const { createWalletCreateAccountFlow } = await import("../capsules/wallet/browser/wallet-create-account-flow.js");
+  const previous = { document: globalThis.document, FormData: globalThis.FormData };
+  t.after(() => Object.assign(globalThis, previous));
+  const forms = [];
+  globalThis.document = { createElement: () => {
+    const form = { addEventListener: (_type, submit) => { form.submit = submit; } };
+    forms.push(form);
+    return form;
+  } };
+  globalThis.FormData = class { get(name) {
+    return { label: "Savings", recovery_key: '{"schema":"elastos.wallet.recovery-key/v1"}' }[name];
+  } };
+  const open = [];
+  let refused = false;
+  const flow = createWalletCreateAccountFlow({
+    MANAGED_CHAIN_NAMESPACES: ["eip155:20"], buildViewAccounts: () => [],
+    closeModal: () => { open.length = 0; },
+    openFlowModal: (title, detail, rows, actions) => { open.splice(0, 1, { title, detail, rows, actions }); },
+    fetchJson: async () => { if (refused) throw new Error("Wallet is closed."); return {}; },
+    flowRow: (_title, _detail, action) => action, modalButton: (label, action) => ({ label, action }),
+    modalNode: { querySelector: () => null }, nextAccountName: () => "Savings", notifyHomeSummaryChanged() {},
+    readText: (value) => String(value || "").trim(), refreshWalletState: async () => {},
+    requestPasskeyStepUp: async () => "step-up", setBusy() {}, shellHeaders: (headers) => headers, showStatus() {},
+  });
+  const submit = async () => {
+    forms.at(-1).submit({ preventDefault() {} });
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  for (const [begin, holds] of [
+    [() => { flow.openCreateAccountFlow(); open[0].rows[0](); }, "does not hold"],
+    [() => flow.openImportRecoveryKeyFlow(), "may not hold"],
+  ]) {
+    begin();
+    refused = true;
+    await submit();
+    assert.notEqual(open[0].title, "Save a new Recovery Kit", "nothing was made, so nothing is asked");
+    refused = false;
+    await submit();
+    assert.equal(open[0]?.title, "Save a new Recovery Kit");
+    assert.ok(open[0].detail.startsWith(`A Recovery Kit you saved before ${holds} this address.`), open[0].detail);
+    assert.match(open[0].detail, /Open System and download the kit now\.$/);
+    assert.deepEqual(open[0].actions.map(({ label }) => label), ["Done"]);
+    open[0].actions[0].action();
+    assert.equal(open.length, 0);
+  }
+});

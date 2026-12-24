@@ -91,6 +91,15 @@ impl std::fmt::Display for ConfigFailure {
     }
 }
 impl std::error::Error for ConfigFailure {}
+/// The approval is gone, and one Runtime did not answer when it was told.
+#[derive(Debug)]
+struct NotEveryAppStopped;
+impl std::fmt::Display for NotEveryAppStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The publisher is no longer approved, but Home could not make sure that all its open apps have stopped. Restart Home.")
+    }
+}
+impl std::error::Error for NotEveryAppStopped {}
 fn fingerprint(did: &str) -> anyhow::Result<String> {
     let key = crate::crypto::decode_did_key(did)?;
     let text = hex::encode(&Sha256::digest(key.as_bytes())[..8]);
@@ -117,6 +126,8 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
         Err(error) => (
             if error.is::<ConfigFailure>() {
                 StatusCode::INTERNAL_SERVER_ERROR
+            } else if error.is::<NotEveryAppStopped>() {
+                StatusCode::SERVICE_UNAVAILABLE
             } else if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
@@ -169,6 +180,12 @@ fn add_request(
         .lock()
         .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
     records.retain(|_, record| record.expires_at > now_ts());
+    if let Some(existing) = records
+        .values()
+        .find(|record| record.did == did && record.state == "waiting")
+    {
+        return Ok(serde_json::to_value(existing)?);
+    }
     anyhow::ensure!(records.len() < CAPACITY, "publisher request capacity");
     let record = PublisherRequest {
         request_id: gateway_home_token::uuid_like_token(),
@@ -311,8 +328,8 @@ pub(super) async fn cancel(
 }
 // Revoke boundary: revoking a publisher applies to every admission that starts
 // after the atomic `config.toml` replace. An admission already in flight that
-// took its trust reading before the replace may complete; stopping
-// already-running residents of a revoked publisher is the tracked KT3 follow-up.
+// took its trust reading before the replace is asked again before its app runs.
+// What already runs of this publisher is stopped here, with every right it holds.
 pub(super) async fn revoke(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -336,8 +353,11 @@ pub(super) async fn revoke(
                 Ok(())
             })
             .await?;
+            let stopped = super::gateway_home_runtime::enforce_home_revocations(&state.data_dir);
+            let stopped = stopped.await;
             #[cfg(unix)]
             super::super::home_door::retire_ended(&state.data_dir);
+            stopped.map_err(|error| error.context(NotEveryAppStopped))?;
             Ok(json!({"revoked": input.did}))
         })
         .await

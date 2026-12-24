@@ -64,6 +64,10 @@ const DIRECT_MESSAGE_STATE_SCHEMA: &str = "elastos.chat.direct-message-store/v1"
 const DIRECT_MESSAGE_STATE_OBJECT: &str = ".AppData/ElastOS/Chat/direct-messages.json";
 const MAX_DIRECT_MESSAGE_STATE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_DIRECT_MESSAGES: usize = 4_096;
+/// The part of the store (one in four) that one contact's messages may take
+/// while Home may not delete them yet. Past it Home refuses that contact's next
+/// message, their Home keeps trying, and there is room for everybody else.
+const LIVE_INCOMING_STORE_PARTS: usize = 4;
 const MAX_DIRECT_MESSAGE_READ_RECORDS: usize = 200;
 const MAX_DIRECT_MESSAGE_TEXT_BYTES: usize = 8 * 1024;
 const DIRECT_MESSAGE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -94,7 +98,7 @@ pub(crate) struct CollaborationDirectMessageService {
 struct DirectServiceInner {
     signing_key: SigningKey,
     network: VerifiedCollaborationNetworkProfile,
-    registry: Arc<ProviderRegistry>,
+    registry: crate::collaboration_delivery::DeliveryRegistry,
     contexts: Mutex<BTreeMap<String, DirectContext>>,
     recovered_roots: Mutex<BTreeSet<crate::collaboration_discovery_runtime::RecoveredProfileRoot>>,
     retry_offsets: Mutex<BTreeMap<String, usize>>,
@@ -389,7 +393,7 @@ impl DirectMessageStore {
         max_messages: usize,
         max_bytes: usize,
     ) -> anyhow::Result<bool> {
-        self.validate_persisted_message(envelope_bytes, incoming)?;
+        let message = self.validate_persisted_message(envelope_bytes, incoming)?;
         self.mutate(|state| {
             let hash = collaboration_message_envelope_sha256(envelope_bytes);
             if state
@@ -402,12 +406,36 @@ impl DirectMessageStore {
             {
                 return Ok(false);
             }
+            let envelope = encode(envelope_bytes);
+            if incoming {
+                let (mut messages, mut bytes) = (1, envelope.len());
+                for entry in state.messages.iter().filter(|entry| entry.incoming) {
+                    let (_, stored) = stored_message(entry)?;
+                    if stored.sender_profile_did == message.sender_profile_did
+                        && !terminal(&stored, now)
+                    {
+                        messages += 1;
+                        bytes += entry.envelope.len();
+                    }
+                }
+                if messages > max_messages / LIVE_INCOMING_STORE_PARTS
+                    || bytes > max_bytes / LIVE_INCOMING_STORE_PARTS
+                {
+                    anyhow::bail!("direct message sender is over the daily limit");
+                }
+            }
             state.messages.push(StoredMessage {
-                envelope: encode(envelope_bytes),
+                envelope,
                 incoming,
                 recorded_at: now,
             });
-            self.prune_for_capacity(state, now, max_messages, max_bytes)?;
+            self.prune_for_capacity(
+                state,
+                &message.conversation_id,
+                now,
+                max_messages,
+                max_bytes,
+            )?;
             Ok(true)
         })
     }
@@ -466,6 +494,7 @@ impl DirectMessageStore {
             });
             self.prune_for_capacity(
                 state,
+                conversation_id,
                 now,
                 MAX_DIRECT_MESSAGES,
                 MAX_DIRECT_MESSAGE_STATE_BYTES,
@@ -480,9 +509,15 @@ impl DirectMessageStore {
         })
     }
 
+    /// Makes room when the store is full. Every conversation has an equal
+    /// share, and `growing` gives up its own messages once it is over its
+    /// share. Below it, or when none of its own may go yet, the room comes
+    /// from the fullest other conversation. One contact's messages that may
+    /// not go yet are at most a part of the store (`LIVE_INCOMING_STORE_PARTS`).
     fn prune_for_capacity(
         &self,
         state: &mut DirectMessageState,
+        growing: &str,
         now: u64,
         max_messages: usize,
         max_bytes: usize,
@@ -500,41 +535,49 @@ impl DirectMessageStore {
             // that never acknowledges produces — are terminal too; before they
             // were prunable, one dead contact could fill the store until every
             // write failed, wedging healthy conversations with it.
-            let mut settled = Vec::new();
-            let mut abandoned = Vec::new();
+            let mut conversations = BTreeMap::<String, ConversationUse>::new();
             for (index, entry) in state.messages.iter().enumerate() {
-                let bytes = decode(&entry.envelope, "direct message")?;
-                let message = crate::collaboration_protocol::verify_stored_collaboration_message(
-                    &bytes,
-                    &self.network,
-                    "chat",
-                )?;
-                let hash = message.envelope_sha256().to_string();
-                if message
-                    .envelope()
-                    .payload
-                    .expires_at
-                    .saturating_add(MAX_COLLABORATION_CLOCK_SKEW_SECS)
-                    > now
-                {
-                    continue;
-                }
-                let receipts = state
+                let (hash, message) = stored_message(entry)?;
+                let receipt = state
                     .receipts
                     .iter()
-                    .filter(|receipt| receipt.message_envelope_sha256 == hash)
-                    .count();
-                if receipts == 1 {
-                    settled.push((entry.recorded_at, hash, index));
-                } else if receipts == 0 {
-                    abandoned.push((entry.recorded_at, hash, index));
+                    .find(|receipt| receipt.message_envelope_sha256 == hash);
+                let held = conversations
+                    .entry(message.conversation_id.clone())
+                    .or_default();
+                held.messages += 1;
+                held.bytes +=
+                    entry.envelope.len() + receipt.map_or(0, |receipt| receipt.envelope.len());
+                if terminal(&message, now) {
+                    let candidate = (receipt.is_none(), entry.recorded_at, hash, index);
+                    if held
+                        .oldest
+                        .as_ref()
+                        .is_none_or(|oldest| candidate < *oldest)
+                    {
+                        held.oldest = Some(candidate);
+                    }
                 }
             }
-            let candidate = settled
-                .into_iter()
-                .min()
-                .or_else(|| abandoned.into_iter().min());
-            let Some((_, hash, index)) = candidate else {
+            let share = max_messages.saturating_mul(max_bytes) / conversations.len().max(1);
+            let used = |held: &ConversationUse| {
+                held.messages
+                    .saturating_mul(max_bytes)
+                    .max(held.bytes.saturating_mul(max_messages))
+            };
+            let own = conversations.remove(growing).unwrap_or_default();
+            let over_share = used(&own) > share;
+            let fullest_other = conversations
+                .into_values()
+                .filter(|held| held.oldest.is_some())
+                .max_by_key(used)
+                .and_then(|held| held.oldest);
+            let candidate = if over_share {
+                own.oldest.or(fullest_other)
+            } else {
+                fullest_other.or(own.oldest)
+            };
+            let Some((_, _, hash, index)) = candidate else {
                 // Every record is still live: unexpired envelopes the Runtime
                 // is actively retrying or may still receive. Refusing the
                 // write is honest backpressure, not a wedge.
@@ -606,12 +649,17 @@ impl DirectMessageStore {
                 message_envelope_sha256: message_hash.to_string(),
                 envelope: encode(receipt_bytes),
             });
-            self.prune_for_capacity(state, now, max_messages, max_bytes)?;
+            let growing = &message.envelope().payload.conversation_id;
+            self.prune_for_capacity(state, growing, now, max_messages, max_bytes)?;
             Ok(true)
         })
     }
 
-    fn validate_persisted_message(&self, bytes: &[u8], incoming: bool) -> anyhow::Result<()> {
+    fn validate_persisted_message(
+        &self,
+        bytes: &[u8],
+        incoming: bool,
+    ) -> anyhow::Result<CollaborationMessage> {
         let message = crate::collaboration_protocol::verify_stored_collaboration_message(
             bytes,
             &self.network,
@@ -636,7 +684,7 @@ impl DirectMessageStore {
         {
             anyhow::bail!("direct message direction does not match the local Profile");
         }
-        Ok(())
+        Ok(message.envelope().payload.clone())
     }
 
     fn object_uri(&self) -> String {
@@ -846,7 +894,7 @@ impl CollaborationDirectMessageService {
         let inner = Arc::new(DirectServiceInner {
             signing_key,
             network,
-            registry: registry.clone(),
+            registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             contexts: Mutex::new(BTreeMap::new()),
             recovered_roots: Mutex::new(BTreeSet::new()),
             retry_offsets: Mutex::new(BTreeMap::new()),
@@ -1300,11 +1348,9 @@ impl CollaborationDirectMessageService {
                 },
             });
         }
-        messages.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.message_id.cmp(&right.message_id))
-        });
+        // The records are in the order in which messages came and went. A stable
+        // sort keeps it within a second, so an answer stays below its question.
+        messages.sort_by_key(|message| message.created_at);
         if messages.len() > MAX_DIRECT_MESSAGE_READ_RECORDS {
             messages.drain(..messages.len() - MAX_DIRECT_MESSAGE_READ_RECORDS);
         }
@@ -1438,15 +1484,11 @@ impl CollaborationDirectMessageService {
                 // comparing two fields this context was built from proves
                 // only that we built it, and would still say yes long
                 // after the person revoked the passkey behind it.
-                let principal = crate::auth::load_principal_for_proof_binding(
+                crate::auth::ensure_person_still_receives(
                     context.contact_store.data_root(),
+                    context.contact_store.principal_id(),
                     proof_binding_id,
-                )?;
-                crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-                if principal.principal_id != context.contact_store.principal_id() {
-                    anyhow::bail!("direct message principal no longer owns the contact store");
-                }
-                Ok(())
+                )
             }
             #[cfg(test)]
             DirectContextAuthority::VerifiedForTest => Ok(()),
@@ -2038,6 +2080,34 @@ fn validate_direct_message_authority(
         anyhow::bail!("direct message text has an invalid byte length");
     }
     Ok(message)
+}
+
+/// What one conversation holds in the store, and the terminal record it gives
+/// up first: a settled one before an abandoned one, then the oldest.
+#[derive(Default)]
+struct ConversationUse {
+    messages: usize,
+    bytes: usize,
+    oldest: Option<(bool, u64, String, usize)>,
+}
+
+fn stored_message(entry: &StoredMessage) -> anyhow::Result<(String, CollaborationMessage)> {
+    let bytes = decode(&entry.envelope, "direct message")?;
+    let envelope: SignedCollaborationMessage =
+        serde_json::from_slice(&bytes).context("invalid stored direct message")?;
+    Ok((
+        collaboration_message_envelope_sha256(&bytes),
+        envelope.payload,
+    ))
+}
+
+/// The envelope's lifetime plus skew has passed: no Home sends or takes it any
+/// more, so its record may be deleted.
+fn terminal(message: &CollaborationMessage, now: u64) -> bool {
+    message
+        .expires_at
+        .saturating_add(MAX_COLLABORATION_CLOCK_SKEW_SECS)
+        <= now
 }
 
 fn random_hex() -> anyhow::Result<String> {

@@ -1303,10 +1303,14 @@ impl CollaborationCore {
         let presence_sender = (payload.payload_type
             == crate::collaboration_presence::PRESENCE_PAYLOAD_TYPE)
             .then(|| payload.sender_profile_did.clone());
-        if presence_sender.is_some()
-            && payload.expires_at.saturating_sub(payload.created_at)
-                > crate::collaboration_presence::PRESENCE_TTL_SECS
-        {
+        // A post is held to the life every Home gives its own posts, because
+        // a full Home drops its replay record once that life has passed.
+        let longest_life = if presence_sender.is_some() {
+            crate::collaboration_presence::PRESENCE_TTL_SECS
+        } else {
+            crate::collaboration_product::CHAT_MESSAGE_TTL_SECS
+        };
+        if payload.expires_at.saturating_sub(payload.created_at) > longest_life {
             return Ok(CollaborationTransportIngestion::Rejected(
                 CollaborationTransportRejection::InvalidMessage,
             ));
@@ -3364,6 +3368,17 @@ fn prune_terminal_state(state: &mut CoreState, now: u64) -> anyhow::Result<bool>
     state
         .incoming_tombstones
         .retain(|entry| entry.retain_until >= now);
+    // A full Home would take no post and no presence for the rest of the 24
+    // hours. A post cannot arrive again once its own life has passed, so then
+    // the records of ended posts go that much earlier.
+    if state.incoming.len() + state.incoming_tombstones.len() >= MAX_INCOMING_RECORDS_AND_TOMBSTONES
+    {
+        let unused = MAX_COLLABORATION_MESSAGE_LIFETIME_SECS
+            - crate::collaboration_product::CHAT_MESSAGE_TTL_SECS;
+        state
+            .incoming_tombstones
+            .retain(|entry| entry.retain_until >= now.saturating_add(unused));
+    }
     Ok(state.outgoing.len() != outgoing_before
         || state.incoming_tombstones.len() != tombstones_before)
 }
@@ -4653,6 +4668,114 @@ mod tests {
             (2, MAX_INCOMING_RECORDS_AND_TOMBSTONES - 2)
         );
     }
+    /// Members posted as many messages as Home keeps replay records for. Once
+    /// those posts have ended, Community takes the next post and shows who is
+    /// present; the file keeps the released format.
+    #[cfg(unix)]
+    #[test]
+    fn community_takes_posts_and_presence_once_many_earlier_posts_have_ended() {
+        let fixture = Fixture::new();
+        let core = fixture.core();
+        signed_validation_fixture(&fixture, &core, MAX_INCOMING_RECORDS_AND_TOMBSTONES, 0, 0);
+        let member = generate_keypair().0;
+        // While the posts live, their records stay and Home is full.
+        let (_, early) = remote_transport_message(&fixture, member.clone(), NOW + TTL);
+        assert!(core.ingest_transport_frame(&early, NOW + TTL).is_err());
+        assert_eq!(
+            core.summary().unwrap().replay_tombstones,
+            MAX_INCOMING_RECORDS_AND_TOMBSTONES
+        );
+
+        let later = NOW + 2 * 60 * 60;
+        let (_, post) = remote_transport_message(&fixture, member.clone(), later);
+        let post = core.ingest_transport_frame(&post, later);
+        assert!(
+            matches!(post, Ok(CollaborationTransportIngestion::Incoming(_))),
+            "a new post two hours later: {post:?}"
+        );
+        let presence = remote_presence_frame(
+            &fixture,
+            &member,
+            later,
+            crate::collaboration_presence::PRESENCE_TTL_SECS,
+        );
+        assert!(transport_incoming(&core, &presence, later).product_handoff_pending());
+        acknowledge_all_handoffs(&core);
+        let written: CoreState =
+            serde_json::from_slice(&fs::read(core.state_path()).unwrap()).unwrap();
+        assert_eq!(written.incoming_tombstones.len(), 1);
+        assert_eq!(
+            written.incoming_tombstones[0].retain_until,
+            tombstone_retention_deadline(later)
+        );
+    }
+
+    /// A full Home keeps each replay record until its post has ended, on every
+    /// clock Home admits. So a post is shown once however late it is sent
+    /// again, and the room for other posts comes right after.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_home_shows_a_post_once_until_it_has_ended() {
+        let fixture = Fixture::new();
+        let core = fixture.core();
+        signed_validation_fixture(
+            &fixture,
+            &core,
+            MAX_INCOMING_RECORDS_AND_TOMBSTONES - 1,
+            0,
+            0,
+        );
+        let ahead = NOW + MAX_COLLABORATION_CLOCK_SKEW_SECS;
+        let (_, post) = remote_transport_message(&fixture, generate_keypair().0, ahead);
+        transport_incoming(&core, &post, NOW);
+        acknowledge_all_handoffs(&core);
+        let another = |at: u64| {
+            let (_, other) = remote_transport_message(&fixture, generate_keypair().0, at);
+            core.ingest_transport_frame(&other, at)
+        };
+
+        let last = ahead + TTL - 1;
+        assert!(another(last).is_err(), "every record is still needed");
+        assert!(!transport_incoming(&core, &post, last).product_handoff_pending());
+
+        let ended = NOW + TTL + 2 * MAX_COLLABORATION_CLOCK_SKEW_SECS + 1;
+        assert!(matches!(
+            another(ended),
+            Ok(CollaborationTransportIngestion::Incoming(_))
+        ));
+        assert_eq!(
+            transport_rejection(&core, &post, ended),
+            CollaborationTransportRejection::InvalidMessage
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_post_that_claims_a_longer_life_than_five_minutes_is_refused() {
+        let fixture = Fixture::new();
+        let core = fixture.core();
+        let key = generate_keypair().0;
+        let frame = |ttl: u64| {
+            let post = fixture
+                .authority(key.clone())
+                .prepare_outgoing(
+                    SERVICE,
+                    COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE,
+                    serde_json::json!({"body":"hello"}),
+                    NOW,
+                    ttl,
+                )
+                .unwrap();
+            wrap_transport_frame(&fixture, &key, post.envelope_bytes())
+        };
+        assert_eq!(
+            transport_rejection(&core, &frame(TTL + 1), NOW),
+            CollaborationTransportRejection::InvalidMessage
+        );
+        assert_eq!(core.pending_product_handoffs().unwrap().len(), 0);
+        assert!(transport_incoming(&core, &frame(TTL), NOW).product_handoff_pending());
+    }
+
     #[cfg(unix)]
     #[test]
     fn receipt_verification_cache_preserves_exact_original_binding() {

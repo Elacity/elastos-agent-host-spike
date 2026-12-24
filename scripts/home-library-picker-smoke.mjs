@@ -161,6 +161,17 @@ test("fresh Runtime picker launch binds only the live opener request", async () 
         return new Promise((resolve) => { finishLaunch = resolve; });
       },
       rememberLaunchedAppContext: () => f.contexts.set("fresh-picker", { targetId: "library" }),
+      homeLockSignal: () => ({ aborted: false }),
+      homeHostLocked: false,
+      createHomeAuthorityCheck: () => () => true,
+      HOME_GUI_SHELL_ID: "home-gui",
+      HOME_CLI_SHELL_ID: "home-cli",
+      UNLISTED_WINDOW_TARGETS: new Set(),
+      shellState: { currentSummary: null },
+      targetById: () => ({ attach_kind: "iframe" }),
+      v2Openings: 0, v2Newest: 0, v2Closings: 0,
+      SYSTEM_APP_ID: "system",
+      createHomeBackgroundImageReader: () => null,
       homeLaunchTokenFromRoute: () => "fresh-picker",
       retireLaunchedAppContext: (token) => f.contexts.delete(token),
     });
@@ -177,55 +188,6 @@ test("fresh Runtime picker launch binds only the live opener request", async () 
       assert.equal(f.contexts.get("fresh-picker").pickerOwner, f.record);
       assert.equal(f.record.pickerToken, "fresh-picker");
     }
-  }
-});
-
-function archiveFixture() {
-  const source = readFileSync(new URL("../capsules/archive-manager/browser/archive-manager.js", import.meta.url), "utf8");
-  const messages = [];
-  const opens = [];
-  const menus = [];
-  const top = { postMessage: (data) => messages.push(data) };
-  const parent = {};
-  const request = { id: "archive-request", consumed: false };
-  const context = vm.createContext({
-    window: { top, parent }, homeParentOrigin: "https://home.test", homeToken: "archive-token",
-    libraryPickerDocumentNonce: "archive-document", libraryPickerRequest: request,
-    openLibraryObject: async (object) => { opens.push(object); },
-    handleHomeMenuCommand: (command) => menus.push(command), state: {}, renderEntries() {},
-  });
-  for (const name of ["isTrustedHomeMessage", "acceptLibraryPickerObject", "handleTrustedHomeMessage"]) {
-    const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
-    vm.runInContext(source.slice(start, source.indexOf("\n    }", start) + 6), context);
-  }
-  const data = { type: "archive:open-library-object", pickerId: "picker-archive", requestId: request.id, documentNonce: "archive-document", deliveryId: "delivery", object: { uri: "localhost://fixture/exact.zip" } };
-  return { context, top, parent, data, messages, opens, menus };
-}
-
-test("Archive accepts only the exact top-Home picker and retains separate parent menus", async () => {
-  const f = archiveFixture();
-  for (const event of [{ source: {}, origin: "https://home.test" }, { source: f.parent, origin: "null" }, { source: f.top, origin: "https://wrong.test" }]) {
-    f.context.handleTrustedHomeMessage({ ...event, data: f.data });
-  }
-  assert.equal(f.opens.length, 0);
-  f.context.handleTrustedHomeMessage({ source: f.parent, origin: "null", data: { type: "elastos:menu-command", cmd: "open-archive" } });
-  assert.deepEqual(f.menus, ["open-archive"]);
-  f.context.handleTrustedHomeMessage({ source: f.top, origin: "https://home.test", data: f.data });
-  await new Promise(setImmediate);
-  assert.deepEqual(f.opens, [f.data.object]);
-  assert.equal(f.messages[0].accepted, true);
-});
-
-test("Archive rejects old documents, duplicate deliveries and failed opens", async () => {
-  for (const mode of ["document", "request", "failure", "duplicate", "stale-open"]) {
-    const f = archiveFixture();
-    if (mode === "document") f.data.documentNonce = "old";
-    if (mode === "request") f.data.requestId = "old";
-    if (mode === "failure") f.context.openLibraryObject = async () => { throw new Error("fixture"); };
-    if (mode === "stale-open") f.context.openLibraryObject = async () => false;
-    if (mode === "duplicate") assert.equal(await f.context.acceptLibraryPickerObject(f.data), true);
-    assert.equal(await f.context.acceptLibraryPickerObject(f.data), false);
-    assert.equal(f.opens.length, mode === "duplicate" ? 1 : 0);
   }
 });
 

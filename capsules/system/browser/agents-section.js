@@ -63,6 +63,8 @@ export function bindAgents(doc, request, confirmStepUp) {
   const allowNote = doc.querySelector("#agent-allow-note");
   // Null until the Home says which installed apps an agent can be made from.
   let apps = null;
+  // The files of one agent: their names, and the one that is open.
+  let files = null;
   let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map();
 
   function paint() {
@@ -117,13 +119,22 @@ export function bindAgents(doc, request, confirmStepUp) {
       stop.type = "button";
       stop.disabled = busy;
       stop.addEventListener("click", () => run(stopJob(agent)));
-      actions.append(stop);
+      const open = files?.id === agent.agent_id;
+      const look = el(doc, "button", "pc2-btn pc2-btn-secondary", open ? "Close files" : "Files");
+      look.type = "button";
+      look.disabled = busy;
+      look.addEventListener("click", () => {
+        if (!open) return run(filesJob(agent));
+        files = null;
+        paint();
+      });
+      actions.append(stop, look);
       const copy = el(doc, "div");
       copy.append(el(doc, "div", "pc2-card-label", text(agent.display_name) || "Unnamed agent"), agentId, state);
       const row = el(doc, "div", "pc2-card-row");
       row.append(copy, actions);
-      return row;
-    });
+      return open ? [row, fileList(agent)] : [row];
+    }).flat();
     for (const [id, named] of unknownNotes) {
       if (agents.some((agent) => agent.agent_id === id)) continue;
       const state = el(doc, "div", "pc2-card-sublabel", `Unknown step: ${named}`);
@@ -131,6 +142,21 @@ export function bindAgents(doc, request, confirmStepUp) {
     }
     if (gate === "ready" && !rows.length && !failure && pendingId !== "create") rows.push(el(doc, "p", "pc2-card-sublabel", "You have no agents on this Home. Agents created on another Home stay there."));
     listNode.replaceChildren(...rows);
+  }
+
+  function fileList(agent) {
+    const list = el(doc, "div", "agent-files");
+    list.dataset.agentFiles = agent.agent_id;
+    if (!files.names.length) list.append(el(doc, "p", "pc2-card-sublabel", "This agent has written no files."));
+    for (const name of files.names) {
+      const button = el(doc, "button", "pc2-btn pc2-btn-secondary", name);
+      button.type = "button";
+      button.disabled = busy;
+      button.addEventListener("click", () => run(fileJob(agent, name)));
+      list.append(button);
+      if (files.name === name) list.append(el(doc, "pre", "agent-file-text", files.content));
+    }
+    return list;
   }
 
   async function run(job) {
@@ -179,6 +205,7 @@ export function bindAgents(doc, request, confirmStepUp) {
     if (!body || !Array.isArray(body.agents)) throw pageRefusal("The Home did not list agents.");
     agents = body.agents;
     gate = "ready";
+    files = null;
     await loadApps();
     // The list is this Home's agent file. It does not read the Runtime's
     // stopping mark, so a reload shows the stored on/off state, and Start is
@@ -216,6 +243,32 @@ export function bindAgents(doc, request, confirmStepUp) {
       agent_id: agent.agent_id,
       active,
     }, (updated) => updated && updated.agent_id === agent.agent_id && updated.active === active);
+  }
+
+  async function agentDocument(agent, path) {
+    pendingId = agent.agent_id;
+    pendingLabel = "Opening";
+    paint();
+    return request("/api/apps/system/agents/document", {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agent.agent_id, path }),
+    });
+  }
+
+  function filesJob(agent) {
+    return async () => {
+      const reply = await agentDocument(agent, "Documents/");
+      if (!Array.isArray(reply?.names)) throw pageRefusal("The Home did not list this agent's files.");
+      files = { id: agent.agent_id, names: reply.names };
+    };
+  }
+
+  function fileJob(agent, name) {
+    return async () => {
+      const reply = await agentDocument(agent, `Documents/${name}`);
+      if (typeof reply?.content !== "string") throw pageRefusal("The Home did not open this file.");
+      files = { ...files, name, content: reply.content };
+    };
   }
 
   function askPasskey(operation, body) {

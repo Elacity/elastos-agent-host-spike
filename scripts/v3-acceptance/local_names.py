@@ -1,6 +1,7 @@
 """NS-1 on an installed Home: a service of this Home is called by its localhost:// name.
 
-One signed app makes the same calls under different manifests, and the owner answers what it asks for.
+One signed app makes the same calls under different manifests, and the owner answers what it asks for. A second one
+uses every name that Home's own table and the release's manifests have for something local, under both spellings.
 `prove` is one row of the v3 table: path-02 calls it. The Home runs `elastos gateway`, as people run it, so
 the app and the service live in Home's second process.
 """
@@ -10,6 +11,7 @@ import shutil
 import sys
 import time
 
+from app_interfaces import whole_interface
 from v3home import ROOT, NoResult, NotConnected, edit_manifest
 
 NEW, OLD = "localhost://did/get_did", "elastos://did/get_did"
@@ -30,11 +32,10 @@ APP = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block, Span};
 struct Capsule;
-const STEPS: &[(&str, &str, &str)] = &[STEP_LIST];
-async fn step(ask: &str, name: &str, operation: &str) -> Result<String, String> {
+async fn step(ask: &str, name: &str, operation: &str, action: &str) -> Result<String, String> {
     let grant = if ask.is_empty() { None } else {
         Some(elastos::bus::capabilities::request(
-            ask.to_string(), vec!["execute".to_string()], "show my name".to_string(),
+            ask.to_string(), vec![action.to_string()], "show my name".to_string(),
         ).await.map_err(|error| format!("request refused: {error:?}"))?.id)
     };
     let (status, body, trailer) = elastos::bus::providers::invoke(InvokeRequest {
@@ -44,6 +45,7 @@ async fn step(ask: &str, name: &str, operation: &str) -> Result<String, String> 
     trailer.await.map_err(|error| format!("call refused: {error:?}"))?;
     Ok(format!("answered {} {}", status.status, String::from_utf8_lossy(&body)))
 }
+STEP_CODE
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut lines = vec!["working".to_string()];
@@ -51,9 +53,8 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             elastos::bus::ui::present(
                 lines.iter().map(|line| Block::Paragraph(vec![Span::Plain(line.clone())])).collect(),
             ).await?;
-            let Some((ask, name, operation)) = STEPS.get(number) else { break };
-            let said = step(ask, name, operation).await.unwrap_or_else(|refusal| refusal);
-            lines.push(format!("step {number} {said}"));
+            if number == STEPS.len() { break; }
+            lines.push(format!("step {number} {}", said(number).await));
             if number + 1 == STEPS.len() { lines[0] = "finished".to_string(); }
         }
         while let Some(event) = events.next().await {
@@ -64,14 +65,71 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
 }
 export!(Capsule);
 '''
+ONE_CALL = '''const STEPS: &[(&str, &str, &str)] = &[STEP_LIST];
+async fn said(number: usize) -> String {
+    let (ask, name, operation) = STEPS[number];
+    step(ask, name, operation, "execute").await.unwrap_or_else(|refusal| refusal)
+}'''
+# One name of something local: asked for by both spellings, and called by both with each of the two grants. The app
+# compares the whole answers and shows the beginning.
+BOTH_SPELLINGS = '''const STEPS: &[(&str, &str, &str)] = &[STEP_LIST];
+async fn said(number: usize) -> String {
+    let (name, operation, action) = STEPS[number];
+    let mut all = Vec::new();
+    for ask in ["localhost", "elastos"] {
+        for call in ["localhost", "elastos"] {
+            all.push(step(&format!("{ask}://{name}"), &format!("{call}://{name}"), operation, action)
+                .await.unwrap_or_else(|refusal| refusal));
+        }
+    }
+    let cut = |text: &String, most: usize| text.chars().take(most).collect::<String>();
+    if all.iter().all(|one| *one == all[0]) { return format!("same {}", cut(&all[0], 200)); }
+    format!("differs {}", all.iter().map(|one| cut(one, 90)).collect::<Vec<_>>().join(" | "))
+}'''
+
+# What an app is told under each name. A service answers, or says what is missing: the files belong to a person whom an
+# app that a developer started does not have, and the model, tunnel and drive services do not run beside apps here.
+NO_FILES = 'answered error {"code":"library_error"'
+ANSWERED, FAILED = 'answered ok {', 'call refused: BusError::Internal("Provider operation failed")'
+SERVICES = {
+    "did": ("get_did", "get_did", "execute", ANSWERED), "wallet": ("meta/status", "status", "read", ANSWERED),
+    "model": ("offers", "offers_list", "read", FAILED), "object": ("roots", "roots", "read", NO_FILES),
+    "inspect": ("capsules", "capsules", "read", ANSWERED), "block-graph": ("status", "status", "read", ANSWERED),
+    "browser-engine": ("meta/status", "status", "read", ANSWERED), "tunnel": ("status", "status", "admin", FAILED),
+    "operator-drive-adapter": ("status", "status", "read", FAILED),
+    "launch": ("content/01.png", "read", "read",
+               'request refused: BusError::NotFound("no content launch binds this name for this capsule")')}
+# Names for what Home's own pages do. No service behind them answers an app.
+PAGES = ("archive", "browser", "capsules", "chat", "creator", "custody", "documents", "home", "inbox", "library",
+         "marketplace", "namespace", "people", "services", "storage", "system")
+SERVICES.update({name: ("status", "status", "read",
+                        f'call refused: BusError::Invalid("Unsupported provider scheme: {name}")') for name in PAGES})
+# No app may even ask for these.
+SYSTEM_ONLY = ("exit", "ipfs", "net")
 
 
-def build(home):
+def local_names():
+    """Every name of something local, as the product has them: its table, and what the release's manifests use."""
+    source = (ROOT / "elastos/crates/elastos-common/src/localhost.rs").read_text()
+
+    def table(name):
+        found = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", source, re.S)
+        if not found:
+            raise NoResult(f"the product's list {name} is not where this test looks for it")
+        return set(re.findall(r'"([^"]+)"', found.group(1)))
+    manifests = [path for folder in ("capsules", "elastos/capsules") for path in ROOT.glob(f"{folder}/*/capsule.json")]
+    used = {name for path in [ROOT / "components.json", *manifests]
+            for name in re.findall(r'"localhost://([^/"*]+)', path.read_text())}
+    return (table("LOCAL_SERVICE_NAMES") | used) - table("ALL_ROOTS")
+
+
+def build(home, name="local-names", code=ONE_CALL, steps=STEPS):
     """The app, built once with the installed program."""
-    home.run("capsule", "init", "local-names")
-    project = home.folder / "local-names"
-    steps = ", ".join(f'("{ask}", "{name}", "{operation}")' for ask, name, operation in STEPS)
-    (project / "src/lib.rs").write_text(APP.replace("STEP_LIST", steps))
+    home.run("capsule", "init", name)
+    project = home.folder / name
+    whole_interface(project)
+    rows = ", ".join("(" + ", ".join(json.dumps(word, ensure_ascii=False) for word in row) + ")" for row in steps)
+    (project / "src/lib.rs").write_text(APP.replace("STEP_CODE", code.replace("STEP_LIST", rows)))
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -109,7 +167,7 @@ def start(home, cid):
     return launched.json["id"]
 
 
-def answers(home, app, reply="approve", seconds=600):
+def answers(home, app, reply="approve", seconds=600, steps=len(STEPS)):
     """Answer the requests of an open app as the owner: ({step: what it was told}, cards answered)."""
     inbox, cards = home.open_app("inbox"), set()
     deadline, lines = time.monotonic() + seconds, []
@@ -124,7 +182,7 @@ def answers(home, app, reply="approve", seconds=600):
         if lines and lines[0] == "finished":
             told = {int(line.split(" ", 2)[1]): line.split(" ", 2)[2] for line in lines[1:]}
             print(f"{app}: {told}", file=sys.stderr)
-            assert sorted(told) == list(range(len(STEPS))), f"the app did not show every step: {lines}"
+            assert sorted(told) == list(range(steps)), f"the app did not show every step: {lines}"
             return told, len(cards)
         time.sleep(0.3)
     raise NoResult(f"the app never finished: {lines}")
@@ -200,6 +258,25 @@ def turned_away(home, folder, code, what, at_launch=False):
         raise AssertionError(f"{what}: {wrong}") from None
 
 
+def every_name(home):
+    """Each name of something local means the same under localhost:// and under its old elastos:// spelling, whichever
+    of the two the app's manifest and its request use."""
+    product, tried = local_names(), {*SERVICES, *SYSTEM_ONLY}
+    if product != tried:
+        raise NoResult(f"nobody tries these local names: {sorted(product - tried)}; gone from the product: "
+                       f"{sorted(tried - product)}")
+    names = sorted(SERVICES)
+    built = build(home, "every-name", BOTH_SPELLINGS, [
+        (f"{name}/{SERVICES[name][0]}", *SERVICES[name][1:3]) for name in names])
+    for scheme in ("localhost", "elastos"):
+        cid = install(home, variant(home, built, f"every-{scheme}-name", asks=[
+            {"resource": f"{scheme}://{name}/*", "actions": [SERVICES[name][2]]} for name in names]))
+        told, _ = answers(home, start(home, cid), steps=len(names))
+        wrong = {name: told[step] for step, name in enumerate(names)
+                 if not told[step].startswith("same " + SERVICES[name][3])}
+        assert not wrong, f"asked for as {scheme}://, these names do not get the same under both spellings: {wrong}"
+
+
 def identity(line):
     """The identity a step was answered with, in the field that holds it, or None."""
     if not line.startswith("answered ok {"):
@@ -251,6 +328,7 @@ def prove(case, home, proven):
                 raise AssertionError(f"{name} was added to Home, but its owner cannot open it there: {why}") from None
             served(home, answers(home, opened)[0], mine, f"{name}, opened from Home's launcher")
 
+    every_name(home)
     records_get_new_names_without_a_v2_program(case, built)
 
     # No request in the manifest, or an owner who says no: every step is refused.
@@ -273,7 +351,7 @@ def prove(case, home, proven):
                 "elastos://localhost://did/*", "LOCALHOST://*", "elastos://./did/*", "elastos://./Did/*",
                 "elastos://did/./*", "elastos://did//*", "elastos://did/../*",
                 "localhost://chain/*", "localhost://peer/*",
-                "localhost://net/*", "elastos://net/*")]):
+                *(f"{scheme}://{name}/*" for name in SYSTEM_ONLY for scheme in ("localhost", "elastos")))]):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))
         turned_away(home, folder, code, f"the ask {name}", at_launch=True)
 
@@ -292,4 +370,5 @@ def prove(case, home, proven):
                            "an owner cannot add such an app to Home and open it from the launcher")
     proven("an app with the owner's approval reaches a service of this Home by its localhost:// name and by its old "
            "elastos:// name and gets this Home's identity; without the approval, or under a name that only looks "
-           "like it, it is refused")
+           f"like it, it is refused; and each of the {len(local_names())} local names of Home means the same in both "
+           "spellings")

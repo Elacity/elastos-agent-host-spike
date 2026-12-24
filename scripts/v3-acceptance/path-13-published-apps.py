@@ -1,15 +1,17 @@
 """Path 13: find, install and update an app that another person published (CC-3)."""
+import hashlib
 import json
 import os
-import shutil
 import subprocess
+import threading
 
 import v3home
 from notes_app import APP, SAVE, SHOW, build
-from two_homes import fixed_home, join_homes, publish
+from two_homes import DIRECT, fixed_home, join_homes, publish
 from v3home import Case, NoResult, NotConnected, Outside, one_line
 
 LIST = "/api/apps/marketplace/capsules"
+REASON = "It has a fault"
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "marketplace")))
 
 
@@ -46,6 +48,15 @@ class Market:
         return self.home.app(LIST + "/remove", named, token=self.token)
 
 
+def fingerprint(did):
+    """The short form of a publisher's key, worked out from the publisher's identity and not asked from Home (as path 4)."""
+    number = 0
+    for letter in did.removeprefix("did:key:z"):
+        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
+    digest = hashlib.sha256(number.to_bytes(34, "big")[2:]).hexdigest()
+    return "-".join(digest[at:at + 4] for at in range(0, 16, 4))
+
+
 def approve_publisher(home, offer):
     """Home's own page shows a card for the publisher. The owner checks the key and approves with the passkey."""
     base = "/api/home/publisher-trust/"
@@ -59,24 +70,45 @@ def approve_publisher(home, offer):
     home.ok(base + "approve", {"request_id": card["request_id"], "step_up_token": token})
 
 
-def click_through(home, offer):
+def click_through(home, offer, update=None):
     """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
-    `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. Without them there is no result, never a pass."""
-    if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
-        raise Outside("tool", "no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
-    real = os.environ.get("V3_REAL_HOME", os.path.expanduser("~"))
-    node = shutil.which("node") or os.path.join(real, ".local/bin/node")
-    if not os.path.isfile(node):
-        raise Outside("tool", "no node here, so nobody clicked through the page")
+    `node` and a browser library, as run.py finds them. Without them there is no result, never a pass.
+
+    `update` is (what the new version shows, how its publisher offers it): the publisher does that once the person has
+    the first version open, and the person presses Update."""
+    real, node = os.environ.get("V3_REAL_HOME", os.path.expanduser("~")), v3home.browser_node()
+    if not node:
+        raise Outside("tool", "no node or no browser library here, so nobody clicked through the page")
+    about, publisher, failed = {"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."}, None, []
+    if update:
+        waits = home.folder / "waits-for-the-new-version"
+        about["update"] = {"shown": update[0], "waits": str(waits)}
+
+        def offer_the_next():
+            try:
+                if home.until(waits.exists, 600):
+                    update[1]()
+            except BaseException as error:  # noqa: BLE001 - told below, before the browser is blamed for it
+                failed.append(error)
+        publisher = threading.Thread(target=offer_the_next, daemon=True)
+        publisher.start()
     done = subprocess.run(
         [node, os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
-         json.dumps({"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."})],
+         json.dumps(about)],
         capture_output=True, text=True, timeout=600, env=dict(os.environ, HOME=real))
+    if failed:
+        raise failed[0]
     assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[-1500:]}"
     assert (home.data / "capsules/by-cid" / offer["bundle_cid"]).is_dir(), "the clicked app is not on this Home"
     told = [line for line in done.stdout.splitlines() if line.startswith("finds the app")]
     assert told, f"the clicks ended without saying so: {done.stdout[-500:]}"
-    return "in a real browser a third person " + told[0]
+    return told[0]
+
+
+def withdrawn(home):
+    """Home shows the app as one that cannot be opened, with the publisher's reason."""
+    shown = [entry for entry in home.ok("/api/capsules/catalog")["capsules"] if entry["name"] == APP]
+    return bool(shown) and shown[0]["launchable"] is False and REASON in shown[0]["description"]
 
 
 def installed(home):
@@ -85,7 +117,7 @@ def installed(home):
 
 with Case("CC-3") as case:
     with case.check("CC-3") as proven:
-        alice, bob, carol = (fixed_home(case, name) for name in ("alice", "bob", "carol"))
+        alice, bob, carol, dora = (fixed_home(case, name) for name in ("alice", "bob", "carol", "dora"))
         if "--bundle" not in alice.command("publish", "--help")[1]:
             raise NotConnected("the installed program cannot publish a signed app: `elastos publish` has no --bundle")
         alice.run("capsule", "init", APP)
@@ -94,9 +126,16 @@ with Case("CC-3") as case:
         alice.run("sign-bundle", first, "--out", alice.folder / "first.sig.json")  # makes this Home's publisher key
         code, _, err = alice.command("publish", first, "--bundle", "--key", alice.data / "publisher/signing.key")
         assert code and "Start Home once" in err, f"publishing before Home ever ran says: {err}"
-        join_homes(alice, bob, carol)
+        # Carol, Bob and Dora each have a Home that is started as a person starts it, one after the other: that start has
+        # one port. Only Alice, who publishes, has the second Home beside them.
+        join_homes(alice, first=carol, later=[bob, dora])
+        one = publish(alice, first)
+        # Carol finds, approves, installs and opens the app with clicks on her page. Nobody approved the publisher before.
+        clicked = click_through(carol, {"publisher_fingerprint": fingerprint(one["publisher_did"]),
+                                        "bundle_cid": one["bundle_cid"]})
+        carol.stop()
+        bob.start(env=DIRECT)
         bob.enrol("Bob")
-        one = publish(alice, first)  # all three Homes are running
 
         # 1. Bob finds the app in his Marketplace, and reads what it asks for. Finding it changes nothing.
         market = Market(bob)
@@ -127,8 +166,8 @@ with Case("CC-3") as case:
         saved = bob.settle(app, ("0.1.0 ",))
         assert saved.startswith("0.1.0 write ok"), f"the installed app does not work: {saved}"
 
-        # 4. Carol does the same with clicks on her page. Home shows her that nobody but she approved the publisher.
-        clicked = click_through(carol, offer)
+        # 4. The key that Home showed Carol and Bob is the same one.
+        assert offer["publisher_fingerprint"] == fingerprint(one["publisher_did"]), "two people saw different keys"
 
         # 5. Alice publishes a new version. Bob's Home gets it with a refresh, and nobody tells it where to look.
         # She has not signed it before. Her Home signs a copy, says so, and leaves her folder as the build made it.
@@ -167,7 +206,67 @@ with Case("CC-3") as case:
         app = bob.open_from_launcher(APP, two["bundle_cid"])
         shown = bob.settle(app, ("0.2.0 ",))
         assert shown.startswith("0.2.0 read ok") and "first note" in shown, f"the removal lost the note: {shown}"
+
+        # 8. Alice withdraws it. Bob has it, and it goes on working there until his Home asks hers again.
+        # His Marketplace still shows the offer. He removes the app and presses Install again: nothing is installed.
+        offer = market.offer("0.2.0")
+        alice.run("catalog", "revoke", two["bundle_cid"], "--reason", REASON)
+        assert bob.settle(app, ("0.2.0 ",)) == shown, "the installed app stopped when its publisher withdrew it"
+        assert installed(bob) == [(two["bundle_cid"], "0.2.0")], f"Home lists {installed(bob)}"
+        reply = market.remove(offer)
+        assert reply.status == 200, f"the app cannot be removed: {reply}"
+        reply = market.install(offer)
+        assert reply.status == 400 and reply.json["code"] == "offer_ended", f"a withdrawn app was handed out: {reply}"
+        assert installed(bob) == [], f"a withdrawn app was installed: {installed(bob)}"
+
+        # 9. Dora installs the app with clicks, and has it when Alice publishes a newer one. She presses Update.
+        third, fourth = build(alice, project, "0.3.0", SAVE), build(alice, project, "0.4.0", SHOW)
+        three, four = publish(alice, third), []
+        bob.stop()
+        dora.start(env=DIRECT)
+        updated = click_through(dora, {"publisher_fingerprint": fingerprint(three["publisher_did"]),
+                                       "bundle_cid": three["bundle_cid"]},
+                                update=("first note", lambda: four.append(publish(alice, fourth))))
+        assert "presses Update" in updated, f"nobody pressed Update: {updated}"
+        assert (dora.data / "capsules/by-cid" / four[0]["bundle_cid"]).is_dir(), "the new version is not on her Home"
+        dora.stop()
+
+        # 10. Bob has the newest version. Alice withdraws it while his Home is off. Nobody types a command on his Home: it
+        # asks her Home when it starts, and the app stays closed. The offer that he still has installs nothing.
+        bob.start(env=DIRECT)
+        market, four = Market(bob), four[0]
+        offer = market.offer("0.4.0")
+        reply = market.install(offer)
+        assert reply.status == 200, f"the newest version does not install: {reply}"
+        assert installed(bob) == [(four["bundle_cid"], "0.4.0")], f"Home lists {installed(bob)}"
+        bob.stop()
+        alice.run("catalog", "revoke", four["bundle_cid"], "--reason", REASON)
+        bob.start(env=DIRECT)
+        assert bob.until(lambda: withdrawn(bob), 120), \
+            "nobody typed the refresh command, and Bob's Home did not learn of the withdrawal by itself"
+        reply = bob.post("/api/apps/home/launch", {"target": APP, "query": {"home_origin": bob.origin}})
+        assert reply.status in (400, 403) and "bundle_revoked" in reply.text, f"a withdrawn app opened: {reply}"
+        market = Market(bob)
+        reply = market.install(offer)
+        # Alice's Home may refuse to hand it out; if it does not, his own Home knows that it was withdrawn.
+        assert reply.status == 400 and (reply.json["code"] == "offer_ended" or
+                                        reply.json["message"] == "The publisher withdrew this app. It was not installed."), \
+            f"a withdrawn app was installed again: {reply}"
+
+        # 11. Alice publishes a repaired version. It installs like any other, and the note is still there.
+        five = publish(alice, build(alice, project, "0.5.0", SHOW))
+        offer = market.offer("0.5.0")
+        assert offer["install_state"] == "update", f"Marketplace does not offer the repaired version: {one_line(offer)}"
+        reply = market.install(offer)
+        assert reply.status == 200, f"the repaired version does not install: {reply}"
+        assert installed(bob) == [(five["bundle_cid"], "0.5.0")], f"Home lists {installed(bob)}"
+        app = bob.open_from_launcher(APP, five["bundle_cid"])
+        shown = bob.settle(app, ("0.5.0 ",))
+        assert shown.startswith("0.5.0 read ok") and "first note" in shown, f"the repaired version lost the note: {shown}"
         proven("an app published on one Home appears in another Home's Marketplace with what it asks for; it installs "
                "only after the owner approves its publisher, opens from Home and saves a note; a new version arrives "
                "by refresh and has the note; the owner can remove it, and installing it "
-               "again brings the note back; " + clicked)
+               "again brings the note back; after its publisher withdraws it nobody can install it any more, and the "
+               "installed app goes on working until its Home asks again; Home learns that by itself at its next start "
+               "and neither opens nor installs it, and a repaired version installs and has the note; in a real "
+               "browser a third person " + clicked + "; and a fourth one " + updated)

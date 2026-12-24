@@ -602,6 +602,12 @@ pub(crate) fn plane_runtime(data_dir: &Path) -> Option<Arc<crate::runtime::Runti
         .or_else(|| slot.retiring.clone())
 }
 
+/// This Home ends, so nobody asks for its planes any more.
+pub(crate) fn let_go(data_dir: &Path) {
+    let slot = homes_lock().remove(data_dir);
+    drop(slot);
+}
+
 /// The starting, live and retiring planes for this Home. Another Home's planes
 /// are not in the list: the map is keyed by the data folder. Moving a plane
 /// from live to retiring happens under this one lock, so a reader never sees

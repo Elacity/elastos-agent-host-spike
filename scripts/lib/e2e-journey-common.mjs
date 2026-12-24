@@ -13,10 +13,10 @@ export const DESKTOP_VIEWPORT = { width: 1440, height: 900 };
 export const PHONE_VIEWPORT = { width: 390, height: 844 };
 export const RECEIPT_MAX_BYTES = 1024 * 1024;
 
-// First-run screens keep node, relay, and network off the page, including
-// the plurals nodes, relays, and networks. Marketplace copy may say an app
-// cannot reach the internet, so that word stays.
-const BANNED_JOURNEY_TERMS = /\b(nodes?|relays?|networks?)\b/i;
+// Pages that everybody reads name no part of the transport, in no form of the
+// word. "did" is a word of everyday English; only the capitals are a term.
+const BANNED_JOURNEY_TERMS = /\b(nodes?|relays?|networks?|internet|carriers?)\b/i;
+const BANNED_IDENTITY_TERM = /\bDIDs?\b/;
 const RAW_DID = /\bdid:key:z[1-9A-HJ-NP-Za-km-z]+/i;
 const RAW_HEX_ACCOUNT = /\b0x[0-9a-f]{40}\b/i;
 // Long z-base58 blobs look like raw identity material outside Copy ID.
@@ -346,7 +346,10 @@ export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
     throw new Error("plain user surface contains internal jargon");
   }
   if (BANNED_JOURNEY_TERMS.test(value)) {
-    throw new Error("plain user surface contains transport jargon (node/relay/network)");
+    throw new Error("plain user surface contains transport jargon (node/relay/network/internet/carrier)");
+  }
+  if (BANNED_IDENTITY_TERM.test(value)) {
+    throw new Error("plain user surface calls an ID a DID");
   }
   if (!allowCopyId && RAW_DID.test(value)) {
     throw new Error("plain user surface contains a raw did:key identity");
@@ -417,6 +420,15 @@ async function assertControlsInViewport(view, requiredControls, viewport) {
       && box.y + box.height <= viewport.height + 1;
     assert(inside, `required control outside viewport: ${selector}`);
   }
+}
+
+// One picture of a page as it is shown now: nothing hangs over the side, and
+// every control that a person needs lies on the screen.
+export async function captureView(page, view, path, requiredControls = []) {
+  assertViewportFit(await metricsOf(view));
+  await assertControlsInViewport(view, requiredControls, copyViewport(page.viewportSize()));
+  mkdirSync(dirname(path), { recursive: true });
+  await page.screenshot({ path, fullPage: true });
 }
 
 export async function captureDesktopAndPhone(page, evidenceDir, prefix, options = {}) {

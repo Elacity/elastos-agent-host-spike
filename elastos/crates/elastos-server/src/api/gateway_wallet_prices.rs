@@ -167,10 +167,8 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices_at(
         .map(|(_, id)| *id)
         .collect::<Vec<_>>()
         .join(",");
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::listed_address_client_builder()
         .timeout(Duration::from_secs(4))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
         .user_agent("ElastOS-Wallet/0.2")
         .build()?;
     let mut request = client.get(endpoint).query(&[

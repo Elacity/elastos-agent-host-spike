@@ -189,8 +189,126 @@ pub(in crate::api::gateway) enum BrowserOpenJobSnapshot {
     Failed(serde_json::Value),
 }
 
+/// The one credential a local Browser machine gets: it opens Browser's Wallet
+/// routes for its page and nothing else in Home. Home keeps the launch token
+/// that it stands for, in memory only.
+#[derive(Clone)]
+struct BrowserWalletKey {
+    key: zeroize::Zeroizing<String>,
+    launch_token: zeroize::Zeroizing<String>,
+    /// The page's own way out, and Home's port that its machine was told.
+    /// Browser machines, and their streams, exist on Unix only.
+    #[cfg(unix)]
+    stream: (String, Option<u16>),
+}
+
+impl std::fmt::Debug for BrowserWalletKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrowserWalletKey")
+    }
+}
+
+pub(in crate::api::gateway) const BROWSER_WALLET_KEY_PREFIX: &str = "browser-wallet-key:";
+
+/// Makes the page's key. It ends with the page's record.
+pub(in crate::api::gateway) async fn issue_browser_wallet_key(
+    reservation: &BrowserLaunchReservation,
+    launch_token: &str,
+    stream_path: &str,
+    home_port: Option<u16>,
+) -> Option<zeroize::Zeroizing<String>> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut *bytes);
+    let secret = zeroize::Zeroizing::new(hex::encode(bytes.as_slice()));
+    let key = zeroize::Zeroizing::new(format!("{BROWSER_WALLET_KEY_PREFIX}{}", *secret));
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    let mut registry = registry.lock().await;
+    let record = registry
+        .sessions
+        .get_mut(&reservation.id)
+        .filter(|record| reservation.matches_record(record))?;
+    record.wallet_key = Some(BrowserWalletKey {
+        key: key.clone(),
+        launch_token: launch_token.to_string().into(),
+        #[cfg(unix)]
+        stream: (stream_path.to_string(), home_port),
+    });
+    #[cfg(not(unix))]
+    let _ = (stream_path, home_port);
+    Some(key)
+}
+
+pub(in crate::api::gateway) async fn end_browser_wallet_key(
+    reservation: &BrowserLaunchReservation,
+) {
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    if let Some(record) = registry
+        .lock()
+        .await
+        .sessions
+        .get_mut(&reservation.id)
+        .filter(|record| reservation.matches_record(record))
+    {
+        record.wallet_key = None;
+    }
+}
+
+fn live_browser_wallet_keys(
+    registry: &BrowserSessionRegistry,
+) -> impl Iterator<Item = (&BrowserSessionRecord, &BrowserWalletKey)> {
+    registry
+        .sessions
+        .values()
+        .filter(|record| {
+            !matches!(
+                record.phase,
+                BrowserLifecyclePhase::Retiring | BrowserLifecyclePhase::Failed
+            )
+        })
+        .filter_map(|record| Some((record, record.wallet_key.as_ref()?)))
+}
+
+/// Whether `key` is the live key of the page that owns this way out, and
+/// `port` is Home's port that its machine was told.
+#[cfg(unix)]
+pub(in crate::api::gateway) async fn is_browser_page_wallet_key(
+    stream_path: &str,
+    port: u16,
+    key: &str,
+) -> bool {
+    use subtle::ConstantTimeEq as _;
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    let registry = registry.lock().await;
+    let page = live_browser_wallet_keys(&registry).find(|(_, held)| held.stream.0 == stream_path);
+    page.is_some_and(|(_, held)| {
+        held.stream.1 == Some(port) && bool::from(held.key.as_bytes().ct_eq(key.as_bytes()))
+    })
+}
+
+/// The launch token behind the key of a page that is open or opening.
+pub(in crate::api::gateway) async fn launch_token_for_browser_wallet_key(
+    data_dir: &Path,
+    key: &str,
+) -> Option<zeroize::Zeroizing<String>> {
+    use subtle::ConstantTimeEq as _;
+    let scope = browser_session_scope(data_dir);
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    let registry = registry.lock().await;
+    // Every live key is compared, so the time does not tell which one is near.
+    live_browser_wallet_keys(&registry)
+        .filter(|(record, _)| record.scope == scope)
+        .fold(None, |found, (_, held)| {
+            if bool::from(held.key.as_bytes().ct_eq(key.as_bytes())) {
+                Some(held.launch_token.clone())
+            } else {
+                found
+            }
+        })
+}
+
 #[derive(Debug, Clone)]
 struct BrowserSessionRecord {
+    wallet_key: Option<BrowserWalletKey>,
     scope: String,
     principal_id: String,
     owner_launch_id: String,
@@ -761,6 +879,7 @@ async fn reserve_browser_launch_with_generation(
     registry.sessions.insert(
         id.clone(),
         BrowserSessionRecord {
+            wallet_key: None,
             scope: scope.clone(),
             principal_id: principal_id.to_string(),
             owner_launch_id: lifecycle.owner_launch_id,
@@ -1629,6 +1748,7 @@ async fn mark_browser_launch_phase(
     if let Some(record) = registry.sessions.get_mut(&reservation.id) {
         record.phase = phase;
         if phase == BrowserLifecyclePhase::Failed {
+            record.wallet_key = None;
             record.failure_reason = failure_reason.map(sanitize_failure_reason);
         }
     }
@@ -1754,6 +1874,10 @@ async fn mark_browser_page_lifecycle(
                 return false;
             }
             session.phase = phase;
+            // A failed page may still recover, a closing one never does.
+            if phase == BrowserLifecyclePhase::Retiring {
+                session.wallet_key = None;
+            }
             session.last_seen_at = Instant::now();
             if phase == BrowserLifecyclePhase::Navigating {
                 session.last_navigation_at = Some(SystemTime::now());
@@ -2433,7 +2557,7 @@ pub(in crate::api::gateway) async fn browser_gateway_session_status(
     let sessions = registry
         .sessions
         .iter()
-        .filter(|(_, session)| session.scope == scope)
+        .filter(|(_, session)| session.scope == scope && session.principal_id == principal_id)
         .map(|(session_id, session)| {
             browser_lifecycle_session_value(session_id, session, now, capacity_available)
         })
@@ -2572,6 +2696,42 @@ pub(in crate::api::gateway) async fn take_stale_browser_pages(
     let mut registry = registry.lock().await;
     registry.load_durable_ownerships(data_dir)?;
     registry.take_stale_active_pages(data_dir, &scope, Instant::now())
+}
+
+/// Longer than a page takes to close, and inside the 45 s the lock gives apps.
+#[cfg(unix)]
+const LOCK_WAITS_FOR_BROWSER: Duration = Duration::from_secs(40);
+
+/// Waits until Browser has no page open, opening or closing, for a Home that
+/// locks. The keeper closes them. `false` when one may still be there.
+#[cfg(unix)]
+pub(crate) async fn browser_closed_with_home(data_dir: &Path) -> bool {
+    let scope = browser_session_scope(data_dir);
+    let prefix = format!("{scope}\n");
+    let deadline = tokio::time::Instant::now() + LOCK_WAITS_FOR_BROWSER;
+    loop {
+        {
+            let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+            let mut registry = registry.lock().await;
+            // What cannot be read may name a machine that still runs.
+            let known = registry.load_durable_ownerships(data_dir).is_ok();
+            let mut open = registry.sessions.values().map(|page| &page.scope);
+            let mut closing = registry.pending_engine_cleanups.values().map(|c| &c.scope);
+            let mut unsure = registry.pending_launch_reconciliations.values();
+            let mut streams = registry.pending_stream_cleanups.keys();
+            let left = open.any(|of| *of == scope)
+                || closing.any(|of| *of == scope)
+                || unsure.any(|launch| launch.scope == scope)
+                || streams.any(|key| key.starts_with(&prefix));
+            if known && !left {
+                return true;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 pub(in crate::api::gateway) async fn record_browser_reaped_page_tombstone(
@@ -3977,6 +4137,58 @@ impl BrowserOpenJobRegistry {
 }
 
 #[cfg(test)]
+pub(in crate::api::gateway) async fn plant_active_browser_session_for_test(
+    data_dir: &Path,
+    session_id: &str,
+    principal_id: &str,
+    url: &str,
+) {
+    let scope = browser_session_scope(data_dir);
+    let now = Instant::now();
+    let record = BrowserSessionRecord {
+        scope: scope.clone(),
+        principal_id: principal_id.to_string(),
+        owner_launch_id: format!("launch:{session_id}"),
+        browser_instance: None,
+        cleanup_id: format!("browser-cleanup:{session_id}"),
+        generation: "sha256:generation".to_string(),
+        expected_page_id: format!("page:{session_id}"),
+        vm_id: "browser-vm-test".to_string(),
+        page_id: Some(format!("page:{session_id}")),
+        engine_route_provider: "mock-browser-route".to_string(),
+        selected_engine_adapter: Some("mock-adapter".to_string()),
+        service_selection: None,
+        engine_provider: Some("mock-browser-engine".to_string()),
+        engine_protocol_version: Some(BROWSER_ENGINE_PROTOCOL_VERSION.to_string()),
+        engine_adapter: Some("mock-adapter".to_string()),
+        engine: Some("mock-engine".to_string()),
+        provider_cleanup: None,
+        browser_page: Some(serde_json::json!({"page_id": format!("page:{session_id}")})),
+        viewer_turn_capability: None,
+        display_attachment: BrowserDisplayAttachment::default(),
+        stream_cleanup: None,
+        transport_authority: None,
+        state: BrowserSessionState::Active,
+        phase: BrowserLifecyclePhase::ActiveSession,
+        url: url.to_string(),
+        exit_id: "local-runtime".to_string(),
+        profile_key_hash: Some("sha256:profilehash".to_string()),
+        vm_key_hash: Some("sha256:vmhash".to_string()),
+        created_at: now,
+        last_seen_at: now,
+        started_at: UNIX_EPOCH,
+        last_navigation_at: Some(SystemTime::now()),
+        last_frame_at: None,
+        failure_reason: None,
+        wallet_key: None,
+    };
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    let mut registry = registry.lock().await;
+    registry.loaded_scopes.insert(scope);
+    registry.sessions.insert(session_id.to_string(), record);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3988,6 +4200,7 @@ mod tests {
         last_seen_at: Instant,
     ) -> BrowserSessionRecord {
         BrowserSessionRecord {
+            wallet_key: None,
             scope: scope.to_string(),
             principal_id: "person:local:test".to_string(),
             owner_launch_id: "launch:test".to_string(),
@@ -4035,6 +4248,82 @@ mod tests {
             last_frame_at: None,
             failure_reason: None,
         }
+    }
+
+    /// What Home still holds of the page's key, and the launch token it opens.
+    #[cfg(unix)]
+    async fn held_and_opened(home: &Path, id: &str, key: &str) -> (bool, Option<String>) {
+        let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+        let held = registry.lock().await.sessions[id].wallet_key.is_some();
+        let token = launch_token_for_browser_wallet_key(home, key).await;
+        let stream = is_browser_page_wallet_key(&format!("/{id}.sock"), 8090, key).await;
+        assert_eq!(stream, token.is_some(), "both doors take the same keys");
+        (held, token.map(|token| token.to_string()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_key_rests_while_its_page_failed_and_is_gone_once_it_closes() {
+        let home = tempfile::tempdir().unwrap();
+        let launch = |name: &str| BrowserLaunchLifecycle {
+            owner_launch_id: format!("launch:{name}"),
+            browser_instance: None,
+            url: "https://ela.city/".to_string(),
+            exit_id: "local-runtime".to_string(),
+            engine_route_provider: "browser-engine".to_string(),
+            selected_engine_adapter: None,
+            service_selection: None,
+            profile_key_hash: None,
+            vm_key_hash: None,
+        };
+        let usable = (true, Some("launch-token".to_string()));
+        let stream = |id: &str| format!("/{id}.sock");
+
+        let person = "person:local:page";
+        let page = reserve_browser_launch(home.path(), person, launch("page"))
+            .await
+            .unwrap();
+        let key = issue_browser_wallet_key(&page, "launch-token", &stream(&page.id), Some(8090))
+            .await
+            .unwrap();
+        BROWSER_SESSION_REGISTRY
+            .get_or_init(Default::default)
+            .lock()
+            .await
+            .sessions
+            .get_mut(&page.id)
+            .unwrap()
+            .page_id = Some("page:key".to_string());
+        assert_eq!(held_and_opened(home.path(), &page.id, &key).await, usable);
+        let owner = "launch:page";
+        assert!(mark_browser_page_failed(home.path(), "page:key", person, owner, "input").await);
+        assert_eq!(
+            held_and_opened(home.path(), &page.id, &key).await,
+            (true, None)
+        );
+        assert!(mark_browser_page_active(home.path(), "page:key", person, owner).await);
+        assert_eq!(held_and_opened(home.path(), &page.id, &key).await, usable);
+        assert!(mark_browser_page_retiring(home.path(), "page:key", person, owner).await);
+        assert_eq!(
+            held_and_opened(home.path(), &page.id, &key).await,
+            (false, None)
+        );
+        release_browser_launch(&page).await;
+
+        let failed = reserve_browser_launch(home.path(), "person:local:failed", launch("failed"))
+            .await
+            .unwrap();
+        let key =
+            issue_browser_wallet_key(&failed, "launch-token", &stream(&failed.id), Some(8090))
+                .await
+                .unwrap();
+        assert_eq!(held_and_opened(home.path(), &failed.id, &key).await, usable);
+        mark_browser_launch_failed(&failed, "no machine").await;
+        assert_eq!(
+            held_and_opened(home.path(), &failed.id, &key).await,
+            (false, None)
+        );
+        release_browser_launch(&failed).await;
     }
 
     #[tokio::test]
@@ -5382,6 +5671,54 @@ mod tests {
         assert_eq!(ended[0].engine_cleanup.page_id, "page:locked-page");
         assert_eq!(browser_page_session_count(dir.path()).await, 0);
         release_browser_engine_cleanup_claim(dir.path(), &ended[0].engine_cleanup).await;
+    }
+
+    /// The lock does not say that Home is locked while a page is opening, open
+    /// or closing, and it says so when one does not end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_waits_until_browser_has_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        elastos_identity::load_or_create_did(home).unwrap();
+        crate::auth::archive_custody::unlock_fixture(home);
+        let lock = || crate::api::home_lock_gateway::stop_apps(home);
+        lock().await.expect("no page is there");
+        let lifecycle = test_lifecycle("launch:waited-page");
+        let reservation = reserve_browser_launch(home, "person:local:waited-page", lifecycle)
+            .await
+            .unwrap();
+        crate::HomeKeyVault::lock(home);
+        lock().await.expect_err("the page is still opening");
+        let effect = test_durable_launch_effect(&reservation, "page:waited", "stream:waited", None);
+        complete_browser_launch(home, &reservation, effect)
+            .await
+            .unwrap();
+        lock().await.expect_err("the page is open");
+        let ended = take_stale_browser_pages(home).await.unwrap();
+        assert_eq!(ended.len(), 1);
+        lock().await.expect_err("its machine has not ended");
+        let closes = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let scope = browser_session_scope(home);
+            let key = browser_engine_cleanup_key(&scope, &ended[0].engine_cleanup);
+            let registry = BROWSER_SESSION_REGISTRY.get().unwrap();
+            registry.lock().await.pending_engine_cleanups.remove(&key);
+        };
+        let (locked, ()) = tokio::join!(lock(), closes);
+        locked.expect("every page has ended");
+        let stream = BrowserStreamCleanup {
+            stream_id: "stream:left".into(),
+            principal_id: "person:local:waited-page".into(),
+        };
+        record_browser_stream_cleanup_failure(home, stream.clone())
+            .await
+            .unwrap();
+        lock().await.expect_err("its stream has not ended");
+        forget_browser_stream_cleanup_failure(home, &stream)
+            .await
+            .unwrap();
+        lock().await.expect("its stream has ended");
     }
 
     /// Home locks while the page is still being opened. The keeper is woken

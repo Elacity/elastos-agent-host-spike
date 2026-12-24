@@ -81,6 +81,41 @@ for await (const chunk of process.stdin) chunks.push(chunk);
 const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 const launch = body.launch_request;
 const proofDir = process.env.PERSISTENT_LAUNCHER_PROOF_DIR;
+const endOnce = `${proofDir}/end-while-opening`;
+if (body.schema === "elastos.browser.vz-launch-settle/v1") {
+  // The real program proves this per launch; the file stands for a left writer.
+  // Every other case here keeps a launcher that gives no such answer.
+  if (!fs.existsSync(`${proofDir}/settles-ended-launches`)) process.exit(26);
+  const { transport_authority: authority, profile } = body;
+  if (!profile?.disk_path || body.transport_secret || JSON.stringify(body).includes("auth_secret\"")) process.exit(25);
+  const asks = `${proofDir}/settle-asks`;
+  fs.appendFileSync(asks, "start\n");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  fs.appendFileSync(asks, "end\n");
+  const absent = !fs.existsSync(`${proofDir}/left-writer`);
+  process.stdout.write(`${JSON.stringify({
+    schema: "elastos.browser.vz-launch-settlement/v1",
+    state: absent ? "terminal_post_effect_cleanup" : "cleanup_pending",
+    message: "settled after its launcher ended",
+    binding_hash: authority.binding_hash,
+    generation: authority.generation,
+    page_id: authority.page_id,
+    vm_id: authority.vm_id,
+    stream_id: authority.egress.stream_id,
+    media_stream_id: authority.media.stream_id,
+    effects: Object.fromEntries(["session_directory", "control_socket", "ordinary_stream_bridge",
+      "media_stream_bridge", "turn_process", "supervisor_child", "vm"].map(key => [key, true])),
+    absence: Object.fromEntries(["child_absent", "supervisor_child_absent", "control_socket_absent",
+      "route_absent", "turn_listener_absent", "turn_relay_ports_absent", "ordinary_stream_bridge_absent",
+      "media_stream_bridge_absent", "session_directory_absent", "vm_absent"].map(key => [key, absent])),
+  })}\n`);
+  process.exit(0);
+}
+if (fs.existsSync(endOnce)) {
+  fs.unlinkSync(endOnce);
+  process.kill(process.pid, "SIGKILL");
+  await new Promise(() => setInterval(() => {}, 1000));
+}
 const suffix = launch.stream_id.replace(/[^A-Za-z0-9_-]/g, "_");
 const pageId = launch.page_id || `page:settlement-${suffix}`;
 const controlSocketPath = `${proofDir}/${suffix}.sock`;
@@ -1091,6 +1126,76 @@ if (process.env.PHASE === "binding-equality") {
   const secondClose = await request("POST", "/shutdown", closeBody(second));
   if (secondClose.terminal !== true) {
     throw new Error(`reopened page close was not terminal: ${JSON.stringify(secondClose)}`);
+  }
+} else if (process.env.PHASE === "launcher-ends-while-opening") {
+  const proof = (name) => path.join(process.env.PROOF_DIR, name);
+  const endWhileOpening = async (id) => {
+    fs.writeFileSync(proof("end-while-opening"), "");
+    const failed = await requestRaw("POST", "/pages", openBody(id));
+    if (failed.status !== 400) throw new Error(`ended launcher opened a page: ${JSON.stringify(failed)}`);
+    return request("GET", "/status");
+  };
+  const settled = await endWhileOpening(`${streamId}-first`);
+  if (settled.pending_launches !== 0 || settled.capacity_available !== true) {
+    throw new Error(`an ended launcher kept Browser closed: ${JSON.stringify(settled)}`);
+  }
+  if ((await reconcile(`${streamId}-first`)).state !== "terminal_post_effect_cleanup") {
+    throw new Error("a settled launch did not become terminal");
+  }
+  // While something still holds the profile, the next page stays refused.
+  fs.writeFileSync(proof("left-writer"), "");
+  const held = await endWhileOpening(`${streamId}-second`);
+  const open = await reconcile(`${streamId}-second`);
+  const refused = await requestRaw("POST", "/pages", openBody(`${streamId}-refused`));
+  if (held.pending_launches !== 1 || refused.status !== 400 || open.state !== "cleanup_pending") {
+    throw new Error(`a left writer was ignored: ${JSON.stringify({ held, refused })}`);
+  }
+  fs.unlinkSync(proof("left-writer"));
+  const page = await request("POST", "/pages", openBody(`${streamId}-third`));
+  if ((await request("POST", "/shutdown", closeBody(page))).terminal !== true) {
+    throw new Error("the page after an ended launcher did not close");
+  }
+  fs.writeFileSync(proof("left-writer"), "");
+  await endWhileOpening(`${streamId}-last`);
+  fs.unlinkSync(proof("left-writer"));
+} else if (process.env.PHASE === "leave-ended-launch") {
+  const proof = (name) => path.join(process.env.PROOF_DIR, name);
+  fs.writeFileSync(proof("left-writer"), "");
+  fs.writeFileSync(proof("end-while-opening"), "");
+  const failed = await requestRaw("POST", "/pages", openBody(streamId));
+  if (failed.status !== 400) throw new Error("ended launcher opened a page");
+  fs.writeFileSync(proof("left-launch"), JSON.stringify(issuedTransportAuthority));
+} else if (process.env.PHASE === "reconcile-inherited-ended-launch") {
+  // No page is opened: Home's reconciliation alone settles what was left.
+  const proof = (name) => path.join(process.env.PROOF_DIR, name);
+  const authority = JSON.parse(fs.readFileSync(proof("left-launch")));
+  const ask = async () => {
+    const answer = await request("POST", "/launches/reconcile", {
+      schema: "elastos.browser.vm-control-service.reconcile-launch/v1",
+      lifecycle_generation: authority.generation,
+      stream_id: authority.egress.stream_id,
+      transport_authority: authority,
+    });
+    if ("settle_profile" in answer) throw new Error("the answer names the profile's place");
+    return answer.state;
+  };
+  fs.writeFileSync(proof("settle-asks"), "");
+  const refused = requestRaw("POST", "/pages", openBody(`${streamId}-refused`));
+  const states = await Promise.all([ask(), ask(), ask()]);
+  if ((await refused).status !== 400 || states.some((state) => state !== "cleanup_pending")) {
+    throw new Error(`a left writer was ignored: ${JSON.stringify(states)}`);
+  }
+  // At most one question at a time.
+  let open = 0;
+  for (const line of fs.readFileSync(proof("settle-asks"), "utf8").trim().split("\n")) {
+    open += line === "start" ? 1 : -1;
+    if (open > 1) throw new Error("the launcher program was asked twice at once");
+  }
+  fs.unlinkSync(proof("left-writer"));
+  const deadline = Date.now() + 5000;
+  while ((await ask()) !== "terminal_post_effect_cleanup") {
+    if (Date.now() > deadline) throw new Error("an inherited ended launch was not settled");
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
 } else if (process.env.PHASE === "ungraceful-transport-close") {
   const first = await request("POST", "/pages", openBody(streamId));
@@ -2334,6 +2439,60 @@ STREAM_ID="stream:settlement-exit-then-reopen-transport" \
 PHASE="exit-then-reopen" \
   "$node_bin" "$client"
 stop_service
+
+ended_launcher_socket="$tmp_dir/ended-launcher-control.sock"
+start_service "$ended_launcher_socket" "" "ended-launcher-service"
+touch "$proof_dir/settles-ended-launches"
+TRANSPORT=1 \
+CONTROL_SOCKET="$ended_launcher_socket" \
+STREAM_ID="stream:settlement-launcher-ends" \
+PROOF_DIR="$proof_dir" \
+PHASE="launcher-ends-while-opening" \
+  "$node_bin" "$client"
+# The last launch is still open here; a stop settles it and ends by itself.
+kill -TERM "$service_pid"
+for _ in {1..100}; do
+  kill -0 "$service_pid" >/dev/null 2>&1 || break
+  sleep 0.05
+done
+if kill -0 "$service_pid" >/dev/null 2>&1; then
+  echo "an ended launcher kept the Browser service from stopping" >&2
+  exit 1
+fi
+wait "$service_pid"
+service_pid=""
+
+# The control service itself ends too. The next one settles what it finds, for
+# a reconciliation and for a stop, without a page being opened.
+inherited_socket="$tmp_dir/inherited-ended-control.sock"
+for after_restart in reconcile stop; do
+  start_service "$inherited_socket" "" "inherited-ended-$after_restart-first"
+  TRANSPORT=1 CONTROL_SOCKET="$inherited_socket" PROOF_DIR="$proof_dir" \
+  STREAM_ID="stream:settlement-inherited-$after_restart" PHASE="leave-ended-launch" \
+    "$node_bin" "$client"
+  kill -KILL "$service_pid"
+  wait "$service_pid" 2>/dev/null || true
+  service_pid=""
+  rm -f "$inherited_socket"
+  start_service "$inherited_socket" "" "inherited-ended-$after_restart-second"
+  if [[ "$after_restart" == reconcile ]]; then
+    TRANSPORT=1 CONTROL_SOCKET="$inherited_socket" PROOF_DIR="$proof_dir" \
+    STREAM_ID="stream:settlement-inherited-reconcile" PHASE="reconcile-inherited-ended-launch" \
+      "$node_bin" "$client"
+    stop_service
+  else
+    rm "$proof_dir/left-writer"
+    kill -TERM "$service_pid"
+    wait "$service_pid"
+    service_pid=""
+    python3 - "$inherited_socket.launch-reconciliations.json" <<'PY'
+import json, sys
+records = json.load(open(sys.argv[1]))["records"]
+assert records and all(r["state"] == "terminal_post_effect_cleanup" for r in records if "inherited-stop" in r["launch"]["stream_id"]), records
+PY
+  fi
+done
+rm "$proof_dir/settles-ended-launches"
 
 ungraceful_transport_socket="$tmp_dir/ungraceful-transport-control.sock"
 start_service "$ungraceful_transport_socket" "" "ungraceful-transport-service"

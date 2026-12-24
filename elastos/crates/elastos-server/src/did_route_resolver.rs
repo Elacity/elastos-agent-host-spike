@@ -425,6 +425,59 @@ pub(crate) mod tests {
             );
         }
 
+        /// Bob and Alice ask each other at the same time and Bob accepts.
+        /// Bob removes Alice; Alice then accepts the request Bob sent first,
+        /// which Alice's Inbox still shows. Bob gets no question, so Alice
+        /// stays removed.
+        #[tokio::test]
+        async fn a_removed_person_who_accepts_an_older_request_stays_removed() {
+            let (_root, a, b) = crossed_pair().await;
+            let now = crate::auth::now_ts();
+            let older = b
+                .store
+                .resendable_outgoing_profile_contact_requests(now)
+                .unwrap();
+            a.store
+                .record_incoming_profile_contact_request(&older[0], now)
+                .unwrap();
+            let did = a.store.local_profile_did();
+            b.service
+                .remove_contact(&b.store, &b.identity.profile, did, now + 1)
+                .await
+                .unwrap();
+            let requests = a.store.pending_incoming_requests().unwrap();
+            a.service
+                .submit_contact_decision(
+                    &a.store,
+                    &a.identity.profile,
+                    requests[0].request_hash(),
+                    Accepted,
+                    now + 1,
+                )
+                .await
+                .unwrap();
+            for answer in a
+                .store
+                .resendable_profile_contact_decisions(now + 1)
+                .unwrap()
+            {
+                let _ = b.store.record_profile_contact_decision(
+                    &answer.receipt,
+                    &answer.recipient_profile,
+                    now + 1,
+                );
+            }
+            let read = b.store.read_only_snapshot().unwrap();
+            assert_eq!(
+                read.relationship_with(did, now + 1).unwrap().as_str(),
+                "removed"
+            );
+            assert_eq!(
+                resolve_did_route(did, &b.lookup()).unwrap_err(),
+                REMOVED_PROFILE_CONTACT
+            );
+        }
+
         #[tokio::test]
         async fn did_route_resolver_hides_contact_store_errors() {
             let (_root, a, b) = crossed_pair().await;

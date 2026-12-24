@@ -479,6 +479,37 @@ struct AgentDocumentRequest {
     content: Option<String>,
 }
 
+fn is_document_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '%', ':', '\0'])
+}
+
+/// The files in the agent's own Documents that its owner can open here, by
+/// name, at most a hundred. An agent that wrote nothing has no such folder.
+fn agent_document_names(data_dir: &std::path::Path, root: &str) -> anyhow::Result<Vec<String>> {
+    let uri = format!("{}/Documents", root.trim_end_matches('/'));
+    let folder = rooted_localhost_fs_path(data_dir, &uri)
+        .ok_or_else(|| Refused("agent document URI is invalid".into()))?;
+    match std::fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => return Err(Refused("agent documents are not a folder".into()).into()),
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&folder)? {
+        let entry = entry?;
+        let is_file = entry.file_type()?.is_file();
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_file && is_document_name(&name) && !name.starts_with('.') {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.truncate(100);
+    Ok(names)
+}
+
 pub(super) async fn agents_document(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -510,16 +541,16 @@ pub(super) async fn agents_document(
         };
         audit("agent.document.requested", "requested")?;
         let result = (|| -> anyhow::Result<serde_json::Value> {
+            let root = &agent.record.localhost_root;
+            if request.path == "Documents/" && request.content.is_none() {
+                let names = agent_document_names(&state.data_dir, root)?;
+                return Ok(serde_json::json!({"path": request.path, "names": names}));
+            }
             // A direct document name stays within the agent's protected root.
             let name = request
                 .path
                 .strip_prefix("Documents/")
-                .filter(|name| {
-                    !name.is_empty()
-                        && *name != "."
-                        && *name != ".."
-                        && !name.contains(['/', '\\', '%', ':', '\0'])
-                })
+                .filter(|name| is_document_name(name))
                 .ok_or_else(|| Refused("agent document path required".into()))?;
             if name.len() > 255 {
                 return Err(Refused("agent document name too long".into()).into());
@@ -532,7 +563,6 @@ pub(super) async fn agents_document(
                     return Err(Refused("agent task too large".into()).into());
                 }
             }
-            let root = &agent.record.localhost_root;
             let uri = format!("{}/{}", root.trim_end_matches('/'), request.path);
             let path = rooted_localhost_fs_path(&state.data_dir, &uri)
                 .ok_or_else(|| Refused("agent document URI is invalid".into()))?;
@@ -555,10 +585,13 @@ pub(super) async fn agents_document(
                 &path,
             )
             .map_err(|_| {
-                Refused("agent document read refused (missing, invalid or too large)".into())
+                Refused(
+                    "Home could not open this file. It is missing, damaged or too large.".into(),
+                )
             })?;
-            let content = String::from_utf8(bytes)
-                .map_err(|_| Refused("agent document text required".into()))?;
+            let content = String::from_utf8(bytes).map_err(|_| {
+                Refused("This file is not text, so Home cannot show it here.".into())
+            })?;
             Ok(serde_json::json!({"path": request.path, "content": content}))
         })();
         audit(
@@ -1185,6 +1218,10 @@ pub(super) async fn finish_gateway_stop(data_dir: &std::path::Path) {
     {
         tracing::warn!("gateway stop did not finish: {error:#}");
     }
+    // An agent that did not end in time ends with this process, and nobody asks
+    // for what is kept of it.
+    crate::api::agent_plane::let_go(data_dir);
+    crate::resource_bridge::drop_closed_plan_authorities(data_dir, &[]);
 }
 
 pub(super) async fn agents_disable(

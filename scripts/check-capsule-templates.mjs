@@ -56,6 +56,7 @@ assert.ok(read("templates/capsules/component-app/src/lib.rs").includes('world: "
 
 assert.equal(manifests.web.execution, "web-projection");
 assert.equal(manifests.web.runtime_abi, "elastos.runtime-projection/v1");
+assert.match(manifests.web.interfaces[0].methods[0].resource, /^localhost:\/\//);
 assert.ok(exists("templates/capsules/web-app/browser/index.html"));
 assert.ok(exists("templates/capsules/web-app/browser/app.js"));
 

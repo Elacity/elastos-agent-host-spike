@@ -182,10 +182,10 @@ pub(super) struct PeopleContactRequestCreate {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct HomePeopleDiscoverySummary {
+pub(super) struct HomePeopleDiscoverySummary {
     schema: &'static str,
-    configured: bool,
-    enabled: bool,
+    pub(super) configured: bool,
+    pub(super) enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,23 +194,23 @@ struct HomePeopleDiscoverySummary {
     remote_visibility_may_remain_until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_visibility_remaining_seconds: Option<u64>,
-    status: String,
-    status_message: String,
+    pub(super) status: String,
+    pub(super) status_message: String,
     discovered_count: usize,
     #[serde(default)]
-    discovered_peers: Vec<HomePeopleDiscoveryPeerSummary>,
-    request_count: usize,
+    pub(super) discovered_peers: Vec<HomePeopleDiscoveryPeerSummary>,
+    pub(super) request_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct HomePeopleDiscoveryPeerSummary {
-    advertisement_id: String,
-    display_name: String,
+pub(super) struct HomePeopleDiscoveryPeerSummary {
+    pub(super) advertisement_id: String,
+    pub(super) display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handle: Option<String>,
     last_seen_at: u64,
     /// `visible` (no relationship yet), `contact`, `requested` or `pending`.
-    status: &'static str,
+    pub(super) status: &'static str,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -349,9 +349,9 @@ struct HomeServiceAccessRequestSent {
     created_at: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ServicesOfferUpdateRequest {
+pub(crate) struct ServicesOfferUpdateRequest {
     offer_id: String,
     section: String,
     selected: bool,
@@ -382,25 +382,81 @@ pub(super) async fn home_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    match requested_home_summary(&state, &headers).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => home_error_response(err),
+    }
+}
+
+async fn requested_home_summary(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> anyhow::Result<HomeSummaryResponse> {
     let wallet_authority =
-        require_home_active_shell_wallet_authority(&state.data_dir, &headers).ok();
+        require_home_active_shell_wallet_authority(&state.data_dir, headers).ok();
     let signed_in = wallet_authority
         .as_ref()
         .map(RuntimeWalletAuthority::home_launch_context);
-    let summary = build_home_summary(&state, signed_in.as_ref(), wallet_authority.as_ref()).await;
+    let summary = build_home_summary(state, signed_in.as_ref(), wallet_authority.as_ref()).await;
     #[cfg(unix)]
     let summary = match summary {
         Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {
             // Keep the verified session for unlock and CLI approvals. Use the
             // public defaults for all projections that depend on protected data.
-            build_home_summary(&state, signed_in.as_ref(), None).await
+            build_home_summary(state, signed_in.as_ref(), None).await
         }
         result => result,
     };
-    match summary {
-        Ok(summary) => Json(summary).into_response(),
-        Err(err) => home_error_response(err),
+    summary
+}
+
+/// What a sealed Home view shows to the person who sent this request: the same
+/// facts that Home's page gets, as plain words. A locked Home has none to give.
+pub(super) async fn home_view(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<crate::home_view::HomeView, (StatusCode, Json<serde_json::Value>)> {
+    use crate::home_view::{HomeView, HomeViewApp, HomeViewNews};
+    #[cfg(unix)]
+    if crate::home_key_custody::apps_locked(&state.data_dir) {
+        let body = serde_json::json!({
+            "code":"home_locked", "error":"Unlock Home to open this view."
+        });
+        return Err((StatusCode::LOCKED, Json(body)));
     }
+    let summary = requested_home_summary(state, headers)
+        .await
+        .map_err(gateway_internal_error)?;
+    if !summary.authority.signed_in {
+        let body = serde_json::json!({ "error": "Sign in to open this view." });
+        return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
+    let name = summary.identity.profile.map(|profile| profile.display_name);
+    let person = name.or(summary.identity.profile_setup_display_name);
+    let apps = summary.targets.into_iter().map(|app| HomeViewApp {
+        id: app.target,
+        title: app.title,
+        about: app.description,
+    });
+    let mut news = summary.notifications.entries;
+    news.sort_by_key(|entry| (entry.read, std::cmp::Reverse(entry.created_at)));
+    let people = summary.people.contacts.into_iter();
+    let view = HomeView {
+        version: summary.runtime.version.unwrap_or_default(),
+        person: person.unwrap_or_default(),
+        unread: summary.notifications.unread_count,
+        apps: apps.collect(),
+        news: news
+            .into_iter()
+            .map(|entry| HomeViewNews {
+                title: entry.title,
+                text: entry.body,
+                unread: !entry.read,
+            })
+            .collect(),
+        people: people.map(|contact| contact.display_name).collect(),
+    };
+    Ok(view.cut())
 }
 
 async fn build_home_summary(
@@ -419,15 +475,21 @@ async fn build_home_summary(
                         .await
                         .unwrap_or_default()
                 });
+            // An open Home page offers to reload once this names a new version,
+            // and a reload must not meet Home's second start after an update.
+            #[cfg(unix)]
+            let runtime = HomeRuntimeSummary {
+                version: runtime
+                    .version
+                    .filter(|_| !crate::update_controller::home_update_unsettled(&state.data_dir)),
+                ..runtime
+            };
             let contact_authority = contact_authority_to_open_home(
                 &state.data_dir,
                 context,
                 state.collaboration_discovery_service.as_ref(),
             )?;
-            let contact_read = contact_authority
-                .as_ref()
-                .map(|authority| authority.store.read_only_snapshot())
-                .transpose()?;
+            let contact_read = contacts_to_open_home(contact_authority.as_ref());
             apply_profile_people_authority_from_snapshot(
                 &mut home_state.people,
                 contact_read.as_ref(),
@@ -437,6 +499,7 @@ async fn build_home_summary(
                 contact_authority.as_ref(),
                 contact_read.as_ref(),
                 state.community_reads(context),
+                ensure_admin_context(&state.data_dir, context).is_ok(),
                 &mut home_state.notifications,
             )?;
             apply_services_peer_authority_from_snapshot(
@@ -446,6 +509,9 @@ async fn build_home_summary(
                 &mut home_state.services,
             )?;
             apply_home_services_selection(&state.data_dir, context, &mut home_state.services)?;
+            if ensure_admin_context(&state.data_dir, context).is_err() {
+                hide_admin_chat_join_requests(&mut home_state.room);
+            }
             let browser_state = {
                 let data = state.data_dir.clone();
                 let context = context.clone();
@@ -538,18 +604,43 @@ pub(super) async fn people_summary(
             Ok(context) => context,
             Err(err) => return home_error_response(err),
         };
-    let identity = match load_gateway_identity_summary_for_context(&state.data_dir, &context) {
-        Ok(identity) => identity,
-        Err(err) => return home_error_response(err),
-    };
+    match people_for(&state, context).await {
+        Ok(found) => Json(serde_json::json!({
+            "schema": "elastos.people.summary/v1",
+            "identity": found.identity,
+            "profile_id": found.profile_id,
+            "people": found.people,
+            "discovery": found.discovery,
+        }))
+        .into_response(),
+        Err(err) => home_error_response(err),
+    }
+}
+
+/// What People shows to one person.
+pub(super) struct PeopleFound {
+    /// Without this computer's own identity.
+    pub(super) identity: HomeIdentitySummary,
+    /// The local Profile DID, so People can show it and copy it. It is
+    /// deliberately not part of `identity`, which never carries DIDs.
+    pub(super) profile_id: Option<String>,
+    pub(super) people: HomePeopleSummary,
+    pub(super) discovery: HomePeopleDiscoverySummary,
+}
+
+pub(super) async fn people_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+) -> anyhow::Result<PeopleFound> {
+    let identity = load_gateway_identity_summary_for_context(&state.data_dir, &context)?;
     let data_dir = state.data_dir.clone();
     let discovery_service = state.collaboration_discovery_service.clone();
     let presence_snapshot = match state.collaboration_presence_product_port.as_ref() {
         Some(port) => port.authorized_snapshot(now_ts()).await.ok(),
         None => None,
     };
-    let community_names = community_member_names_or_none(&state).await;
-    match tokio::task::spawn_blocking(move || {
+    let community_names = community_member_names_or_none(state).await;
+    tokio::task::spawn_blocking(move || {
         let mut state = home_state(&data_dir);
         let contact_authority =
             contact_authority_to_open_home(&data_dir, &context, discovery_service.as_ref())?;
@@ -568,36 +659,38 @@ pub(super) async fn people_summary(
             let snapshot = authority.store.read_only_snapshot()?;
             stamp_undeliverable_requests(&mut people, &snapshot, service, now)?;
             stamp_community_names(&mut people, &snapshot, &community_names, now)?;
+            let contact_snapshot = snapshot.snapshot()?;
             configured_people_discovery_summary(
                 &service.read_only_status_from_snapshot(&snapshot, &authority.profile, now)?,
                 &contact_relationships(&snapshot, now),
+                contact_snapshot.removed(),
                 now,
             )
         } else {
             unconfigured_people_discovery_summary()
         };
-        // The local Profile DID, so People can show "Your DID" and copy it.
-        // It is deliberately not part of `identity`, which never carries DIDs.
         // It is there without a community service, which contacts need.
         let profile_id = match contact_authority.as_ref() {
             Some(authority) => Some(authority.profile.document().profile_did.clone()),
             None => profile_to_open_home(&data_dir, &context)
                 .map(|profile| profile.document().profile_did.clone()),
         };
-        Ok::<_, anyhow::Error>(serde_json::json!({
-            "schema": "elastos.people.summary/v1",
-            "identity": identity.without_device_identity(),
-            "profile_id": profile_id,
-            "people": people,
-            "discovery": discovery,
-        }))
+        Ok(PeopleFound {
+            identity: identity.without_device_identity(),
+            profile_id,
+            people,
+            discovery,
+        })
     })
-    .await
-    {
-        Ok(Ok(summary)) => Json(summary).into_response(),
-        Ok(Err(err)) => home_error_response(err),
-        Err(err) => home_error_response(anyhow::anyhow!(err)),
-    }
+    .await?
+}
+
+/// The person whose People page sent this request.
+fn people_page_context(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    require_home_launch_token_context(&state.data_dir, headers, PEOPLE_CAPSULE_ID)
 }
 
 pub(super) async fn people_discovery_update(
@@ -605,18 +698,24 @@ pub(super) async fn people_discovery_update(
     headers: HeaderMap,
     Json(body): Json<PeopleDiscoveryUpdateRequest>,
 ) -> Response {
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_discovery_update_for(&state, &context, body.enabled).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) async fn people_discovery_update_for(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    enabled: bool,
+) -> Response {
     let summary = match configured_people_discovery_action(
-        &state,
-        &headers,
+        state,
+        context,
         false,
         move |service, authority, now| async move {
             service
-                .set_enabled(
-                    authority.store.as_ref(),
-                    &authority.profile,
-                    body.enabled,
-                    now,
-                )
+                .set_enabled(authority.store.as_ref(), &authority.profile, enabled, now)
                 .await?;
             service.wake_registered_discovery_now(
                 authority.store.as_ref(),
@@ -638,9 +737,19 @@ pub(super) async fn people_discovery_refresh(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_discovery_refresh_for(&state, &context).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) async fn people_discovery_refresh_for(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> Response {
     let summary = match configured_people_discovery_action(
-        &state,
-        &headers,
+        state,
+        context,
         false,
         |service, authority, now| async move {
             service.wake_registered_discovery_now(
@@ -664,13 +773,25 @@ pub(super) async fn people_discovery_request_create(
     headers: HeaderMap,
     Json(body): Json<PeopleDiscoveryRequestCreate>,
 ) -> Response {
-    let advertisement_id = body.advertisement_id.trim().to_string();
+    let advertisement_id = body.advertisement_id.trim();
     if advertisement_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "Choose someone on Public to add.").into_response();
     }
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_discovery_request_for(&state, &context, advertisement_id).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) async fn people_discovery_request_for(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    advertisement_id: &str,
+) -> Response {
+    let advertisement_id = advertisement_id.to_string();
     let summary = match configured_people_discovery_action(
-        &state,
-        &headers,
+        state,
+        context,
         true,
         move |service, authority, now| async move {
             service
@@ -698,12 +819,18 @@ pub(super) async fn people_contact_remove(
     headers: HeaderMap,
     Json(body): Json<PeopleContactRemoveRequest>,
 ) -> Response {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, PEOPLE_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return home_error_response(err),
-        };
-    let contact_id = body.contact_id.trim().to_string();
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_contact_remove_for(&state, context, &body.contact_id).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) async fn people_contact_remove_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+    contact_id: &str,
+) -> Response {
+    let contact_id = contact_id.trim().to_string();
     if contact_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "missing contact id").into_response();
     }
@@ -782,11 +909,17 @@ pub(super) async fn people_contact_request_create(
     headers: HeaderMap,
     Json(body): Json<PeopleContactRequestCreate>,
 ) -> Response {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, PEOPLE_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return home_error_response(err),
-        };
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_contact_request_for(&state, context, &body.profile_id).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) async fn people_contact_request_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+    profile_id: &str,
+) -> Response {
     let Some(service) = state.collaboration_discovery_service.clone() else {
         return (
             StatusCode::CONFLICT,
@@ -811,11 +944,11 @@ pub(super) async fn people_contact_request_create(
         Ok(Err(err)) => return room_service_error_response(err),
         Err(err) => return room_service_join_error_response(err),
     };
-    let recipient = body.profile_id.trim().to_string();
-    let community_names = community_member_names_or_none(&state).await;
+    let recipient = profile_id.trim().to_string();
+    let community_names = community_member_names_or_none(state).await;
     send_profile_contact_request_response(
         &service,
-        &state,
+        state,
         &community_names,
         &context,
         &authority,
@@ -938,7 +1071,7 @@ pub(super) fn contact_request_answer(
         (Outcome::PendingFromThem { .. }, None) => {
             "They already asked to connect. Open Inbox to answer.".to_string()
         }
-        (Outcome::OwnProfile, _) => "That's your own DID.".to_string(),
+        (Outcome::OwnProfile, _) => "That's your own ID.".to_string(),
     };
     Json(serde_json::json!({
         "status": outcome.status(),
@@ -990,15 +1123,23 @@ fn configured_people_summary_from_snapshot(
         if !seen.insert(requested.recipient_profile_did.clone()) {
             continue;
         }
+        let frozen =
+            frozen_removed_presentation(snapshot.removed(), &requested.recipient_profile_did);
         contacts.push(HomePeopleContactSummary {
             contact_id: home_people_contact_id(&requested.recipient_profile_did),
-            remote_profile_did: Some(requested.recipient_profile_did),
+            remote_profile_did: Some(requested.recipient_profile_did.clone()),
             added_at: requested.created_at,
             conversation_id: None,
             // Empty while this Home holds no signed Profile for them; People
             // then shows the row as Request sent.
-            display_name: requested.display_name.unwrap_or_default(),
-            handle: requested.handle,
+            display_name: frozen
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| requested.display_name.unwrap_or_default()),
+            handle: match frozen {
+                Some((_, handle)) => handle,
+                None => requested.handle,
+            },
             relationship: "requested".to_string(),
             can_message: false,
             device_label: None,
@@ -1104,16 +1245,16 @@ pub(super) fn apply_contact_request_notification_projection(
     data_dir: &std::path::Path,
     contact_authority: Option<&ConfiguredContactAuthority>,
     community: Option<&crate::collaboration_product::CollaborationChatProductPort>,
+    admin: bool,
     notifications: &mut HomeNotificationsSummary,
 ) -> anyhow::Result<()> {
-    let read = contact_authority
-        .map(|authority| authority.store.read_only_snapshot())
-        .transpose()?;
+    let read = contacts_to_open_home(contact_authority);
     apply_contact_request_notification_projection_from_snapshot(
         data_dir,
         contact_authority,
         read.as_ref(),
         community,
+        admin,
         notifications,
     )
 }
@@ -1123,32 +1264,45 @@ fn apply_contact_request_notification_projection_from_snapshot(
     contact_authority: Option<&ConfiguredContactAuthority>,
     read: Option<&crate::collaboration_contact_store::CollaborationContactReadSnapshot<'_>>,
     community: Option<&crate::collaboration_product::CollaborationChatProductPort>,
+    admin: bool,
     notifications: &mut HomeNotificationsSummary,
 ) -> anyhow::Result<()> {
     let contact_store = match (contact_authority, read) {
         (Some(authority), Some(read)) if std::ptr::eq(authority.store.as_ref(), read.store()) => {
             Some(read.store())
         }
+        // Without a readable contact list no request is shown; messages are.
+        (Some(authority), None) => Some(authority.store.as_ref()),
         (None, None) => None,
         _ => anyhow::bail!("Home notification snapshot does not match its contact authority"),
     };
     let pending = match read {
-        Some(read) => read
-            .pending_incoming_requests()?
-            .iter()
-            .map(
-                |request| crate::notifications::PendingContactRequestNotification {
-                    request_hash: request.request_hash().to_string(),
-                    display_name: request.display_name().to_string(),
-                    handle: request.handle().map(ToOwned::to_owned),
-                    created_at: request.created_at(),
-                    expires_at: request.expires_at(),
-                },
-            )
-            .collect::<Vec<_>>(),
+        Some(read) => {
+            let removed = read.snapshot()?.removed().to_vec();
+            read.pending_incoming_requests()?
+                .iter()
+                .map(|request| {
+                    let frozen =
+                        frozen_removed_presentation(&removed, request.requester_profile_did());
+                    crate::notifications::PendingContactRequestNotification {
+                        request_hash: request.request_hash().to_string(),
+                        display_name: frozen
+                            .as_ref()
+                            .map(|(name, _)| name.clone())
+                            .unwrap_or_else(|| request.display_name().to_string()),
+                        handle: match frozen {
+                            Some((_, handle)) => handle,
+                            None => request.handle().map(ToOwned::to_owned),
+                        },
+                        created_at: request.created_at(),
+                        expires_at: request.expires_at(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        }
         None => Vec::new(),
     };
-    let mut summary = crate::notifications::load_summary(data_dir)?;
+    let mut summary = crate::notifications::load_summary_for(data_dir, None, admin)?;
     if let Some(store) = contact_store {
         crate::notifications::project_direct_message_notifications(
             &mut summary,
@@ -1219,6 +1373,18 @@ pub(super) fn contact_authority_to_open_home(
         .transpose()
 }
 
+/// The contact list for what Home and its Inbox show, by the rule of
+/// [`profile_to_open_home`].
+fn contacts_to_open_home(
+    contact_authority: Option<&ConfiguredContactAuthority>,
+) -> Option<crate::collaboration_contact_store::CollaborationContactReadSnapshot<'_>> {
+    contact_authority?
+        .store
+        .read_only_snapshot()
+        .inspect_err(|error| tracing::warn!("Home opens without this person's contacts: {error:#}"))
+        .ok()
+}
+
 pub(super) fn configured_contact_authority_from_profile(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -1273,7 +1439,7 @@ pub(super) fn register_configured_contact_sync_for_context(
 
 async fn configured_people_discovery_action<F, Fut>(
     state: &GatewayState,
-    headers: &HeaderMap,
+    context: &HomeLaunchTokenContext,
     require_configured: bool,
     action: F,
 ) -> Result<HomePeopleDiscoverySummary, Response>
@@ -1289,12 +1455,7 @@ where
         >,
     >,
 {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, headers, PEOPLE_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(error) => return Err(home_error_response(error)),
-        };
-    let presentation = match authenticated_presence_presentation_for_context(state, &context) {
+    let presentation = match authenticated_presence_presentation_for_context(state, context) {
         Ok(presentation) => presentation,
         Err(HomePresenceAuthenticationError::Denied) => {
             return Err((StatusCode::FORBIDDEN, "Public isn’t allowed here.").into_response());
@@ -1323,7 +1484,7 @@ where
     };
     let authority = match load_configured_contact_authority_for_context(
         &state.data_dir,
-        &context,
+        context,
         Some(&service),
     ) {
         Ok(Some(authority)) => authority,
@@ -1338,7 +1499,7 @@ where
         )));
     }
     if let Err(err) =
-        register_configured_contact_sync_for_context(&service, &context, &authority, now)
+        register_configured_contact_sync_for_context(&service, context, &authority, now)
     {
         return Err(home_error_response(err));
     }
@@ -1347,11 +1508,28 @@ where
         .await
         .map_err(home_error_response)?;
     let snapshot = store.read_only_snapshot().map_err(home_error_response)?;
+    let contact_snapshot = snapshot.snapshot().map_err(home_error_response)?;
     Ok(configured_people_discovery_summary(
         &status,
         &contact_relationships(&snapshot, now),
+        contact_snapshot.removed(),
         now,
     ))
+}
+
+pub(super) fn frozen_removed_presentation(
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+    profile_did: &str,
+) -> Option<(String, Option<String>)> {
+    removed
+        .iter()
+        .find(|contact| contact.remote_profile_did() == profile_did)
+        .map(|contact| {
+            (
+                contact.display_name().to_string(),
+                contact.handle().map(str::to_string),
+            )
+        })
 }
 
 /// Each visible person carries their relationship (`visible` when there is
@@ -1359,19 +1537,29 @@ where
 fn configured_people_discovery_summary(
     status: &crate::collaboration_discovery_runtime::CollaborationDiscoveryStatus,
     relationships: &ContactRelationships,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
     now: u64,
 ) -> HomePeopleDiscoverySummary {
     let discovered_peers = status
         .visible_people()
         .iter()
-        .map(|person| HomePeopleDiscoveryPeerSummary {
-            advertisement_id: person.advertisement_id().to_string(),
-            display_name: person.display_name().to_string(),
-            handle: person.handle().map(str::to_string),
-            last_seen_at: person.last_seen_at(),
-            status: relationships
-                .get(person.profile_did())
-                .map_or("visible", |(relationship, _)| *relationship),
+        .map(|person| {
+            let frozen = frozen_removed_presentation(removed, person.profile_did());
+            HomePeopleDiscoveryPeerSummary {
+                advertisement_id: person.advertisement_id().to_string(),
+                display_name: frozen
+                    .as_ref()
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| person.display_name().to_string()),
+                handle: match frozen {
+                    Some((_, handle)) => handle,
+                    None => person.handle().map(str::to_string),
+                },
+                last_seen_at: person.last_seen_at(),
+                status: relationships
+                    .get(person.profile_did())
+                    .map_or("visible", |(relationship, _)| *relationship),
+            }
         })
         .collect::<Vec<_>>();
     let request_count = status.incoming_requests().len();
@@ -1452,27 +1640,34 @@ pub(super) async fn home_v2_frame(
     headers: HeaderMap,
     Query(query): Query<HomeFrameQuery>,
 ) -> Response {
-    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
-    {
-        Ok(context) => context,
-        Err(err) => return home_error_response(err),
-    };
     // A signed-in Guest reads the frame of
     // the principal on this token. The route does not substitute another
     // principal from the query. A proof binding that does not load is refused.
-    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, reason).into_response();
-    }
+    let reader = || {
+        let (context, token) = gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+            .map_err(|err| Box::new(home_error_response(err)))?;
+        match home_frame_binding_refusal(&state.data_dir, &context) {
+            Some(reason) => Err(Box::new((StatusCode::FORBIDDEN, reason).into_response())),
+            None => Ok((context, token)),
+        }
+    };
+    let (context, token) = match reader() {
+        Ok(reader) => reader,
+        Err(refusal) => return *refusal,
+    };
     let app = query.app.unwrap_or_default();
+    #[cfg(unix)]
+    super::super::home_door::looked_at(&state.data_dir, context.principal_id(), &app);
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
         managed_frame_nodes(&state.data_dir, &context, &token, &app, query.after).await
     };
-    if query.after.is_some() {
-        // The sign-in can end while this read waits, so ask the same gate again.
-        if let Err(err) = gateway_home_token::require_frame_launch(&state.data_dir, &headers) {
-            return home_error_response(err);
+    // A read can wait for the app and does not hear of a sign-out meanwhile, so
+    // the same gate is asked again. Whoever signed out or was removed gets none.
+    if query.after.is_some() || revision != 0 || !nodes.is_empty() {
+        if let Err(refusal) = reader() {
+            return *refusal;
         }
     }
     (
@@ -1557,6 +1752,23 @@ async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
         Ok(input) => input,
         Err(refusal) => return refusal.into_response(),
     };
+    let named = serde_json::to_value(&input).unwrap_or_default();
+    let sent = send_frame_input(state, &context, &token, &input, kind);
+    match (kind, named["app"].as_str(), named["action"].as_str()) {
+        ("press", Some(app), Some(action)) => {
+            noting_extraction(&state.data_dir, &context, app, action, sent).await
+        }
+        _ => sent.await,
+    }
+}
+
+async fn send_frame_input(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    token: &str,
+    input: &impl serde::Serialize,
+    kind: &str,
+) -> Response {
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1568,7 +1780,7 @@ async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
         return unavailable();
     };
     let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
+        frame_shell(&coords.api_url, &coords.attach_secret, context, token).await
     else {
         return unavailable();
     };
@@ -1583,7 +1795,7 @@ async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
             crate::api::routes::PICKER_SESSION_HEADER,
             context.session_id(),
         )
-        .json(&input)
+        .json(input)
         .send()
         .await
     else {
@@ -1641,12 +1853,52 @@ pub(super) async fn home_v2_press(
     if request.app.is_empty() || request.app.len() > 128 {
         return (StatusCode::BAD_REQUEST, "invalid app").into_response();
     }
+    let pressed = forward_press(&state, &context, &token, &request);
+    let (app, action) = (&request.app, &request.action);
+    noting_extraction(&state.data_dir, &context, app, action, pressed).await
+}
+
+/// A press that confirms on Home's page that Archive may copy files out. Home
+/// notes it before the app hears of it, and forgets it when the app did not.
+pub(in crate::api) async fn noting_extraction(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    app: &str,
+    action: &str,
+    pressed: impl Future<Output = Response>,
+) -> Response {
+    #[cfg(unix)]
+    {
+        use super::super::home_door::with_archives;
+        use super::super::opened_archives::EXTRACT_ACTION;
+        let archives = with_archives(data_dir, |archives| archives.is_archive(app));
+        if action == EXTRACT_ACTION && archives == Some(true) {
+            let person = context.principal_id();
+            with_archives(data_dir, |archives| archives.confirm(person));
+            let response = pressed.await;
+            if !response.status().is_success() {
+                with_archives(data_dir, |archives| archives.take_back(person));
+            }
+            return response;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (data_dir, context, app, action);
+    pressed.await
+}
+
+async fn forward_press(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    token: &str,
+    request: &crate::api::routes::ResidentPressRequest,
+) -> Response {
     let Some(coords) = frame_coords(&state.data_dir) else {
         return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
+            frame_shell(&coords.api_url, &coords.attach_secret, context, token).await
         else {
             return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
         };
@@ -1656,7 +1908,7 @@ pub(super) async fn home_v2_press(
                 coords.api_url.trim_end_matches('/')
             ))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .json(&request)
+            .json(request)
             .send()
             .await
         else {
@@ -2254,6 +2506,7 @@ mod discovery_summary_tests {
                 ],
             ),
             &ContactRelationships::new(),
+            &[],
             100,
         );
 
@@ -2293,6 +2546,7 @@ mod discovery_summary_tests {
                 Vec::new(),
             ),
             &relationships,
+            &[],
             100,
         );
 
@@ -2332,6 +2586,7 @@ mod discovery_summary_tests {
                 Vec::new(),
             ),
             &ContactRelationships::new(),
+            &[],
             100,
         );
 
@@ -2359,6 +2614,7 @@ mod discovery_summary_tests {
                 Vec::new(),
             ),
             &ContactRelationships::new(),
+            &[],
             100,
         );
 
@@ -2381,6 +2637,7 @@ mod discovery_summary_tests {
             )
             .with_connecting_for_test(),
             &ContactRelationships::new(),
+            &[],
             100,
         );
 
@@ -2410,6 +2667,7 @@ mod discovery_summary_tests {
                 ],
             ),
             &ContactRelationships::new(),
+            &[],
             100,
         );
 
@@ -2422,6 +2680,41 @@ mod discovery_summary_tests {
         assert_eq!(json["request_count"], 1);
         assert!(json.get("pending_request_count").is_none());
         assert!(json.get("requests").is_none());
+    }
+
+    #[test]
+    fn public_discovery_keeps_a_removed_contact_frozen_name_and_handle() {
+        let removed = [
+            crate::collaboration_contact_store::CollaborationRemovedContact::for_test_with_handle(
+                "did:key:test-ad-123",
+                "Remote",
+                "remote",
+            ),
+        ];
+        let summary = configured_people_discovery_summary(
+            &crate::collaboration_discovery_runtime::CollaborationDiscoveryStatus::test_new(
+                true,
+                true,
+                Some(120),
+                None,
+                vec![
+                    crate::collaboration_discovery_runtime::DiscoveryVisiblePerson::test_new(
+                        "ad-123",
+                        "Remote Renamed",
+                        Some("renamed".to_string()),
+                        100,
+                        120,
+                    ),
+                ],
+                Vec::new(),
+            ),
+            &ContactRelationships::new(),
+            &removed,
+            100,
+        );
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["discovered_peers"][0]["display_name"], "Remote");
+        assert_eq!(json["discovered_peers"][0]["handle"], "remote");
     }
 
     const CONFIGURED_NETWORK: &str = "people-summary-contact-store-test";
@@ -2891,6 +3184,7 @@ mod discovery_summary_tests {
             Some(&authority),
             Some(&response_read),
             None,
+            true,
             &mut notifications,
         )
         .unwrap();
@@ -2944,6 +3238,7 @@ mod discovery_summary_tests {
             Some(&authority),
             Some(&response_read),
             None,
+            true,
             &mut notifications,
         )
         .unwrap();
@@ -3005,6 +3300,385 @@ mod discovery_summary_tests {
     }
 
     #[test]
+    fn inbox_presence_and_room_keep_a_removed_contact_frozen_after_rename() {
+        let now = now_ts();
+        let fixture = configured_people_fixture();
+        let (remote_profile_key, _) = generate_keypair();
+        let remote_device_did = crate::crypto::encode_signing_key_did(&fixture.remote_key);
+        let remote_profile =
+            crate::collaboration_profile_authority::signed_profile_document_for_test(
+                &remote_profile_key,
+                "Remote",
+                Some("remote"),
+                1,
+                None,
+                now,
+                vec![remote_device_did.clone()],
+            )
+            .unwrap();
+        let remote_advertisement = signed_discovery_message(
+            &fixture.remote_key,
+            &remote_profile.document().profile_did,
+            COLLABORATION_DISCOVERY_DIRECTORY_ID,
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Conversation,
+                id: COLLABORATION_DISCOVERY_DIRECTORY_ID.to_string(),
+            },
+            COLLABORATION_DISCOVERY_ADVERTISEMENT_PAYLOAD_TYPE,
+            serde_json::to_value(CollaborationDiscoveryAdvertisementPayload {
+                signed_profile: remote_profile.signed_envelope().clone(),
+            })
+            .unwrap(),
+            now..now + COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS,
+        );
+        let request = outgoing_request_with_profile(
+            &fixture.local_key,
+            &fixture.local_profile,
+            &remote_profile.document().profile_did,
+            &collaboration_message_envelope_sha256(&remote_advertisement),
+            now + 1,
+        );
+        fixture
+            .store
+            .record_outgoing_contact_request(&request, &remote_advertisement, now + 1)
+            .unwrap();
+        fixture
+            .store
+            .record_contact_decision_receipt(
+                &decision_receipt(
+                    &fixture.remote_key,
+                    &request,
+                    now + 2,
+                    CollaborationContactDecision::Accepted,
+                    &remote_profile.document().profile_did,
+                ),
+                now + 2,
+            )
+            .unwrap();
+        let revocation = signed_discovery_message(
+            &fixture.local_key,
+            &fixture.local_profile.document().profile_did,
+            &crate::collaboration_contact_store::stable_direct_conversation_id(
+                CONFIGURED_NETWORK,
+                fixture.local_profile.document().profile_did.as_str(),
+                &remote_profile.document().profile_did,
+            )
+            .unwrap(),
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Profile,
+                id: remote_profile.document().profile_did.clone(),
+            },
+            crate::collaboration_discovery::COLLABORATION_CONTACT_REVOCATION_PAYLOAD_TYPE,
+            canonical_test_payload_value(
+                &crate::collaboration_discovery::CollaborationContactRevocationPayload {
+                    revoking_profile_did: fixture.local_profile.document().profile_did.clone(),
+                    revoked_profile_did: remote_profile.document().profile_did.clone(),
+                    end_verb: crate::collaboration_discovery::COLLABORATION_CONTACT_END_VERB_REMOVE
+                        .to_string(),
+                    removed_at: now + 3,
+                },
+            )
+            .unwrap(),
+            now + 3
+                ..now
+                    + 3
+                    + crate::collaboration_discovery::COLLABORATION_CONTACT_REVOCATION_TTL_SECS,
+        );
+        fixture
+            .store
+            .record_local_contact_revocation(&revocation, &fixture.local_profile, now + 3)
+            .unwrap();
+        let previous_hash = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(
+                serde_json::to_vec(remote_profile.signed_envelope()).unwrap()
+            ))
+        );
+        let renamed = crate::collaboration_profile_authority::signed_profile_document_for_test(
+            &remote_profile_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&previous_hash),
+            now + 6,
+            vec![remote_device_did],
+        )
+        .unwrap();
+        let local_advertisement = signed_discovery_message(
+            &fixture.local_key,
+            &fixture.local_profile.document().profile_did,
+            COLLABORATION_DISCOVERY_DIRECTORY_ID,
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Conversation,
+                id: COLLABORATION_DISCOVERY_DIRECTORY_ID.to_string(),
+            },
+            COLLABORATION_DISCOVERY_ADVERTISEMENT_PAYLOAD_TYPE,
+            serde_json::to_value(CollaborationDiscoveryAdvertisementPayload {
+                signed_profile: fixture.local_profile.signed_envelope().clone(),
+            })
+            .unwrap(),
+            now + 6..now + 6 + COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS,
+        );
+        fixture
+            .store
+            .store_local_advertisement(&local_advertisement, now + 6)
+            .unwrap();
+        let incoming = outgoing_request_with_profile(
+            &fixture.remote_key,
+            &renamed,
+            &fixture.local_profile.document().profile_did,
+            &collaboration_message_envelope_sha256(&local_advertisement),
+            now + 6,
+        );
+        fixture
+            .store
+            .record_incoming_contact_request(&incoming, now + 6)
+            .unwrap();
+        let read = fixture.store.read_only_snapshot().unwrap();
+        let pending = read.pending_incoming_requests().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].display_name(), "Remote Renamed");
+        assert_eq!(pending[0].handle(), Some("renamed"));
+        let authority = ConfiguredContactAuthority {
+            profile: fixture.local_profile.clone(),
+            store: fixture.store.clone(),
+        };
+        let mut notifications = HomeNotificationsSummary::default();
+        apply_contact_request_notification_projection_from_snapshot(
+            fixture.store.data_root(),
+            Some(&authority),
+            Some(&read),
+            None,
+            true,
+            &mut notifications,
+        )
+        .unwrap();
+        let projected = serde_json::to_value(&notifications).unwrap();
+        let title = projected["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "contact_request")
+            .unwrap()["title"]
+            .as_str()
+            .unwrap();
+        assert_eq!(title, "Remote (@remote) wants to add you");
+        let contact_snapshot = read.snapshot().unwrap();
+        let removed = contact_snapshot.removed();
+        assert_eq!(removed[0].display_name(), "Remote");
+        assert_eq!(removed[0].handle(), Some("remote"));
+        let presence =
+            crate::collaboration_presence::CollaborationPresenceSnapshot::for_test(vec![
+                crate::collaboration_presence::CollaborationPresenceSnapshotRecord::for_test_named(
+                    removed[0].remote_profile_did(),
+                    "Remote Renamed",
+                    Some("renamed"),
+                    now + 6,
+                    now + 50,
+                ),
+            ]);
+        let cards = gateway_room::participant_card_directory(
+            Some(&read),
+            Some(&presence),
+            Some(fixture.local_profile.document().profile_did.as_str()),
+        )
+        .unwrap();
+        assert!(
+            !cards.present.contains_key(removed[0].remote_profile_did()),
+            "a removed contact's later presence does not put them back in Community"
+        );
+        let object_uri = format!(
+            "{}/.AppData/ElastOS/People/contact-state.json",
+            fixture.store.localhost_root()
+        );
+        let path = rooted_localhost_fs_path(fixture.store.data_root(), &object_uri).unwrap();
+        crate::auth::write_protected_principal_root_object(
+            fixture.store.data_root(),
+            fixture.store.principal_id(),
+            fixture.store.localhost_root(),
+            &object_uri,
+            &path,
+            b"{}",
+        )
+        .unwrap();
+        assert!(removed_contacts_for_presence(Some(&authority)).is_err());
+        assert!(fixture.store.read_only_snapshot().is_err());
+    }
+
+    #[test]
+    fn people_keeps_a_removed_contact_frozen_name_on_an_outgoing_rerequest() {
+        let now = now_ts();
+        let fixture = configured_people_fixture();
+        let (remote_profile_key, _) = generate_keypair();
+        let remote_device_did = crate::crypto::encode_signing_key_did(&fixture.remote_key);
+        let remote_profile =
+            crate::collaboration_profile_authority::signed_profile_document_for_test(
+                &remote_profile_key,
+                "Remote",
+                Some("remote"),
+                1,
+                None,
+                now,
+                vec![remote_device_did.clone()],
+            )
+            .unwrap();
+        let remote_advertisement = signed_discovery_message(
+            &fixture.remote_key,
+            &remote_profile.document().profile_did,
+            COLLABORATION_DISCOVERY_DIRECTORY_ID,
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Conversation,
+                id: COLLABORATION_DISCOVERY_DIRECTORY_ID.to_string(),
+            },
+            COLLABORATION_DISCOVERY_ADVERTISEMENT_PAYLOAD_TYPE,
+            serde_json::to_value(CollaborationDiscoveryAdvertisementPayload {
+                signed_profile: remote_profile.signed_envelope().clone(),
+            })
+            .unwrap(),
+            now..now + COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS,
+        );
+        let request = outgoing_request_with_profile(
+            &fixture.local_key,
+            &fixture.local_profile,
+            &remote_profile.document().profile_did,
+            &collaboration_message_envelope_sha256(&remote_advertisement),
+            now + 1,
+        );
+        fixture
+            .store
+            .record_outgoing_contact_request(&request, &remote_advertisement, now + 1)
+            .unwrap();
+        let first_request =
+            configured_people_summary_from_snapshot(&fixture.store.read_only_snapshot().unwrap())
+                .unwrap();
+        assert_eq!(first_request.contacts[0].relationship, "requested");
+        assert_eq!(first_request.contacts[0].display_name, "Remote");
+        fixture
+            .store
+            .record_contact_decision_receipt(
+                &decision_receipt(
+                    &fixture.remote_key,
+                    &request,
+                    now + 2,
+                    CollaborationContactDecision::Accepted,
+                    &remote_profile.document().profile_did,
+                ),
+                now + 2,
+            )
+            .unwrap();
+        let revocation = signed_discovery_message(
+            &fixture.local_key,
+            &fixture.local_profile.document().profile_did,
+            &crate::collaboration_contact_store::stable_direct_conversation_id(
+                CONFIGURED_NETWORK,
+                fixture.local_profile.document().profile_did.as_str(),
+                &remote_profile.document().profile_did,
+            )
+            .unwrap(),
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Profile,
+                id: remote_profile.document().profile_did.clone(),
+            },
+            crate::collaboration_discovery::COLLABORATION_CONTACT_REVOCATION_PAYLOAD_TYPE,
+            canonical_test_payload_value(
+                &crate::collaboration_discovery::CollaborationContactRevocationPayload {
+                    revoking_profile_did: fixture.local_profile.document().profile_did.clone(),
+                    revoked_profile_did: remote_profile.document().profile_did.clone(),
+                    end_verb: crate::collaboration_discovery::COLLABORATION_CONTACT_END_VERB_REMOVE
+                        .to_string(),
+                    removed_at: now + 3,
+                },
+            )
+            .unwrap(),
+            now + 3
+                ..now
+                    + 3
+                    + crate::collaboration_discovery::COLLABORATION_CONTACT_REVOCATION_TTL_SECS,
+        );
+        fixture
+            .store
+            .record_local_contact_revocation(&revocation, &fixture.local_profile, now + 3)
+            .unwrap();
+        let previous_hash = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(
+                serde_json::to_vec(remote_profile.signed_envelope()).unwrap()
+            ))
+        );
+        let renamed = crate::collaboration_profile_authority::signed_profile_document_for_test(
+            &remote_profile_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&previous_hash),
+            now + 6,
+            vec![remote_device_did],
+        )
+        .unwrap();
+        let renamed_advertisement = signed_discovery_message(
+            &fixture.remote_key,
+            &renamed.document().profile_did,
+            COLLABORATION_DISCOVERY_DIRECTORY_ID,
+            CollaborationRecipient {
+                kind: CollaborationRecipientKind::Conversation,
+                id: COLLABORATION_DISCOVERY_DIRECTORY_ID.to_string(),
+            },
+            COLLABORATION_DISCOVERY_ADVERTISEMENT_PAYLOAD_TYPE,
+            serde_json::to_value(CollaborationDiscoveryAdvertisementPayload {
+                signed_profile: renamed.signed_envelope().clone(),
+            })
+            .unwrap(),
+            now + 6..now + 6 + COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS,
+        );
+        let rerequest = outgoing_request_with_profile(
+            &fixture.local_key,
+            &fixture.local_profile,
+            &renamed.document().profile_did,
+            &collaboration_message_envelope_sha256(&renamed_advertisement),
+            now + 7,
+        );
+        fixture
+            .store
+            .record_outgoing_contact_request(&rerequest, &renamed_advertisement, now + 7)
+            .unwrap();
+        let outgoing = fixture
+            .store
+            .read_only_snapshot()
+            .unwrap()
+            .outgoing_pending_requests(now + 7)
+            .unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].display_name.as_deref(), Some("Remote Renamed"));
+        let mut people =
+            configured_people_summary_from_snapshot(&fixture.store.read_only_snapshot().unwrap())
+                .unwrap();
+        let presence =
+            crate::collaboration_presence::CollaborationPresenceSnapshot::for_test(vec![
+                crate::collaboration_presence::CollaborationPresenceSnapshotRecord::for_test(
+                    remote_profile.document().profile_did.as_str(),
+                    now + 7,
+                    now + 40,
+                ),
+            ]);
+        stamp_contact_reachability(&mut people, &presence, now + 7);
+        let row = people
+            .contacts
+            .iter()
+            .find(|contact| {
+                contact.remote_profile_did.as_deref()
+                    == Some(remote_profile.document().profile_did.as_str())
+            })
+            .unwrap();
+        assert_eq!(row.relationship, "requested");
+        assert_eq!(row.display_name, "Remote");
+        assert_eq!(row.handle.as_deref(), Some("remote"));
+        assert_eq!(
+            row.reachable, None,
+            "a removed contact's outgoing re-request does not carry presence"
+        );
+    }
+
+    #[test]
     fn home_contact_read_refuses_foreign_authority_and_principal_root() {
         let fixture = configured_people_fixture();
         let foreign = configured_people_fixture();
@@ -3019,6 +3693,7 @@ mod discovery_summary_tests {
             Some(&authority),
             Some(&read),
             None,
+            true,
             &mut notifications,
         )
         .is_err());
@@ -3119,7 +3794,13 @@ fn stamp_contact_reachability(
         let Some(profile_did) = contact.remote_profile_did.as_deref() else {
             continue;
         };
-        contact.reachable = Some(profile_reachable(snapshot, profile_did, now));
+        if contact.relationship == "removed" || contact.relationship == "removed_you" {
+            contact.reachable = Some(false);
+            continue;
+        }
+        if contact.relationship == "connected" {
+            contact.reachable = Some(profile_reachable(snapshot, profile_did, now));
+        }
     }
 }
 
@@ -3243,6 +3924,11 @@ fn apply_services_peer_authority_from_snapshot(
     services: &mut HomeServicesSummary,
 ) -> anyhow::Result<()> {
     let contacts = home_services_peer_contacts_state_from_snapshot(context, read)?;
+    services.contact_names = contacts
+        .contacts
+        .values()
+        .map(|contact| (contact.contact_id.clone(), contact.display_name.clone()))
+        .collect();
     let mut remote_offers = contacts
         .contacts
         .values()
@@ -3281,11 +3967,17 @@ pub(super) async fn people_profile_update(
     headers: HeaderMap,
     Json(req): Json<PeopleProfileUpdateRequest>,
 ) -> Response {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, PEOPLE_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return home_error_response(err),
-        };
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_profile_update_for(&state, context, &req.display_name),
+        Err(err) => home_error_response(err),
+    }
+}
+
+pub(super) fn people_profile_update_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+    display_name: &str,
+) -> Response {
     if let Err(err) =
         crate::collaboration_profile_authority::require_profile_authority_passkey_binding(
             &state.data_dir,
@@ -3297,7 +3989,7 @@ pub(super) async fn people_profile_update(
     }
     if let Err(err) = crate::collaboration_profile_authority::validate_profile_authority_update(
         &state.data_dir,
-        &req.display_name,
+        display_name,
         None,
     ) {
         return home_error_response(err);
@@ -3319,10 +4011,10 @@ pub(super) async fn people_profile_update(
                     .ok_or_else(|| anyhow::anyhow!("Profile requires passkey authority"))?,
             )?;
             crate::api::auth_gateway::initialize_local_profile(
-                &state,
+                state,
                 &principal,
                 context.session_id(),
-                &req.display_name,
+                display_name,
             )?;
             let auth_dir = home_launch_auth_data_dir(&state.data_dir);
             crate::principal_did::bind_active(&auth_dir, context.session_id()).map(|_| ())
@@ -3343,14 +4035,14 @@ pub(super) async fn people_profile_update(
     }
     if existing_profile
         .as_ref()
-        .is_some_and(|profile| profile.document().display_name == req.display_name.trim())
+        .is_some_and(|profile| profile.document().display_name == display_name.trim())
     {
         return match load_gateway_identity_summary_for_context(&state.data_dir, &context) {
             Ok(identity) => Json(identity.without_device_identity()).into_response(),
             Err(err) => home_error_response(err),
         };
     }
-    match update_profile_for_context(&state.data_dir, &context, &req.display_name) {
+    match update_profile_for_context(&state.data_dir, &context, display_name) {
         Ok(identity) => {
             refresh_runtime_owned_contexts_after_profile_change(
                 &state.data_dir,
@@ -3360,6 +4052,12 @@ pub(super) async fn people_profile_update(
         }
         Err(err) => home_error_response(err),
     }
+}
+
+/// The error of a person who has no Profile yet, as sharing gives it.
+#[cfg(test)]
+pub(super) fn sharing_needs_a_profile_for_test() -> anyhow::Error {
+    ProfileRequiredError(PROFILE_REQUIRED_SERVICES_MESSAGE).into()
 }
 
 fn home_services_mutation_lock(data_dir: &std::path::Path) -> anyhow::Result<Arc<Mutex<()>>> {
@@ -3379,19 +4077,17 @@ fn home_services_mutation_lock(data_dir: &std::path::Path) -> anyhow::Result<Arc
     Ok(lock)
 }
 
-pub(super) async fn services_summary(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-) -> Response {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, SERVICES_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return home_error_response(err),
-        };
-    let data_dir = state.data_dir.clone();
-    let discovery_service = state.collaboration_discovery_service.clone();
-    let provider_registry = state.provider_registry.clone();
-    match tokio::task::spawn_blocking(move || {
+/// Everything `context` shares, and everything their contacts could share or
+/// have shared with them.
+pub(super) async fn sharing_summary(
+    data_dir: std::path::PathBuf,
+    context: HomeLaunchTokenContext,
+    discovery_service: Option<
+        crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    >,
+    provider_registry: Option<Arc<ProviderRegistry>>,
+) -> anyhow::Result<HomeServicesSummary> {
+    tokio::task::spawn_blocking(move || {
         if let Err(err) = home_services_sync_access_decisions(
             &data_dir,
             &context,
@@ -3414,28 +4110,20 @@ pub(super) async fn services_summary(
             &mut home_state.services,
         )?;
         apply_home_services_selection(&data_dir, &context, &mut home_state.services)?;
-        Ok::<_, anyhow::Error>(home_state.services)
+        Ok(home_state.services)
     })
-    .await
-    {
-        Ok(Ok(services)) => Json(services).into_response(),
-        Ok(Err(err)) => home_error_response(err),
-        Err(err) => home_error_response(anyhow::anyhow!(err)),
-    }
+    .await?
 }
 
-pub(super) async fn services_offer_update(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(req): Json<ServicesOfferUpdateRequest>,
-) -> Response {
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, SERVICES_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return home_error_response(err),
-        };
-    let data_dir = state.data_dir.clone();
-    let discovery_service = state.collaboration_discovery_service.clone();
+/// One change to what `context` shares, or to what they ask a contact for.
+pub(super) async fn change_sharing(
+    data_dir: std::path::PathBuf,
+    context: HomeLaunchTokenContext,
+    discovery_service: Option<
+        crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    >,
+    req: ServicesOfferUpdateRequest,
+) -> anyhow::Result<HomeServicesSummary> {
     let _model_share_guard = if req.section.trim() == "mine" {
         Some(
             super::gateway_model_service::model_share_gate()
@@ -3445,7 +4133,7 @@ pub(super) async fn services_offer_update(
     } else {
         None
     };
-    match tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mutation_lock = home_services_mutation_lock(&data_dir)?;
         let _guard = mutation_lock
             .lock()
@@ -3650,14 +4338,9 @@ pub(super) async fn services_offer_update(
         services_state.updated_at = now_ts();
         home_save_services_selection_state(&data_dir, &context, &services_state)?;
         apply_home_services_selection(&data_dir, &context, &mut home_state.services)?;
-        Ok::<_, anyhow::Error>(home_state.services)
+        Ok(home_state.services)
     })
-    .await
-    {
-        Ok(Ok(services)) => Json(services).into_response(),
-        Ok(Err(err)) => home_error_response(err),
-        Err(err) => home_error_response(anyhow::anyhow!(err)),
-    }
+    .await?
 }
 
 fn home_services_selection_state_uri(context: &HomeLaunchTokenContext) -> String {
@@ -4011,6 +4694,241 @@ fn home_services_local_model_shared(
     Ok(home_services_selection_state(data_dir, context)?
         .local_offer_ids
         .contains(super::MODEL_LOCAL_OFFER))
+}
+
+pub(super) const SHARED_MODELS_UNREADABLE: &str = "Home cannot read which models are shared.";
+
+/// A share state file as System reports it. Only a file that is not there
+/// means nothing was saved; any other file must be whole and this account's.
+fn strict_share_state<T: serde::de::DeserializeOwned>(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    uri: &str,
+    path: &std::path::Path,
+    max_bytes: usize,
+    owner_and_schema: impl Fn(&T) -> (&str, &str, &str),
+    schema: &str,
+) -> anyhow::Result<Option<T>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_file(), "share state is not a regular file");
+            // Refused before a byte is read. Encrypted, a file of `max_bytes`
+            // takes 4/3 of that and a short label.
+            anyhow::ensure!(
+                metadata.len() <= 2 * max_bytes as u64,
+                "share state is too large"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let raw =
+        crate::auth::read_principal_root_object_resolved(data_dir, context.root(), uri, path)?;
+    anyhow::ensure!(raw.len() <= max_bytes, "share state is too large");
+    let state: T = serde_json::from_slice(&raw)?;
+    let (principal_id, localhost_root, saved_schema) = owner_and_schema(&state);
+    anyhow::ensure!(
+        principal_id == context.principal_id() && localhost_root == context.root().localhost_root(),
+        "share state belongs to another account"
+    );
+    // The other readers accept a blank schema, so a share in such a file is live.
+    anyhow::ensure!(
+        saved_schema.trim().is_empty() || saved_schema == schema,
+        "share state has another format"
+    );
+    Ok(Some(state))
+}
+
+fn strict_services_selection_state(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<HomeServicesSelectionState> {
+    Ok(strict_share_state(
+        data_dir,
+        context,
+        &home_services_selection_state_uri(context),
+        &home_services_selection_state_path(data_dir, context)?,
+        HOME_SERVICES_STATE_MAX_BYTES,
+        |state: &HomeServicesSelectionState| {
+            (&state.principal_id, &state.localhost_root, &state.schema)
+        },
+        HOME_SERVICES_STATE_SCHEMA,
+    )?
+    .unwrap_or_else(|| home_services_default_selection_state(context)))
+}
+
+fn strict_services_requests_state(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<HomeServicesRequestsState> {
+    Ok(strict_share_state(
+        data_dir,
+        context,
+        &home_services_requests_state_uri(context),
+        &home_services_requests_state_path(data_dir, context)?,
+        HOME_SERVICES_REQUESTS_MAX_BYTES,
+        |state: &HomeServicesRequestsState| {
+            (&state.principal_id, &state.localhost_root, &state.schema)
+        },
+        HOME_SERVICES_REQUESTS_SCHEMA,
+    )?
+    .unwrap_or_else(|| home_services_default_requests_state(context)))
+}
+
+fn model_share_accounts(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<crate::auth::PrincipalRecord>> {
+    let principals = crate::auth::active_passkey_principals(data_dir)?;
+    anyhow::ensure!(principals.len() <= 64, "{SHARED_MODELS_UNREADABLE}");
+    Ok(passkey_principals_once(principals)
+        .into_iter()
+        .map(|(principal, _)| principal)
+        .collect())
+}
+
+fn model_share_account_contexts(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<HomeLaunchTokenContext>> {
+    model_share_accounts(data_dir)?
+        .into_iter()
+        .map(|principal| stored_passkey_principal_context(data_dir, &principal))
+        .collect()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct SystemSharedModelLine {
+    id: String,
+    name: String,
+    people: usize,
+    can_stop: bool,
+}
+
+fn current_model_grant(record: &HomeServiceAccessRequestRecord, now: u64) -> bool {
+    record.status == "approved"
+        && record.service_kind == super::MODEL_SERVICE_KIND
+        && record
+            .grant_expires_at
+            .is_some_and(|expires_at| expires_at > now)
+}
+
+fn grant_person_key(record: &HomeServiceAccessRequestRecord) -> String {
+    record
+        .requester_principal_id
+        .as_deref()
+        .or(record.requester_did.as_deref())
+        .unwrap_or(record.request_id.as_str())
+        .to_string()
+}
+
+/// Home's list decides. Only a grant for a connection that has left the list
+/// falls back to the ids Home gives its own hosted connections.
+fn grant_is_hosted(
+    record: &HomeServiceAccessRequestRecord,
+    listed: &BTreeMap<String, bool>,
+) -> bool {
+    record
+        .requested_model_offer_id
+        .iter()
+        .chain(&record.approved_offer_ids)
+        .any(|id| {
+            listed
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| crate::api::model_provider_config::is_hosted_offer_id(id))
+        })
+}
+
+fn grant_matches_hosted(record: &HomeServiceAccessRequestRecord, offer_id: &str) -> bool {
+    record.requested_model_offer_id.as_deref() == Some(offer_id)
+        || record.approved_offer_ids.contains(offer_id)
+}
+
+fn collect_shared_model_people(
+    data_dir: &std::path::Path,
+    contexts: &[HomeLaunchTokenContext],
+    listed: &BTreeMap<String, bool>,
+    hosted_offer_id: Option<&str>,
+) -> anyhow::Result<usize> {
+    let now = now_ts();
+    let mut people = BTreeSet::new();
+    for context in contexts {
+        let state = strict_services_requests_state(data_dir, context)?;
+        for record in state.requests.values() {
+            if !current_model_grant(record, now) {
+                continue;
+            }
+            let matches = match hosted_offer_id {
+                Some(offer_id) => grant_matches_hosted(record, offer_id),
+                None => !grant_is_hosted(record, listed),
+            };
+            if matches {
+                people.insert(grant_person_key(record));
+            }
+        }
+    }
+    Ok(people.len())
+}
+
+pub(super) fn system_shared_models(
+    data_dir: &std::path::Path,
+    can_stop_hosted: bool,
+) -> anyhow::Result<Vec<SystemSharedModelLine>> {
+    let contexts = model_share_account_contexts(data_dir)?;
+    let mut local_shared = false;
+    for context in &contexts {
+        if strict_services_selection_state(data_dir, context)?
+            .local_offer_ids
+            .contains(super::MODEL_LOCAL_OFFER)
+        {
+            local_shared = true;
+        }
+    }
+    let listed = crate::api::model_provider_config::listed_offers_hosted(data_dir)?;
+    let hosted_shared = crate::api::model_provider_config::shared_hosted_offers(data_dir)?;
+    let mut lines = Vec::new();
+    if local_shared {
+        lines.push(SystemSharedModelLine {
+            id: super::MODEL_LOCAL_OFFER.to_string(),
+            name: "AI model".to_string(),
+            people: collect_shared_model_people(data_dir, &contexts, &listed, None)?,
+            can_stop: can_stop_hosted,
+        });
+    }
+    for (id, name) in hosted_shared {
+        lines.push(SystemSharedModelLine {
+            people: collect_shared_model_people(data_dir, &contexts, &listed, Some(&id))?,
+            id,
+            name,
+            can_stop: can_stop_hosted,
+        });
+    }
+    Ok(lines)
+}
+
+/// Stops every account it can read. One it cannot read is never reported as
+/// stopped and never overwritten.
+pub(super) fn stop_local_model_share(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let mutation_lock = home_services_mutation_lock(data_dir)?;
+    let _guard = mutation_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Services state is unavailable"))?;
+    let mut unreadable = false;
+    for context in model_share_account_contexts(data_dir)? {
+        let mut state = match strict_services_selection_state(data_dir, &context) {
+            Ok(state) => state,
+            Err(err) => {
+                tracing::warn!(error = %err, "stop_local_model_share: share state unreadable");
+                unreadable = true;
+                continue;
+            }
+        };
+        if state.local_offer_ids.remove(super::MODEL_LOCAL_OFFER) {
+            state.updated_at = now_ts();
+            home_save_services_selection_state(data_dir, &context, &state)?;
+        }
+    }
+    anyhow::ensure!(!unreadable, "{SHARED_MODELS_UNREADABLE}");
+    Ok(())
 }
 
 pub(in crate::api::gateway) fn local_model_offer_is_shared(
@@ -6620,7 +7538,13 @@ pub(super) async fn home_events(
         .min(HOME_EVENTS_MAX_WAIT_MS);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        if let Err(err) = ensure_live_stream_session(&state.data_dir, &context) {
+            return home_error_response(err);
+        }
         let snapshot = home_realtime_snapshot(&state, &context, &authority).await;
+        if let Err(err) = ensure_live_stream_session(&state.data_dir, &context) {
+            return home_error_response(err);
+        }
         let cursor = home_realtime_cursor(&snapshot);
         if previous_cursor.trim().is_empty() || cursor != previous_cursor {
             let events = home_realtime_events(&previous_cursor, &snapshot);
@@ -6669,10 +7593,12 @@ pub(super) async fn home_events_stream(
             authority,
             cursor,
         } = &mut stream_state;
-        let response = next_home_events_stream_response(cursor, || {
-            home_realtime_snapshot(state, context, authority)
-        })
-        .await;
+        let response = next_home_events_stream_response(
+            cursor,
+            || home_realtime_snapshot(state, context, authority),
+            || ensure_live_stream_session(&state.data_dir, context).is_ok(),
+        )
+        .await?;
         Some((
             Ok::<SseEvent, Infallible>(home_events_sse_event(response)),
             stream_state,
@@ -6700,32 +7626,40 @@ pub(super) async fn home_events_stream(
 
 /// Waits one poll interval before every snapshot after the first, so a
 /// snapshot that changes on every call cannot turn the stream into a busy loop.
-async fn next_home_events_stream_response<F, Fut>(
+async fn next_home_events_stream_response<F, Fut, S>(
     cursor: &mut String,
     mut take_snapshot: F,
-) -> HomeEventsResponse
+    mut session_live: S,
+) -> Option<HomeEventsResponse>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = HomeRealtimeSnapshot>,
+    S: FnMut() -> bool,
 {
     loop {
         if !cursor.is_empty() {
             tokio::time::sleep(Duration::from_millis(HOME_EVENTS_POLL_MS)).await;
         }
+        if !session_live() {
+            return None;
+        }
         let snapshot = take_snapshot().await;
+        if !session_live() {
+            return None;
+        }
         let next = home_realtime_cursor(&snapshot);
         if cursor.is_empty() {
             *cursor = next;
         } else if next != *cursor {
             let events = home_realtime_events(cursor, &snapshot);
             *cursor = next.clone();
-            return HomeEventsResponse {
+            return Some(HomeEventsResponse {
                 schema: HOME_EVENTS_SCHEMA.to_string(),
                 cursor: next,
                 keepalive: false,
                 retry_after_ms: HOME_EVENTS_RETRY_MS,
                 events,
-            };
+            });
         }
     }
 }
@@ -6776,11 +7710,19 @@ async fn home_realtime_snapshot(
             .and_then(|authority| authority.as_ref()),
         contact_read.as_ref().ok().and_then(|read| read.as_ref()),
         state.community_reads(context),
+        ensure_admin_context(&state.data_dir, context).is_ok(),
         &mut home_state.notifications,
     )
     .is_err()
     {
         contact_authority_unavailable = true;
+        home_state.notifications = crate::notifications::load_summary_for(
+            &state.data_dir,
+            None,
+            ensure_admin_context(&state.data_dir, context).is_ok(),
+        )
+        .map(home_notifications_summary)
+        .unwrap_or_default();
     }
     if apply_profile_people_authority_from_snapshot(
         &mut home_state.people,
@@ -6804,6 +7746,9 @@ async fn home_realtime_snapshot(
     }
     if apply_home_services_selection(&state.data_dir, context, &mut home_state.services).is_err() {
         home_state.services = HomeServicesSummary::default();
+    }
+    if ensure_admin_context(&state.data_dir, context).is_err() {
+        hide_admin_chat_join_requests(&mut home_state.room);
     }
     // A new direct message refreshes its conversation's notification time,
     // so the newest such time signals direct messages alongside the room.
@@ -6889,6 +7834,18 @@ async fn home_realtime_snapshot(
     let recovery_readiness = recovery_readiness_for_context(&state.data_dir, context);
     let desktop_signature = home_desktop_events_signature(state, context).await;
     let mut people_signature = home_people_realtime_signature(&home_state.people);
+    // The person's own name is changed in People and shown all over Home.
+    let profile = match contact_authority.as_ref() {
+        Ok(Some(authority)) => Some(authority.profile.clone()),
+        _ => profile_to_open_home(&state.data_dir, context),
+    };
+    if let Some(profile) = profile {
+        let document = profile.document();
+        people_signature.push(format!(
+            "profile:{}:{}",
+            document.revision, document.display_name
+        ));
+    }
     if let (Some(service), Ok(Some(authority))) = (
         state.collaboration_discovery_service.as_ref(),
         contact_authority.as_ref(),
@@ -7013,6 +7970,13 @@ fn browser_sessions_cursor_value(status: &serde_json::Value) -> serde_json::Valu
 fn stable_cursor_hash<T: Serialize>(value: &T) -> String {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     lowercase_hex(&Sha256::digest(bytes))
+}
+
+fn hide_admin_chat_join_requests(room: &mut HomeRoomSummary) {
+    room.pending_count = 0;
+    room.latest_request_name = None;
+    room.latest_request_device = None;
+    room.pending_requests.clear();
 }
 
 fn home_room_realtime_signature(room: &HomeRoomSummary) -> String {
@@ -10171,6 +11135,28 @@ mod home_realtime_tests {
         assert_eq!(people.contacts[1].reachable, Some(false));
         // No delivery device on record: no basis, and no invented answer.
         assert_eq!(people.contacts[2].reachable, None);
+
+        people.contacts[0].relationship = "removed".to_string();
+        stamp_contact_reachability(&mut people, &snapshot, now);
+        assert_eq!(
+            people.contacts[0].reachable,
+            Some(false),
+            "a removed contact's later presence does not mark them reachable"
+        );
+        people.contacts[0].relationship = "removed_you".to_string();
+        stamp_contact_reachability(&mut people, &snapshot, now);
+        assert_eq!(
+            people.contacts[0].reachable,
+            Some(false),
+            "a contact who removed this Home stays unreachable"
+        );
+        people.contacts[0].relationship = "requested".to_string();
+        people.contacts[0].reachable = None;
+        stamp_contact_reachability(&mut people, &snapshot, now);
+        assert_eq!(
+            people.contacts[0].reachable, None,
+            "a re-requested contact is not stamped reachable"
+        );
     }
 
     #[test]
@@ -10648,7 +11634,9 @@ mod home_events_pacing_tests {
         let start = tokio::time::Instant::now();
         let mut cursor = String::new();
         for _ in 0..5 {
-            let response = next_home_events_stream_response(&mut cursor, take_snapshot).await;
+            let response = next_home_events_stream_response(&mut cursor, take_snapshot, || true)
+                .await
+                .expect("live session");
             assert!(!response.events.is_empty());
             let elapsed_secs = u32::try_from(start.elapsed().as_secs()).unwrap();
             assert!(
@@ -10657,6 +11645,54 @@ mod home_events_pacing_tests {
                 snapshots.load(Ordering::SeqCst)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_drops_a_snapshot_fetched_after_the_session_ends() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let live = Arc::new(AtomicBool::new(true));
+        let snapshots = Arc::new(AtomicU32::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let snapshots_for_take = snapshots.clone();
+        let entered_for_take = entered.clone();
+        let release_for_take = release.clone();
+        let take_snapshot = move || {
+            let snapshots = snapshots_for_take.clone();
+            let entered = entered_for_take.clone();
+            let release = release_for_take.clone();
+            async move {
+                let n = snapshots.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return snapshot_with_browser_session(browser_session("active", 0));
+                }
+                entered.notify_one();
+                release.notified().await;
+                snapshot_with_browser_session(browser_session("launching", 0))
+            }
+        };
+        let live_for_session = live.clone();
+        let mut cursor = String::new();
+        let stream = next_home_events_stream_response(&mut cursor, take_snapshot, || {
+            live_for_session.load(Ordering::SeqCst)
+        });
+        tokio::pin!(stream);
+        tokio::select! {
+            result = &mut stream => {
+                panic!("Home stream finished before the held snapshot: {result:?}");
+            }
+            _ = entered.notified() => {}
+        }
+        live.store(false, Ordering::SeqCst);
+        release.notify_one();
+        let result = stream.await;
+        assert!(
+            result.is_none(),
+            "Home stream sent a snapshot fetched after the session ended"
+        );
     }
 }
 

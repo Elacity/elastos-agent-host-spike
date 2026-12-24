@@ -1999,19 +1999,19 @@ except Exception:
 }
 
 # require_principal_onboarded LABEL [home-auth curl-args...] -- launches the
-# People capsule as that principal and reads GET /api/apps/people/summary
-# (people_summary, gateway_home_system.rs): identity.recovery_readiness and
+# System capsule as that principal and reads GET /api/apps/system/summary
+# (system_summary, gateway_home_system.rs): identity.recovery_readiness and
 # identity.profile_readiness must both be "ready". Fails closed with the
 # Home UI actions otherwise (see the call site in phase_wallet_setup).
 require_principal_onboarded() {
     local label="$1"
     shift
-    gateway_launch "people" "$@"
-    local people_token="$LAUNCH_TOKEN"
-    wallet_call GET "/api/apps/people/summary" "$people_token" ""
+    gateway_launch "system" "$@"
+    local system_token="$LAUNCH_TOKEN"
+    wallet_call GET "/api/apps/system/summary" "$system_token" ""
     case "$CURL_HTTP_CODE" in
     2??) ;;
-    *) fail "$label people summary failed (http $CURL_HTTP_CODE): $CURL_BODY" ;;
+    *) fail "$label system summary failed (http $CURL_HTTP_CODE): $CURL_BODY" ;;
     esac
     local readiness
     readiness="$(printf '%s' "$CURL_BODY" | python3 -c '
@@ -2299,7 +2299,7 @@ approve_wallet_request() {
     log "$label: approving wallet request $request_id"
     # approve_wallet_managed_request (gateway_wallet_approvals.rs) consumes a
     # passkey step-up bound to operation "wallet.approve" and the canonical
-    # request {"request_id", "reason"}, begun from the same Wallet launch
+    # request {"request_id", "reason", "review_hash"}, begun from the same Wallet launch
     # that performs the approval -- so the hook gets this wallet token.
     local reason="protected-content-installed-e2e-proof" principal step_up_request step_up_token
     case "$label" in
@@ -2308,13 +2308,21 @@ approve_wallet_request() {
     *) principal="$label" ;;
     esac
     [ -n "$STEP_UP_HOOK" ] || fail "$label: approving wallet request $request_id needs a fresh passkey step-up (\"fresh passkey verification is required to sign with a built-in wallet\"); either approve it in the Wallet app as the $principal principal while this phase polls, or pass --step-up-hook <cmd> (see the header comment)"
-    step_up_request="$(python3 -c 'import json,sys; print(json.dumps({"request_id": sys.argv[1], "reason": sys.argv[2]}))' "$request_id" "$reason")"
+    # Home signs only the request that Wallet showed, named by its hash.
+    local review_hash
+    wallet_call GET "/api/apps/wallet/wallet/summary" "$wallet_token" ""
+    review_hash="$(printf '%s' "$CURL_BODY" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["wallet_approvals"]["approval_requests"]
+print(next(r["review_hash"] for r in rows if r["request_id"] == sys.argv[1] and r.get("review")))
+' "$request_id")" || fail "$label: Wallet does not show what request $request_id signs"
+    step_up_request="$(python3 -c 'import json,sys; print(json.dumps({"request_id": sys.argv[1], "reason": sys.argv[2], "review_hash": sys.argv[3]}))' "$request_id" "$reason" "$review_hash")"
     log "+ step-up hook: $STEP_UP_HOOK $principal wallet.approve <wallet-token> (request on stdin)"
     step_up_token="$(printf '%s' "$step_up_request" | $STEP_UP_HOOK "$principal" "wallet.approve" "$wallet_token")" \
         || fail "$label: step-up hook failed for wallet request $request_id"
     [ -n "$step_up_token" ] || fail "$label: step-up hook printed no token for wallet request $request_id"
     local approve_body
-    approve_body="$(python3 -c 'import json,sys; print(json.dumps({"reason": sys.argv[1], "step_up_token": sys.argv[2]}))' "$reason" "$step_up_token")"
+    approve_body="$(python3 -c 'import json,sys; print(json.dumps({"reason": sys.argv[1], "step_up_token": sys.argv[2], "review_hash": sys.argv[3]}))' "$reason" "$step_up_token" "$review_hash")"
     wallet_call POST "/api/apps/wallet/wallet/managed-approvals/${request_id}/approve" "$wallet_token" "$approve_body"
     case "$CURL_HTTP_CODE" in
     2??) ;;

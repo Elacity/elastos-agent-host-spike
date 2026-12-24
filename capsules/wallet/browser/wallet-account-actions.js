@@ -1,3 +1,4 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import {
   accountName,
   chainLabel,
@@ -7,13 +8,14 @@ import {
   readText,
   shortAddress,
 } from "./wallet-format.js?v=wallet-20260523a";
-import { pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20260523a";
+import { publicWalletText, pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20260720k";
 
 export function createWalletAccountActions({
   buildViewAccounts,
   clearAccountSelection,
   closeModal,
   copyText,
+  currentSheet = () => ({ live: () => true }),
   fetchJson,
   flowRow,
   flowStaticRow,
@@ -163,13 +165,14 @@ export function createWalletAccountActions({
 
   function confirmDeleteAccount(account) {
     const grouped = groupedAccountRecords(account);
-    const warningText = grouped.length > 1
-      ? `Delete ${account.name} from this Wallet. This grouped card removes ${grouped.length} network records that share this address. Export the recovery key first if you may need them later. Passkey confirmation is required for each record.`
-      : `Delete ${account.name} from this Wallet. Export the recovery key first if this is a built-in address you may need later. Passkey confirmation is required.`;
-    const warning = textNode(
-      "p",
-      warningText,
-      "wallet-flow-hint",
+    const warning = document.createElement("p");
+    warning.className = "wallet-flow-hint";
+    warning.append(
+      "Delete ",
+      elastosSheet.nameNode(account.name),
+      grouped.length > 1
+        ? ` from this Wallet. This grouped card removes ${grouped.length} network records that share this address. Export the recovery key first if you may need them later. Passkey confirmation is required for each record.`
+        : " from this Wallet. Export the recovery key first if this is a built-in address you may need later. Passkey confirmation is required.",
     );
     openFlowModal("Delete address", account.network, [warning], [
       modalButton("Cancel", closeModal, true),
@@ -180,25 +183,45 @@ export function createWalletAccountActions({
   async function deleteAccount(account) {
     const button = modalNode.querySelector(".wallet-modal-actions .wallet-button-danger");
     setBusy(button, true);
+    const sheet = currentSheet();
+    const ids = accountIds(account);
+    let deleted = 0;
+    let failed = "";
     try {
-      for (const accountId of accountIds(account)) {
-        const stepUpToken = await requestPasskeyStepUp(
-          "wallet.account.delete",
-          { account_id: accountId },
-        );
-        await fetchJson(`/api/apps/wallet/wallet/accounts/${encodeURIComponent(accountId)}`, {
-          method: "DELETE",
-          headers: shellHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({ step_up_token: stepUpToken }),
-        });
+      try {
+        for (const accountId of accountIds(account)) {
+          if (!sheet.live()) break;
+          const stepUpToken = await requestPasskeyStepUp(
+            "wallet.account.delete",
+            { account_id: accountId },
+          ).catch((error) => {
+            // On a closed sheet a cancelled passkey is what the person asked for.
+            if (sheet.live()) throw error;
+          });
+          if (!sheet.live()) break;
+          await fetchJson(`/api/apps/wallet/wallet/accounts/${encodeURIComponent(accountId)}`, {
+            method: "DELETE",
+            headers: shellHeaders({ "content-type": "application/json" }),
+            body: JSON.stringify({ step_up_token: stepUpToken }),
+          });
+          deleted += 1;
+        }
+      } catch (error) {
+        // Put in public words here, so that the status line keeps the count beside it.
+        failed = publicWalletText(error.message || error);
       }
-      closeModal();
-      clearAccountSelection();
-      showStatus(`${account.name} deleted.`, "success");
+      const all = deleted === ids.length;
+      // Say what Home did delete, then why it stopped.
+      const count = all ? `${account.name} deleted.`
+        : deleted ? `${deleted} of ${ids.length} addresses deleted.` : failed ? "" : "Nothing was deleted.";
+      const result = `${count} ${failed}`.trim();
+      showStatus(result, failed ? "error" : all ? "success" : "muted");
+      if (!deleted) return;
+      if (sheet.live()) closeModal();
+      if (all) clearAccountSelection();
       notifyHomeSummaryChanged();
-      await refreshWalletState();
-    } catch (error) {
-      showStatus(String(error.message || error), "error");
+      await refreshWalletState().catch((error) =>
+        showStatus(`${result} ${publicWalletText(error.message || error, "Wallet could not refresh the list.")}`, "error"));
     } finally {
       setBusy(button, false);
     }
@@ -219,11 +242,13 @@ export function createWalletAccountActions({
         "wallet-flow-hint",
       ),
     ]);
+    const sheet = currentSheet();
     try {
       const stepUpToken = await requestPasskeyStepUp(
         "wallet.recovery-key.export",
         { account_id: account.account_id },
       );
+      if (!sheet.live()) return;
       const payload = await fetchJson(
         `/api/apps/wallet/wallet/accounts/${encodeURIComponent(account.account_id)}/recovery-key`,
         {
@@ -232,8 +257,10 @@ export function createWalletAccountActions({
           body: JSON.stringify({ step_up_token: stepUpToken }),
         },
       );
+      if (!sheet.live()) return;
       renderRecoveryKey(account, payload);
     } catch (error) {
+      if (!sheet.live()) return;
       openInfoModal("Recovery", String(error.message || error));
     }
   }

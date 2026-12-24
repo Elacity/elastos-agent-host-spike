@@ -4,7 +4,9 @@
 //! The `SecureTimestamp` type itself lives in `elastos-common` (shared across crates).
 //! This module provides `SecureTimeSource` — the runtime's persistence manager
 //! for the monotonic counter.
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::path::Path;
 
 // Re-export the timestamp type from elastos-common
@@ -14,10 +16,12 @@ pub use elastos_common::SecureTimestamp;
 /// Secure time source manager
 ///
 /// Handles initialization and persistence of the monotonic counter.
+#[cfg(test)]
 pub struct SecureTimeSource {
     counter_path: Option<std::path::PathBuf>,
 }
 
+#[cfg(test)]
 impl SecureTimeSource {
     /// Create a new time source without persistence (in-memory only)
     pub fn new() -> Self {
@@ -63,12 +67,14 @@ impl SecureTimeSource {
     }
 }
 
+#[cfg(test)]
 impl Default for SecureTimeSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl Drop for SecureTimeSource {
     fn drop(&mut self) {
         // Try to persist on drop, ignore errors

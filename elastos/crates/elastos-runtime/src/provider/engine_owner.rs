@@ -1,7 +1,7 @@
 //! Runtime owns each engine generation from admission through the single reap.
 use super::{
-    bridge::ProviderConfig, child, engine_plan, local_model_broker, os_entry, rights,
-    rights_table::RuntimeProviderId, CheckedExecutable,
+    bridge::ProviderConfig, child, engine_graphics, engine_plan, local_model_broker, os_entry,
+    rights, rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
     local_engine::{EngineHost, LocalLlamaFault, Offer, StartRefusal},
@@ -15,7 +15,7 @@ use std::{
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::AtomicUsize, Arc},
     time::Duration,
 };
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -50,6 +50,7 @@ enum Request {
 struct Running {
     offer: Arc<Offer>,
     child: child::Child,
+    graphics: Option<engine_graphics::Folder>,
     _bind: tempfile::TempDir,
     _bind_lock: fs::File,
     socket: PathBuf,
@@ -68,24 +69,19 @@ struct Running {
 }
 fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
     let removal = match fs::symlink_metadata(socket) {
-        Ok(meta) if meta.is_dir() => match fs::remove_dir(socket) {
-            Ok(()) => Ok(()),
-            Err(_) => fs::set_permissions(socket, fs::Permissions::from_mode(0o700))
-                .and_then(|()| fs::remove_dir_all(socket)),
-        },
+        Ok(meta) if meta.is_dir() => fs::remove_dir(socket).or_else(|_| {
+            fs::set_permissions(socket, fs::Permissions::from_mode(0o700))
+                .and_then(|()| fs::remove_dir_all(socket))
+        }),
         _ => fs::remove_file(socket),
     };
-    match removal {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("engine release refused: socket cleanup: {error}")),
-    }
+    removal.or_else(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(format!("engine release refused: socket cleanup: {error}")),
+    })
 }
 
 impl Running {
-    fn socket(&self) -> PathBuf {
-        self.socket.clone()
-    }
     fn defer_stop_check(&mut self) {
         self.retry_at = Some(Instant::now() + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(5));
@@ -95,29 +91,25 @@ impl Running {
             return Ok(false);
         }
         self.defer_stop_check();
-        let reaped = if self.reaped {
-            false
-        } else {
+        if !self.reaped {
             match self.child.process.status_mut().try_recv() {
-                Ok(_) => true,
+                Ok(_) => {
+                    self.child.process.mark_reaped();
+                    self.reaped = true;
+                }
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.reaper_lost = true;
                     return Err("engine release refused: reaper lost".into());
                 }
-                Err(oneshot::error::TryRecvError::Empty) => false,
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(false),
             }
-        };
-        if !reaped && !self.reaped {
-            return Ok(false);
         }
-        self.child.process.mark_reaped();
-        self.reaped = true;
         let generation = self.child.payload_generation;
         if local_model_broker::process_birth(generation.0) == Some(generation.1) {
             return Ok(false);
         }
         remove_engine_socket(&self.socket)?;
-        Ok(self.reaped)
+        Ok(true)
     }
     /// Request the stop once and fix its two deadlines. A generation that is
     /// already closing keeps what its first stop recorded.
@@ -141,14 +133,13 @@ impl Running {
             return Err("engine release refused: reaper lost".into());
         }
         let Some(deadline) = self.stop_deadline else {
-            return if self.try_finish_stop()? {
-                Ok(())
-            } else {
-                Err("engine release refused: cleanup pending".into())
-            };
+            return self
+                .try_finish_stop()?
+                .then_some(())
+                .ok_or_else(|| "engine release refused: cleanup pending".into());
         };
         let generation = self.child.payload_generation;
-        let socket = self.socket();
+        let socket = self.socket.clone();
         // Watcher completion and payload death are separate events. Record the
         // successful reap before later cleanup can fail, then wait for both.
         loop {
@@ -434,6 +425,13 @@ impl EngineOwner {
     pub(super) async fn provider_exited(&self) {
         let _ = self.requests.send(Request::ProviderExited).await;
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn hold_making_for_test(&self, making: Arc<engine_graphics::Making>) {
+        *HELD_MAKING.lock().expect("held making") =
+            Some((Arc::as_ptr(&self.active) as usize, making));
+        // Isolation is handled after the actor takes the held making.
+        let _ = self.network_isolation().await;
+    }
     pub(super) async fn release(&self, socket: Option<&str>) -> Result<(), String> {
         let id = match socket {
             Some(socket) => Some(self.assigned(socket).await?.id.clone()),
@@ -490,7 +488,7 @@ fn classify_start_refusal(refusal: String) -> StartRefusal {
     refusal.into()
 }
 
-fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefusal> {
+pub(super) fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefusal> {
     let bind = tempfile::Builder::new()
         .prefix("engine-bind-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -505,17 +503,11 @@ fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefu
     Ok((bind, bind_lock, sockets))
 }
 
-fn launch(
-    offer: Arc<Offer>,
-    authority: &ProviderAuthority,
-    host: EngineHost,
+/// The verified libraries, each held open once however many names it has.
+pub(super) fn staged_libraries(
+    offer: &Offer,
     cancelled: &std::sync::atomic::AtomicBool,
-    netns: engine_plan::Netns,
-) -> Result<Running, StartRefusal> {
-    let admitted = rights::admit_engine(authority)?;
-    let _engine = offer.engine.held_cancellable(cancelled)?;
-    let mut weight = offer.weight.held_cancellable(cancelled)?;
-    let _receipt = offer.receipt.held_cancellable(cancelled)?;
+) -> Result<engine_plan::StagedLibraries, StartRefusal> {
     let mut staged = engine_plan::StagedLibraries {
         files: Vec::new(),
         entries: Vec::new(),
@@ -540,6 +532,78 @@ fn launch(
         };
         staged.entries.push((name.clone(), index));
     }
+    Ok(staged)
+}
+
+/// The start copies the engine and its libraries; the copies' paths replace these.
+pub(super) fn engine_inputs(
+    offer: &Offer,
+    bind_dir: &Path,
+    netns: engine_plan::Netns,
+    graphics: Option<engine_plan::Graphics>,
+) -> engine_plan::EngineInputs {
+    engine_plan::EngineInputs {
+        copy: offer.engine.path.clone(),
+        lib_dir: PathBuf::new(),
+        weight: offer.weight.path.clone(),
+        bind_dir: bind_dir.to_path_buf(),
+        netns,
+        graphics,
+    }
+}
+
+pub(super) fn start_engine(
+    offer: &Offer,
+    authority: &ProviderAuthority,
+    inputs: &engine_plan::EngineInputs,
+    staged: &engine_plan::StagedLibraries,
+    weight: &fs::File,
+    args: Vec<CString>,
+) -> Result<child::Child, StartRefusal> {
+    let meta = fs::metadata(&inputs.bind_dir).map_err(|error| error.to_string())?;
+    let (stdin, to_child) = pipe()?;
+    let (from_child, stdout) = pipe()?;
+    let spec = child::ChildSpec {
+        model: None,
+        engine: Some((authority, inputs, staged, weight.as_fd())),
+        root: os_entry::CheckedDirectory {
+            path: &inputs.bind_dir,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        provider: RuntimeProviderId::Model,
+        admitted: rights::admit_engine(authority)?,
+        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
+            .with_home_data_dir(&offer.base),
+        args,
+        stdio: os_entry::ChildStdio {
+            stdin,
+            stdout,
+            to_child,
+            from_child,
+        },
+    };
+    let child = child::start(spec).map_err(classify_start_refusal)?;
+    let from_child = child
+        .from_child
+        .try_clone()
+        .map_err(|error| error.to_string())?;
+    drain_output(from_child)?;
+    Ok(child)
+}
+
+fn launch(
+    offer: Arc<Offer>,
+    authority: &ProviderAuthority,
+    host: EngineHost,
+    cancelled: &std::sync::atomic::AtomicBool,
+    netns: engine_plan::Netns,
+) -> Result<Running, StartRefusal> {
+    rights::admit_engine(authority)?;
+    let _engine = offer.engine.held_cancellable(cancelled)?;
+    let mut weight = offer.weight.held_cancellable(cancelled)?;
+    let _receipt = offer.receipt.held_cancellable(cancelled)?;
+    let staged = staged_libraries(&offer, cancelled)?;
     elastos_common::local_engine::admit_file(
         &mut weight,
         offer.settings.context_size,
@@ -548,51 +612,28 @@ fn launch(
     )
     .map_err(StartRefusal::from)?;
     let bind_owner = engine_bind_dir()?;
-    let inputs = engine_plan::EngineInputs {
-        copy: offer.engine.path.clone(),
-        lib_dir: PathBuf::new(),
-        weight: offer.weight.path.clone(),
-        bind_dir: bind_owner.2,
-        netns,
-    };
-    let meta = fs::metadata(&inputs.bind_dir).map_err(|error| error.to_string())?;
-    let socket = engine_plan::socket_path(&inputs.bind_dir)?;
-    let (stdin, to_child) = pipe()?;
-    let (from_child, stdout) = pipe()?;
-    let spec = child::ChildSpec {
-        model: None,
-        engine: Some((authority, &inputs, &staged, weight.as_fd())),
-        root: os_entry::CheckedDirectory {
-            path: &inputs.bind_dir,
-            dev: meta.dev(),
-            ino: meta.ino(),
-        },
-        provider: RuntimeProviderId::Model,
-        admitted,
-        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
-            .with_home_data_dir(&offer.base),
-        args: engine_args(&offer, &socket, (host.virtual_mac)())?,
-        stdio: os_entry::ChildStdio {
-            stdin,
-            stdout,
-            to_child,
-            from_child,
-        },
-    };
+    let socket = engine_plan::socket_path(&bind_owner.2)?;
+    let args = engine_args(&offer, &socket, (host.virtual_mac)())?;
+    let mut graphics = engine_graphics::for_start(&offer, host);
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("engine ensure refused: launch cancelled".into());
     }
-    let child = child::start(spec).map_err(classify_start_refusal)?;
-    drain_output(
-        child
-            .from_child
-            .try_clone()
-            .map_err(|error| error.to_string())?,
-    )?;
+    let start = |graphics| {
+        let inputs = engine_inputs(&offer, &bind_owner.2, netns, graphics);
+        start_engine(&offer, authority, &inputs, &staged, &weight, args.clone())
+    };
+    let child = match start(graphics.as_ref().map(|folder| folder.plan(false))) {
+        Err(reason) if graphics.take().is_some() => {
+            tracing::warn!(refusal = %reason.refusal, "the engine starts again without its graphics code");
+            start(None)?
+        }
+        started => started?,
+    };
     let deadline = Instant::now() + Duration::from_millis(offer.settings.health_timeout_ms);
     Ok(Running {
         offer,
         child,
+        graphics,
         _bind: bind_owner.0,
         _bind_lock: bind_owner.1,
         socket,
@@ -656,11 +697,8 @@ async fn ready(socket: PathBuf, generation: Generation, alias: String) -> Probe 
     if !local_model_broker::matches_generation(&stream, generation) {
         return Probe::Unhealthy;
     }
-    if stream
-        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .is_err()
-    {
+    let request = b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    if stream.write_all(request).await.is_err() {
         return Probe::Unhealthy;
     }
     let mut bytes = Vec::new();
@@ -681,6 +719,39 @@ async fn health_check(check: impl std::future::Future<Output = Probe>) -> Probe 
 }
 
 const MAX_DEFERRED_ENSURES: usize = 68;
+const UNUSED_BEFORE_MAKING: Duration = Duration::from_secs(2);
+
+#[cfg(all(test, target_os = "macos"))]
+static HELD_MAKING: std::sync::Mutex<Option<(usize, Arc<engine_graphics::Making>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(all(test, target_os = "macos")))]
+fn plant_held_making(_: &mut Option<Arc<engine_graphics::Making>>, _: &Arc<AtomicUsize>) {}
+
+#[cfg(all(test, target_os = "macos"))]
+fn plant_held_making(making: &mut Option<Arc<engine_graphics::Making>>, active: &Arc<AtomicUsize>) {
+    let slot = Arc::as_ptr(active) as usize;
+    if let Ok(mut held) = HELD_MAKING.lock() {
+        if held
+            .as_ref()
+            .is_some_and(|(held_slot, _)| *held_slot == slot)
+        {
+            *making = Some(held.take().unwrap().1);
+        }
+    }
+}
+
+fn answer_making(
+    reply: oneshot::Sender<Result<(), String>>,
+    ended: Result<(), String>,
+    waiting: &mut Vec<oneshot::Sender<Result<(), String>>>,
+) {
+    if ended.is_err() {
+        let _ = reply.send(ended);
+    } else {
+        waiting.push(reply);
+    }
+}
 
 fn refuse_queued(
     deferred: &mut std::collections::VecDeque<(Arc<Offer>, EnsureReply)>,
@@ -702,10 +773,16 @@ fn refuse_queued(
     }
 }
 
+/// Whether this Home still offers the model. Before the first list everything counts.
+fn offered(committed: &Option<Vec<(String, String)>>, offer: &Offer) -> bool {
+    let named = |(id, alias): &(String, String)| *id == offer.id && *alias == offer.alias;
+    committed.as_ref().is_none_or(|ids| ids.iter().any(named))
+}
+
 async fn actor(
     mut requests: mpsc::Receiver<Request>,
     authority: ProviderAuthority,
-    host: EngineHost,
+    mut host: EngineHost,
     active: Arc<std::sync::atomic::AtomicUsize>,
     netns: engine_plan::Netns,
 ) {
@@ -729,6 +806,12 @@ async fn actor(
     let mut stop_replies: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut requeue: Option<Arc<Offer>> = None;
     let mut switching: Option<(Arc<Offer>, EnsureReply)> = None;
+    // Graphics code is made once an engine was released. Two failures end the trying.
+    let mut unmade: Option<(Arc<Offer>, Instant)> = None;
+    let mut making: Option<Arc<engine_graphics::Making>> = None;
+    // After the release of everything, or the provider's end, nothing starts by itself.
+    let mut resting = false;
+    let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         if stop_active {
             health = None;
@@ -736,7 +819,7 @@ async fn actor(
         if health.is_none() {
             if let Some(r) = running.as_ref().filter(|r| !r.ready && !r.closing) {
                 let (socket, generation, alias) = (
-                    r.socket(),
+                    r.socket.clone(),
                     r.child.payload_generation,
                     r.offer.alias.clone(),
                 );
@@ -753,7 +836,10 @@ async fn actor(
             } => {
                 stop_active = false;
                 let timed_out = running.as_mut().is_some_and(|r| std::mem::take(&mut r.timed_out));
-                if result.is_ok() { running = None; health = None; }
+                if result.is_ok() {
+                    unmade = running.take().filter(|r| r.ready && r.graphics.is_none() && !resting && offered(&committed, &r.offer)).map(|r| (r.offer.clone(), Instant::now() + UNUSED_BEFORE_MAKING));
+                    health = None;
+                }
                 for reply in stop_replies.drain(..) { let _ = reply.send(result.clone()); }
                 waiters.retain(|reply| !reply.is_closed());
                 deferred.retain(|(_, reply)| !reply.is_closed());
@@ -825,7 +911,7 @@ async fn actor(
                         r.retry_unhealthy = false;
                         pressure_check = Instant::now() + Duration::from_secs(1);
                         let mut delivered = false;
-                        for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket(), r.child.payload_generation))).is_ok(); }
+                        for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket.clone(), r.child.payload_generation))).is_ok(); }
                         if !delivered && !warm { r.begin_stop(); stop_active = true; }
                     }
                 } else if let Some(r) = running.as_mut().filter(|r| r.retry_unhealthy) {
@@ -852,20 +938,28 @@ async fn actor(
                     let retire_running = running.as_ref().is_some_and(|r| !valid(&r.offer));
                     let retire_launch = launching.as_ref().is_some_and(|(offer, _, _)| !valid(offer));
                     committed = Some(identities);
+                    unmade.take_if(|(offer, _)| !offered(&committed, offer));
+                    let ended = match making.as_ref().filter(|making| !offered(&committed, &making.offer)) {
+                        Some(retired) => retired.stop().await,
+                        None => Ok(()),
+                    };
                     if retire_launch {
                         launching.as_ref().unwrap().2.store(true, std::sync::atomic::Ordering::Release);
-                        releases.push(reply);
+                        answer_making(reply, ended, &mut releases);
                     } else if retire_running {
                         running.as_mut().unwrap().begin_stop();
                         stop_active = true;
-                        stop_replies.push(reply);
+                        answer_making(reply, ended, &mut stop_replies);
                     } else {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(ended);
                     }
                     if retire_running || retire_launch { for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: retired".into())); } }
                 }
                 Some(Request::ProviderExited) => {
                     revoked = true;
+                    // The release that follows waits until the making has ended.
+                    (unmade, resting) = (None, true);
+                    if let Some(making) = &making { making.cancel(); }
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
                     if let Some(r) = running.as_mut() { r.begin_stop(); stop_active = true; }
                     refuse_queued(&mut deferred, &mut switching, "engine ensure refused: provider exited", |_| true);
@@ -903,6 +997,7 @@ async fn actor(
                         continue;
                     }
                     if running.is_none() {
+                        (unmade, resting) = (None, false);
                         let now = Instant::now();
                         while launches.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(10)) { launches.pop_front(); }
                         if launches.len() >= 3 { let _ = reply.send(Err("engine ensure refused: launch rate exceeded".into())); continue; }
@@ -911,7 +1006,13 @@ async fn actor(
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
                         let worker_authority = authority.clone();
-                        launching = Some((offer, tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, host, &worker_cancelled, netns)), cancelled));
+                        let ending = making.clone();
+                        launching = Some((offer, tokio::spawn(async move {
+                            // Never two engines at once: the one that makes graphics code ends first.
+                            if let Some(ending) = ending { ending.stop().await?; }
+                            tokio::task::spawn_blocking(move || launch(worker_offer, &worker_authority, host, &worker_cancelled, netns)).await
+                                .unwrap_or_else(|_| Err("engine ensure refused: launch worker failed".into()))
+                        }), cancelled));
                         waiters.push(reply);
                         continue;
                     }
@@ -924,12 +1025,15 @@ async fn actor(
                     waiters.push(reply);
                 }
                 Some(Request::Release(id, reply)) => {
+                    unmade = None;
+                    resting |= id.is_none();
+                    let ended = match &making { Some(making) => making.stop().await, None => Ok(()) };
                     refuse_queued(&mut deferred, &mut switching, "engine ensure refused: released", |offer| id.as_ref().is_none_or(|id| *id == offer.id));
                     if let Some((offer, _, cancelled)) = &launching {
                         if id.as_ref().is_none_or(|id| *id == offer.id) {
                             cancelled.store(true, std::sync::atomic::Ordering::Release);
-                            releases.push(reply);
-                        } else { let _ = reply.send(Ok(())); }
+                            answer_making(reply, ended, &mut releases);
+                        } else { let _ = reply.send(ended); }
                         continue;
                     }
                     let matched = running.as_ref().is_some_and(|r| id.as_ref().is_none_or(|id| *id == r.offer.id));
@@ -937,13 +1041,15 @@ async fn actor(
                         for waiter in waiters.drain(..) { let _ = waiter.send(Err("engine ensure refused: released".into())); }
                         running.as_mut().unwrap().begin_stop();
                         stop_active = true;
-                        stop_replies.push(reply);
-                    } else { let _ = reply.send(Ok(())); }
+                        answer_making(reply, ended, &mut stop_replies);
+                    } else { let _ = reply.send(ended); }
                 }
                 Some(Request::Isolation(reply)) => {
+                    plant_held_making(&mut making, &active);
                     let _ = reply.send(running.as_ref().map(|r| r.child.network));
                 }
                 None => {
+                    if let Some(making) = &making { let _ = making.stop().await; }
                     if let Some((_, task, cancelled)) = launching.take() {
                         cancelled.store(true, std::sync::atomic::Ordering::Release);
                         if let Ok(Ok(mut child)) = task.await { let _ = child.stop().await; }
@@ -958,6 +1064,11 @@ async fn actor(
                 if waiters.is_empty() {
                     if let Some((_, _, cancelled)) = &launching { cancelled.store(true, std::sync::atomic::Ordering::Release); }
                 }
+                if running.is_none() && launching.is_none() && making.as_ref().is_none_or(|making| making.has_ended()) && failures.load(std::sync::atomic::Ordering::Acquire) < 2 {
+                    if let Some((offer, _)) = unmade.take_if(|(_, at)| Instant::now() >= *at) {
+                        making = Some(Arc::new(engine_graphics::Making::start(offer, authority.clone(), host, failures.clone())));
+                    }
+                }
                 if let Some(r) = running.as_mut() {
                     if r.reaper_lost { continue; }
                     if r.closing {
@@ -969,9 +1080,12 @@ async fn actor(
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
                     let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); (host.memory)().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
                     if failed || abandoned || expired || pressure {
-                        let retry = failed && r.retry_unhealthy && !abandoned && !r.closing && !waiters.is_empty();
+                        // An engine that ends or hangs while it starts with kept graphics code starts again without.
+                        let spoiled = (failed || expired) && !r.ready && !r.retry_unhealthy && r.graphics.is_some();
+                        if spoiled { engine_graphics::forget(&r.offer, host); host.graphics = || None; }
+                        let retry = (failed && r.retry_unhealthy || spoiled) && !abandoned && !r.closing && !waiters.is_empty();
                         requeue = retry.then(|| r.offer.clone());
-                        if expired && !failed && !abandoned { r.timed_out = true; }
+                        if expired && !failed && !abandoned && !spoiled { r.timed_out = true; }
                         r.begin_stop();
                         stop_active = true;
                     }

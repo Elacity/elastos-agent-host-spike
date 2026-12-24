@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
+    Arc, OnceLock, Weak,
 };
 use tokio::sync::{Mutex, Notify};
 
@@ -34,7 +34,9 @@ struct Prepared {
 struct ServedPage {
     owner: RemoteEngineOwner,
     intent: Value,
+    /// Without the providers, see [`ServedPage::home`].
     gateway: GatewayState,
+    registry: Weak<ProviderRegistry>,
     network: crate::collaboration_network::VerifiedCollaborationNetworkProfile,
     slots: tokio::sync::Semaphore,
     prepared: Arc<OnceLock<std::result::Result<Prepared, String>>>,
@@ -79,6 +81,20 @@ impl<T> Drop for EngineTaskCompletion<T> {
 
 type ServedPages = BTreeMap<(PathBuf, String), Arc<ServedPage>>;
 static SERVED: OnceLock<Mutex<ServedPages>> = OnceLock::new();
+
+/// The connection of this Home to its contacts has ended, so nobody asks for a
+/// served page any more. Its record is kept after the page closed too. What a
+/// page still has to clean up is on the disk.
+pub(crate) async fn forget_served_pages(data_dir: &FsPath) {
+    let mut pages = SERVED.get_or_init(Default::default).lock().await;
+    pages.retain(|(root, _), _| root != data_dir);
+}
+
+#[cfg(test)]
+pub(crate) async fn serves_pages(data_dir: &FsPath) -> bool {
+    let pages = SERVED.get_or_init(Default::default).lock().await;
+    pages.keys().any(|(root, _)| root == data_dir)
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -237,15 +253,11 @@ async fn pause_remote_admission_for_test(root: &FsPath, page: &str, stage: &str)
     }
 }
 
-fn runtime_state(
-    data_dir: &FsPath,
-    registry: Arc<ProviderRegistry>,
-    endpoint: iroh::Endpoint,
-) -> GatewayState {
+fn runtime_state(data_dir: &FsPath, endpoint: iroh::Endpoint) -> GatewayState {
     GatewayState {
         data_dir: data_dir.into(),
         cache_dir: data_dir.join("cache"),
-        provider_registry: Some(registry),
+        provider_registry: None,
         carrier_endpoint: Some(endpoint),
         browser_internet: Default::default(),
         walletconnect: Default::default(),
@@ -437,7 +449,8 @@ pub(crate) async fn invoke(
             let page = Arc::new(ServedPage {
                 owner,
                 intent,
-                gateway: runtime_state(data_dir, registry, endpoint),
+                gateway: runtime_state(data_dir, endpoint),
+                registry: Arc::downgrade(&registry),
                 network,
                 slots: tokio::sync::Semaphore::new(32),
                 prepared: Arc::new(OnceLock::new()),
@@ -622,13 +635,7 @@ pub(crate) async fn invoke(
                 );
                 local["stream_session"] = browser_engine_stream_session(&prepared.stream);
             }
-            let response = page
-                .gateway
-                .provider_registry
-                .as_ref()
-                .unwrap()
-                .send_raw("browser-engine", &local)
-                .await?;
+            let response = registry.send_raw("browser-engine", &local).await?;
             ensure!(
                 operation == "status" || !page.closing.load(Ordering::Acquire),
                 "Engine owner retired during operation"
@@ -646,6 +653,16 @@ pub(crate) async fn invoke(
 }
 
 impl ServedPage {
+    /// Home with its providers, for one step. The record of a page outlives the
+    /// request that made it, so it does not keep them: Home ends only when
+    /// nobody does.
+    fn home(&self) -> Result<GatewayState> {
+        let registry = self.registry.upgrade().context("this Home is ending")?;
+        Ok(GatewayState {
+            provider_registry: Some(registry),
+            ..self.gateway.clone()
+        })
+    }
     async fn wait_prepared(&self) -> Result<Prepared> {
         loop {
             let changed = self.changed.notified();
@@ -818,7 +835,7 @@ pub(super) fn remote_launch_request(
 }
 
 async fn prepare(page: &ServedPage) -> Result<Prepared> {
-    let gateway = &page.gateway;
+    let gateway = &page.home()?;
     let registry = gateway
         .provider_registry
         .as_ref()
@@ -928,9 +945,10 @@ async fn launch(page: &ServedPage) -> Result<Value> {
         !page.closing.load(Ordering::Acquire),
         "Engine launch was canceled"
     );
+    let gateway = page.home()?;
     // The other Home may launch long after it prepared.
     crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
-    spawn_browser_vz_fixed_media_listener(&prepared.authority).await?;
+    spawn_browser_vz_fixed_media_listener(&prepared.authority, None).await?;
     mark_browser_vz_transport_dispatched(
         &page.gateway.data_dir,
         &prepared.reservation,
@@ -939,8 +957,7 @@ async fn launch(page: &ServedPage) -> Result<Value> {
     .await
     .map_err(anyhow::Error::msg)?;
     page.dispatched.store(true, Ordering::Release);
-    let response = page
-        .gateway
+    let response = gateway
         .provider_registry
         .as_ref()
         .unwrap()
@@ -948,7 +965,7 @@ async fn launch(page: &ServedPage) -> Result<Value> {
         .await?;
     if response["status"] != "ok" {
         let _ = reconcile_dispatched_browser_launch_failure(
-            &page.gateway,
+            &gateway,
             &prepared.reservation,
             &prepared.principal_id,
             &prepared.owner_launch_id,
@@ -1060,6 +1077,7 @@ async fn close(page: &ServedPage) -> Result<Value> {
         return Ok(response);
     }
     let prepared = prepared_result?;
+    let gateway = page.home()?;
     let mut cleanup = browser_page_cleanup_for_principal(
         &page.gateway.data_dir,
         &page.owner.page_id,
@@ -1071,7 +1089,7 @@ async fn close(page: &ServedPage) -> Result<Value> {
     .map_err(anyhow::Error::msg)?;
     if cleanup.is_none() {
         let reconciliation = attempt_browser_launch_reconciliation_bounded(
-            &page.gateway,
+            &gateway,
             BrowserLaunchReconciliationAttempt {
                 generation: &page.owner.generation,
                 engine_route_provider: prepared.reservation.engine_route_provider(),
@@ -1150,7 +1168,7 @@ async fn close(page: &ServedPage) -> Result<Value> {
     )
     .await
     .map_err(anyhow::Error::msg)?;
-    let receipt = attempt_browser_engine_cleanup(&page.gateway, &cleanup.engine_cleanup)
+    let receipt = attempt_browser_engine_cleanup(&gateway, &cleanup.engine_cleanup)
         .await
         .map_err(anyhow::Error::msg)?;
     close_browser_runtime_stream_listener(
@@ -1165,7 +1183,7 @@ async fn close(page: &ServedPage) -> Result<Value> {
         &page.owner.generation,
     )
     .await?;
-    commit_browser_terminal_cleanup(&page.gateway, &cleanup.engine_cleanup, None, Some(&receipt))
+    commit_browser_terminal_cleanup(&gateway, &cleanup.engine_cleanup, None, Some(&receipt))
         .await
         .map_err(anyhow::Error::msg)?;
     release_browser_page_for_principal(

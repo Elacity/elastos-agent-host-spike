@@ -1,6 +1,7 @@
 import test, {afterEach} from 'node:test';
 import assert from 'node:assert/strict';
 import { createWalletSigninFlow as createProductFlow, walletSigninOriginAllowed } from '../capsules/home/browser/wallet-signin-flow.mjs';
+import { renderWalletSigninManagement } from '../capsules/home/browser/wallet-signin-management.mjs';
 const activeFlows=new Set();
 const createWalletSigninFlow=options=>{const flow=createProductFlow(options);activeFlows.add(flow);return flow;};
 afterEach(async()=>{await Promise.all([...activeFlows].map(flow=>flow.cancel()));activeFlows.clear();});
@@ -267,6 +268,27 @@ test('fixture cancel revokes a completed sign-in session, matching Runtime',asyn
 });
 
 import {walletSigninControls} from '../capsules/home/browser/wallet-signin-methods.mjs';
+test('Add wallet keeps Cancel while Home is saving or still checking',()=>{
+  const previous=globalThis.document;
+  const make=tag=>({
+    tag,children:[],className:'',textContent:'',dir:'',
+    append(...nodes){this.children.push(...nodes);},
+    setAttribute(){},
+  });
+  globalThis.document={createElement:make};
+  try {
+    for(const stage of ['completing','unknown']) {
+      const body=make('div'),footer=make('footer');
+      renderWalletSigninManagement(body,footer,{stage,action:'add',message:stage==='unknown'?'Home is still checking.':''},{
+        account:'Alex',methods:[],choose(){},confirm(){},approve(){},cancel(){},retry(){},showRequest(){},
+      });
+      const labels=[];
+      const walk=node=>{if(node.tag==='button')labels.push(node.textContent);for(const child of node.children||[])walk(child);};
+      walk(footer);
+      assert.equal(labels.includes('Cancel'),true,`${stage} add keeps Cancel`);
+    }
+  } finally {globalThis.document=previous;}
+});
 test('Every account has one Remove control for its wallet method',()=>{
   const previous=globalThis.document;
   globalThis.document={createElement:tag=>({tag,children:[],setAttribute(){},append(...nodes){this.children.push(...nodes);}})};

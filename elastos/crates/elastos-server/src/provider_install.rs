@@ -33,6 +33,8 @@ const LIVE_START_BACKOFF_CEILING: std::time::Duration = std::time::Duration::fro
 const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const APPROVE: &str = "provider.install.approve";
+/// Admission lets only a connection module (`BundleKind::CarrierLibrary`) claim it.
+pub(crate) const CONNECTION_SCHEME: &str = "carrier";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -365,11 +367,11 @@ pub(crate) fn stage_provider<T>(
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed");
-            ensure_scheme_free(data, store, &request, Some(kind))?;
+            ensure_scheme_free(store, &request)?;
             return Ok((persist()?, false));
         }
-        // A Carrier library is not a stdio child. Slice 8 owns library load,
-        // so a later library is a new install, not a replacement. Recording
+        // A Carrier library is not a stdio child: the owner chooses one in
+        // System. So a later library is a new install, not a replacement. Recording
         // `replacements` would leave that cutover unsettled: reconcile skips
         // the library, the next same-name library cannot stage, and
         // `watch_updates` keeps polling the successor.
@@ -394,7 +396,7 @@ pub(crate) fn stage_provider<T>(
                 .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
-            ensure_scheme_free(data, store, &request, Some(kind))?;
+            ensure_scheme_free(store, &request)?;
             let mut delta = added_asks(&request, &grant.request);
             delta.rights = added_rights(surface, &previous.admitted.surface);
             if authority_unchanged(&delta) && previous.approval_may_move {
@@ -417,7 +419,7 @@ pub(crate) fn stage_provider<T>(
             };
             store.update_cards.insert(cid.into(), card);
         } else {
-            ensure_scheme_free(data, store, &request, Some(kind))?;
+            ensure_scheme_free(store, &request)?;
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -503,16 +505,7 @@ pub(crate) fn claim_age(store: &Store, scheme: &str, cid: &str) -> Option<u64> {
     age
 }
 
-#[cfg(all(test, unix))]
 pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option<String> {
-    scheme_conflict_except(store, request, |_| false)
-}
-
-fn scheme_conflict_except(
-    store: &Store,
-    request: &InstallRequest,
-    skip: impl Fn(&str) -> bool,
-) -> Option<String> {
     let prior = store
         .replacements
         .get(&request.bundle_cid)
@@ -525,7 +518,7 @@ fn scheme_conflict_except(
     );
     claims(store, &request.scheme)
         .into_iter()
-        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior && !skip(cid))
+        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior)
         .map(|(cid, _)| {
             let other = claim_age(store, &request.scheme, cid);
             ((other.is_none(), other.unwrap_or(u64::MAX), cid), cid)
@@ -537,22 +530,14 @@ fn scheme_conflict_except(
 }
 
 /// Refuse a second claim on a granted scheme, naming the bundle that holds it.
-/// `kind` is the requester's kind when its bundle is not stored yet.
-pub(crate) fn ensure_scheme_free(
-    data: &Path,
-    store: &Store,
-    request: &InstallRequest,
-    kind: Option<crate::bundle_admission::BundleKind>,
-) -> anyhow::Result<()> {
-    use crate::bundle_admission::BundleKind::CarrierLibrary;
-    // A bundle whose surface cannot be read is not taken for a library, so it
-    // still holds its scheme.
-    let library = |cid: &str| matches!(stored_provider_surface(data, cid), Ok(Some(b)) if b.admitted.kind == CarrierLibrary);
-    // A Carrier library claims no registry scheme (Slice 8 owns library load), so a
-    // later library is a new install: another library never holds a scheme against it.
-    let requester_is_library =
-        kind.map_or_else(|| library(&request.bundle_cid), |k| k == CarrierLibrary);
-    match scheme_conflict_except(store, request, |cid| requester_is_library && library(cid)) {
+/// A connection module claims no registry scheme, and admission lets nothing
+/// else name [`CONNECTION_SCHEME`]. So a Home may hold several modules, and a
+/// damaged one does not keep a new one out.
+pub(crate) fn ensure_scheme_free(store: &Store, request: &InstallRequest) -> anyhow::Result<()> {
+    if request.scheme == CONNECTION_SCHEME {
+        return Ok(());
+    }
+    match scheme_conflict(store, request) {
         Some(holder) => anyhow::bail!(
             "provider_scheme_held: scheme {} is held by approved bundle {holder}; uninstall that bundle first",
             request.scheme
@@ -1468,6 +1453,7 @@ pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result
     with_store(data, false, |store| {
         Ok(((), remove_cids_from_store(store, cids)))
     })?;
+    crate::connection_module::withdraw(data, cids).await;
     stop_hosts(hosts, cids).await?;
     remove_bundle_slot(data, &parsed)
 }
@@ -1538,6 +1524,7 @@ pub(crate) async fn revoke_publisher(
         }
     }
     let saved = persist();
+    crate::connection_module::withdraw(data, &cids).await;
     let stopped = stop_hosts(hosts, &cids).await;
     let mut removed = Ok(());
     if stopped.is_ok() {
@@ -1634,7 +1621,7 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
             grant.request == *expected,
             "provider_install_grant_mismatch"
         );
-        ensure_scheme_free(data, store, expected, None)?;
+        ensure_scheme_free(store, expected)?;
         verify_signed_grant(data, &expected.bundle_cid, grant)
             .context("provider_install_approval_invalid")?;
         Ok(((), false))
@@ -2113,27 +2100,96 @@ pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
 /// The read uses the same byte cap as capsule admission, so a valid
 /// library manifest is not missed when it is larger than 64 KiB.
 pub(crate) fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
+    stored_bundle_field(data_dir, cid, "runtime_abi").as_deref()
+        == Some("elastos.carrier-library/v1")
+}
+
+/// The name a stored bundle gives itself.
+pub(crate) fn stored_bundle_name(data_dir: &Path, cid: &str) -> Option<String> {
+    stored_bundle_field(data_dir, cid, "name")
+}
+
+fn stored_bundle_field(data_dir: &Path, cid: &str, field: &str) -> Option<String> {
     use std::io::Read;
-    let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
-        return false;
-    };
+    let cid = cid.parse::<elastos_bundle_identity::LabCid>().ok()?;
     let path = crate::bundle_admission::bundle_slot(data_dir, &cid)
         .join(elastos_bundle_identity::MANIFEST_FILE);
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let file = std::fs::File::open(path).ok()?;
     let cap = elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES;
-    if file.metadata().map(|meta| meta.len() > cap).unwrap_or(true) {
-        return false;
+    if file.metadata().ok()?.len() > cap {
+        return None;
     }
     let mut bytes = Vec::new();
-    if file.take(cap).read_to_end(&mut bytes).is_err() {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    value.get("runtime_abi").and_then(|abi| abi.as_str()) == Some("elastos.carrier-library/v1")
+    file.take(cap).read_to_end(&mut bytes).ok()?;
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    Some(value.get(field)?.as_str()?.to_owned())
+}
+
+/// The connection modules the owner approved: bundle CID and publisher. The
+/// scheme names them, so a module whose files are damaged is still listed.
+pub(crate) fn carrier_library_grants(data: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    with_store(data, false, |store| {
+        let approved = |(cid, grant): (&String, &Grant)| {
+            (grant.request.scheme == CONNECTION_SCHEME)
+                .then(|| (cid.clone(), grant.request.publisher_did.clone()))
+        };
+        Ok((store.grants.iter().filter_map(approved).collect(), false))
+    })
+}
+
+/// The library file of the module the owner approved, pinned to the bytes
+/// that passed admission just now. Same signature, trust, revocation, record
+/// and approval checks as a provider that runs in its own process.
+pub(crate) async fn approved_carrier_library(
+    runtime: &Runtime,
+    data_dir: &Path,
+    cid: &str,
+) -> anyhow::Result<CheckedExecutable> {
+    use crate::bundle_admission::{self, BundleKind, BUNDLE_WALK_BUDGET};
+    use sha2::{Digest, Sha256};
+    // A terminal may be staging a bundle just now. Home waits for it, as staging does.
+    let _held = crate::app_install::wait_for_signature_lock(data_dir).await?;
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
+    runtime
+        .configure_capsule_admission(
+            data_dir,
+            &config.trusted_keys.unwrap_or_default(),
+            config.dev_mode.unwrap_or(false),
+        )
+        .await?;
+    let cid: elastos_bundle_identity::LabCid = cid.parse()?;
+    let slot = bundle_admission::bundle_slot(data_dir, &cid);
+    let walked = bundle_admission::walk_folder(&slot, BUNDLE_WALK_BUDGET)?;
+    anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
+    let signature = bundle_admission::bundle_signature_path(data_dir, &cid);
+    let (accepted, admitted) = runtime
+        .admit_staged_bundle(
+            &signature,
+            &walked.bundle,
+            &walked.report,
+            BUNDLE_WALK_BUDGET,
+            data_dir,
+        )
+        .await?;
+    let admitted = admitted
+        .filter(|admitted| admitted.kind == BundleKind::CarrierLibrary)
+        .context("the bundle is not a connection module")?;
+    let expected =
+        install_request_from_surface(&cid.to_string(), &accepted.signer_did, &admitted.surface)?;
+    verify_approval(data_dir, &expected)?;
+    let entry = walked
+        .bundle
+        .entry(&admitted.manifest.entrypoint)
+        .context("the module's library is missing")?;
+    let checksum = format!("sha256:{}", hex::encode(Sha256::digest(entry)));
+    let checked = CheckedExecutable::pinned(&slot.join(&admitted.manifest.entrypoint), &checksum)
+        .map_err(anyhow::Error::msg)?
+        .with_home_data_dir(data_dir);
+    // The slot can be written by this user. Home loads a sealed copy instead.
+    #[cfg(unix)]
+    let checked = checked.require_private_copy();
+    Ok(checked)
 }
 
 /// Start a stored bundle. Non-providers take the existing one-walk path, and
@@ -2455,8 +2511,8 @@ async fn reconcile_providers(
                 };
                 // A library provider is not a stdio child. Starting it fails
                 // closed, and that failure drops an approved update grant.
-                // Slice 8 owns library load, so a leftover replacement is
-                // settled here without dropping either approved grant.
+                // Home loads the chosen one (`connection_module`), so a leftover
+                // replacement is settled here without dropping either grant.
                 if stored_bundle_is_carrier_library(data_dir, &cid)
                     || old.as_ref().is_some_and(|predecessor| {
                         stored_bundle_is_carrier_library(data_dir, predecessor)
@@ -3399,6 +3455,10 @@ mod startup_wiring_tests {
                 !body.contains("drop(provider_updates)"),
                 "{function} drops provider_updates without awaiting shutdown"
             );
+            // A stop during the setup closes the providers before any watcher.
+            let (_, body) = body
+                .split_once("provider_install::watch_updates(")
+                .unwrap_or_else(|| panic!("{function} starts the update watcher"));
             let watcher = body
                 .find("provider_updates.shutdown().await")
                 .unwrap_or_else(|| panic!("{function} shuts update watcher down"));

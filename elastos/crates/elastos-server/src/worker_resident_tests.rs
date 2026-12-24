@@ -259,19 +259,52 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MaybeClosed<T> {
     }
 }
 
+/// Stdout that tells the exit word as Home finishes one read of its choice.
+struct ExitAfter<T> {
+    inner: T,
+    reads: usize,
+    exit: watch::Sender<Option<i32>>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ExitAfter<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let read = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if read.is_ready() {
+            self.reads = self.reads.wrapping_sub(1);
+            if self.reads == 0 {
+                self.exit.send_replace(Some(0));
+            }
+        }
+        read
+    }
+}
+
 async fn driven() -> Driven {
+    driven_until(0).await
+}
+
+/// The worker exits as Home finishes read number `reads`. Zero never comes.
+async fn driven_until(reads: usize) -> Driven {
+    let (exit, exit_rx) = watch::channel(None);
     let (home_read, worker_write) = duplex(64 * 1024);
     let (worker_read, home_write) = duplex(64 * 1024);
     let closed = Arc::new(AtomicBool::new(false));
     let io = tokio::io::join(
-        home_read,
+        ExitAfter {
+            inner: home_read,
+            reads,
+            exit: exit.clone(),
+        },
         MaybeClosed {
             inner: home_write,
             closed: closed.clone(),
         },
     );
     let peer = tokio::io::join(worker_read, worker_write);
-    let (exit, exit_rx) = watch::channel(None);
     let io = Arc::new(Mutex::new(Some(io)));
     let exit_rx = Arc::new(Mutex::new(Some(exit_rx)));
     let provider = ComponentProvider::in_workers(Arc::new({
@@ -510,6 +543,96 @@ async fn a_broken_pipe_keeps_the_reason_and_the_partial_frame_check() {
     exit.send_replace(Some(0));
     let ending = resident.ended().await.to_string();
     assert!(ending.contains("app message cut off by Ended"), "{ending}");
+}
+
+/// What an app may write without pause: it asks and gives up, each call once.
+fn calls_without_pause() -> Vec<u8> {
+    let mut frames = Vec::new();
+    for id in 1..=200 {
+        let ask = Ask::<Block>::MayInvoke {
+            resource: "r".into(),
+            grant: None,
+        };
+        append_frames(
+            &mut frames,
+            &pack(&FromWorker::Ask { id, ask }, &[]).unwrap(),
+        );
+        let gave_up = FromWorker::<Block>::GaveUp { id };
+        append_frames(&mut frames, &pack(&gave_up, &[]).unwrap());
+    }
+    frames
+}
+
+/// An app that writes without pause is stopped like any other: Home reads its
+/// end after the Stop, and the worker's own exit confirms it.
+#[tokio::test(start_paused = true)]
+async fn stop_reads_the_end_of_an_app_that_never_pauses() {
+    let Driven {
+        provider,
+        app,
+        mut peer,
+        exit,
+        ..
+    } = driven().await;
+    let start = provider.start_resident(&app);
+    tokio::pin!(start);
+    let loaded = tokio::select! {
+        _ = &mut start => panic!("ready before GuestReady"),
+        loaded = ready(&mut peer) => loaded,
+    };
+    let mut resident = start.await.unwrap();
+    let frames = calls_without_pause();
+    assert!(frames.len() < 64 * 1024, "all of it waits in the pipe");
+    peer.write_all(&frames).await.unwrap();
+    let worker = async {
+        loop {
+            let body = read_body(&mut peer).await;
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(control) if control["op"] == "stop" => break,
+                _ => {}
+            }
+        }
+        let mut bytes = Vec::new();
+        loaded
+            .write_event(&mut bytes, 3, Event::Ended(Outcome::Stopped))
+            .unwrap();
+        peer.write_all(&bytes).await.unwrap();
+        peer.shutdown().await.unwrap();
+        exit.send_replace(Some(0));
+    };
+    let (stopped, ()) = tokio::join!(provider.stop(&app), worker);
+    stopped.unwrap();
+    let ending = resident.ended().await.to_string();
+    assert!(!ending.contains("unconfirmed"), "{ending}");
+}
+
+/// The app ends in the very turn in which its Stop is taken up. Home reads the
+/// rest of the pipe, and the stop is confirmed by the app's own end.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_ends_as_its_stop_is_taken_up_is_read_to_its_end() {
+    let Driven {
+        provider,
+        app,
+        mut peer,
+        ..
+    } = driven_until(64).await;
+    let start = provider.start_resident(&app);
+    tokio::pin!(start);
+    let loaded = tokio::select! {
+        _ = &mut start => panic!("ready before GuestReady"),
+        loaded = ready(&mut peer) => loaded,
+    };
+    let mut resident = start.await.unwrap();
+    let mut frames = calls_without_pause();
+    loaded
+        .write_event(&mut frames, 3, Event::Ended(Outcome::Returned))
+        .unwrap();
+    assert!(frames.len() < 64 * 1024, "all of it waits in the pipe");
+    peer.write_all(&frames).await.unwrap();
+    peer.shutdown().await.unwrap();
+    provider.stop(&app).await.unwrap();
+    let ending = resident.ended().await.to_string();
+    assert!(!ending.contains("timeout"), "{ending}");
 }
 
 /// Home is asked to stop the app while it answers one of its calls, and refuses

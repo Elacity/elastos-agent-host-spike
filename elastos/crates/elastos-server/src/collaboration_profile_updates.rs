@@ -64,7 +64,7 @@ pub(crate) struct CollaborationProfileUpdateService {
 struct ProfileUpdateInner {
     signing_key: SigningKey,
     network: VerifiedCollaborationNetworkProfile,
-    registry: Arc<ProviderRegistry>,
+    registry: crate::collaboration_delivery::DeliveryRegistry,
     contexts: Mutex<BTreeMap<String, ProfileUpdateContext>>,
     recovered_roots: Mutex<BTreeSet<crate::collaboration_discovery_runtime::RecoveredProfileRoot>>,
     /// Highest local revision a contact has acknowledged, keyed by local and
@@ -202,7 +202,7 @@ impl CollaborationProfileUpdateService {
         let inner = Arc::new(ProfileUpdateInner {
             signing_key,
             network,
-            registry: registry.clone(),
+            registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             contexts: Mutex::new(BTreeMap::new()),
             recovered_roots: Mutex::new(BTreeSet::new()),
             acknowledged: Mutex::new(BTreeMap::new()),
@@ -509,15 +509,11 @@ impl CollaborationProfileUpdateService {
                 // Read the durable authority from disk rather than
                 // comparing this context against itself, so a revoked
                 // passkey stops updates the way it stops a session.
-                let principal = crate::auth::load_principal_for_proof_binding(
+                crate::auth::ensure_person_still_receives(
                     context.contact_store.data_root(),
+                    context.contact_store.principal_id(),
                     proof_binding_id,
-                )?;
-                crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-                if principal.principal_id != context.contact_store.principal_id() {
-                    anyhow::bail!("profile update principal no longer owns the contact store");
-                }
-                Ok(())
+                )
             }
             #[cfg(test)]
             ProfileUpdateContextAuthority::VerifiedForTest => Ok(()),
@@ -975,7 +971,7 @@ mod tests {
         .proof_binding_id;
 
         // The restore the recovery import performs.
-        let restored =
+        let (restored, _) =
             crate::collaboration_profile_authority::restore_profile_authority_bundle_for_recovery(
                 &b2_root,
                 &pair.identity_b.principal_id,

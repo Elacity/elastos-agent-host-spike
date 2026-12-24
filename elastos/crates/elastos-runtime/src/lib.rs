@@ -4,11 +4,11 @@
 //! - Bootstrap: Runtime initialization and lifecycle
 //! - Capability: Token-based access control
 //! - Capsule: Capsule lifecycle management
-//! - Handler: internal shell/control message handling
-//! - Messaging: Inter-capsule communication
+//! - Handler, Messaging: the older in-process launch path, built only for tests
 //! - Provider: Protocol routing and resource providers
 //! - Primitives: Core types (time, audit, metrics)
 //! - Session: Session management and authentication
+//! - Inspect: the scope rules of a live view, built only for tests
 //!
 //! Content resolution and namespace mapping live in the `elastos-namespace` crate.
 //! The HTTP API, CLI, and capsule loading logic live in the `elastos-server` crate.
@@ -20,10 +20,12 @@ pub mod capability;
 pub mod capsule;
 #[cfg(test)]
 pub mod handler;
+#[cfg(test)]
 pub mod inspect;
 pub mod invoke;
 #[cfg(test)]
 mod isolated_test_subscriber;
+#[cfg(test)]
 pub mod messaging;
 pub mod primitives;
 pub mod provider;

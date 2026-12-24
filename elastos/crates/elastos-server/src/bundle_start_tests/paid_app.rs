@@ -184,7 +184,7 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
     let pending = Arc::new(PendingRequestStore::new(caps.audit_log().clone()));
     let registry = Arc::new(ProviderRegistry::new());
     home.runtime
-        .set_provider_registry(registry, caps.into(), pending, data.clone())
+        .set_provider_registry(registry.clone(), caps.into(), pending, data.clone())
         .await;
     let book = Arc::new(Book(false.into(), false.into()));
     home.runtime.set_access_gate(book.clone()).await;
@@ -285,8 +285,9 @@ async fn a_real_paid_app_starts_from_its_installed_folder() {
     let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(&data);
     let caps = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
     let pending = Arc::new(PendingRequestStore::new(caps.audit_log().clone()));
+    let registry = Arc::new(ProviderRegistry::new());
     home.runtime
-        .set_provider_registry(Arc::default(), caps.into(), pending, data.clone())
+        .set_provider_registry(registry.clone(), caps.into(), pending, data.clone())
         .await;
     let book = Arc::new(Book(false.into(), false.into()));
     home.runtime.set_access_gate(book.clone()).await;
@@ -454,4 +455,186 @@ async fn a_real_paid_app_refuses_each_wrong_proof() {
         shown.text
     );
     shown.stop().await;
+}
+
+/// A rights check that gives one answer to everybody.
+struct Says(Option<AccessDenial>);
+
+#[async_trait::async_trait]
+impl AccessGate for Says {
+    async fn check_access(&self, _: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
+        match &self.0 {
+            Some(denial) => Err(denial.clone()),
+            None => Ok(AccessGrant {
+                holder_did: HOLDER.into(),
+                block: 44,
+                checked_at: now(),
+            }),
+        }
+    }
+}
+
+/// An install opens the app once, so the pass is asked for before that. Only a
+/// compiler could tell the broken program from the good one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_paid_app_is_installed_only_for_a_person_who_holds_its_item() -> anyhow::Result<()> {
+    use crate::app_install::{install_or_update_staged_app, list_installed_apps, told_to_owner};
+    let publisher = key(160);
+    let home = Home::trusting(&[&publisher]).await;
+    let (rt, data) = (&home.runtime, home.data());
+    empty_installed_inventory(&data);
+    let app = paid_v2_json("paid-app");
+    let broken = wat::parse_str("(component (core module (func (result i32))))")?;
+    let broken = home.staged("broken", &app, &broken, &publisher).await;
+    let good = home
+        .staged("good", &app, &v2_resident_bytes(), &publisher)
+        .await;
+    let install = |cid| install_or_update_staged_app(rt, &data, cid);
+    let refusal = |error: &anyhow::Error| error.downcast_ref::<BundleRefusal>().cloned();
+    // A gate alone names no person, whatever it would say.
+    rt.set_access_gate(Arc::new(Says(None))).await;
+    let error = install(&good).await.unwrap_err();
+    assert_eq!(refusal(&error), Some(BundleRefusal::PaidAppNotInstallable));
+
+    let pass = "You need the pass for this app. Add the wallet that holds it to Home, then install the app.";
+    let later = "Home could not check your pass right now. The app was not installed. Try again.";
+    let never = "This Home cannot check the pass for this app. The app was not installed.";
+    let owner = "Home may not ask for your pass yet. The app was not installed. An owner can allow it in System > Models > Web access.";
+    for (denial, told) in [
+        (AccessDenial::OwnershipDenied, pass),
+        (AccessDenial::NoVerifiedWallet, pass),
+        (AccessDenial::Unavailable("later".into()), later),
+        (AccessDenial::WebAccess("allow chain.example".into()), owner),
+        (AccessDenial::UnsupportedChain("base-mainnet".into()), never),
+        (AccessDenial::NotConfigured, never),
+    ] {
+        rt.installs_for(PERSON, Arc::new(Says(Some(denial.clone()))))
+            .await;
+        for cid in [&broken, &good] {
+            let error = install(cid).await.unwrap_err();
+            let expected = crate::runtime::bundle_access_refusal(denial.clone());
+            assert_eq!(refusal(&error), Some(expected));
+            assert_eq!(told_to_owner(&error).as_deref(), Some(told));
+        }
+        assert!(list_installed_apps(&data)?.is_empty());
+    }
+    // The gate gets the person who installs: this one refuses any other.
+    rt.installs_for(PERSON, Arc::new(PaidGate(true))).await;
+    let error = install(&broken).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref().map(BundleRefusal::code),
+        Some("bundle_start_failed")
+    );
+    assert_eq!(install(&good).await?.active_cid, good);
+    Ok(())
+}
+
+/// The icon of an installed paid app gives Home's page the name of each refusal.
+#[cfg(unix)]
+#[tokio::test]
+async fn home_says_why_an_installed_paid_app_does_not_open() -> anyhow::Result<()> {
+    let publisher = key(161);
+    let server = ServerHome::trusting(&publisher).await;
+    let home = Home {
+        runtime: server.bridge.runtime,
+        dir: Arc::new(server.bridge.dir),
+        calls: Default::default(),
+    };
+    let (rt, data) = (&home.runtime, home.data());
+    empty_installed_inventory(&data);
+    let cid = home
+        .staged(
+            "notes-app",
+            &paid_v2_json("notes-app"),
+            &v2_resident_bytes(),
+            &publisher,
+        )
+        .await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let free = stage_notes(&home, &publisher, "0.0.1", &["read"]).await;
+    let router = notes_gateway(&data, &free).await?;
+    rt.installs_for(PERSON, Arc::new(Says(None))).await;
+    let installed = crate::app_install::install_or_update_staged_app(rt, &data, &cid).await?;
+    assert_eq!(installed.active_cid, cid);
+    let transport = (server.app, server.shell_token);
+    let launch = || APP_RUNTIME.scope(transport.clone(), launch_notes(&router, &data));
+    for denial in [
+        AccessDenial::OwnershipDenied,
+        AccessDenial::NoVerifiedWallet,
+        AccessDenial::Unavailable("later".into()),
+        AccessDenial::WebAccess("allow chain.example".into()),
+        AccessDenial::UnsupportedChain("base-mainnet".into()),
+        AccessDenial::NotConfigured,
+    ] {
+        rt.set_access_gate(Arc::new(Says(Some(denial.clone()))))
+            .await;
+        let (status, body) = launch().await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["launch_status"], "failed", "{body}");
+        assert_eq!(body["launch_detail"], denial.code(), "{body}");
+        assert!(rt.list_capsules().await.is_empty());
+    }
+    rt.set_access_gate(Arc::new(Says(None))).await;
+    let (_, body) = launch().await?;
+    assert_eq!(body["launch_status"], "launched", "{body}");
+    Ok(())
+}
+
+/// A refresh knows no person. It leaves a paid app in its version, says so, and
+/// updates the publisher's other apps.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refresh_keeps_a_paid_app_and_updates_the_others() -> anyhow::Result<()> {
+    use crate::app_catalog::publish_catalog_app;
+    use crate::app_install::{install_or_update_staged_app, list_installed_apps, PAID_UPDATE};
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let key = crate::publisher_key::open_publisher_key(remote)?;
+    let home = Home::trusting(&[]).await;
+    let (rt, data) = (&home.runtime, home.data());
+    empty_installed_inventory(&data);
+    let source = catalog_source(&data, key.did())?;
+    write_approved_publishers_config(&data, &[key.signing_key()]);
+    rt.configure_capsule_admission(&data, &[], false).await?;
+    let app = |name: &str, version: &str| {
+        let free = v2_manifest(name, json!([]));
+        let text = if name == "a-paid-app" {
+            paid_v2_json(name)
+        } else {
+            free
+        };
+        let mut app: Value = serde_json::from_str(&text).unwrap();
+        app["version"] = json!(version);
+        home.bundle(
+            &format!("{name}-{version}"),
+            &app.to_string(),
+            &v2_resident_bytes(),
+        )
+    };
+    let names = ["a-paid-app", "notes-app"];
+    let buyer = Runtime::with_providers_and_component(
+        Arc::new(elastos_storage::providers::LocalFSProvider::new(data.join("offers")).await?),
+        Vec::new(),
+        Some(Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    );
+    buyer.configure_capsule_admission(&data, &[], false).await?;
+    buyer.installs_for(PERSON, Arc::new(Says(None))).await;
+    for name in names {
+        let cid = home.stage(&app(name, "0.1.0"), key.signing_key()).await;
+        install_or_update_staged_app(&buyer, &data, &cid).await?;
+        publish_catalog_app(remote, &app(name, "0.2.0"))?;
+    }
+    let refresh = crate::app_catalog_sync::refresh_publisher_catalog(rt, &data, key.did(), &source);
+    let told = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
+    assert_eq!(told.unwrap_err().to_string(), PAID_UPDATE);
+    let versions: Vec<_> = list_installed_apps(&data)?
+        .into_iter()
+        .map(|app| (app.app_name, app.active_version))
+        .collect();
+    let now = |name: &str, version: &str| (name.to_string(), version.to_string());
+    assert_eq!(versions, [now(names[0], "0.1.0"), now(names[1], "0.2.0")]);
+    Ok(())
 }

@@ -30,6 +30,7 @@ fn fixture() -> (tempfile::TempDir, EngineInputs) {
             weight,
             bind_dir,
             netns: Default::default(),
+            graphics: None,
         },
     )
 }
@@ -730,4 +731,74 @@ fn engine_gpu_rules_require_admitted_signed_model_gpu_right() {
     assert!(render_macos(&authority, &inputs, &inputs.weight)
         .unwrap_err()
         .contains("rule text"));
+}
+
+#[test]
+fn kept_graphics_code_opens_one_folder_and_making_it_closes_the_model() {
+    let (temp, mut inputs) = fixture();
+    let before = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    let dir = fs::canonicalize(temp.path())
+        .unwrap()
+        .join("elastos-engine-abcdef");
+    let code = dir.join("com.apple.metal");
+    for folder in [&dir, &code] {
+        fs::DirBuilder::new().mode(0o700).create(folder).unwrap();
+    }
+    inputs.graphics = Some(Graphics {
+        dir: dir.clone(),
+        making: false,
+    });
+    let with = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    let added: Vec<_> = with.lines().filter(|line| !before.contains(line)).collect();
+    assert_eq!(
+        added,
+        [
+            r#"(allow mach-lookup (global-name "com.apple.system.opendirectoryd.membership"))"#.to_string(),
+            format!("(allow file-read-metadata (literal \"/var\") (literal {dir:?}))"),
+            format!("(allow file-read* file-write-create file-write-data file-write-unlink (subpath {code:?}))"),
+            format!("(deny file-write-create file-write-unlink (literal {code:?}))"),
+            "(deny file-link file-clone)".to_string(),
+        ]
+    );
+    assert!(before.lines().all(|line| with.contains(line)));
+    inputs.graphics.as_mut().unwrap().making = true;
+    let making = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    let closed: Vec<_> = with.lines().filter(|line| !making.contains(line)).collect();
+    assert_eq!(closed.len(), 4, "{closed:?}");
+    let (weight, socket) = (
+        inputs.weight.to_str().unwrap(),
+        socket_path(&inputs.bind_dir).unwrap(),
+    );
+    assert!(closed
+        .iter()
+        .all(|line| line.contains(weight) || line.contains(socket.to_str().unwrap())));
+    assert!(making.lines().all(|line| with.contains(line)));
+    assert!(!making.contains(weight) && !making.contains("network-bind"));
+}
+
+#[test]
+fn a_linked_or_open_graphics_folder_is_refused() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (temp, mut inputs) = fixture();
+    let temp = fs::canonicalize(temp.path()).unwrap();
+    let render = |inputs: &EngineInputs| render_macos(&authority(), inputs, &inputs.weight);
+    for name in ["", "com.apple.metal"] {
+        let dir = temp.join(format!("graphics-{}", name.len()));
+        let mut make = fs::DirBuilder::new();
+        make.mode(0o700).recursive(true);
+        make.create(dir.join("com.apple.metal")).unwrap();
+        inputs.graphics = Some(Graphics {
+            dir: dir.clone(),
+            making: false,
+        });
+        render(&inputs).unwrap();
+        let folder = if name.is_empty() { dir } else { dir.join(name) };
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(render(&inputs).unwrap_err().contains("owner's alone"));
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let moved = folder.with_extension("moved");
+        fs::rename(&folder, &moved).unwrap();
+        symlink(&moved, &folder).unwrap();
+        assert!(render(&inputs).unwrap_err().contains("canonical directory"));
+    }
 }

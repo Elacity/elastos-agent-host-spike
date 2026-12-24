@@ -193,7 +193,7 @@ class Fixture:
             self.data / "scripts",
             self.data / "browser-vm",
             self.data / "capsules/home/browser",
-            self.data / "capsules/home-cli/browser",
+            self.data / "capsules/home-cli/src",
         ):
             owner_dir(path)
         gateway = r'''#!/usr/bin/env python3
@@ -288,8 +288,8 @@ finally:
             self.data / "capsules/home/browser/index.html",
         )
         shutil.copytree(
-            ROOT / "capsules/home-cli/browser",
-            self.data / "capsules/home-cli/browser",
+            ROOT / "capsules/home-cli/src",
+            self.data / "capsules/home-cli/src",
             dirs_exist_ok=True,
         )
         write(

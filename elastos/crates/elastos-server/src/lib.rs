@@ -15,6 +15,8 @@ pub mod app_catalog_sync;
 pub(crate) mod app_data;
 pub(crate) mod app_grant_id;
 pub mod app_install;
+pub(crate) mod app_openers;
+pub mod ask_publisher;
 pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
@@ -114,6 +116,7 @@ pub mod fetcher;
 pub mod gateway_cmd;
 pub mod home_audit;
 pub(crate) mod home_key_custody;
+pub(crate) mod home_view;
 pub use home_key_custody::{
     probe_platform_kek, HomeKeyVault, HomePassphrase, HomeVaultPoisonedError,
     PlatformKekAvailability, SecretKey32,
@@ -154,9 +157,13 @@ pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
 pub(crate) mod principal_did;
+#[cfg(unix)]
+mod program_digest;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) use protected_content_elacity_metadata::rfc3339_utc;
+pub(crate) mod model_runs;
+mod named_addresses;
 pub(crate) mod protected_content_market;
 pub mod protected_content_play_receipt;
 pub(crate) mod protected_content_pool_open;
@@ -177,6 +184,7 @@ pub mod room_service;
 pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
+pub(crate) mod saved_permission;
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
 #[path = "server_infra/home_startup.rs"]
 mod server_infra;
@@ -186,6 +194,7 @@ pub mod shares;
 pub mod signature_envelope;
 pub mod sources;
 pub mod stage_cmd;
+pub mod stop_request;
 #[cfg(unix)]
 pub mod supervisor;
 #[cfg(windows)]
@@ -222,3 +231,4 @@ pub mod provider_claims_tests;
 mod wire_u15_messaging_tests;
 
 pub mod config_file;
+pub mod connection_module;

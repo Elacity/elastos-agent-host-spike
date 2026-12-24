@@ -46,7 +46,9 @@ class FakeElement {
     this.listeners.get("click")?.({ target: this });
   }
 
-  focus() {}
+  focus() {
+    globalThis.document.activeElement = this;
+  }
 }
 
 const elements = new Map();
@@ -56,12 +58,14 @@ const element = (selector) => {
 };
 globalThis.document = {
   body: { dataset: {} },
+  activeElement: null,
   querySelector: element,
   querySelectorAll: () => [],
   getElementById: (id) => element(`#${id}`),
   createElement: () => new FakeElement(),
 };
 globalThis.location = new URL("http://localhost:61180/home/");
+const windowListeners = new Map();
 globalThis.window = {
   PublicKeyCredential: function PublicKeyCredential() {},
   location: globalThis.location,
@@ -71,7 +75,11 @@ globalThis.window = {
   clearTimeout,
   setInterval: () => 1,
   clearInterval() {},
-  addEventListener() {},
+  addEventListener(type, callback) {
+    const listeners = windowListeners.get(type) || [];
+    listeners.push(callback);
+    windowListeners.set(type, listeners);
+  },
   dispatchEvent() { return true; },
   dispatchEvent() { return true; },
   atob,
@@ -86,12 +94,20 @@ Object.defineProperty(globalThis, "navigator", {
 
 let routes = {};
 const requests = [];
+function abortError() {
+  const error = new Error("aborted");
+  error.name = "AbortError";
+  return error;
+}
+
 globalThis.fetch = async (url, init = {}) => {
   requests.push({
     url,
     body: init.body ? JSON.parse(init.body) : null,
     headers: init.headers || {},
+    signal: init.signal,
   });
+  if (init.signal?.aborted) throw abortError();
   const route = routes[url];
   if (!route) throw new TypeError("Failed to fetch");
   const { status = 200, body = {}, retryAfter } = await route();
@@ -127,13 +143,18 @@ const {
   approveHomeCliMintRequest,
   bindHomeUnlock,
   cancelShownHomeCliMint,
+  closeWalletSignin,
   recoveryImportIncompleteMessage,
   profileReadinessActionTarget,
   refreshHomeCliMintPrompt,
+  refreshHomeSession,
+  requestPasskeyStepUp,
   setHomeAuthorityToken,
   showHomeUnlock,
+  stopHomeCliMintWatch,
   terminalRequestCode,
 } = await import("./shell-auth.js");
+const { getHomeAuthorityToken } = await import("./shell-core.js?v=home-wallpaper-20261030b");
 
 routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
 await showHomeUnlock(() => {});
@@ -618,4 +639,286 @@ test("opening Home keeps wallet identities out of browser storage", async () => 
   routes['/api/auth/passkey/status']=()=>({body:{registered:true}});
   await showHomeUnlock(()=>{});assert.deepEqual([...values.keys()],[]);
  } finally {delete globalThis.localStorage;}
+});
+
+function pressEscape() {
+  for (const listener of windowListeners.get("keydown") || []) {
+    listener({ key: "Escape", preventDefault() {} });
+  }
+}
+
+test("Escape cancels a waiting terminal grant", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  cliMintRoutes();
+  routes["/api/home/cli-mint/cancel"] = () => ({
+    body: {
+      schema: "elastos.home.cli-mint.cancel.result/v1",
+      request_id: CLI_REQUEST,
+      status: "cancelled",
+    },
+  });
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  requests.length = 0;
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.hidden, false);
+  pressEscape();
+  await settle();
+  assert.equal(prompt.hidden, true);
+  assert.equal(requests.some((request) => request.url === "/api/home/cli-mint/cancel"), true);
+});
+
+test("a fresh session refresh ignores an older in-flight grant", async () => {
+  setHomeAuthorityToken("token:alice");
+  let releaseAlice;
+  const aliceHeld = new Promise((resolve) => {
+    releaseAlice = resolve;
+  });
+  let refreshCount = 0;
+  routes["/api/auth/sessions/refresh"] = async () => {
+    refreshCount += 1;
+    if (refreshCount === 1) {
+      await aliceHeld;
+      return {
+        body: {
+          home_token: "token:alice",
+          principal_id: "alice",
+          session_id: "session:alice",
+        },
+      };
+    }
+    return {
+      body: {
+        home_token: "token:bob",
+        principal_id: "bob",
+        session_id: "session:bob",
+      },
+    };
+  };
+  const first = refreshHomeSession();
+  try {
+    await settle();
+    const firstSignal = requests.find((request) => request.url === "/api/auth/sessions/refresh")?.signal;
+    const second = refreshHomeSession({ fresh: true });
+    await settle();
+    assert.equal(refreshCount, 2, "a fresh refresh starts its own request");
+    const bob = await second;
+    assert.equal(firstSignal?.aborted, true, "the older refresh is aborted");
+    assert.equal(bob.principal_id, "bob");
+    assert.equal(getHomeAuthorityToken(), "token:bob");
+    releaseAlice();
+    await first;
+    await settle();
+    assert.equal(getHomeAuthorityToken(), "token:bob", "the older grant does not return");
+  } finally {
+    releaseAlice();
+    await first.catch(() => {});
+  }
+});
+
+test("Escape closes the terminal picker without approving", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  waitingRoute([CLI_REQUEST, OTHER_REQUEST]);
+  routes["/api/home/cli-mint/cancel"] = () => ({
+    body: {
+      schema: "elastos.home.cli-mint.cancel.result/v1",
+      request_id: CLI_REQUEST,
+      status: "cancelled",
+    },
+  });
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  delete prompt.dataset.requestId;
+  delete prompt.dataset.mode;
+  delete prompt.dataset.choiceKey;
+  requests.length = 0;
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.dataset.mode, "pick");
+  pressEscape();
+  await settle();
+  assert.equal(prompt.hidden, true);
+  const cancelled = requests
+    .filter((request) => request.url === "/api/home/cli-mint/cancel")
+    .map((request) => request.body.request_id)
+    .sort();
+  assert.deepEqual(cancelled, [CLI_REQUEST, OTHER_REQUEST].sort());
+});
+
+test("a waiting terminal prompt moves focus to Cancel", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  cliMintRoutes();
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  document.activeElement = { id: "app-frame" };
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.hidden, false);
+  assert.equal(document.activeElement, element("#home-cli-mint-cancel"));
+});
+
+test("the terminal picker keeps Cancel visible", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  waitingRoute([CLI_REQUEST, OTHER_REQUEST]);
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.dataset.mode, "pick");
+  assert.equal(element("#home-cli-mint-cancel").hidden, false, "the picker keeps a Cancel button");
+  assert.equal(element("#home-cli-mint-approve").hidden, true);
+});
+
+test("Escape cancels a waiting terminal grant while approve is busy", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  cliMintRoutes();
+  routes["/api/home/cli-mint/cancel"] = () => ({
+    body: {
+      schema: "elastos.home.cli-mint.cancel.result/v1",
+      request_id: CLI_REQUEST,
+      status: "cancelled",
+    },
+  });
+  let releaseBegin;
+  routes["/api/home/cli-mint/begin"] = () => new Promise((resolve) => {
+    releaseBegin = () => resolve({
+      body: {
+        schema: "elastos.home.cli-mint.begin.result/v1",
+        request_id: CLI_REQUEST,
+        options: { publicKey: { challenge: "AA", allowCredentials: [] } },
+        expires_at: 1,
+      },
+    });
+  });
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  requests.length = 0;
+  await refreshHomeCliMintPrompt();
+  const approving = approveHomeCliMintRequest();
+  await settle();
+  pressEscape();
+  await settle();
+  assert.equal(requests.some((request) => request.url === "/api/home/cli-mint/cancel"), true);
+  let passkeyAsked = 0;
+  credentials.get = async () => {
+    passkeyAsked += 1;
+    return fakeCredential();
+  };
+  releaseBegin();
+  await approving.catch(() => {});
+  assert.equal(passkeyAsked, 0, "Escape does not open a passkey after the prompt closed");
+  assert.equal(
+    requests.some((request) => request.url === "/api/home/cli-mint/approve"),
+    false,
+    "Escape does not approve the terminal",
+  );
+});
+
+test("Escape aborts an open terminal passkey and drops the late answer", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  cliMintRoutes();
+  routes["/api/home/cli-mint/cancel"] = () => ({
+    body: {
+      schema: "elastos.home.cli-mint.cancel.result/v1",
+      request_id: CLI_REQUEST,
+      status: "cancelled",
+    },
+  });
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  requests.length = 0;
+  await refreshHomeCliMintPrompt();
+  let passkeySignal;
+  let finishPasskey;
+  credentials.get = (options) => new Promise((resolve, reject) => {
+    passkeySignal = options?.signal;
+    finishPasskey = () => resolve(fakeCredential());
+    options?.signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+  });
+  const approving = approveHomeCliMintRequest();
+  await settle();
+  pressEscape();
+  await settle();
+  assert.equal(Boolean(passkeySignal), true, "the terminal passkey question can be aborted");
+  assert.equal(passkeySignal.aborted, true, "Escape aborts the open terminal passkey");
+  finishPasskey?.();
+  await approving.catch(() => {});
+  assert.equal(
+    requests.some((request) => request.url === "/api/home/cli-mint/approve"),
+    false,
+    "Escape does not approve the terminal after a late passkey",
+  );
+  assert.equal(requests.some((request) => request.url === "/api/home/cli-mint/cancel"), true);
+});
+
+test("the terminal picker moves focus onto the prompt", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  waitingRoute([CLI_REQUEST, OTHER_REQUEST]);
+  const prompt = element("#home-cli-mint-prompt");
+  prompt.hidden = true;
+  document.activeElement = { id: "app-frame" };
+  await refreshHomeCliMintPrompt();
+  assert.equal(prompt.dataset.mode, "pick");
+  const choices = element("#home-cli-mint-choices");
+  assert.equal(
+    document.activeElement === prompt || document.activeElement === choices.firstChild,
+    true,
+  );
+});
+
+for (const [change, end] of [["a person switch", () => closeWalletSignin()], ["a stopped watch", () => stopHomeCliMintWatch()]]) {
+  test(`${change} ends a waiting terminal passkey and sends nothing`, async () => {
+    setHomeAuthorityToken("token:alice");
+    cliMintRoutes();
+    const prompt = element("#home-cli-mint-prompt");
+    prompt.hidden = true;
+    await refreshHomeCliMintPrompt();
+    let passkeySignal;
+    let finishPasskey;
+    credentials.get = (options) => new Promise((resolve) => {
+      passkeySignal = options.signal;
+      finishPasskey = () => resolve(fakeCredential());
+    });
+    const approving = approveHomeCliMintRequest();
+    await settle();
+    requests.length = 0;
+    end();
+    assert.equal(passkeySignal.aborted, true, "the passkey question ends");
+    assert.equal(prompt.hidden, true, "the sheet closes");
+    setHomeAuthorityToken("token:bob");
+    waitingRoute([OTHER_REQUEST]);
+    await refreshHomeCliMintPrompt();
+    assert.equal(prompt.dataset.requestId, OTHER_REQUEST, "Bob's own question is not blocked");
+    finishPasskey();
+    await approving;
+    await settle();
+    assert.equal(prompt.hidden, false, "Alice's late answer leaves Bob's sheet alone");
+    assert.equal(prompt.dataset.requestId, OTHER_REQUEST);
+    assert.equal(element("#home-cli-mint-status").textContent, "");
+    const sent = requests.map((request) => request.url);
+    assert.equal(sent.includes("/api/home/cli-mint/approve"), false, "the late passkey approves nothing");
+    assert.equal(sent.includes("/api/home/cli-mint/cancel"), false, "nobody cancels in Bob's name");
+    stopHomeCliMintWatch();
+  });
+}
+
+test("a person switch ends an app's waiting passkey and sends no proof", async () => {
+  setHomeAuthorityToken("token:alice");
+  routes["/api/auth/passkey-step-up/begin"] = () => ({ body: {
+    schema: "elastos.auth.passkey-step-up.begin.result/v1", ceremony_id: "alice-ceremony",
+    options: { publicKey: { challenge: "AA", allowCredentials: [] } },
+  } });
+  routes["/api/auth/passkey-step-up/cancel"] = () => ({ body: {} });
+  let passkeySignal;
+  let finishPasskey;
+  credentials.get = (options) => new Promise((resolve) => {
+    passkeySignal = options.signal;
+    finishPasskey = () => resolve(fakeCredential());
+  });
+  requests.length = 0;
+  const proof = requestPasskeyStepUp("wallet-token", "wallet.send", { amount: "1" });
+  await settle();
+  closeWalletSignin();
+  assert.equal(passkeySignal.aborted, true, "the passkey question ends");
+  finishPasskey();
+  await assert.rejects(proof, { name: "AbortError" });
+  assert.equal(requests.some((request) => request.url === "/api/auth/passkey-step-up/complete"), false,
+    "the late passkey proves nothing");
 });

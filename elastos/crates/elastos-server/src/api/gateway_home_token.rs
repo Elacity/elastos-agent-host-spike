@@ -920,13 +920,7 @@ fn issue_home_launch_token_at_with_identity(
     {
         anyhow::bail!("home launch token is missing authority context");
     }
-    let app = match (
-        context.proof_binding_id().is_none(),
-        launch_context.selected_resource.starts_with(LAUNCH_BOUND),
-    ) {
-        (true, false) => launch_context.executable_actor.as_str(),
-        _ => launch_context.authority_actor.as_str(),
-    };
+    let app = launch_token_grant_app(context.proof_binding_id(), launch_context);
     let ttl = HOME_LAUNCH_TOKEN_TTL_SECS;
     let bound = grant_bound_token_expiry(data_dir, context, app, issued_at, ttl);
     let expires_at = match grant_expires_at {
@@ -1017,17 +1011,16 @@ impl GrantLookup {
     }
 }
 
-pub(super) fn grant_bound_expiry(
+/// The grant of a session that still lives: a signed-in session, including a
+/// wallet sign-in, or the device token used before owner setup.
+fn live_session_grant(
     data_dir: &std::path::Path,
-    principal_id: &str,
     session_id: &str,
     proof_binding_id: Option<&str>,
-    grant_id: &str,
-    app: &str,
-) -> Result<u64, GrantLookup> {
+) -> Result<SessionGrant, GrantLookup> {
     let now = now_ts();
     let auth_dir = home_launch_auth_data_dir(data_dir);
-    let (proof_matches, grant) = if proof_binding_id.is_none() {
+    if proof_binding_id.is_none() {
         if crate::api::auth_gateway::owner_setup_completed(&auth_dir).unwrap_or(true) {
             return Err(GrantLookup::NotActive);
         }
@@ -1039,14 +1032,27 @@ pub(super) fn grant_bound_expiry(
         if grant.expires_at <= now || grant.session_id != session_id {
             return Err(GrantLookup::NotActive);
         }
-        (grant.proof_binding_id.is_empty(), grant)
-    } else {
-        let grant = crate::auth::load_active_session_grant(&auth_dir, session_id, now)
-            .map_err(|_| GrantLookup::NotActive)?;
-        (
-            proof_binding_id.is_some_and(|proof| grant.proof_binding_id == proof),
-            grant,
-        )
+        if !grant.proof_binding_id.is_empty() {
+            return Err(GrantLookup::Mismatch);
+        }
+        return Ok(grant);
+    }
+    crate::auth::load_active_session_grant(&auth_dir, session_id, now)
+        .map_err(|_| GrantLookup::NotActive)
+}
+
+pub(super) fn grant_bound_expiry(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    session_id: &str,
+    proof_binding_id: Option<&str>,
+    grant_id: &str,
+    app: &str,
+) -> Result<u64, GrantLookup> {
+    let grant = live_session_grant(data_dir, session_id, proof_binding_id)?;
+    let proof_matches = match proof_binding_id {
+        Some(proof) => grant.proof_binding_id == proof,
+        None => grant.proof_binding_id.is_empty(),
     };
     if grant.principal_id != principal_id || grant.grant_id != grant_id || !proof_matches {
         return Err(GrantLookup::Mismatch);
@@ -1089,6 +1095,8 @@ pub(crate) fn issue_expired_home_projection_token_with_context(
     )
 }
 
+/// Only the token tests ask without the person the token names.
+#[cfg(test)]
 pub(crate) fn require_home_launch_token(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
@@ -1126,6 +1134,64 @@ pub(crate) fn require_home_launch_token_for_any_context(
 ) -> anyhow::Result<HomeLaunchTokenContext> {
     require_home_launch_token_for_any_from(data_dir, headers, allowed_apps, None)
         .map(|required| required.context)
+}
+
+/// The grant app named by a verified launch token. Proof-bound tokens and
+/// launch-bound tokens name `authority_actor`. A proofless unbound device
+/// token names `executable_actor`, matching issue and verify.
+pub(super) fn launch_token_grant_app<'a>(
+    proof_binding_id: Option<&str>,
+    launch_context: &'a HomeLaunchContext,
+) -> &'a str {
+    match (
+        proof_binding_id.is_none(),
+        launch_context.selected_resource.starts_with(LAUNCH_BOUND),
+    ) {
+        (true, false) => launch_context.executable_actor.as_str(),
+        _ => launch_context.authority_actor.as_str(),
+    }
+}
+
+pub(in crate::api) fn ensure_live_session_grant(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    principal_id: &str,
+    grant_id: &str,
+    proof_binding_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let grant = match live_session_grant(data_dir, session_id, proof_binding_id) {
+        Ok(grant) => grant,
+        Err(GrantLookup::Refused(reason)) => anyhow::bail!("{reason}"),
+        Err(_) => anyhow::bail!("auth session is not active"),
+    };
+    if grant.principal_id != principal_id || grant.grant_id != grant_id {
+        anyhow::bail!("auth session is not active");
+    }
+    if let Some(proof_binding_id) = proof_binding_id {
+        let auth_dir = home_launch_auth_data_dir(data_dir);
+        let holds = crate::auth::load_principal_for_proof_binding(&auth_dir, proof_binding_id)
+            .is_ok_and(|principal| {
+                principal.principal_id == principal_id
+                    && crate::auth::ensure_proof_binding_not_revoked(&principal).is_ok()
+            });
+        if grant.proof_binding_id != proof_binding_id || !holds {
+            anyhow::bail!("auth session is not active");
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::api) fn ensure_live_stream_session(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    ensure_live_session_grant(
+        data_dir,
+        context.session_id(),
+        context.principal_id(),
+        context.grant_id(),
+        context.proof_binding_id(),
+    )
 }
 
 pub(crate) fn require_home_launch_token_for_any_app_context(
@@ -5517,5 +5583,56 @@ mod tests {
             refused.to_string().contains("not authorized for app"),
             "{refused}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_session_grant_accepts_sign_in_and_pre_setup_device_token() {
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let device = local_home_launch_token_context(dir.path()).unwrap();
+        ensure_live_session_grant(
+            dir.path(),
+            device.session_id(),
+            device.principal_id(),
+            device.grant_id(),
+            None,
+        )
+        .expect("pre-setup device token");
+
+        let now = now_ts();
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:live-session");
+        let grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:live-session".to_string(),
+            session_id: "auth:live-session".to_string(),
+            principal_did: None,
+            principal_id: "person:local:live-session".to_string(),
+            proof_binding_id: record.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+        ensure_live_session_grant(
+            dir.path(),
+            &grant.session_id,
+            &grant.principal_id,
+            &grant.grant_id,
+            Some(&grant.proof_binding_id),
+        )
+        .expect("passkey sign-in");
+
+        crate::auth::revoke_session_grant(dir.path(), &grant.session_id, now).unwrap();
+        let ended = ensure_live_session_grant(
+            dir.path(),
+            &grant.session_id,
+            &grant.principal_id,
+            &grant.grant_id,
+            Some(&grant.proof_binding_id),
+        )
+        .unwrap_err();
+        assert!(ended.to_string().contains("auth session"), "{ended}");
     }
 }

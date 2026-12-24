@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // A person in a real browser on their installed Home: create the passkey, set the
 // Home passphrase, find the app in Marketplace, install it, approve its publisher, open it, answer its
-// question in Inbox, and remove it. Every step is a click a person makes. Path
-// 13 of scripts/v3-acceptance runs this.
+// question in Inbox, and remove it. Every step is a click a person makes. With
+// `update` the publisher offers a newer version meanwhile, and the person
+// presses Update before removing the app. Path 13 of scripts/v3-acceptance runs
+// this.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, about] = process.argv.slice(2);
-assert(base && about, "usage: marketplace-installed-home-browser.mjs <Home URL> <{name,key,shown}>");
-const { name, key, shown } = JSON.parse(about);
+assert(base && about, "usage: marketplace-installed-home-browser.mjs <Home URL> <{name,key,shown,update?:{shown,waits}}>");
+const { name, key, shown, update } = JSON.parse(about);
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
@@ -80,23 +83,40 @@ try {
   assert.equal(await installed.locator(".store-row-sub").innerText(), `Publisher you approved · ${key}`);
   await shot("3-installed");
 
-  step = "open it from Marketplace";
-  await installed.getByRole("button", { name: "Open" }).click();
+  const useIt = async (words, pictures) => {
+    step = `open it from Marketplace, to see: ${words}`;
+    await installed.getByRole("button", { name: "Open" }).click();
 
-  step = "answer its question in Inbox";
-  // Home says that the app asks something, and its button leads to the question.
-  const toast = shell.locator("#home-notification-toast");
-  await toast.waitFor({ state: "visible", timeout: 60000 });
-  await shot("4-asks");
-  const inbox = await open("inbox", toast.getByRole("button", { name: "Review" }));
-  await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
-  await inbox.getByRole("button", { name: "Approve" }).first().click();
-  await page.locator("#home-v2-frame", { hasText: shown }).waitFor({ state: "attached", timeout: 30000 });
-  await toast.waitFor({ state: "hidden", timeout: 15000 });
-  assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
-  await shot("5-running");
-  await page.locator("#home-v2-frame").getByRole("button", { name: "Close" }).click();
-  await shell.getByRole("button", { name: "Close inbox" }).click();
+    step = `answer its question in Inbox, to see: ${words}`;
+    // Home says that the app asks something, and its button leads to the question.
+    const toast = shell.locator("#home-notification-toast");
+    await toast.waitFor({ state: "visible", timeout: 60000 });
+    await shot(pictures[0]);
+    const inbox = await open("inbox", toast.getByRole("button", { name: "Review" }));
+    await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
+    await inbox.getByRole("button", { name: "Approve" }).first().click();
+    await page.locator("#home-v2-frame", { hasText: words }).waitFor({ state: "attached", timeout: 30000 });
+    await toast.waitFor({ state: "hidden", timeout: 15000 });
+    assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
+    await shot(pictures[1]);
+    await page.locator("#home-v2-frame").getByRole("button", { name: "Close" }).click();
+    await shell.getByRole("button", { name: "Close inbox" }).click();
+  };
+  await useIt(shown, ["4-asks", "5-running"]);
+
+  if (update) {
+    step = "see that the publisher has a newer version";
+    assert.equal(await row.count(), 0, "Marketplace offers the version that is installed");
+    writeFileSync(update.waits, "");
+    const press = row.getByRole("button", { name: "Update", exact: true });
+    await press.waitFor({ timeout: 120000 });
+    await shot("5-update");
+    step = "press Update";
+    await press.click();
+    // The new version is the one that is installed, so nobody offers it any more.
+    await row.waitFor({ state: "detached", timeout: 60000 });
+    await useIt(update.shown, ["5-asks-again", "5-updated"]);
+  }
 
   step = "remove it in Marketplace";
   await installed.locator(".store-row-title").click();
@@ -106,7 +126,7 @@ try {
   await market.getByText("The app is removed. Your saved data stays on this computer.").waitFor({ timeout: 60000 });
   await shot("6-removed");
   console.log("finds the app, reads what it asks for, approves its publisher with a passkey, opens it, "
-    + "allows its note in Inbox and removes it");
+    + `allows its note in Inbox${update ? ", presses Update when a newer version appears, finds the note in it" : ""} and removes it`);
 } catch (error) {
   await shot("stopped").catch(() => {});
   console.error(`at "${step}": ${error.stack || error}\n${told.slice(-12).join("\n")}`);

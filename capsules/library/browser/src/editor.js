@@ -1,5 +1,6 @@
 import {
   childUri,
+  movedText,
   nextObjectName,
 } from "./model.js?v=download-progress-20261112";
 
@@ -75,8 +76,8 @@ export function createLibraryEditor({
     startNameEdit(object, {
       async commit(name) {
         if (name && name !== object.name) {
-          await providerApi("rename", { uri: object.uri, name, if_revision: object.revision });
-          setStatus(`Renamed ${object.name} to ${name}.`);
+          const result = await providerApi("rename", { uri: object.uri, name, if_revision: object.revision });
+          setStatus(movedText(`Renamed ${object.name} to ${name}.`, [result]));
           await loadCurrentFolder();
         } else {
           renderContent();

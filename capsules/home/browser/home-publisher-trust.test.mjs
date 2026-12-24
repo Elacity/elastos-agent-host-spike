@@ -5,11 +5,20 @@ import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher
 const row = { request_id: "request-1", did: "did:key:full-key", fingerprint: "0123-4567-89ab-cdef", app_name: "<img src=x>" };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 function harness() {
-  const document = { activeElement: null };
+  const windowListeners = [];
+  const document = {
+    activeElement: null,
+    defaultView: {
+      addEventListener(type, fn) {
+        if (type === "keydown") windowListeners.push(fn);
+      },
+    },
+  };
   function node() {
     return {
       hidden: true, disabled: false, textContent: "", children: [], listeners: {}, isConnected: true,
-      setAttribute() {},
+      attributes: new Map(), style: {},
+      setAttribute(name, value) { this.attributes.set(name, String(value)); },
       addEventListener(type, fn) { this.listeners[type] = fn; },
       appendChild(child) { this.children.push(child); },
       replaceChildren() { this.children = []; },
@@ -28,13 +37,15 @@ function harness() {
   let data = { requests: [row], trusted_publishers: [] };
   let getProof = async () => "fresh-proof";
   let postError = null;
+  let approveHeld = null, waitingHeld = null;
   const calls = [], proofs = [], schedules = [], cleared = [];
   const prompt = createPublisherTrustPrompt({
     document,
     post: async (action, body) => {
       calls.push([action, body]);
-      if (action === "waiting") { if (postError?.status) throw postError; return data; }
+      if (action === "waiting") { const seen = data; await waitingHeld; if (postError?.status) throw postError; return seen; }
       if (postError) throw new Error(postError);
+      if (action === "approve") await approveHeld;
       if (action === "approve") data = { requests: [], trusted_publishers: [row] };
       if (action === "cancel") data = { ...data, requests: [] };
       if (action === "revoke") data = { ...data, trusted_publishers: data.trusted_publishers.filter((item) => item.did !== body.did) };
@@ -44,8 +55,10 @@ function harness() {
     schedule: (callback) => { schedules.push(callback); return schedules.length; },
     unschedule: (id) => cleared.push(id),
   });
-  return { nodes, document, prompt, calls, proofs, schedules, cleared,
+  return { nodes, document, prompt, calls, proofs, schedules, cleared, windowListeners,
     data: (value) => { data = value; },
+    holdApprove: (held) => { approveHeld = held; },
+    holdWaiting: (held) => { waitingHeld = held; },
     proof: (fn) => { getProof = fn; }, error: (value) => { postError = value; },
     buttons: () => nodes.rows.querySelectorAll("button"),
   };
@@ -55,13 +68,19 @@ test("Home shows literal app name, fingerprint and full DID; approval waits for 
   h.prompt.start(); await settle();
   assert.equal(h.nodes.prompt.hidden, false);
   const [name, fingerprint, did] = h.nodes.rows.children[0].children;
-  assert.equal(name.textContent, row.app_name);
+  assert.equal(name.children[0].textContent, row.app_name);
+  assert.equal(name.children[0].attributes.get("dir"), "auto");
+  assert.equal(name.children[0].style.unicodeBidi, "isolate");
+  assert.equal(h.windowListeners.length, 1, "publisher keys bind once on the window");
   assert.equal(fingerprint.textContent, `Fingerprint: ${row.fingerprint}`);
   assert.equal(did.textContent, row.did);
   let resolve;
   h.proof(() => new Promise((done) => { resolve = done; }));
   h.buttons()[0].click(); h.buttons()[0].click(); await settle();
-  assert.deepEqual(h.proofs, [["home.publisher-trust.approve", { request_id: row.request_id, did: row.did, fingerprint: row.fingerprint }]]);
+  assert.equal(h.proofs.length, 1);
+  assert.equal(h.proofs[0][0], "home.publisher-trust.approve");
+  assert.deepEqual(h.proofs[0][1], { request_id: row.request_id, did: row.did, fingerprint: row.fingerprint });
+  assert.equal(Boolean(h.proofs[0][2]?.signal), true, "the passkey question can be aborted");
   assert.equal(h.calls.some(([action]) => action === "approve"), false);
   resolve("fresh-proof"); await settle();
   assert.deepEqual(h.calls.find(([action]) => action === "approve"), ["approve", { request_id: row.request_id, step_up_token: "fresh-proof" }]);
@@ -157,7 +176,7 @@ for (const close of ["Close", "Escape"]) {
     h.buttons()[0].click(); await settle();
     assert.match(h.nodes.status.textContent, /approved/);
     if (close === "Close") h.nodes.dismiss.click();
-    else h.nodes.prompt.listeners.keydown({ key: "Escape" });
+    else h.windowListeners[0]({ key: "Escape" });
     assert.equal(h.nodes.status.hidden, true);
     assert.equal(h.nodes.status.textContent, "");
     h.data({ requests: [], trusted_publishers: [] }); await h.prompt.refresh();
@@ -229,6 +248,7 @@ test("approve presents the Home token captured before the passkey ceremony", asy
     constructor() {
       this.hidden = true; this.disabled = false; this.textContent = ""; this.tag = "";
       this.dataset = {}; this.children = []; this.listeners = {}; this.isConnected = true;
+      this.style = {};
       this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
     }
     setAttribute() {}
@@ -305,4 +325,240 @@ test("approve presents the Home token captured before the passkey ceremony", asy
   assert.deepEqual(approve.body, { request_id: row.request_id, step_up_token: "proof-1" });
   assert.equal(element("#home-publisher-trust-status").textContent, "Publisher approved. Use Undo approval to remove this trust.");
   shellAuth.stopHomeCliMintWatch();
+});
+
+test("a publisher install question shows direction marks as a visible sign", async () => {
+  const h = harness();
+  h.data({
+    requests: [{ ...row, app_name: "invoice_\u202Efdp.exe" }],
+    trusted_publishers: [],
+  });
+  h.prompt.start();
+  await settle();
+  const isolated = h.nodes.rows.children[0].children[0].children[0];
+  assert.equal(isolated.textContent, "invoice_\uFFFDfdp.exe");
+  assert.equal(isolated.attributes.get("dir"), "auto");
+  assert.equal(isolated.style.unicodeBidi, "isolate");
+  assert.equal(isolated.textContent.includes("\u202E"), false);
+  h.prompt.stop();
+});
+
+test("Escape closes a publisher request while approval is waiting", async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let release;
+  h.proof(() => new Promise((done) => { release = done; }));
+  h.buttons()[0].click();
+  await settle();
+  h.windowListeners[0]({ key: "Escape" });
+  assert.equal(h.nodes.prompt.hidden, true, "Escape means no while the passkey is waiting");
+  release("late-proof");
+  await settle();
+  assert.equal(h.calls.some(([action]) => action === "approve"), false, "Escape does not approve the publisher");
+  assert.equal(h.calls.some(([action]) => action === "cancel"), true, "Escape tells Home to cancel the open request");
+  h.prompt.stop();
+});
+
+test("Close during a waiting publisher request cancels it and a late proof is unused", async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let release;
+  h.proof(() => new Promise((done) => { release = done; }));
+  h.buttons()[0].click();
+  await settle();
+  h.nodes.dismiss.disabled = false;
+  h.nodes.dismiss.click();
+  release("late-proof");
+  await settle();
+  assert.equal(h.calls.some(([action]) => action === "approve"), false, "Close does not approve the publisher");
+  assert.equal(h.calls.some(([action]) => action === "cancel"), true, "Close tells Home to cancel the open request");
+  h.prompt.stop();
+});
+
+test("a publisher request focuses Cancel and Escape on the window closes it", async () => {
+  const h = harness();
+  h.document.activeElement = { id: "app-frame" };
+  h.prompt.start();
+  await settle();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.document.activeElement, h.buttons()[1]);
+  assert.equal(h.buttons()[1].textContent, "Cancel");
+  assert.equal(h.windowListeners.length > 0, true);
+  h.windowListeners[0]({ key: "Escape" });
+  await settle();
+  assert.equal(h.nodes.prompt.hidden, true);
+  assert.equal(h.calls.some(([action]) => action === "approve"), false, "Escape does not approve the publisher");
+  assert.equal(h.calls.some(([action]) => action === "cancel"), true, "Escape tells Home to cancel the open request");
+  h.prompt.stop();
+});
+
+for (const late of ["answers", "fails"]) test(`a person switch ends a waiting publisher passkey that ${late} late`, async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let release;
+  h.proof(() => new Promise((done, fail) => {
+    release = late === "answers" ? done : () => fail(new Error("Passkey cancelled."));
+  }));
+  h.buttons()[0].click();
+  await settle();
+  const signal = h.proofs[0][2].signal;
+  elastosSheet.retireAll();
+  assert.equal(signal.aborted, true, "the passkey question ends");
+  assert.equal(h.nodes.prompt.hidden, true, "the sheet closes");
+  // The next person sees their own questions while the old answer is still out.
+  h.data({ requests: [{ ...row, request_id: "request-2" }], trusted_publishers: [] });
+  h.prompt.start();
+  await settle();
+  assert.equal(h.nodes.prompt.hidden, false, "the next person's question is not blocked");
+  release("late-proof");
+  await settle();
+  assert.equal(h.nodes.status.textContent, "", "the old answer writes nothing on the new sheet");
+  assert.equal(h.calls.some(([action]) => action === "approve"), false, "the late passkey approves nothing");
+  assert.equal(h.calls.some(([action]) => action === "cancel"), false, "nobody cancels in the next person's name");
+  h.windowListeners[0]({ key: "Escape" });
+  await settle();
+  assert.deepEqual(h.calls.filter(([action]) => action === "cancel"), [["cancel", { request_id: "request-2" }]],
+    "Escape cancels only the question on screen");
+  h.prompt.stop();
+});
+
+test("Escape after Home approved a publisher says that it is done", async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let release;
+  h.holdApprove(new Promise((done) => { release = done; }));
+  h.buttons()[0].click();
+  await settle();
+  assert.equal(h.calls.some(([action]) => action === "approve"), true);
+  h.windowListeners[0]({ key: "Escape" });
+  assert.equal(h.nodes.prompt.hidden, true);
+  release();
+  await settle();
+  await settle();
+  assert.equal(h.nodes.prompt.hidden, false, "Home opens the sheet with the result");
+  assert.equal(h.nodes.status.textContent, "Publisher approved. Use Undo approval to remove this trust.");
+  h.prompt.stop();
+});
+
+async function escapeDuringApproval() {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let approved;
+  h.holdApprove(new Promise((done) => { approved = done; }));
+  h.buttons()[0].click();
+  await settle();
+  h.windowListeners[0]({ key: "Escape" });
+  await settle();
+  return { h, approved };
+}
+
+test("a person switch while Home lists a late approval shows the next person nothing of it", async () => {
+  const { h, approved } = await escapeDuringApproval();
+  let listed;
+  h.holdWaiting(new Promise((done) => { listed = done; }));
+  approved();
+  await settle();
+  elastosSheet.retireAll();
+  listed();
+  await settle();
+  h.holdWaiting(null);
+  h.data({ requests: [], trusted_publishers: [] });
+  h.prompt.start();
+  await settle();
+  assert.equal(h.nodes.status.textContent, "", "the next person does not read the last person's result");
+  assert.equal(h.nodes.prompt.hidden, true, "no sheet opens for the next person");
+  h.prompt.stop();
+});
+
+test("a late approval does not write over the next question under way", async () => {
+  const { h, approved } = await escapeDuringApproval();
+  h.data({ requests: [{ ...row, request_id: "request-2" }], trusted_publishers: [] });
+  await h.prompt.refresh();
+  h.proof(() => new Promise(() => {}));
+  h.buttons()[0].click();
+  await settle();
+  approved();
+  await settle();
+  assert.equal(h.nodes.status.textContent, "Waiting for your answer…");
+  h.prompt.stop();
+});
+
+test("a late approval is said as done after an earlier error on the sheet", async () => {
+  const { h, approved } = await escapeDuringApproval();
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  h.nodes.manage.click();
+  await settle();
+  assert.match(h.nodes.status.textContent, /Home will try again/);
+  h.error(null);
+  approved();
+  await settle();
+  await settle();
+  assert.equal(h.nodes.status.textContent, "Publisher approved. Use Undo approval to remove this trust.");
+  h.prompt.stop();
+});
+
+for (const late of [false, true]) test(`a saved approval stays said when the list read fails ${late ? "after Escape" : "on the open sheet"}`, async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let approved;
+  h.holdApprove(new Promise((done) => { approved = done; }));
+  h.buttons()[0].click();
+  await settle();
+  if (late) h.windowListeners[0]({ key: "Escape" });
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  approved();
+  await settle();
+  await settle();
+  const done = "Publisher approved. Use Undo approval to remove this trust.";
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.nodes.status.textContent, `${done} Home is unavailable. Home will try again.`);
+  await h.schedules[0]();
+  assert.equal(h.nodes.status.textContent, `${done} Home is unavailable. Home will try again.`, "said once, not once for each read");
+  h.error(null);
+  await h.schedules[0]();
+  assert.equal(h.nodes.status.textContent, done, "only the error leaves when Home answers again");
+  assert.deepEqual(h.buttons().map((button) => button.textContent), ["Undo approval"]);
+  h.windowListeners[0]({ key: "Escape" });
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  h.nodes.manage.click();
+  await settle();
+  assert.equal(h.nodes.status.textContent, "Home is unavailable. Home will try again.", "a closed result does not come back");
+  h.prompt.stop();
+});
+
+test("a list read that fails does not write over the question under way", async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  let listed;
+  h.holdWaiting(new Promise((done) => { listed = done; }));
+  const read = h.schedules[0]();
+  h.proof(() => new Promise(() => {}));
+  h.buttons()[0].click();
+  await settle();
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  listed();
+  await read;
+  assert.equal(h.nodes.status.textContent, "Waiting for your answer…");
+  h.prompt.stop();
+});
+
+test("the last result does not stand beside a later answer that failed", async () => {
+  const h = harness();
+  h.prompt.start();
+  await settle();
+  h.buttons()[0].click();
+  await settle();
+  assert.match(h.nodes.status.textContent, /^Publisher approved/);
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  h.buttons()[0].click();
+  await settle();
+  assert.equal(h.nodes.status.textContent, "Home is unavailable. Home will try again.");
+  h.prompt.stop();
 });

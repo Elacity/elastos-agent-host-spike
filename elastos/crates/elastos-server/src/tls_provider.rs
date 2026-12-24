@@ -104,6 +104,29 @@ pub fn reqwest_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().use_preconfigured_tls(reqwest_client_config())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LOOKUP: std::cell::Cell<crate::named_addresses::Lookup> =
+        const { std::cell::Cell::new(crate::named_addresses::system_lookup) };
+}
+
+/// For a request to an address on the owner's web access list: no proxy, no
+/// other address than the one asked for, and a name only where it is public.
+pub(crate) fn listed_address_client_builder() -> reqwest::ClientBuilder {
+    use crate::named_addresses::CheckedNames;
+    let names = CheckedNames {
+        is_public: elastos_common::public_ip::is_public_ip,
+        #[cfg(not(test))]
+        lookup: crate::named_addresses::system_lookup,
+        #[cfg(test)]
+        lookup: TEST_LOOKUP.get(),
+    };
+    reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(names))
+}
+
 /// Returns a `reqwest::Client` preconfigured with the ElastOS aws-lc-rs
 /// provider and webpki root store.
 pub fn reqwest_client() -> reqwest::Client {

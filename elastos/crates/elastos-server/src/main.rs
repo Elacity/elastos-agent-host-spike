@@ -1386,7 +1386,7 @@ enum ConfigCommand {
     Show,
     /// Set a configuration value
     Set {
-        /// Key to set (e.g. "developer_mode", "enable_cache")
+        /// Key to set (e.g. "gateway_allowed_hosts", "carrier_bind_addr")
         key: String,
         /// Value to set
         value: String,
@@ -1524,9 +1524,41 @@ fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
     Ok((before, target))
 }
 
+/// No crash file of this process, and of none that it starts: they inherit the
+/// limit, and a confined helper may not set one itself. Linux gives a crash to
+/// a crash program even at a limit of 0. At a limit of 1 it does not, and no
+/// file is that small.
+#[cfg(unix)]
+fn refuse_crash_files() -> std::io::Result<()> {
+    let most = libc::rlim_t::from(cfg!(target_os = "linux"));
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write the struct we own.
+    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A limit that cannot be raised to 1 stays at 0.
+    limit.rlim_max = limit.rlim_max.min(most);
+    limit.rlim_cur = limit.rlim_max;
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    // First of all: nothing has read a key yet.
+    #[cfg(unix)]
+    refuse_crash_files()?;
     #[cfg(unix)]
     if provider::child::watch_reexec().map_err(anyhow::Error::msg)? {
+        return Ok(());
+    }
+    // The browser front, a program of its own that shuts itself in.
+    #[cfg(unix)]
+    if elastos_server::api::browser_front::run_if_front()? {
         return Ok(());
     }
     // Ubuntu's default umask 0002 made files a later update refuses as
@@ -1543,10 +1575,13 @@ fn main() -> anyhow::Result<()> {
     let nofile = raise_nofile_soft_limit();
     #[cfg(unix)]
     NOFILE_RAISE.set(nofile).ok();
-    tokio::runtime::Builder::new_multi_thread()
+    let ended = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run());
+    #[cfg(target_os = "macos")]
+    elastos_server::worker_load_home::end_copies();
+    ended
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -1562,16 +1597,12 @@ async fn run() -> anyhow::Result<()> {
             }
 
             let grace = process_group_grace(&argv);
-            // Register both streams before the parent watcher can send TERM.
-            let mut sigint =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            // Register before the parent watcher can send TERM.
+            let mut stop = elastos_server::stop_request::StopSignals::listen()?;
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = sigint.recv() => {},
-                    _ = sigterm.recv() => {},
-                }
+                stop.recv().await;
+                // A host that is still starting has no listener of its own yet.
+                elastos_server::stop_request::note_stop();
                 eprintln!("\nShutting down...");
                 // Kill entire process group (all child processes)
                 unsafe {
@@ -1801,16 +1832,8 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
             let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
-            let sources = sources::load_trusted_sources(&dir)?;
-            let named = sources
-                .sources
-                .into_iter()
-                .find(|s| s.publisher_dids.contains(&publisher));
-            let source = match named {
-                Some(source) => source,
-                None => elastos_server::app_install::publisher_source(&dir, &publisher)?
-                    .ok_or_else(|| anyhow::anyhow!("No trusted source for this publisher"))?,
-            };
+            let source =
+                elastos_server::app_catalog_sync::publisher_catalog_source(&dir, &publisher)?;
             let runtime = create_runtime(dir.join("storage")).await?;
             let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
                 &runtime, &dir, &publisher, &source,
@@ -1957,9 +1980,20 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             let data_dir = default_data_dir();
             elastos_server::app_install::check_folder(&data_dir, &folder)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
-            let staged =
-                elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, &folder, &signature)
+            let staged = match elastos_server::stage_cmd::stage_bundle(
+                &runtime, &data_dir, &folder, &signature,
+            )
+            .await
+            {
+                Ok(staged) => staged,
+                Err(refusal) => {
+                    elastos_server::ask_publisher::after_stage_refusal(
+                        &runtime, &data_dir, &folder, &signature, &refusal,
+                    )
                     .await?;
+                    return Err(refusal.into());
+                }
+            };
             println!(
                 "{}",
                 serde_json::json!({
@@ -3092,7 +3126,10 @@ async fn create_runtime_with_vm(
     let mut compute_providers = compute_providers;
     #[cfg(unix)]
     if _enable_vm && elastos_crosvm::is_supported() {
-        match CrosvmProvider::new(CrosvmConfig::default()) {
+        match CrosvmProvider::new(
+            CrosvmConfig::default(),
+            elastos_server::setup::verify_guest_kernel,
+        ) {
             Ok(provider) => {
                 if let Err(e) = provider.init().await {
                     tracing::warn!("Failed to initialize crosvm provider: {}", e);
@@ -3561,6 +3598,60 @@ mod tests {
             }
             _ => panic!("not a run"),
         }
+    }
+
+    /// `main` sets the limit before anything else.
+    #[cfg(unix)]
+    #[test]
+    fn the_program_starts_with_the_crash_file_limit() {
+        let source = include_str!("main.rs");
+        let start = source.split("\nfn main() ").nth(1).unwrap();
+        let first = start
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.starts_with("//") && !line.starts_with("#["));
+        assert_eq!(first, Some("refuse_crash_files()?;"));
+    }
+
+    /// The limit holds in this process and in what it starts, and nothing can
+    /// raise it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_holds_keys_leaves_no_crash_file() {
+        let limit = || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 9,
+                rlim_max: 9,
+            };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+            (limit.rlim_cur, limit.rlim_max)
+        };
+        match std::env::var("CRASH_FILE_FIXTURE").as_deref() {
+            Ok("started") => return println!("inherited {:?}", limit()),
+            Ok(_) => super::refuse_crash_files().unwrap(),
+            Err(_) => {}
+        }
+        let (step, first) = match std::env::var_os("CRASH_FILE_FIXTURE") {
+            Some(_) => ("started", false),
+            None => ("starts", true),
+        };
+        let test = "tests::a_program_that_holds_keys_leaves_no_crash_file";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("CRASH_FILE_FIXTURE", step)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(child.stdout).unwrap();
+        assert!(child.status.success(), "{said}");
+        if !first {
+            return println!("{said}");
+        }
+        let allowed: &[_] = match cfg!(target_os = "linux") {
+            true => &["inherited (1, 1)", "inherited (0, 0)"],
+            false => &["inherited (0, 0)"],
+        };
+        assert!(allowed.iter().any(|line| said.contains(line)), "{said}");
     }
 
     #[cfg(unix)]

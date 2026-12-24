@@ -95,30 +95,33 @@ sync are later work; normal UI shows neither device labels nor device DIDs.
 
 ## UX Model
 
-The People app has three pages: People, Profile and Public. Public is the
-word people read; code, APIs and schemas keep the name Discovery.
+The People app opens on the contacts and leads from there to Add, Profile and
+Public. Public is the word people read; code, APIs and schemas keep the name
+Discovery. The app runs as a component and asks Home for what it shows
+(`capsules/people/README.md`).
 
 ### People / Profile
 
 User-facing actions:
 
 - Edit my name.
-- Show `Your DID` and copy it, so people can add you.
+- Show `Your ID` and copy it, so people can add you.
 
 Copy rules:
 
 - Say "device", "profile", "people", "conversation".
 - Do not say "runtime DID" in ordinary UI.
-- Show a Profile DID only where a person copies or pastes it: `Your DID` on
-  Profile, the Add field, and `Copy DID` on a Chat profile card. Device DIDs
-  stay hidden.
+- Call a Profile DID an ID, and show it only where a person copies or pastes
+  it: `Your ID` on Profile, the Add field, and `Copy ID` on a Chat profile
+  card. Device DIDs stay hidden.
 
 ### People / People
 
 User-facing actions:
 
 - See contacts and requests you sent; requests to you point to Inbox.
-- Add someone by the DID they shared, with or without Public.
+- Add someone by the ID they shared, with or without Public. An ID that a
+  link hands over is shown first and sent only on a press.
 - Start chat.
 - Remove contact.
 
@@ -178,7 +181,7 @@ Use one compact card everywhere:
 - relationship state: `You`, `Contact`, `Requested`, or `Pending`
 - primary action: `Message`, `Add contact`, `Accept`, `Decline`, or `Remove`
 
-Do not show raw DID text on the card. `Copy DID` copies the person's Profile
+Do not show raw DID text on the card. `Copy ID` copies the person's Profile
 DID; the card itself carries only an opaque reference.
 
 ### Public Page
@@ -397,6 +400,8 @@ User test:
 - Reads create no profile secret or device identity.
 - Recipients retain the highest accepted profile revision and reject older or
   conflicting revisions.
+- Accepting somebody again is a new approval: the Profile signed last stands,
+  also when a restored Recovery Kit gave it the same or a lower revision.
 
 ### Slice 4 - Opt-in Discovery, durable outbox, Inbox approval, and contact store
 
@@ -584,6 +589,16 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   `Public now`; renewing a stored listing is free. The relay stores at most 8
   contact requests per sender Profile and 16 per Home, and refuses a call
   without an authenticated Carrier endpoint.
+- Community replay records: a Home admits a Community message only with a
+  lifetime of 5 minutes or less. It keeps the replay record for 24 hours, or,
+  when it holds 4,096 of them, for that lifetime plus clock tolerance.
+- Direct messages: a Home stores 4,096 messages or 24 MB for all conversations
+  together, in equal shares. When the store is full, a conversation over its
+  share gives up its own oldest messages. One below its share, or one with
+  only messages of the last 24 hours, takes the room from the fullest other
+  conversation. The messages one contact sent in the last 24 hours take at
+  most a quarter of the store; past that the Home refuses that contact's next
+  message, and the sender's Home keeps trying.
 - Requests by DID: the relay accepts one new request per device every 5
   seconds, at most 8 per sender Profile, 16 per device, 16 per recipient and
   512 in total; a newer request to the same person replaces the older one,

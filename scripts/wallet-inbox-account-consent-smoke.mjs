@@ -65,6 +65,7 @@ const request = {
   intent: "browser_account_access",
   capsule_id: "browser",
   requesting_origin: "https://dapp.example",
+  review_hash: `0x${"a".repeat(64)}`,
   reason: "Browser origin requests exact account access",
   account_id: "wallet:eip155:20:0x1111111111111111111111111111111111111111",
   address: "0x1111111111111111111111111111111111111111",
@@ -98,6 +99,10 @@ assert(rendered.some((node) => node.textContent === " in Browser"));
 assert(!rendered.some((node) => node.textContent === "https://dapp.example/connect"));
 assert(rendered.some((node) => node.textContent === "Elastos Smart Chain, Base"));
 assert(rendered.some((node) => node.tagName === "BUTTON" && node.textContent === "Allow"));
+
+walletRequests.renderRequests([{ ...request, review_hash: undefined }]);
+assert(!descendants(requestsNode).some((node) => node.tagName === "BUTTON" && node.textContent === "Allow"),
+  "Wallet must not offer Allow that Home would refuse");
 
 walletRequests.renderRequests([{ ...request, review: null }]);
 assert(

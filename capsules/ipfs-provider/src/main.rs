@@ -1256,7 +1256,7 @@ impl IpfsProvider {
         }
 
         // Start Kubo daemon
-        let child = Command::new(binary)
+        let mut child = Command::new(binary)
             .args(kubo_daemon_args(api_port))
             .env("IPFS_PATH", &self.repo_dir)
             .stdin(Stdio::null())
@@ -1273,6 +1273,7 @@ impl IpfsProvider {
             "ipfs-provider: spawned kubo pid={} api_port={}",
             pid, api_port
         );
+        let (stderr, stderr_ended) = public_store::drain_stderr(child.stderr.take());
         self.kubo_child = Some(child);
         self.api_port = api_port;
         self.gateway_port = gw_port;
@@ -1292,14 +1293,12 @@ impl IpfsProvider {
             // Check if process died
             if let Some(ref mut child) = self.kubo_child {
                 if let Ok(Some(status)) = child.try_wait() {
-                    let mut stderr_tail = String::new();
-                    if let Some(mut stderr) = child.stderr.take() {
-                        let mut buf = String::new();
-                        let _ = stderr.read_to_string(&mut buf);
-                        if !buf.trim().is_empty() {
-                            stderr_tail = format!(" stderr: {}", buf.trim());
-                        }
-                    }
+                    let _ = stderr_ended.recv_timeout(Duration::from_millis(500));
+                    let said = stderr.lock().map(|said| said.clone()).unwrap_or_default();
+                    let stderr_tail = match String::from_utf8_lossy(&said).trim() {
+                        "" => String::new(),
+                        said => format!(" stderr: {said}"),
+                    };
                     self.state = KuboState::Error;
                     return Err(format!(
                         "Kubo exited during startup with status: {}{}",
@@ -4467,6 +4466,30 @@ mod tests {
             fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// Kubo writes to its stderr for as long as it runs. A full pipe would stop
+    /// it, and every later call with it.
+    #[test]
+    #[cfg(unix)]
+    fn a_ready_daemon_can_go_on_writing_its_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        provider.kubo_binary = Some(kubo_fixture_with(
+            root.path(),
+            "head -c 1000000 /dev/zero | tr '\\0' 'x' >&2; : > \"$IPFS_PATH.said\"; ",
+        ));
+        let health = answer_fixture_health(provider.repo_dir.clone());
+        let result = provider.ensure_kubo();
+        let said = provider.repo_dir.with_extension("said");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !said.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop_fixture_daemon(&mut provider);
+        result.unwrap();
+        health.join().unwrap();
+        assert!(said.exists(), "the daemon stopped at a full pipe");
     }
 
     /// An update leaves the online daemon of an earlier release running. Every

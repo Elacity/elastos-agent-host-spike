@@ -233,6 +233,107 @@ async fn home_launch_routes_only_local_component_frames_to_runtime_admission() {
     assert!(!runtime_owns_local_frame(Some(&frame), &changed));
 }
 
+/// The status and the answer of one launch from Home's page.
+#[cfg(unix)]
+async fn launch_from_home(app: &Router, token: &str, target: &str) -> (StatusCode, Value) {
+    let request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri("/api/apps/home/launch")
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "target": target }).to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    for name in ["first-note", "second-note"] {
+        write_test_browser_capsule(dir.path(), name, "app", "A note", None);
+    }
+    let app = gateway_router(state);
+    let token = granted_home_app_token(dir.path());
+    let made = || launch_lists_made(dir.path());
+
+    let before = made();
+    let (status, launched) = launch_from_home(&app, &token, "first-note").await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    assert_eq!(launched["role"], "app");
+    assert_eq!(made() - before, 1, "one list for an installed app");
+
+    // Changed between two launches.
+    let path = dir.path().join("capsules/first-note/capsule.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["role"] = json!("viewer");
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let before = made();
+    let (status, launched) = launch_from_home(&app, &token, "first-note").await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    assert_eq!(launched["role"], "viewer");
+    assert_eq!(made() - before, 1);
+
+    // No longer an app that can be opened, then gone altogether.
+    manifest["role"] = json!("provider");
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let (status, refused) = launch_from_home(&app, &token, "first-note").await;
+    assert_ne!(status, StatusCode::OK, "{refused}");
+    std::fs::remove_dir_all(dir.path().join("capsules/first-note")).unwrap();
+    let (status, refused) = launch_from_home(&app, &token, "first-note").await;
+    assert_ne!(status, StatusCode::OK, "{refused}");
+
+    // The other one was not touched.
+    let (status, _) = launch_from_home(&app, &token, "second-note").await;
+    assert_eq!(status, StatusCode::OK);
+    // A page in a window needs no app Runtime, so nothing was checked for it.
+    assert!(crate::binaries::early_admission_test_steps::of(dir.path()).is_empty());
+}
+
+/// A local component frame is not in the signed release. Its launch passes on
+/// to the app Runtime, a stand-in here that starts everything; the same app as
+/// a viewer is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_local_component_frame_passes_a_refused_package_check() {
+    // Signed for this very program, so that Home may start its app Runtime.
+    let install = crate::binaries::InstallableRuntime::of(&std::env::current_exe().unwrap());
+    let mut home = crate::installed_release::tests::Fixture::bound_to(&install.path);
+    let state = test_state_without_source_mode(&home.data);
+    home.bind_components_with_records(true);
+    let data = home.data.clone();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(&data, bus, "local-frame").await;
+    let app = gateway_router(state);
+    let token = granted_home_app_token(&data);
+    let path = data.join("capsules/documents/capsule.json");
+
+    let (status, refused) = launch_from_home(&app, &token, "documents").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "capsule_admission_refused");
+
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["role"] = json!("app");
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let before = launch_lists_made(&data);
+    let (status, passed) = launch_from_home(&app, &token, "documents").await;
+    assert_eq!(status, StatusCode::OK, "{passed}");
+    assert_eq!(passed["attach_kind"], "component");
+    assert_eq!(passed["launch_status"], "launched", "{passed}");
+    assert_eq!(passed["opening"], "wasm-documents-instance");
+    // Its check of the running program began early, and its result was used.
+    // The refused launch began one as well and never came to use it.
+    let steps = crate::binaries::early_admission_test_steps::of(&data);
+    assert_eq!(steps, ["begun", "begun", "used"]);
+    assert_eq!(launch_lists_made(&data) - before, 1);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_reports_package_refusal_for_an_unavailable_platform() {
@@ -375,7 +476,7 @@ fn granted_browser_internet(data: &std::path::Path) -> Arc<BrowserInternetServic
     gateway_browser_internet::granted_fixture(data, &owner.principal_id, &owner.proof_binding_id)
 }
 
-fn test_state(cache_dir: &std::path::Path) -> GatewayState {
+pub(in crate::api) fn test_state(cache_dir: &std::path::Path) -> GatewayState {
     gateway_state_from_seed(cache_dir, true)
 }
 
@@ -1728,6 +1829,7 @@ mod home_held_authority;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod home_lock;
 pub(in crate::api) mod home_system;
+mod home_view;
 mod inbox_audit_rows;
 mod inspect;
 mod launch_open;
@@ -1739,6 +1841,8 @@ mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod one_sign_in;
 #[cfg(unix)]
 pub(crate) mod provider_install;
 #[cfg(unix)]

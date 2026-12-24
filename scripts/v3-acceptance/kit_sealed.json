@@ -1,0 +1,14 @@
+{
+  "every-block": {
+    "bundle_cid": "bafybeia5hmjuavhrn73xgsqxp7netufrib2br7y6falqx3tnxdml2b2ssi",
+    "component_sha256": "7fb1389faa043e34875bb5ffcae7f412337665611feb0789b8d994ad5c0e4865"
+  },
+  "files-demo": {
+    "bundle_cid": "bafybeigzagrhfw4p34gn3f36dtmszuld5xtmf4ok7zhnzr2axi4d4vqw2a",
+    "component_sha256": "5484697dae8d3214e6c37a0c0d72b194c97188e552c76d53f59a92c77e12fb6b"
+  },
+  "with-part": {
+    "bundle_cid": "bafybeietnx6ta5gmtgfvncqx74huainovvrjxim3bzfnbpzufhbtu5mvsy",
+    "component_sha256": "6f3f840410bfa62e0c1c7af08f71b46e4d6ea1351312a0ab1c86b44c87d88ef9"
+  }
+}

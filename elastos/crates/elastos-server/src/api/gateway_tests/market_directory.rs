@@ -801,6 +801,41 @@ fn approved_market_directory() -> tempfile::TempDir {
     dir
 }
 
+/// The owner allowed a name. What it leads to is looked at when a page asks:
+/// only a public address is asked.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_page_reads_ask_a_listed_name_only_at_a_public_address() {
+    let dir = approved_market_directory();
+    store_wallet_price_http_policy(dir.path(), "owner", 1).unwrap();
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["prices.example".into()])).unwrap();
+    crate::tls_provider::TEST_LOOKUP.set(|name| {
+        assert_eq!(name, "prices.example");
+        Ok(vec!["127.0.0.1:0".parse().unwrap()])
+    });
+    let here = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://prices.example:{}/",
+        here.local_addr().unwrap().port()
+    );
+    let limits = OnchainDirectoryTimeouts::DEFAULT;
+    let prices = fetch_wallet_prices_at(dir.path(), 1, &url).await;
+    let catalog = fetch_market_catalog_at(dir.path(), &[], &url, limits).await;
+    crate::tls_provider::TEST_LOOKUP.set(crate::named_addresses::system_lookup);
+    for error in [
+        prices.map(drop).unwrap_err(),
+        catalog.map(drop).unwrap_err(),
+    ] {
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("does not lead to a public address"),
+            "{error}"
+        );
+    }
+    let asked = tokio::time::timeout(std::time::Duration::from_millis(200), here.accept());
+    assert!(asked.await.is_err(), "this computer was asked");
+}
+
 /// Prices and the directory follow no redirect, and a request in progress ends
 /// when the owner removes its address.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

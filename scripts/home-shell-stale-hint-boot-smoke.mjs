@@ -340,6 +340,9 @@ globalThis.fetch = async (url, init = {}) => {
     }
     return jsonResponse(summaryFor("home-cli"));
   }
+  if (url === "/api/auth/sessions/refresh") {
+    return jsonResponse({ home_token: "host-token" });
+  }
   if (url === "/api/apps/home/runtime/ensure") {
     assertGuiSuppressed("runtime ensure");
     runtimeEnsureSawGuiSuppressed = true;

@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use url::Url;
 
+#[path = "../../../elastos/crates/elastos-common/src/public_ip.rs"]
+mod public_ip;
+
 pub const DEFAULT_REMOTE_CARRIER_EXIT_SERVICE: &str = "elastos://exit/open_stream";
 const MAX_CARRIER_CONNECT_TICKET_BYTES: usize = 8192;
 
@@ -732,7 +735,7 @@ pub fn validate_public_host(host: &str) -> Result<(), String> {
 
 pub fn validate_public_host_shape(host: &str) -> Result<(), String> {
     validate_host_shape(host)?;
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
         return Err(format!("private host blocked: {host}"));
     }
@@ -753,31 +756,9 @@ pub fn validate_host_shape(host: &str) -> Result<(), String> {
 }
 
 pub fn validate_public_ip(ip: IpAddr) -> Result<(), &'static str> {
-    match ip {
-        IpAddr::V4(ip) => {
-            if ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-            {
-                Err("private IP blocked")
-            } else {
-                Ok(())
-            }
-        }
-        IpAddr::V6(ip) => {
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-            {
-                Err("private IP blocked")
-            } else {
-                Ok(())
-            }
-        }
-    }
+    public_ip::is_public_ip(ip)
+        .then_some(())
+        .ok_or("private IP blocked")
 }
 
 pub fn is_safe_id(value: &str) -> bool {

@@ -27,7 +27,7 @@ NC='\033[0m'
 # Default publish scope: runtime core + first-party Home app surface.
 # Wallet/Browser surfaces require chain-provider and wallet-provider authority.
 # Developer-only capsules such as GBA, and the items hidden in 0.8.0
-# (services, the protected-content apps creator, custody,
+# (the protected-content apps creator, custody,
 # elacity-player and elacity-reader, content-block-graph-provider
 # and the protected-content providers), are published by the release asset and
 # support-binary loops below and installed with `elastos setup --with <name>`.
@@ -50,6 +50,7 @@ DEFAULT_CAPSULES=(
     home-gui
     home
     system
+    services
     people
     wallet-metamask
     wallet-unisat
@@ -82,6 +83,7 @@ REQUIRED_SUPPORTED_CAPSULES=(
     home-gui
     home
     system
+    services
     people
     wallet-metamask
     wallet-unisat

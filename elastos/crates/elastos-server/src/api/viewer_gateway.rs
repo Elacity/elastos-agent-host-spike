@@ -40,29 +40,6 @@ pub struct ViewerLibraryObjectQuery {
     raw: bool,
     #[serde(default)]
     stat_only: bool,
-    #[serde(default)]
-    entries: bool,
-    #[serde(default)]
-    preview_entry: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ViewerLibraryArchiveExtractEntries {
-    destination_uri: String,
-    entries: Vec<String>,
-    #[serde(default)]
-    conflict_policy: Option<String>,
-    #[serde(default)]
-    if_revision: Option<String>,
-    #[serde(default)]
-    cancel: bool,
-}
-
-struct ViewerLibraryObjectRequest {
-    uri: String,
-    stat_only: bool,
-    entries: bool,
-    preview_entry: Option<String>,
 }
 
 pub async fn viewer_library_summary(
@@ -173,7 +150,7 @@ pub async fn viewer_library_object_get(
         Err(err) => return viewer_error_response(err),
     };
     if query.raw {
-        if query.stat_only || query.entries || query.preview_entry.is_some() {
+        if query.stat_only {
             return (
                 StatusCode::BAD_REQUEST,
                 "raw viewer reads cannot include metadata options",
@@ -193,67 +170,7 @@ pub async fn viewer_library_object_get(
             Err(err) => viewer_error_response(err),
         };
     }
-    match viewer_library_object(
-        &state,
-        &context,
-        &viewer,
-        ViewerLibraryObjectRequest {
-            uri: query.uri,
-            stat_only: query.stat_only,
-            entries: query.entries,
-            preview_entry: query.preview_entry,
-        },
-    )
-    .await
-    {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => viewer_error_response(err),
-    }
-}
-
-pub async fn viewer_library_object_post(
-    State(state): State<GatewayState>,
-    Path(viewer): Path<String>,
-    Query(query): Query<ViewerLibraryObjectQuery>,
-    headers: HeaderMap,
-    Json(input): Json<ViewerLibraryArchiveExtractEntries>,
-) -> Response {
-    let viewer = match clean_capsule_ref(&viewer, "viewer") {
-        Ok(viewer) => viewer,
-        Err(err) => return viewer_error_response(err),
-    };
-    let context = match require_library_object_viewer_context(&state.data_dir, &headers, &viewer) {
-        Ok(context) => context,
-        Err(err) => return viewer_error_response(err),
-    };
-    match viewer_library_archive_extract_entries(&state, &context, &viewer, &query.uri, input).await
-    {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => viewer_error_response(err),
-    }
-}
-
-pub async fn viewer_library_roots_get(
-    State(state): State<GatewayState>,
-    Path(viewer): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let viewer = match clean_capsule_ref(&viewer, "viewer") {
-        Ok(viewer) => viewer,
-        Err(err) => return viewer_error_response(err),
-    };
-    if viewer != "archive-manager" {
-        return (
-            StatusCode::FORBIDDEN,
-            "viewer does not support Library destination roots",
-        )
-            .into_response();
-    }
-    let context = match require_library_object_viewer_context(&state.data_dir, &headers, &viewer) {
-        Ok(context) => context,
-        Err(err) => return viewer_error_response(err),
-    };
-    match viewer_object_provider_request(&state, &context, &viewer, "roots", json!({})).await {
+    match viewer_library_object(&state, &context, &viewer, &query.uri, query.stat_only).await {
         Ok(response) => Json(response).into_response(),
         Err(err) => viewer_error_response(err),
     }
@@ -382,47 +299,17 @@ async fn viewer_library_object(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     viewer: &str,
-    request: ViewerLibraryObjectRequest,
+    uri: &str,
+    stat_only: bool,
 ) -> anyhow::Result<Value> {
-    let stat = viewer_object_provider_request(
-        state,
-        context,
-        viewer,
-        "stat",
-        json!({ "uri": &request.uri }),
-    )
-    .await?;
+    let stat =
+        viewer_object_provider_request(state, context, viewer, "stat", json!({ "uri": uri }))
+            .await?;
     ensure_viewer_can_view_library_object(&stat, viewer)?;
-    if request.stat_only {
-        return Ok(stat);
+    if !stat_only {
+        anyhow::bail!("viewer supports Library object metadata only");
     }
-    if request.entries {
-        if viewer != "archive-manager" {
-            anyhow::bail!("viewer does not support Library archive entry listing");
-        }
-        return viewer_object_provider_request(
-            state,
-            context,
-            viewer,
-            "archive_entries",
-            json!({ "uri": &request.uri }),
-        )
-        .await;
-    }
-    if let Some(entry) = request.preview_entry {
-        if viewer != "archive-manager" {
-            anyhow::bail!("viewer does not support Library archive entry preview");
-        }
-        return viewer_object_provider_request(
-            state,
-            context,
-            viewer,
-            "archive_preview_entry",
-            json!({ "uri": &request.uri, "entry": entry }),
-        )
-        .await;
-    }
-    anyhow::bail!("viewer supports Library object metadata only")
+    Ok(stat)
 }
 
 async fn viewer_object_provider_request(
@@ -430,17 +317,30 @@ async fn viewer_object_provider_request(
     context: &HomeLaunchTokenContext,
     viewer: &str,
     op: &str,
-    mut request: Value,
+    request: Value,
 ) -> anyhow::Result<Value> {
     let registry = state
         .provider_registry
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("object provider unavailable"))?;
+    viewer_object_request(&state.data_dir, registry, context, viewer, op, request).await
+}
+
+/// One question of a viewer to Library, for the person who opened it. It is on
+/// record before it is asked, and so is how it ended.
+pub(super) async fn viewer_object_request(
+    data_dir: &FsPath,
+    registry: &Arc<elastos_runtime::provider::ProviderRegistry>,
+    context: &HomeLaunchTokenContext,
+    viewer: &str,
+    op: &str,
+    mut request: Value,
+) -> anyhow::Result<Value> {
     request["op"] = Value::String(op.to_string());
     request["principal_id"] = Value::String(context.principal_id().to_string());
     let request_id = format!("viewer-library:{op}:{}", crate::auth::now_ts());
     append_viewer_library_audit(
-        &state.data_dir,
+        data_dir,
         context,
         viewer,
         &request_id,
@@ -449,17 +349,17 @@ async fn viewer_object_provider_request(
         &format!("Viewer requested Library object operation {op}"),
     )?;
     let response = crate::library::handle_object_provider_runtime_request(
-        &state.data_dir,
+        data_dir,
         Arc::clone(registry),
         &request,
     )
     .await;
     let completed = response.get("status").and_then(Value::as_str) == Some("ok");
-    if completed && op == "write" {
+    if completed && matches!(op, "write" | "archive_extract_entries") {
         crate::library::library_event_notifier().notify_waiters();
     }
     append_viewer_library_audit(
-        &state.data_dir,
+        data_dir,
         context,
         viewer,
         &request_id,
@@ -508,41 +408,6 @@ pub(super) async fn read_viewer_library_object_bytes(
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| anyhow::anyhow!("Library object read returned invalid base64"))
-}
-
-async fn viewer_library_archive_extract_entries(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-    viewer: &str,
-    uri: &str,
-    input: ViewerLibraryArchiveExtractEntries,
-) -> anyhow::Result<Value> {
-    if viewer != "archive-manager" {
-        anyhow::bail!("viewer does not support Library archive extraction");
-    }
-    let stat =
-        viewer_object_provider_request(state, context, viewer, "stat", json!({ "uri": uri }))
-            .await?;
-    ensure_viewer_can_view_library_object(&stat, viewer)?;
-    let response = viewer_object_provider_request(
-        state,
-        context,
-        viewer,
-        "archive_extract_entries",
-        json!({
-            "uri": uri,
-            "destination_uri": input.destination_uri,
-            "entries": input.entries,
-            "conflict_policy": input.conflict_policy,
-            "if_revision": input.if_revision,
-            "cancel": input.cancel,
-        }),
-    )
-    .await?;
-    if response.get("status").and_then(Value::as_str) == Some("ok") {
-        crate::library::library_event_notifier().notify_waiters();
-    }
-    Ok(response)
 }
 
 fn ensure_viewer_can_view_library_object(response: &Value, viewer_id: &str) -> anyhow::Result<()> {
@@ -1729,9 +1594,8 @@ mod r8d_passkey_rows {
         .unwrap();
     }
 
-    /// The `archive-manager` viewer as `capsules/archive-manager/capsule.json` ships it:
-    /// a viewer whose manifest declares no storage grant. No capsule bytes
-    /// run.
+    /// A web viewer whose manifest declares no storage grant, as Archive was
+    /// before it became a sealed app. No capsule bytes run.
     fn archive_viewer(data_dir: &FsPath) {
         let capsule = data_dir.join("capsules/archive-manager");
         std::fs::create_dir_all(capsule.join("browser")).unwrap();
@@ -1816,7 +1680,7 @@ mod r8d_passkey_rows {
             "r8d-note.md",
         )
         .err()
-        .expect("the shipped archive-manager viewer has no storage grant");
+        .expect("this viewer has no storage grant");
         assert_eq!(error.to_string(), "viewer capsule has no storage grant");
         assert_eq!(
             viewer_error_response(error).status(),

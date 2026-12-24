@@ -1,6 +1,7 @@
 """The notes app that paths 4 and 13 publish: one note, saved by one version and shown by the next."""
 import json
 
+from app_interfaces import whole_interface
 from v3home import edit_manifest
 
 APP = "notes-demo"
@@ -53,6 +54,7 @@ def build(home, project, version, work):
     for name, value in (("NOTE", NOTE), ("ACTION", action), ("PARAMS", json.dumps(params)), ("VERSION", version)):
         code = code.replace(name, value)
     (project / "src/lib.rs").write_text(code)
+    whole_interface(project)
     edit_manifest(project, version=version, asks=[{"resource": NOTE, "actions": ["read", "write"]}])
     bundle = home.folder / f"{APP}-{version}"  # the build makes a new folder and never replaces one
     home.build_app(project, "--out", bundle)

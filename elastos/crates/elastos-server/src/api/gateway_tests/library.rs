@@ -1444,6 +1444,141 @@ async fn test_library_chunked_upload_session_writes_object_and_emits_receipt() {
     );
 }
 
+/// An upload adds a file. One that is there already stays as it is, also when
+/// the disk takes "SCAN.txt" for "scan.txt". The same file again is no second one.
+#[tokio::test]
+async fn an_upload_leaves_the_file_that_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let upload = |in_parts: bool, uri: &str, body: &'static [u8]| {
+        let (app, token, uri) = (app.clone(), token.clone(), uri.to_string());
+        async move {
+            if !in_parts {
+                return put_library_upload(app, &token, &uri, body).await.2;
+            }
+            let start = json!({ "uri": uri, "size_bytes": body.len() });
+            let (_, start) = post_library_upload_start(app.clone(), &token, start).await;
+            let upload_id = start["data"]["upload_id"].as_str().unwrap();
+            let (_, part) = put_library_upload_chunk(app.clone(), &token, upload_id, 0, body).await;
+            assert_eq!(part["status"], "ok", "{part}");
+            post_library_upload_finish(app, &token, upload_id).await.2
+        }
+    };
+    for (in_parts, folder, shown) in [
+        (false, "", "Home"),
+        (false, "/Documents", "Documents"),
+        (true, "/Documents/parts", "parts"),
+    ] {
+        let scan = format!("{root}{folder}/scan.txt");
+        let first = upload(in_parts, &scan, b"the first scan").await;
+        assert_eq!(first["status"], "ok", "{first}");
+        let loud = scan.replace("/scan", "/SCAN");
+        let one_name = library_object_path(dir.path(), &loud).exists();
+        for (uri, taken) in [(&scan, true), (&loud, one_name)] {
+            let second = upload(in_parts, uri, b"another scan").await;
+            let (_, read) = post_library(app.clone(), &token, "read", json!({ "uri": scan })).await;
+            let there = read["data"]["data"].as_str().unwrap_or_default();
+            let there = base64::engine::general_purpose::STANDARD.decode(there);
+            assert_eq!(there.unwrap(), b"the first scan", "{uri}: {second} {read}");
+            assert_eq!(second["status"] == "error", taken, "{uri}: {second}");
+            if taken {
+                let name = uri.rsplit('/').next().unwrap();
+                assert_eq!(
+                    second["message"],
+                    format!(
+                        "A file or folder named \"{name}\" is already in \"{shown}\", so nothing \
+                         was uploaded. Rename one of them, then upload again."
+                    )
+                );
+            }
+        }
+        let again = upload(in_parts, &scan, b"the first scan").await;
+        assert_eq!(again["status"], "ok", "{again}");
+        assert_eq!(again["data"]["object"], first["data"]["object"]);
+
+        // Only an upload that names the file it replaces replaces it.
+        if !in_parts {
+            let known = first["data"]["object"]["revision"].as_str().unwrap();
+            let named = format!("{scan}&if_revision={known}");
+            let replaced = upload(in_parts, &named, b"the new scan").await;
+            assert_eq!(replaced["status"], "ok", "{replaced}");
+            assert_ne!(replaced["data"]["object"]["revision"], known);
+        }
+    }
+}
+
+/// A Space keeps the file that is there too. Everybody on this Home sees it.
+#[tokio::test]
+async fn an_upload_to_a_space_leaves_the_file_that_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let folder = "localhost://WebSpaces/Mutable/Folder";
+    for (name, status) in [("note.txt", "error"), ("other.txt", "ok")] {
+        let uri = format!("{folder}/{name}");
+        let (_, _, uploaded) = put_library_upload(app.clone(), &token, &uri, b"new").await;
+        assert_eq!(uploaded["status"], status, "{uploaded}");
+    }
+}
+
+/// What has arrived of an upload is not readable on the disk, and neither is
+/// the file's name. A Home that locks ends it, and removes what an older
+/// version left there.
+#[tokio::test]
+async fn an_unfinished_upload_is_sealed_and_ends_when_home_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let start = json!({"uri": format!("{root}/Documents/diary-of-anna.txt"), "size_bytes": 30});
+    let (_, start) = post_library_upload_start(app.clone(), &token, start).await;
+    let upload_id = start["data"]["upload_id"].as_str().unwrap();
+    for (offset, part) in [(0, b"words nobody"), (12, b" else reads.")] {
+        let (status, _) =
+            put_library_upload_chunk(app.clone(), &token, upload_id, offset, part).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = put_library_upload_chunk(app.clone(), &token, upload_id, 24, b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A part without content would only add to the disk, and so would many
+    // small ones. A test Home takes four.
+    for (offset, wanted) in [
+        (24, StatusCode::OK),
+        (25, StatusCode::OK),
+        (26, StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) =
+            put_library_upload_chunk(app.clone(), &token, upload_id, offset, b".").await;
+        assert_eq!(status, wanted, "{offset}");
+    }
+    let staged = dir.path().join("Runtime/ObjectUploadSessions");
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(staged.join(upload_id)).unwrap() {
+        found.extend(std::fs::read(file.unwrap().path()).unwrap());
+    }
+    assert!(found.len() > 24);
+    for secret in ["words", "reads", "diary-of-anna"] {
+        let readable = found
+            .windows(secret.len())
+            .any(|at| at == secret.as_bytes());
+        assert!(!readable, "{secret} is readable");
+    }
+
+    let left = staged.join("object-upload-1-1");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("payload.bin"), b"plain").unwrap();
+    crate::HomeKeyVault::lock(dir.path());
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
+    let (status, _, _) = post_library_upload_finish(app, &token, upload_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn test_documents_component_refuses_viewer_library_route() {
     let dir = tempfile::tempdir().unwrap();
@@ -1848,6 +1983,47 @@ async fn test_library_provider_object_lifecycle() {
     let (empty_status, empty) = post_library(app, &token, "empty_trash", json!({})).await;
     assert_eq!(empty_status, StatusCode::OK);
     assert_eq!(empty["data"]["deleted_count"], 1);
+}
+
+/// A folder with a file that Home cannot open is not deleted in part: every
+/// file stays where it is, and the answer names the one that is in the way.
+#[tokio::test]
+async fn a_folder_that_cannot_be_deleted_whole_stays_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let holiday = format!("{root}/Documents/Holiday");
+    for index in 0..8 {
+        write_library_bytes(&app, &token, &format!("{holiday}/{index}.jpg"), b"photo").await;
+    }
+    let folder = library_object_path(dir.path(), &holiday);
+    let files = || {
+        let entries = std::fs::read_dir(&folder).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    // The last one that Home comes to is an old video that is not encrypted.
+    let before = files();
+    let video = before.last().unwrap();
+    let file = std::fs::File::create(folder.join(video)).unwrap();
+    file.set_len(17 * 1024 * 1024).unwrap();
+
+    let (_, trash) = post_library(app.clone(), &token, "trash", json!({ "uri": holiday })).await;
+    assert_eq!(trash["status"], "error", "{trash}");
+    assert_eq!(files(), before, "{trash}");
+    let in_trash = library_object_path(dir.path(), &format!("{root}/.Trash/Holiday"));
+    assert!(!in_trash.exists(), "{trash}");
+    let message = trash["message"].as_str().unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "Home cannot open Documents/Holiday/{video}, so nothing in this folder was moved to \
+             Trash. You can still delete the other files one by one."
+        )
+    );
 }
 
 #[tokio::test]
@@ -2374,23 +2550,66 @@ async fn test_library_download_route_rejects_unknown_archive_format() {
         .contains("unsupported Library archive format: rar"));
 }
 
+/// This person opened the archive at `uri` from Home, and Archive asks about it.
+fn archive_reader(
+    dir: &std::path::Path,
+    registry: Arc<ProviderRegistry>,
+    authority: &TestPasskeyAuthority,
+    uri: &str,
+) -> crate::api::opened_archives::tests::Reader {
+    seed_test_archive(dir);
+    let context = HomeLaunchTokenContext::for_test(
+        authority.principal_id.clone(),
+        authority.session_id.clone(),
+        Some(authority.proof_binding_id.clone()),
+        authority.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    let reader = crate::api::opened_archives::tests::Reader::new(dir, registry, context);
+    reader.open(uri);
+    reader
+}
+
+/// Archive has no page any more, so nothing answers a page of it.
+async fn no_page_reads_an_archive(app: &Router, token: &str, uri: &str) {
+    let uri = uri.replace(':', "%3A").replace('/', "%2F");
+    for (method, path) in [
+        ("GET", format!("library-object?uri={uri}&entries=true")),
+        (
+            "GET",
+            format!("library-object?uri={uri}&preview_entry=a.txt"),
+        ),
+        ("GET", format!("library-object?uri={uri}&stat_only=true")),
+        ("GET", format!("library-object?uri={uri}&raw=true")),
+        ("POST", format!("library-object?uri={uri}")),
+        ("GET", "library-roots".to_string()),
+    ] {
+        let request = test_browser_request("localhost:61180", "null")
+            .method(method)
+            .uri(format!("/api/viewers/archive-manager/{path}"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"destination_uri":"localhost://Users","entries":["a.txt"]}"#,
+            ))
+            .unwrap();
+        let status = app.clone().oneshot(request).await.unwrap().status();
+        assert!(status.is_client_error(), "{method} {path}: {status}");
+    }
+}
+
 #[tokio::test]
 async fn test_library_provider_marks_generic_archive_families_policy_gated() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_test_state(dir.path()).await);
+    let state = library_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let archive_token = app_token_for_authority(dir.path(), "archive-manager", &authority);
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
     let uri = format!("{root}/Documents/Bundle.7z");
-    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
-    write_test_static_capsule(
-        dir.path(),
-        "archive-manager",
-        "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
-    );
+    let archive = archive_reader(dir.path(), registry, &authority, &uri);
     write_test_static_capsule(
         dir.path(),
         "documents",
@@ -2459,49 +2678,13 @@ async fn test_library_provider_marks_generic_archive_families_policy_gated() {
         .unwrap();
     assert_eq!(direct_read.status(), StatusCode::FORBIDDEN);
 
-    let viewer_stat = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_uri}&stat_only=true"
-                ))
-                .header("x-elastos-home-token", archive_token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_stat.status(), StatusCode::OK);
-    let viewer_body = axum::body::to_bytes(viewer_stat.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let viewer_stat: serde_json::Value = serde_json::from_slice(&viewer_body).unwrap();
-    assert_eq!(
-        viewer_stat["data"]["object"]["metadata"]["archive_support"]["status"],
-        "policy_gated_unsupported_archive_family"
-    );
-    assert!(viewer_stat["data"].get("data").is_none());
-
-    let viewer_read = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_uri}"
-                ))
-                .header(
-                    "x-elastos-home-token",
-                    app_token_for_authority(dir.path(), "archive-manager", &authority),
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_read.status(), StatusCode::FORBIDDEN);
+    let told = archive.ask(&uri, "archive_entries", json!({})).await;
+    assert_eq!(told["code"], "unsupported", "{told}");
+    assert!(told.get("data").is_none());
+    let look = json!({"entry": "a.txt"});
+    let told = archive.ask(&uri, "archive_preview_entry", look).await;
+    assert_eq!(told["status"], "error", "{told}");
+    no_page_reads_an_archive(&app, &archive_token, &uri).await;
 
     let (extract_status, extract) = post_library(
         app.clone(),
@@ -3276,7 +3459,9 @@ async fn test_library_provider_extracts_zip_archive() {
 #[tokio::test]
 async fn test_library_provider_lists_supported_archive_entries_through_viewer_route() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_test_state(dir.path()).await);
+    let state = library_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let archive_token = app_token_for_authority(dir.path(), "archive-manager", &authority);
@@ -3284,14 +3469,7 @@ async fn test_library_provider_lists_supported_archive_entries_through_viewer_ro
     let documents_uri = format!("{root}/Documents");
     let zip_uri = format!("{documents_uri}/Bundle.zip");
     let tar_uri = format!("{documents_uri}/Bundle.tar");
-    let encoded_zip_uri = zip_uri.replace(':', "%3A").replace('/', "%2F");
-    write_test_static_capsule(
-        dir.path(),
-        "archive-manager",
-        "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
-    );
+    let archive = archive_reader(dir.path(), registry, &authority, &zip_uri);
     write_test_static_capsule(
         dir.path(),
         "documents",
@@ -3427,107 +3605,40 @@ async fn test_library_provider_lists_supported_archive_entries_through_viewer_ro
         .unwrap();
     assert_eq!(direct_roots.status(), StatusCode::FORBIDDEN);
 
-    let viewer_entries = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_zip_uri}&entries=true"
-                ))
-                .header("x-elastos-home-token", archive_token.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_status = viewer_entries.status();
-    let viewer_body = axum::body::to_bytes(viewer_entries.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        viewer_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_body)
-    );
-    let viewer_entries: serde_json::Value = serde_json::from_slice(&viewer_body).unwrap();
-    assert_eq!(
-        viewer_entries["data"]["schema"],
-        "elastos.library.archive-entries/v1"
-    );
-    assert!(viewer_entries["data"]["entries"]
+    let told = archive.ask(&zip_uri, "archive_entries", json!({})).await;
+    assert_eq!(told["status"], "ok", "{told}");
+    assert!(told["data"]["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["path"] == "Nested/deep.txt"));
+        .any(|entry| entry["path"] == "Nested/deep.txt" && entry["blocked"] == false));
+    assert!(told["data"]["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|folder| folder["label"] == "Documents" && folder["id"] == "documents"));
 
-    let viewer_preview = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_zip_uri}&preview_entry=Nested%2Fdeep.txt"
-                ))
-                .header("x-elastos-home-token", archive_token.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_preview_status = viewer_preview.status();
-    let viewer_preview_body = axum::body::to_bytes(viewer_preview.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let look = json!({"entry": "Nested/deep.txt"});
+    let told = archive.ask(&zip_uri, "archive_preview_entry", look).await;
+    let shown = json!({"text": "zip nested", "truncated": false});
+    assert_eq!(told["data"], shown, "{told}");
+    let (_, preview) = post_library(
+        app.clone(),
+        &token,
+        "archive_preview_entry",
+        json!({"uri": zip_uri, "entry": "Nested/deep.txt"}),
+    )
+    .await;
     assert_eq!(
-        viewer_preview_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_preview_body)
-    );
-    let viewer_preview: serde_json::Value = serde_json::from_slice(&viewer_preview_body).unwrap();
-    assert_eq!(
-        viewer_preview["data"]["schema"],
+        preview["data"]["schema"],
         "elastos.library.archive-preview-entry/v1"
     );
-    assert_eq!(viewer_preview["data"]["entry"]["path"], "Nested/deep.txt");
-    assert_eq!(viewer_preview["data"]["entry"]["mime"], "text/plain");
-    assert_eq!(
-        viewer_preview["data"]["entry"]["viewers"][0]["id"],
-        "documents"
-    );
-    assert_eq!(viewer_preview["data"]["preview"]["text"], "zip nested");
-    assert_eq!(viewer_preview["data"]["preview"]["truncated"], false);
-
-    let viewer_roots = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri("/api/viewers/archive-manager/library-roots")
-                .header("x-elastos-home-token", archive_token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_roots_status = viewer_roots.status();
-    let viewer_roots_body = axum::body::to_bytes(viewer_roots.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        viewer_roots_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_roots_body)
-    );
-    let viewer_roots: serde_json::Value = serde_json::from_slice(&viewer_roots_body).unwrap();
-    assert!(viewer_roots["data"]["roots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|root| root["label"] == "Documents" && root["uri"] == documents_uri));
+    assert_eq!(preview["data"]["entry"]["path"], "Nested/deep.txt");
+    assert_eq!(preview["data"]["entry"]["mime"], "text/plain");
+    assert_eq!(preview["data"]["entry"]["viewers"][0]["id"], "documents");
+    assert_eq!(preview["data"]["preview"]["text"], "zip nested");
+    assert_eq!(preview["data"]["preview"]["truncated"], false);
+    no_page_reads_an_archive(&app, &archive_token, &zip_uri).await;
 
     let tar_bytes = {
         let mut builder = tar::Builder::new(Vec::new());
@@ -3718,7 +3829,9 @@ async fn test_library_provider_lists_unsafe_archive_entries_as_blocked() {
 #[tokio::test]
 async fn test_library_provider_selectively_extracts_archive_entries_through_viewer_route() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_test_state(dir.path()).await);
+    let state = library_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let archive_token = app_token_for_authority(dir.path(), "archive-manager", &authority);
@@ -3726,15 +3839,8 @@ async fn test_library_provider_selectively_extracts_archive_entries_through_view
     let documents_uri = format!("{root}/Documents");
     let imports_uri = format!("{documents_uri}/Imports");
     let nested_imports_uri = format!("{imports_uri}/Nested");
-    let zip_uri = format!("{documents_uri}/Bundle.zip");
-    let encoded_zip_uri = zip_uri.replace(':', "%3A").replace('/', "%2F");
-    write_test_static_capsule(
-        dir.path(),
-        "archive-manager",
-        "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
-    );
+    let zip_uri = format!("{imports_uri}/Bundle.zip");
+    let archive = archive_reader(dir.path(), registry, &authority, &zip_uri);
 
     let (mkdir_status, _) = post_library(
         app.clone(),
@@ -3829,57 +3935,30 @@ async fn test_library_provider_selectively_extracts_archive_entries_through_view
         .unwrap();
     assert_eq!(direct_extract.status(), StatusCode::FORBIDDEN);
 
-    let viewer_extract = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_zip_uri}"
-                ))
-                .header("x-elastos-home-token", archive_token)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "destination_uri": imports_uri,
-                        "entries": ["Nested/deep.txt"],
-                        "conflict_policy": "replace",
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_status = viewer_extract.status();
-    let viewer_body = axum::body::to_bytes(viewer_extract.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        viewer_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_body)
-    );
-    let viewer_extract: serde_json::Value = serde_json::from_slice(&viewer_body).unwrap();
-    assert_eq!(viewer_extract["status"], "ok");
-    assert_eq!(
-        viewer_extract["data"]["schema"],
-        "elastos.library.archive-extract-entries/v1"
-    );
-    assert_eq!(viewer_extract["data"]["receipt"]["status"], "completed");
-    assert_eq!(
-        viewer_extract["data"]["receipt"]["progress"]["requested_entries"],
-        1
-    );
-    assert_eq!(
-        viewer_extract["data"]["receipt"]["progress"]["written_entries"],
-        1
-    );
-    assert_eq!(
-        viewer_extract["data"]["receipt"]["cancel"]["status"],
-        "not_requested"
-    );
+    no_page_reads_an_archive(&app, &archive_token, &zip_uri).await;
+    let one = json!({
+        "entries": ["Nested/deep.txt"], "folder": "archive-folder", "same_name": "replace"
+    });
+    let told = archive
+        .ask(&zip_uri, "archive_extract_entries", one.clone())
+        .await;
+    assert_eq!(told["code"], "not_confirmed", "{told}");
+    archive.confirm();
+    let told = archive.ask(&zip_uri, "archive_extract_entries", one).await;
+    assert_eq!(told["status"], "ok", "{told}");
+    assert_eq!(told["data"]["written"], 1);
+    assert_eq!(told["data"]["skipped"], 0);
+    assert_eq!(told["data"]["blocked"], 0);
+    let record = crate::auth::load_auth_state(dir.path()).unwrap().audit;
+    for event in ["library.viewer.requested", "library.viewer.completed"] {
+        let on_record = record.iter().any(|row| {
+            row.event_type == event
+                && row.capsule_id.as_deref() == Some("archive-manager")
+                && row.principal_id.as_deref() == Some(authority.principal_id.as_str())
+                && row.reason.contains("archive_extract_entries")
+        });
+        assert!(on_record, "{event} is not on record");
+    }
 
     let (read_status, read) = post_library(
         app.clone(),
@@ -5352,101 +5431,27 @@ async fn test_library_gateway_operator_webspace_adapter_caches_bytes_and_viewer(
 #[tokio::test]
 async fn test_library_gateway_lists_external_webspace_archive_entries_without_resolver_leak() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let state = library_webspace_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
-    let archive_token = app_token_for_authority(dir.path(), "archive-manager", &authority);
-    write_test_static_capsule(
-        dir.path(),
-        "archive-manager",
-        "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
-    );
 
     let uri = "localhost://WebSpaces/Operator/Projects/Bundle.zip";
-    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
-    let viewer_entries = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_uri}&entries=true"
-                ))
-                .header("x-elastos-home-token", archive_token.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_entries_status = viewer_entries.status();
-    let viewer_body = axum::body::to_bytes(viewer_entries.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        viewer_entries_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_body)
-    );
-    let viewer_entries: serde_json::Value = serde_json::from_slice(&viewer_body).unwrap();
-    assert_eq!(viewer_entries["status"], "ok");
-    assert_eq!(
-        viewer_entries["data"]["schema"],
-        "elastos.library.archive-entries/v1"
-    );
-    assert_eq!(viewer_entries["data"]["family"], "zip");
-    assert_eq!(
-        viewer_entries["data"]["object"]["metadata"]["resolver_target_redacted"],
-        true
-    );
-    assert_eq!(
-        viewer_entries["data"]["object"]["metadata"]["target_uri"],
-        serde_json::Value::Null
-    );
-    assert!(viewer_entries["data"]["entries"]
+    let archive = archive_reader(dir.path(), registry, &authority, uri);
+    let list = archive.ask(uri, "archive_entries", json!({})).await;
+    assert_eq!(list["status"], "ok", "{list}");
+    assert!(list["data"]["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["path"] == "Nested/deep.txt" && entry["safety"]["status"] == "safe"));
-    assert!(!serde_json::to_string(&viewer_entries)
-        .unwrap()
-        .contains("operator://"));
+        .any(|entry| entry["path"] == "Nested/deep.txt" && entry["blocked"] == false));
+    assert!(!list.to_string().contains("operator://"));
 
-    let viewer_preview = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_uri}&preview_entry=Nested%2Fdeep.txt"
-                ))
-                .header("x-elastos-home-token", archive_token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_preview_status = viewer_preview.status();
-    let viewer_preview_body = axum::body::to_bytes(viewer_preview.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        viewer_preview_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_preview_body)
-    );
-    let viewer_preview: serde_json::Value = serde_json::from_slice(&viewer_preview_body).unwrap();
-    assert_eq!(
-        viewer_preview["data"]["schema"],
-        "elastos.library.archive-preview-entry/v1"
-    );
-    assert_eq!(viewer_preview["data"]["preview"]["text"], "zip nested");
-    assert!(!serde_json::to_string(&viewer_preview)
-        .unwrap()
-        .contains("operator://"));
+    let look = json!({"entry": "Nested/deep.txt"});
+    let shown = archive.ask(uri, "archive_preview_entry", look).await;
+    assert_eq!(shown["data"]["text"], "zip nested", "{shown}");
+    assert!(!shown.to_string().contains("operator://"));
 
     let (provider_status, provider_entries) = post_library(
         app,
@@ -5459,6 +5464,19 @@ async fn test_library_gateway_lists_external_webspace_archive_entries_without_re
     .await;
     assert_eq!(provider_status, StatusCode::OK);
     assert_eq!(provider_entries["status"], "ok");
+    assert_eq!(
+        provider_entries["data"]["schema"],
+        "elastos.library.archive-entries/v1"
+    );
+    assert_eq!(provider_entries["data"]["family"], "zip");
+    assert_eq!(
+        provider_entries["data"]["object"]["metadata"]["resolver_target_redacted"],
+        true
+    );
+    assert_eq!(
+        provider_entries["data"]["object"]["metadata"]["target_uri"],
+        serde_json::Value::Null
+    );
     assert!(!serde_json::to_string(&provider_entries)
         .unwrap()
         .contains("operator://"));
@@ -5467,22 +5485,16 @@ async fn test_library_gateway_lists_external_webspace_archive_entries_without_re
 #[tokio::test]
 async fn test_library_gateway_imports_external_webspace_archive_entries_to_local_library() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let state = library_webspace_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
-    let archive_token = app_token_for_authority(dir.path(), "archive-manager", &authority);
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
     let documents_uri = format!("{root}/Documents");
     let imports_uri = format!("{documents_uri}/Imports");
     let source_uri = "localhost://WebSpaces/Operator/Projects/Bundle.zip";
-    let encoded_source_uri = source_uri.replace(':', "%3A").replace('/', "%2F");
-    write_test_static_capsule(
-        dir.path(),
-        "archive-manager",
-        "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
-    );
+    let archive = archive_reader(dir.path(), registry, &authority, source_uri);
 
     let (mkdir_status, _) = post_library(
         app.clone(),
@@ -5507,52 +5519,55 @@ async fn test_library_gateway_imports_external_webspace_archive_entries_to_local
     .await;
     assert_eq!(imports_status, StatusCode::OK);
 
-    let viewer_extract = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri(format!(
-                    "/api/viewers/archive-manager/library-object?uri={encoded_source_uri}"
-                ))
-                .header("x-elastos-home-token", archive_token)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "destination_uri": imports_uri,
-                        "entries": ["Nested/deep.txt"],
-                        "conflict_policy": "replace",
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let viewer_extract_status = viewer_extract.status();
-    let viewer_body = axum::body::to_bytes(viewer_extract.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let (extract_status, extract) = post_library(
+        app.clone(),
+        &token,
+        "archive_extract_entries",
+        json!({
+            "uri": source_uri,
+            "destination_uri": imports_uri,
+            "entries": ["Nested/deep.txt"],
+            "conflict_policy": "replace",
+        }),
+    )
+    .await;
+    assert_eq!(extract_status, StatusCode::OK, "{extract}");
+    assert_eq!(extract["status"], "ok");
     assert_eq!(
-        viewer_extract_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&viewer_body)
-    );
-    let viewer_extract: serde_json::Value = serde_json::from_slice(&viewer_body).unwrap();
-    assert_eq!(viewer_extract["status"], "ok");
-    assert_eq!(
-        viewer_extract["data"]["schema"],
+        extract["data"]["schema"],
         "elastos.library.archive-extract-entries/v1"
     );
-    assert_eq!(viewer_extract["data"]["receipt"]["status"], "completed");
+    assert_eq!(extract["data"]["receipt"]["status"], "completed");
     assert_eq!(
-        viewer_extract["data"]["written"][0]["uri"],
+        extract["data"]["written"][0]["uri"],
         format!("{imports_uri}/Nested/deep.txt")
     );
-    assert!(!serde_json::to_string(&viewer_extract)
-        .unwrap()
-        .contains("operator://"));
+    assert!(!extract.to_string().contains("operator://"));
+
+    archive.confirm();
+    let copied = archive
+        .ask(
+            source_uri,
+            "archive_extract_entries",
+            json!({
+                "entries": ["Nested/deep.txt"], "folder": "documents", "same_name": "replace"
+            }),
+        )
+        .await;
+    assert_eq!(copied["data"]["written"], 1, "{copied}");
+    assert_eq!(copied["data"]["folder"], "Documents");
+    assert!(!copied.to_string().contains("operator://"));
+    let (_, copy) = post_library(
+        app.clone(),
+        &token,
+        "read",
+        json!({"uri": format!("{documents_uri}/Nested/deep.txt")}),
+    )
+    .await;
+    let copy = base64::engine::general_purpose::STANDARD
+        .decode(copy["data"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(copy, b"zip nested");
 
     let (read_status, read) = post_library(
         app,
@@ -5568,6 +5583,71 @@ async fn test_library_gateway_imports_external_webspace_archive_entries_to_local
         .decode(read["data"]["data"].as_str().unwrap())
         .unwrap();
     assert_eq!(String::from_utf8(bytes).unwrap(), "zip nested");
+}
+
+/// The list of an archive ends at 512 entries. "/" is the whole archive, so
+/// who asks Library for that leaves no file out, whatever the list shows. An
+/// entry that leads into Home's own folders is counted as blocked.
+#[tokio::test]
+async fn extract_all_takes_every_file_of_a_long_archive() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut tar = tar::Builder::new(Vec::new());
+    let own = [".AppData/ElastOS/notes.json", ".appdata/ElastOS/notes.json"];
+    let names = (0..600).map(|index| format!("photos/{index}.jpg"));
+    for name in names.chain(own.map(str::to_string)) {
+        zip.start_file(name.as_str(), options).unwrap();
+        zip.write_all(b"photo").unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, name, &b"photo"[..]).unwrap();
+    }
+    let kept = library_object_path(dir.path(), &format!("{root}/{}", own[0]));
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, b"Home's own").unwrap();
+    let archives = [
+        ("zip", zip.finish().unwrap().into_inner()),
+        ("tar", tar.into_inner().unwrap()),
+    ];
+    for (format, bytes) in archives {
+        let archive = format!("{root}/Documents/Photos.{format}");
+        write_library_bytes(&app, &token, &archive, &bytes).await;
+        let (_, listed) = post_library(
+            app.clone(),
+            &token,
+            "archive_entries",
+            json!({ "uri": archive }),
+        )
+        .await;
+        assert_eq!(listed["data"]["limits"]["returned_entries"], 512);
+        assert_eq!(listed["data"]["limits"]["truncated"], true);
+
+        let folder = format!("{root}/Documents/Out-{format}");
+        for (out, written, blocked) in [(&folder, 602, 0), (&root, 600, 2)] {
+            let ask = json!({
+                "uri": archive, "destination_uri": out, "entries": ["/"],
+                "conflict_policy": "replace",
+            });
+            let ask = post_library(app.clone(), &token, "archive_extract_entries", ask);
+            let (_, extracted) = ask.await;
+            let progress = &extracted["data"]["receipt"]["progress"];
+            assert_eq!(progress["written_entries"], written, "{out}: {extracted}");
+            assert_eq!(progress["blocked_entries"], blocked, "{out}: {extracted}");
+            assert_eq!(progress["skipped_entries"], 0, "{out}");
+            let photos = library_object_path(dir.path(), &format!("{out}/photos"));
+            assert_eq!(std::fs::read_dir(photos).unwrap().count(), 600, "{out}");
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), b"Home's own", "{format}");
+    }
 }
 
 #[tokio::test]
@@ -6452,6 +6532,225 @@ async fn test_library_provider_events_stream_requires_library_token_and_serves_s
 }
 
 #[tokio::test]
+async fn library_events_stream_closes_after_sign_out() {
+    use futures_util::StreamExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let now = crate::auth::now_ts();
+    let grant = AuthSessionGrantV1 {
+        schema: AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", uuid_like_token()),
+        session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
+        principal_id: authority.principal_id.clone(),
+        proof_binding_id: authority.proof_binding_id.clone(),
+        issued_at: now,
+        expires_at: now + 12 * 60 * 60,
+        apps: vec![HOME_CAPSULE_ID.to_string(), LIBRARY_CAPSULE_ID.to_string()],
+    };
+    crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+    let home_token =
+        issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant).unwrap();
+    let library_token =
+        issue_home_launch_token_for_auth_grant(dir.path(), LIBRARY_CAPSULE_ID, &grant).unwrap();
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let primed_uri = format!("{root}/Documents/stream-prime.txt");
+    let first_uri = format!("{root}/Documents/before-sign-out.txt");
+    let second_uri = format!("{root}/Documents/after-sign-out.txt");
+
+    let (prime_status, prime) = post_library(
+        app.clone(),
+        &library_token,
+        "write",
+        json!({
+            "uri": primed_uri,
+            "data": base64::engine::general_purpose::STANDARD.encode(b"prime"),
+        }),
+    )
+    .await;
+    assert_eq!(prime_status, StatusCode::OK, "{prime}");
+
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/provider/object/events/stream")
+                .header("x-elastos-home-token", library_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let collected = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let reader_collected = collected.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(bytes)) = stream.next().await {
+            reader_collected
+                .lock()
+                .await
+                .push_str(&String::from_utf8_lossy(&bytes));
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (write_status, write) = post_library(
+        app.clone(),
+        &library_token,
+        "write",
+        json!({
+            "uri": first_uri,
+            "data": base64::engine::general_purpose::STANDARD.encode(b"before"),
+        }),
+    )
+    .await;
+    assert_eq!(write_status, StatusCode::OK, "{write}");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if collected.lock().await.contains(&first_uri) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Library stream did not send the first write: {}",
+            collected.lock().await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let signed_out = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", home_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status(), StatusCode::OK);
+
+    let later_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let (later_status, later) = post_library(
+        app.clone(),
+        &later_token,
+        "write",
+        json!({
+            "uri": second_uri,
+            "data": base64::engine::general_purpose::STANDARD.encode(b"after"),
+        }),
+    )
+    .await;
+    assert_eq!(later_status, StatusCode::OK, "{later}");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let ended = loop {
+        if reader.is_finished() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let after = collected.lock().await.clone();
+    reader.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
+    assert!(
+        !after.contains(&second_uri),
+        "signed-out Library stream still sent object events: {after}"
+    );
+    assert!(ended, "signed-out Library stream stayed open: {after}");
+}
+
+#[tokio::test]
+async fn idle_library_events_stream_closes_after_sign_out_without_later_write() {
+    use futures_util::StreamExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let now = crate::auth::now_ts();
+    let grant = AuthSessionGrantV1 {
+        schema: AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", uuid_like_token()),
+        session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
+        principal_id: authority.principal_id.clone(),
+        proof_binding_id: authority.proof_binding_id.clone(),
+        issued_at: now,
+        expires_at: now + 12 * 60 * 60,
+        apps: vec![HOME_CAPSULE_ID.to_string(), LIBRARY_CAPSULE_ID.to_string()],
+    };
+    crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+    let home_token =
+        issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant).unwrap();
+    let library_token =
+        issue_home_launch_token_for_auth_grant(dir.path(), LIBRARY_CAPSULE_ID, &grant).unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/provider/object/events/stream")
+                .header("x-elastos-home-token", library_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let collected = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let reader_collected = collected.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(bytes)) = stream.next().await {
+            reader_collected
+                .lock()
+                .await
+                .push_str(&String::from_utf8_lossy(&bytes));
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let signed_out = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", home_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let ended = loop {
+        if reader.is_finished() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let after = collected.lock().await.clone();
+    reader.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
+    assert!(
+        ended,
+        "idle signed-out Library stream stayed open without a later write: {after}"
+    );
+}
+
+#[tokio::test]
 async fn test_library_provider_viewers_only_include_installed_viewer_capsules() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
@@ -7305,7 +7604,7 @@ async fn gateway_record_changes_wait_for_the_writer_with_a_confined_object_provi
     registry
         .register_sub_provider(
             "object",
-            crate::library::installed_object_provider(helper.bridge().clone()),
+            crate::library::installed_object_provider(helper.bridge().clone(), &data),
         )
         .await
         .unwrap();
@@ -9727,6 +10026,100 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
             "{name}"
         );
     }
+}
+
+/// A chain that refuses every payment, because the address used its number
+/// for another one long before the head.
+pub(super) struct UsedNumberChain;
+
+#[async_trait::async_trait]
+impl Provider for UsedNumberChain {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        MockChainProvider.handle(request).await
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        MockChainProvider.schemes()
+    }
+    fn name(&self) -> &'static str {
+        MockChainProvider.name()
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let data = match request["op"].as_str() {
+            Some("broadcast_transaction") => {
+                return Err(ProviderError::Provider("nonce too low".to_string()))
+            }
+            Some(op @ ("receipt" | "transaction")) => {
+                json!({"network": request["network"], "hash": request["hash"], op: null})
+            }
+            Some("block_number") => json!({"block_number": 1000}),
+            Some("transaction_count") => json!({"nonce": "0x2"}),
+            _ => return MockChainProvider.send_raw(request).await,
+        };
+        Ok(json!({"status": "ok", "data": data}))
+    }
+}
+
+/// Home sent the publication and stopped before its record knew. Then that
+/// payment left Home's list and Wallet's history. Resume asks for nothing.
+#[tokio::test]
+async fn test_creator_never_asks_again_for_a_sent_publication_that_left_the_list() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    let input = fx.input("sent-and-dropped.mp4", 0xd8);
+    let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+    assert!(fx.tail(&input, &facts).await.is_err());
+    let wallet = &fx.wallet_provider.provider;
+    wallet.complete_latest_transaction_approval().await;
+    set_mock_protected_content_chain_receipt_error();
+    assert!(fx.resume(&input, &facts).await.is_err());
+    drop_sent_payments_for_test(&fx.state, &fx.authority.principal_id);
+    wallet.approvals.lock().await.clear();
+
+    assert_eq!(
+        fx.resume(&input, &facts).await.unwrap_err().to_string(),
+        crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE
+    );
+    assert!(wallet
+        .latest_transaction_approval_request_id()
+        .await
+        .is_none());
+}
+
+/// A publication whose payment can never be made ends, and the same file can
+/// be published again.
+#[tokio::test]
+async fn test_creator_publishes_a_file_again_when_its_payment_number_was_used() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    fx.registry.unregister_sub_provider("chain").await.unwrap();
+    fx.registry
+        .register_sub_provider("chain", Arc::new(UsedNumberChain))
+        .await
+        .unwrap();
+    let input = fx.input("used-number.mp4", 0xd7);
+    let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+    assert!(fx.tail(&input, &facts).await.is_err());
+    fx.wallet_provider
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    // The refused payment, and one look at the chain that finds nothing.
+    assert!(fx.tail(&input, &facts).await.is_err());
+    assert_eq!(
+        fx.resume(&input, &facts).await.unwrap_err().to_string(),
+        RECOVERY_PENDING_MESSAGE
+    );
+    let ended = fx.resume(&input, &facts).await.unwrap_err();
+    let answer = crate::library::provider_error_from_for_test(&ended);
+    assert_eq!(
+        answer["approval_closed"]["reason"], "payment_number_used",
+        "{answer}"
+    );
+    assert!(matches!(
+        fx.unfinished(&input).await,
+        crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome::Archived
+    ));
+    assert_eq!(fx.current_attempt(&input).attempt(), 1);
 }
 
 /// Creator Start over archives an expired external handoff, then Protect
@@ -22588,18 +22981,15 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
     let library_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
     let documents = format!("{root}/Documents");
-    let imports = format!("{documents}/Imports");
     let zip_uri = format!("{documents}/Bundle.zip");
-    for (parent_uri, name) in [(&root, "Documents"), (&documents, "Imports")] {
-        let (status, _) = post_library(
-            app.clone(),
-            &library_token,
-            "mkdir",
-            json!({ "parent_uri": parent_uri, "name": name }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-    }
+    let (status, _) = post_library(
+        app.clone(),
+        &library_token,
+        "mkdir",
+        json!({ "parent_uri": root, "name": "Documents" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let zip_bytes = {
         use std::io::Write as _;
         let cursor = std::io::Cursor::new(Vec::new());
@@ -22641,12 +23031,14 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
     let encoded_zip = zip_uri.replace(':', "%3A").replace('/', "%2F");
     let object_uri = format!("/api/viewers/archive-manager/library-object?uri={encoded_zip}");
     let object_stat_uri = format!("{object_uri}&stat_only=true");
-    let extract = serde_json::to_vec(&json!({
-        "destination_uri": imports,
-        "entries": ["alpha.txt"],
-        "conflict_policy": "replace",
-    }))
-    .unwrap();
+    let extract = br#"{"destination_uri":"localhost://Users","entries":["alpha.txt"]}"#;
+    let copy_out =
+        viewer_gate_route_status(&app, "POST", &object_uri, &archive, "null", extract).await;
+    assert_eq!(
+        copy_out,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "no page copies out"
+    );
     let routes = [
         (
             "library summary",
@@ -22673,17 +23065,9 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
             &archive_item,
             &b""[..],
         ),
-        (
-            "library object post",
-            "POST",
-            object_uri.as_str(),
-            &archive,
-            &archive_item,
-            extract.as_slice(),
-        ),
     ];
     for (family, method, uri, projection, item, body) in routes {
-        let viewer = if family == "library object get" || family == "library object post" {
+        let viewer = if family == "library object get" {
             "archive-manager"
         } else {
             GBA_EMULATOR_CAPSULE_ID
@@ -22708,19 +23092,18 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
             .is_ok(),
             "{family}: Home actor projection reaches the viewer gate"
         );
-        let provider_calls_before =
-            if family == "library object get" || family == "library object post" {
-                Some(
-                    crate::auth::load_auth_state(dir.path())
-                        .unwrap()
-                        .audit
-                        .iter()
-                        .filter(|event| event.event_type == "library.viewer.requested")
-                        .count(),
-                )
-            } else {
-                None
-            };
+        let provider_calls_before = if family == "library object get" {
+            Some(
+                crate::auth::load_auth_state(dir.path())
+                    .unwrap()
+                    .audit
+                    .iter()
+                    .filter(|event| event.event_type == "library.viewer.requested")
+                    .count(),
+            )
+        } else {
+            None
+        };
         for (case, token, origin) in [
             ("Home session", &home, "http://localhost:61180"),
             (

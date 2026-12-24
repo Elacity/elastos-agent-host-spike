@@ -1,6 +1,7 @@
 //! Hash-bound support trees share the release journal and its recovery owner.
 use super::*;
 use crate::capsule_record::Admission;
+use elastos_common::durable_file::step;
 
 pub(super) const SCRATCH: &str = ".elastos.update-support";
 
@@ -735,6 +736,9 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     if journal.phase == Phase::Committed || journal.restart.is_some() {
         record_capsule_folders(tx, &journal.support)?;
     }
+    // A stop at any of these steps leaves the journal, and the next start does
+    // the whole clean-up again.
+    step()?;
     if journal.support.is_empty() {
         remove(&scratch)?;
         return sync_directory(&tx.data_dir);
@@ -747,8 +751,11 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
             retired.display()
         );
         fs::rename(scratch, &retired)?;
+        step()?;
         sync_directory(&tx.data_dir)?;
     }
+    step()?;
     remove(&retired)?;
+    step()?;
     sync_directory(&tx.data_dir)
 }

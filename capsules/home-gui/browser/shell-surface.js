@@ -2588,7 +2588,7 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
   ["wallet_approval_request", "Wallet approval request"],
   ["capability_request", "Capability request"],
   ["inspect_action_request", "Runtime action request"],
-  ["external_http_request", "Internet access request"],
+  ["external_http_request", "Web access request"],
   ["hosted_route_decision", "Hosted model access request"],
   ["contact_request", "Contact request"],
   ["room_access_request", "Room access request"],

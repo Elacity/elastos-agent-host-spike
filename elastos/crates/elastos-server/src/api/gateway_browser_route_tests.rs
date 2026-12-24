@@ -1422,6 +1422,107 @@ async fn test_browser_compatibility_denial_precedes_every_launch_effect() {
     }
 }
 
+/// The Browser machine gets a key for its page's Wallet calls. The launch token
+/// stays in Home, no other route takes the key, and it ends with the page.
+#[tokio::test]
+async fn test_browser_machine_gets_a_wallet_key_and_never_the_launch_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let state = browser_engine_attached_test_state(dir.path()).await;
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry
+        .unregister_sub_provider("browser-engine")
+        .await
+        .unwrap();
+    let inventory = MockBrowserEngineProvider
+        .send_raw(&json!({"op": "status", "principal_id": "person:compatibility-fixture"}))
+        .await
+        .unwrap()["data"]
+        .clone();
+    let calls = Arc::new(TokioMutex::new(Vec::new()));
+    registry
+        .register_sub_provider(
+            "browser-engine",
+            Arc::new(BrowserCompatibilityFixture {
+                readiness_by_adapter: HashMap::new(),
+                inventory,
+                calls: calls.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let opened = open_mock_browser_page_result(app.clone(), &token, "wallet key").await;
+    let launch = calls
+        .lock()
+        .await
+        .iter()
+        .find(|call| call["op"] == "launch")
+        .cloned()
+        .unwrap();
+    assert!(
+        !launch.to_string().contains(token.as_str()),
+        "the launch token left Home"
+    );
+    let key = launch["wallet"]["home_token"].as_str().unwrap().to_string();
+    let call = |method: &'static str, uri: String, credential: String, body: Body| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    test_browser_request("localhost:61180", "null")
+                        .method(method)
+                        .uri(uri)
+                        .header("x-elastos-home-token", credential)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let bridge = || "/api/apps/browser/wallet/bridge".to_string();
+    let (status, text) = call("GET", bridge(), key.clone(), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains(token.as_str()), "the answer names the token");
+
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    for (method, uri) in [
+        ("GET", "/api/apps/browser/summary".to_string()),
+        ("POST", "/api/apps/browser/open".to_string()),
+        ("GET", format!("/api/apps/browser/pages/{page_id}/status")),
+        ("POST", format!("/api/apps/browser/pages/{page_id}/close")),
+        ("POST", "/api/apps/browser/profile/reset".to_string()),
+        ("GET", "/api/apps/wallet/wallet/summary".to_string()),
+        ("GET", "/api/apps/home/summary".to_string()),
+    ] {
+        let (status, text) = call(method, uri.clone(), key.clone(), Body::from("{}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {text}");
+        assert!(text.contains("one open Browser page only"), "{uri}: {text}");
+    }
+    let other = format!(
+        "{}{}",
+        gateway_browser::BROWSER_WALLET_KEY_PREFIX,
+        "0".repeat(64)
+    );
+    let (status, _) = call("GET", bridge(), other, Body::empty()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let close = format!("/api/apps/browser/pages/{page_id}/close");
+    let body = browser_close_body(browser_cleanup_id(&opened));
+    let (status, text) = call("POST", close, token.clone(), body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call("GET", bridge(), key, Body::empty()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the key outlived its page");
+}
+
 #[tokio::test]
 async fn test_browser_compatibility_auto_selects_a_compatible_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -13277,6 +13378,265 @@ async fn local_launch_refuses_a_program_changed_after_readiness() {
     .await;
 }
 
+fn session_browser_tokens(
+    data: &std::path::Path,
+    owner: &TestPasskeyAuthority,
+) -> (AuthSessionGrantV1, String, String, String) {
+    let now = now_ts();
+    let grant = AuthSessionGrantV1 {
+        schema: AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", uuid_like_token()),
+        session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
+        principal_id: owner.principal_id.clone(),
+        proof_binding_id: owner.proof_binding_id.clone(),
+        issued_at: now,
+        expires_at: now + 3600,
+        apps: vec![
+            HOME_CAPSULE_ID.to_string(),
+            BROWSER_CAPSULE_ID.to_string(),
+            INBOX_CAPSULE_ID.to_string(),
+        ],
+    };
+    crate::auth::store_session_grant(data, grant.clone()).unwrap();
+    let home = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap();
+    let browser = issue_home_launch_token_for_auth_grant(data, BROWSER_CAPSULE_ID, &grant).unwrap();
+    let inbox = issue_home_launch_token_for_auth_grant(data, INBOX_CAPSULE_ID, &grant).unwrap();
+    (grant, home, browser, inbox)
+}
+
+async fn sign_out_home(app: &Router, home: &str) -> StatusCode {
+    app.clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn browser_page_stream_ends_when_that_session_signs_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let (_first, home, browser, inbox) = session_browser_tokens(dir.path(), &owner);
+    let (_second, _other_home, other_browser, _other_inbox) =
+        session_browser_tokens(dir.path(), &owner);
+    let state = internet_test_state(dir.path());
+    let app = gateway_router(state.clone());
+    internet_allow(&app, dir.path(), &browser, &inbox).await;
+    let first = runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser);
+    let second =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &other_browser);
+    let first_effect = gateway_browser_internet::effect_for_authority(&state, &first, false)
+        .await
+        .unwrap();
+    let second_effect = gateway_browser_internet::effect_for_authority(&state, &second, false)
+        .await
+        .unwrap();
+    assert!(!*first_effect.cancelled.borrow());
+    assert!(!*second_effect.cancelled.borrow());
+
+    assert_eq!(sign_out_home(&app, &home).await, StatusCode::OK);
+    assert!(
+        *first_effect.cancelled.borrow(),
+        "Browser stream of the signed-out session stayed open"
+    );
+    assert!(
+        !*second_effect.cancelled.borrow(),
+        "sign-out closed another session's Browser stream"
+    );
+    assert!(first_effect.fence.enter().await.is_err());
+    assert!(second_effect.fence.enter().await.is_ok());
+}
+
+#[tokio::test]
+async fn browser_page_stream_ends_when_that_session_is_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let (grant, home, browser, inbox) = session_browser_tokens(dir.path(), &owner);
+    let state = internet_test_state(dir.path());
+    let app = gateway_router(state.clone());
+    internet_allow(&app, dir.path(), &browser, &inbox).await;
+    let authority =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser);
+    let effect = gateway_browser_internet::effect_for_authority(&state, &authority, false)
+        .await
+        .unwrap();
+    let revoked = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri(format!("/api/auth/sessions/{}/revoke", grant.session_id))
+                .header("x-elastos-home-token", &home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(
+        *effect.cancelled.borrow(),
+        "Browser stream of the revoked session stayed open"
+    );
+}
+
+/// The page's picture and sound use a relay of their own. It carries bytes
+/// while its session lives, and closes when that session signs out.
+#[tokio::test]
+async fn browser_picture_and_sound_end_when_that_session_signs_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    struct LaunchingEngine(tokio::sync::mpsc::UnboundedSender<Value>);
+    #[async_trait::async_trait]
+    impl Provider for LaunchingEngine {
+        fn name(&self) -> &'static str {
+            "mock-browser-engine"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["browser-engine"]
+        }
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw only".into()))
+        }
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            if request["op"] == "launch" {
+                self.0.send(request["transport_authority"].clone()).unwrap();
+                return std::future::pending().await;
+            }
+            MockBrowserEngineProvider.send_raw(request).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    write_browser_vz_transport_test_config(dir.path());
+    let owner = passkey_authority(dir.path());
+    let (_first, home, browser, _inbox) = session_browser_tokens(dir.path(), &owner);
+    let (_second, other_home, _other_browser, _other_inbox) =
+        session_browser_tokens(dir.path(), &owner);
+    let state = browser_engine_attached_test_state(dir.path()).await;
+    let registry = state.provider_registry.as_ref().unwrap().clone();
+    let (launched, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    registry
+        .unregister_sub_provider("browser-engine")
+        .await
+        .unwrap();
+    registry
+        .register_sub_provider("browser-engine", Arc::new(LaunchingEngine(launched)))
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let opening = tokio::spawn(
+        app.clone().oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/browser/open")
+                .header("x-elastos-home-token", browser)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"url":"https://example.com/","display_mode":"webrtc_remote_display",
+                        "guarantee_level":"mechanism_microvm"})
+                    .to_string(),
+                ))
+                .unwrap(),
+        ),
+    );
+    let authority = tokio::time::timeout(Duration::from_secs(10), launches.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let port = authority["turn"]["listen_port"].as_u64().unwrap() as u16;
+    let viewer = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let relay = authority["media"]["runtime_socket_path"].as_str().unwrap();
+    let mut page = tokio::net::UnixStream::connect(relay).await.unwrap();
+    let (mut viewer, _) = tokio::time::timeout(Duration::from_secs(5), viewer.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Another session of the same person ends: this page still shows.
+    assert_eq!(sign_out_home(&app, &other_home).await, StatusCode::OK);
+    let mut frame = [0u8; 5];
+    page.write_all(b"frame").await.unwrap();
+    viewer.read_exact(&mut frame).await.unwrap();
+    assert_eq!(&frame, b"frame");
+
+    assert_eq!(sign_out_home(&app, &home).await, StatusCode::OK);
+    let left = tokio::time::timeout(Duration::from_secs(5), viewer.read(&mut frame))
+        .await
+        .expect("the page still shows after its session signed out");
+    assert_eq!(left.unwrap_or(0), 0);
+    let left = tokio::time::timeout(Duration::from_secs(5), page.read(&mut frame))
+        .await
+        .expect("the page's relay stayed open after its session signed out");
+    assert_eq!(left.unwrap_or(0), 0);
+    assert!(tokio::net::UnixStream::connect(relay).await.is_err());
+    opening.abort();
+}
+
+#[tokio::test]
+async fn browser_page_stream_ends_when_that_person_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let (_grant, _home, browser, inbox) = session_browser_tokens(dir.path(), &owner);
+    let state = internet_test_state(dir.path());
+    let app = gateway_router(state.clone());
+    internet_allow(&app, dir.path(), &browser, &inbox).await;
+    let authority =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser);
+    let effect = gateway_browser_internet::effect_for_authority(&state, &authority, false)
+        .await
+        .unwrap();
+    crate::api::gateway::end_holds_of_principal(&state, &owner.principal_id)
+        .await
+        .unwrap();
+    assert!(
+        *effect.cancelled.borrow(),
+        "Browser stream of the ended person stayed open"
+    );
+}
+
+#[tokio::test]
+async fn browser_page_stream_of_a_live_session_stays_when_another_session_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let (first, _home, browser, inbox) = session_browser_tokens(dir.path(), &owner);
+    let (_second, _other_home, other_browser, _other_inbox) =
+        session_browser_tokens(dir.path(), &owner);
+    let state = internet_test_state(dir.path());
+    let app = gateway_router(state.clone());
+    internet_allow(&app, dir.path(), &browser, &inbox).await;
+    let first_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &browser);
+    let second_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &other_browser);
+    let first_effect =
+        gateway_browser_internet::effect_for_authority(&state, &first_authority, false)
+            .await
+            .unwrap();
+    let second_effect =
+        gateway_browser_internet::effect_for_authority(&state, &second_authority, false)
+            .await
+            .unwrap();
+    crate::auth::revoke_session_grant(dir.path(), &first.session_id, now_ts()).unwrap();
+    crate::api::gateway::end_ended_browser_holds_of_principal(&state, &owner.principal_id).await;
+    assert!(
+        *first_effect.cancelled.borrow(),
+        "Browser stream of the ended session stayed open"
+    );
+    assert!(
+        !*second_effect.cancelled.borrow(),
+        "ending one session closed another session's Browser stream"
+    );
+}
+
 /// After readiness the Engine is asked nothing until launch. A program that
 /// keeps its bytes and loses its right to run is refused, and the Engine never
 /// receives the launch message.
@@ -13294,4 +13654,263 @@ async fn local_launch_refuses_a_program_that_cannot_run_after_readiness() {
         );
     })
     .await;
+}
+
+/// A Home whose owner allowed Browser before the update, as 2.0.2 saved it.
+struct SavedBrowserPermission {
+    dir: tempfile::TempDir,
+    state: GatewayState,
+    app: Router,
+    browser: String,
+    inbox: String,
+}
+
+impl SavedBrowserPermission {
+    fn new() -> Self {
+        Self::with_token("browser")
+    }
+
+    fn with_token(name: &str) -> Self {
+        use crate::saved_permission::fixture;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let owner = passkey_authority(data);
+        let browser = app_token_for_authority(data, BROWSER_CAPSULE_ID, &owner);
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let mut state = test_state(data);
+        state.browser_internet =
+            Arc::new(BrowserInternetService::new(Some(fixture::manager(data))));
+        std::fs::write(
+            data.join("browser-internet-token.json"),
+            json!(fixture::saved(name)).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("browser-internet.json"),
+            json!({"status":"granted", "request_id":"asked-before-the-update",
+                "token_id":fixture::token(name).id().to_string(),
+                "owner":{"principal_id":owner.principal_id,"proof_binding_id":owner.proof_binding_id},
+                "at":1_700_000_000})
+            .to_string(),
+        )
+        .unwrap();
+        let app = gateway_router(state.clone());
+        Self {
+            dir,
+            state,
+            app,
+            browser,
+            inbox,
+        }
+    }
+
+    fn files(&self) -> [Vec<u8>; 2] {
+        ["browser-internet.json", "browser-internet-token.json"]
+            .map(|name| std::fs::read(self.dir.path().join(name)).unwrap())
+    }
+
+    /// What opening a page answers. The permission is the first thing it asks.
+    async fn open(&self) -> Value {
+        internet_route(
+            &self.app,
+            &self.browser,
+            "/api/apps/browser/open",
+            Some(json!({"url":"https://example.com/", "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm"})),
+        )
+        .await
+        .1
+    }
+
+    async fn allowed(&self) -> bool {
+        let authority = runtime_wallet_authority_for_app_token(
+            self.dir.path(),
+            BROWSER_CAPSULE_ID,
+            &self.browser,
+        );
+        match gateway_browser_internet::effect_for_authority(&self.state, &authority, true).await {
+            Ok(effect) => effect.fence.enter().await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    async fn inbox_entry(&self) -> Value {
+        let (_, summary) =
+            internet_route(&self.app, &self.inbox, "/api/apps/inbox/summary", None).await;
+        summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "browser-internet:permission")
+            .unwrap()
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn browser_goes_on_with_the_permission_given_before_the_update() {
+    use elastos_runtime::capability::CapabilityToken;
+    let home = SavedBrowserPermission::new();
+    let before = home.files();
+    let opened = home.open().await;
+    let entry = home.inbox_entry().await;
+    assert_eq!(
+        entry["body"], "Browser can open websites. Allowed with your passkey.",
+        "opening a page answered {opened}"
+    );
+    assert_ne!(opened["code"], "browser_internet_grant_required");
+    assert_eq!(
+        entry["created_at"], 1_700_000_000,
+        "the answer keeps its date"
+    );
+    assert!(crate::carrier::BrowserExitPermit::admit(home.dir.path()).is_ok());
+    assert!(home.allowed().await);
+
+    // Saved once, for the same person. A later page writes nothing.
+    let after = home.files();
+    let token: String = serde_json::from_slice(&after[1]).unwrap();
+    let token = CapabilityToken::from_base64(&token).unwrap();
+    assert_eq!(token.version(), CapabilityToken::CURRENT_VERSION);
+    let [mut record, old] =
+        [&after[0], &before[0]].map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap());
+    assert_eq!(token.capsule(), old["owner"]["principal_id"]);
+    assert_eq!(record["token_id"], token.id().to_string());
+    record["token_id"] = old["token_id"].clone();
+    assert_eq!(record, old);
+    home.open().await;
+    assert_eq!(home.files(), after);
+
+    // The owner can still turn it off, and then it stays off.
+    internet_stop(&home.app, home.dir.path(), &home.inbox).await;
+    assert!(!home.allowed().await);
+    assert_eq!(
+        home.inbox_entry().await["body"],
+        "Browser cannot open websites. Turned off."
+    );
+}
+
+#[tokio::test]
+async fn browser_permission_waits_while_an_update_can_go_back() {
+    let home = SavedBrowserPermission::new();
+    let before = home.files();
+    let update = crate::saved_permission::fixture::update_in_progress(home.dir.path());
+    let opened = home.open().await;
+    assert_eq!(home.files(), before, "opening a page answered {opened}");
+    assert_eq!(opened["code"], "browser_update_finishing");
+    assert_eq!(
+        opened["message"],
+        "Browser opens websites again when the update finishes."
+    );
+    // Inbox says the same, and the owner can still turn it off there.
+    let entry = home.inbox_entry().await;
+    assert_eq!(
+        entry["body"],
+        "Browser opens websites again when the update finishes. Allowed with your passkey."
+    );
+    let action = entry["action_ref"]["action_id"].as_str().unwrap();
+    assert!(action.starts_with("browser-internet-turn-off:"), "{action}");
+    assert!(crate::carrier::BrowserExitPermit::admit(home.dir.path()).is_ok());
+    assert_eq!(home.files(), before, "the words change nothing");
+    drop(update);
+    let works = "Browser can open websites. Allowed with your passkey.";
+    assert_eq!(home.inbox_entry().await["body"], works);
+    assert_eq!(home.files(), before, "the words change nothing");
+    assert!(home.allowed().await);
+    assert_ne!(home.files(), before);
+    assert_eq!(home.inbox_entry().await["body"], works);
+}
+
+#[tokio::test]
+async fn browser_permission_survives_a_stop_between_its_two_files() {
+    let home = SavedBrowserPermission::new();
+    // The record is saved first, so a Home that stopped there holds a new id.
+    let mut record: Value = serde_json::from_slice(&home.files()[0]).unwrap();
+    record["token_id"] = json!("00".repeat(16));
+    std::fs::write(
+        home.dir.path().join("browser-internet.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    assert!(home.allowed().await);
+}
+
+#[tokio::test]
+async fn browser_does_not_renew_a_permission_that_fails_a_check() {
+    use crate::saved_permission::fixture;
+    for case in [
+        "revoked",
+        "epoch",
+        "resource",
+        "person",
+        "owner",
+        "signature",
+    ] {
+        let home = SavedBrowserPermission::with_token(match case {
+            "resource" => "walletconnect",
+            "person" => "presence_always",
+            _ => "browser",
+        });
+        let data = home.dir.path();
+        let before: Value = serde_json::from_slice(&home.files()[0]).unwrap();
+        let manager = home.state.browser_internet.capability_manager().unwrap();
+        match case {
+            "revoked" => manager
+                .revoke(*fixture::token("browser").id(), "test")
+                .await
+                .unwrap(),
+            "epoch" => drop(manager.revoke_all("test").unwrap()),
+            "owner" => {
+                let mut auth = crate::auth::load_auth_state(data).unwrap();
+                for person in &mut auth.principals {
+                    person.role = crate::auth::RuntimePrincipalRole::Guest;
+                }
+                crate::auth::save_auth_state(data, &auth, None).unwrap();
+            }
+            _ => {}
+        }
+        if case == "signature" {
+            // The token ends with its signature as 88 letters.
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let mut bytes = STANDARD.decode(fixture::saved("browser")).unwrap();
+            let letter = bytes.len() - 80;
+            bytes[letter] = if bytes[letter] == b'A' { b'B' } else { b'A' };
+            std::fs::write(
+                data.join("browser-internet-token.json"),
+                json!(STANDARD.encode(bytes)).to_string(),
+            )
+            .unwrap();
+        }
+        // Before anybody opens a page, Inbox does not say that Browser can. That
+        // changes nothing, also while an update could go back.
+        if case != "owner" {
+            let saved = home.files();
+            for updating in [false, true] {
+                let update = updating.then(|| fixture::update_in_progress(data));
+                let body = home.inbox_entry().await["body"].to_string();
+                assert!(
+                    body.contains("Browser cannot open websites, because this permission ended."),
+                    "{case}: {body}"
+                );
+                drop(update);
+            }
+            assert_eq!(home.files(), saved, "{case}");
+        }
+        assert!(!home.allowed().await, "{case}");
+        let [record, token] = home.files();
+        assert_eq!(token, b"null", "{case}");
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["status"], "revoked", "{case}");
+        assert_eq!(record["token_id"], before["token_id"], "{case}: renewed");
+        assert_eq!(
+            record["by_principal_id"], "",
+            "{case}: nobody turned it off"
+        );
+        if case != "owner" {
+            let entry = home.inbox_entry().await;
+            assert_eq!(
+                entry["body"], "Browser cannot open websites. The permission ended.",
+                "{case}"
+            );
+            assert_eq!(entry["action_ref"]["action_id"], "browser-internet-request");
+        }
+    }
 }

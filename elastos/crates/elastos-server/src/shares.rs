@@ -3,6 +3,7 @@
 use crate::crypto::{decode_did_key, encode_did_key};
 use crate::ipfs::collect_files_for_ipfs;
 use crate::sources::default_data_dir;
+use anyhow::Context as _;
 use ed25519_dalek::Signer;
 use elastos_runtime::signature;
 use sha2::Digest;
@@ -676,8 +677,8 @@ pub fn load_or_create_share_key_at(
         std::io::ErrorKind::Unsupported,
         "share signing key custody is unsupported on Windows",
     ))?;
-    if path.exists() {
-        let hex_str = std::fs::read_to_string(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        let hex_str = read_owner_only(path)?;
         let bytes = hex::decode(hex_str.trim())
             .map_err(|e| anyhow::anyhow!("Invalid share signing key: {}", e))?;
         let arr: [u8; 32] = bytes
@@ -685,20 +686,47 @@ pub fn load_or_create_share_key_at(
             .map_err(|_| anyhow::anyhow!("Share signing key must be 32 bytes"))?;
         Ok(signature::SigningKey::from_bytes(&arr))
     } else {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = path.parent().context("share signing key has no folder")?;
+        std::fs::create_dir_all(parent)?;
         let (signing_key, verifying_key) = signature::generate_keypair();
-        std::fs::write(path, hex::encode(signing_key.to_bytes()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        // The temporary file is the owner's alone from its first byte. It gets
+        // its name when the whole key is on disk, and never replaces a key.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut file, hex::encode(signing_key.to_bytes()).as_bytes())?;
+        file.as_file().sync_all()?;
+        if let Err(error) = file.persist_noclobber(path) {
+            anyhow::ensure!(
+                error.error.kind() == std::io::ErrorKind::AlreadyExists,
+                error.error
+            );
+            return load_or_create_share_key_at(path);
         }
         eprintln!("Generated share signing key: {}", path.display());
         eprintln!("  DID: {}", encode_did_key(&verifying_key)?);
         Ok(signing_key)
     }
+}
+
+/// A key file that others could read becomes the owner's alone before it is used.
+fn read_owner_only(path: &std::path::Path) -> anyhow::Result<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    );
+    let file = options
+        .open(path)
+        .with_context(|| format!("open share signing key {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(std::io::read_to_string(file)?)
 }
 
 // --- Provenance attestation (typed structs + domain-separated signing) ---
@@ -1615,6 +1643,48 @@ mod tests {
         let _ = load_or_create_share_key_at(&key_path).unwrap();
         let perms = std::fs::metadata(&key_path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
+    }
+
+    /// The key has its narrow mode before it has its name, and a key that an
+    /// earlier version left wider is narrowed when it is next used.
+    #[cfg(unix)]
+    #[test]
+    fn a_share_key_is_never_readable_for_others() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shares/signing.key");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let (watched, stop) = (path.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+        let ending = stop.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut wide = 0;
+            while !ending.load(Ordering::SeqCst) {
+                for entry in std::fs::read_dir(watched.parent().unwrap()).unwrap() {
+                    let mode = entry.and_then(|entry| entry.metadata());
+                    wide += usize::from(mode.is_ok_and(|m| m.permissions().mode() & 0o077 != 0));
+                }
+            }
+            wide
+        });
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mut key = None;
+        for _ in 0..200 {
+            let _ = std::fs::remove_file(&path);
+            key = Some(load_or_create_share_key_at(&path).unwrap());
+            assert_eq!(mode(), 0o600);
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(watcher.join().unwrap(), 0);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let again = load_or_create_share_key_at(&path).unwrap();
+        assert_eq!(again.to_bytes(), key.unwrap().to_bytes());
+        assert_eq!(mode(), 0o600);
+
+        let link = dir.path().join("shares/link.key");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(load_or_create_share_key_at(&link).is_err());
     }
 
     #[test]

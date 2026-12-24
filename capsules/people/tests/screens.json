@@ -1,0 +1,774 @@
+{
+ "add": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add somebody"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Ask them for their ID. They find it in People, under Your Profile."
+    }
+   ]
+  },
+  {
+   "action": "add",
+   "disabled": false,
+   "kind": "composer",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Their ID"
+    }
+   ]
+  },
+  {
+   "action": "open.inbox",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Open Inbox"
+    }
+   ]
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "add-this-person": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add somebody"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Send a contact request to this person?"
+    }
+   ]
+  },
+  {
+   "kind": "code",
+   "text": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+  },
+  {
+   "action": "add.wanted",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Send request"
+    }
+   ]
+  },
+  {
+   "action": "add.other",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Somebody else"
+    }
+   ]
+  },
+  {
+   "action": "open.inbox",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Open Inbox"
+    }
+   ]
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "contact": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Anna"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Online now"
+    }
+   ]
+  },
+  {
+   "action": "open.chat-room.aaaaaaaaaaaaaaaaaaaaaaaa",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Message"
+    }
+   ]
+  },
+  {
+   "action": "remove.aaaaaaaaaaaaaaaaaaaaaaaa",
+   "disabled": false,
+   "kind": "modal-confirm",
+   "prompt": [
+    {
+     "style": "plain",
+     "text": "Remove "
+    },
+    {
+     "style": "plain",
+     "text": "Anna"
+    },
+    {
+     "style": "plain",
+     "text": " from People?"
+    }
+   ],
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Remove"
+    }
+   ]
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "contacts": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Contacts (4)"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "1 contact request waiting in Inbox."
+    }
+   ]
+  },
+  {
+   "action": "open.inbox",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Open Inbox"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Some requests can't be delivered yet. Ask them to update, or turn on Public on both Homes."
+    }
+   ]
+  },
+  {
+   "action": "person.aaaaaaaaaaaaaaaaaaaaaaaa",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Anna · Online now"
+    }
+   ]
+  },
+  {
+   "action": "person.bbbbbbbbbbbbbbbbbbbbbbbb",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Bartholomew-Maximilian Featherst · Request sent"
+    }
+   ]
+  },
+  {
+   "action": "person.cccccccccccccccccccccccc",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Request sent"
+    }
+   ]
+  },
+  {
+   "action": "person.dddddddddddddddddddddddd",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "李小龙 · No longer connected"
+    }
+   ]
+  },
+  {
+   "kind": "rule"
+  },
+  {
+   "action": "view.add",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add somebody"
+    }
+   ]
+  },
+  {
+   "action": "view.profile",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your Profile"
+    }
+   ]
+  },
+  {
+   "action": "view.public",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Public"
+    }
+   ]
+  }
+ ],
+ "first-run": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Create your Profile"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Choose the name people see. Public stays off until you turn it on."
+    }
+   ]
+  },
+  {
+   "action": "name.suggested",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Use “Bartholomew-Maximilian Featherst”"
+    }
+   ]
+  },
+  {
+   "action": "name",
+   "disabled": false,
+   "kind": "composer",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your name"
+    }
+   ]
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "many": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Contacts (40)"
+    }
+   ]
+  },
+  {
+   "headers": [
+    "Name",
+    "Status"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "Person 0",
+     "Online now"
+    ],
+    [
+     "Person 1",
+     "Online now"
+    ],
+    [
+     "Person 2",
+     "Online now"
+    ],
+    [
+     "Person 3",
+     "Online now"
+    ],
+    [
+     "Person 4",
+     "Online now"
+    ],
+    [
+     "Person 5",
+     "Online now"
+    ],
+    [
+     "Person 6",
+     "Online now"
+    ],
+    [
+     "Person 7",
+     "Online now"
+    ],
+    [
+     "Person 8",
+     "Online now"
+    ],
+    [
+     "Person 9",
+     "Online now"
+    ],
+    [
+     "Person 10",
+     "Online now"
+    ],
+    [
+     "Person 11",
+     "Online now"
+    ],
+    [
+     "Person 12",
+     "Online now"
+    ],
+    [
+     "Person 13",
+     "Online now"
+    ],
+    [
+     "Person 14",
+     "Online now"
+    ],
+    [
+     "Person 15",
+     "Online now"
+    ],
+    [
+     "Person 16",
+     "Online now"
+    ],
+    [
+     "Person 17",
+     "Online now"
+    ],
+    [
+     "Person 18",
+     "Online now"
+    ],
+    [
+     "Person 19",
+     "Online now"
+    ],
+    [
+     "Person 20",
+     "Online now"
+    ],
+    [
+     "Person 21",
+     "Online now"
+    ],
+    [
+     "Person 22",
+     "Online now"
+    ],
+    [
+     "Person 23",
+     "Online now"
+    ]
+   ]
+  },
+  {
+   "action": "more.people",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "More people"
+    }
+   ]
+  },
+  {
+   "action": "find",
+   "disabled": false,
+   "kind": "composer",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Open somebody: type their name"
+    }
+   ]
+  },
+  {
+   "kind": "rule"
+  },
+  {
+   "action": "view.add",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add somebody"
+    }
+   ]
+  },
+  {
+   "action": "view.profile",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your Profile"
+    }
+   ]
+  },
+  {
+   "action": "view.public",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Public"
+    }
+   ]
+  }
+ ],
+ "profile": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your Profile"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your name: "
+    },
+    {
+     "style": "strong",
+     "text": "Owner"
+    }
+   ]
+  },
+  {
+   "action": "name",
+   "disabled": false,
+   "kind": "composer",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Change your name"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your ID. Give it to somebody who wants to add you."
+    }
+   ]
+  },
+  {
+   "kind": "code",
+   "text": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "public": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Public"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Public is on."
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "People can find you while you are signed in to Home."
+    }
+   ]
+  },
+  {
+   "action": "public",
+   "checked": true,
+   "disabled": false,
+   "kind": "toggle",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Let people find me"
+    }
+   ]
+  },
+  {
+   "action": "refresh",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Refresh"
+    }
+   ]
+  },
+  {
+   "kind": "heading",
+   "level": 2,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Public now (9)"
+    }
+   ]
+  },
+  {
+   "action": "visible.000000000000000000000000",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add Bartholomew-Maximilian Featherst 0"
+    }
+   ]
+  },
+  {
+   "action": "visible.000000000000000000000001",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add Bartholomew-Maximilian Featherst 1"
+    }
+   ]
+  },
+  {
+   "action": "visible.000000000000000000000002",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add Bartholomew-Maximilian Featherst 2"
+    }
+   ]
+  },
+  {
+   "action": "visible.000000000000000000000003",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Add Bartholomew-Maximilian Featherst 3"
+    }
+   ]
+  },
+  {
+   "action": "more.public",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "More people"
+    }
+   ]
+  },
+  {
+   "items": [
+    {
+     "spans": [
+      {
+       "style": "strong",
+       "text": "Bartholomew-Maximilian Featherst 6"
+      },
+      {
+       "style": "plain",
+       "text": " · Contact"
+      }
+     ]
+    },
+    {
+     "spans": [
+      {
+       "style": "strong",
+       "text": "Bartholomew-Maximilian Featherst 7"
+      },
+      {
+       "style": "plain",
+       "text": " · Contact"
+      }
+     ]
+    },
+    {
+     "spans": [
+      {
+       "style": "strong",
+       "text": "Bartholomew-Maximilian Featherst 8"
+      },
+      {
+       "style": "plain",
+       "text": " · Contact"
+      }
+     ]
+    }
+   ],
+   "kind": "list",
+   "ordered": false
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ]
+}

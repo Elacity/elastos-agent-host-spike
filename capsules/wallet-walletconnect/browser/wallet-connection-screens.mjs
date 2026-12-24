@@ -63,6 +63,7 @@ const definitions = {
         "quiet": false
       }
     },
+    "update-finishing": {"status": "WalletConnect continues when the update finishes."},
     "internet-ready": {
       "notice": "Connect a wallet with a QR code, then sign a message.",
       "primary": {

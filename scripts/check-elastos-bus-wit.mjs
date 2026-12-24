@@ -340,8 +340,8 @@ export function checkBusWit() {
   // Until the 3.0 release each package says the same as the one source, so a
   // change reaches every app once.
   const lines = (body) => body.split("\n").map((line) => line.replace(/\/\/.*/, "").trim())
-    .filter((line) => line && !line.startsWith("use elastos:core/types@") && line !== "use types.{bus-error, grant-id};");
-  const packages = { "core-0.1": Object.keys(v2RequiredInterfaces).filter((name) => !["ui", "modules"].includes(name)), "ui-0.2": ["ui"] };
+    .filter((line) => line && !line.startsWith("use elastos:core/types@") && !["use types.{bus-error, grant-id};", "use types.{bus-error};"].includes(line));
+  const packages = { "core-0.1": Object.keys(v2RequiredInterfaces).filter((name) => !["ui", "modules"].includes(name)), "ui-0.2": ["ui"], "modules-0.1": ["modules"] };
   for (const [folder, names] of Object.entries(packages)) {
     const text = readFileSync(resolve(repoRoot, `elastos/wit/packages/${folder}/package.wit`), "utf8");
     for (const name of names) {

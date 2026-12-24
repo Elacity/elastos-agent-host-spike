@@ -29,7 +29,6 @@ struct AuthorityRow {
 // be reviewed before the call-site scan can pass.
 fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
     BTreeMap::from([
-        ("require_home_launch_token", (true, "")),
         ("require_home_launch_token_context", (true, "")),
         ("require_home_page_or_cli_launch_context", (true, "")),
         ("require_app_change_grant", (true, "")),
@@ -292,6 +291,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             AUTH,
+            "browser_session",
+            "require_home_token_context",
+            1,
+            "home-own:names the session that a new sign-in in this browser ends",
+        ),
+        row(
+            AUTH,
             "full_recovery_bundle_export_inner",
             "require_home_launch_token_binding",
             1,
@@ -333,6 +339,13 @@ fn rows() -> Vec<AuthorityRow> {
             "delegates:wallet via replacement shell token and verified actor binding",
         ),
         row(
+            AUTH,
+            "account_in_use",
+            "require_runtime_wallet_authority",
+            1,
+            "delegates:wallet ListAccounts for the person who imports a Recovery Kit",
+        ),
+        row(
             CATALOG,
             "capsule_interface_invoke",
             "require_home_launch_token_for_any_app_context",
@@ -365,7 +378,7 @@ fn rows() -> Vec<AuthorityRow> {
             "launch_home_app",
             "require_home_page_or_cli_launch_context",
             1,
-            "home-own:Home page or home-cli grant; conditional model+peer via Inbox services sync",
+            "home-own:Home page or home-cli grant; conditional model+peer via Inbox services sync, conditional object via home_view",
         ),
         row(
             FRONTDOOR,
@@ -404,7 +417,7 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
-            "home_summary",
+            "requested_home_summary",
             "require_home_active_shell_wallet_authority",
             1,
             "delegates:wallet+object via home_desktop_objects_summary -> registry.send_raw(object/list) -> home_trash_desktop_object -> registry.send_raw(object/roots)",
@@ -434,8 +447,8 @@ fn rows() -> Vec<AuthorityRow> {
             HOME_SYSTEM,
             "home_v2_frame",
             "require_frame_launch",
-            2,
-            "home-own: /api/apps/home/frame admits the signed-in caller's Home token, including a Guest, and returns that principal's frame; with `after` set it checks again before replying; /api/residents/frame admits one attach shell on the managed Runtime",
+            1,
+            "home-own: /api/apps/home/frame admits the signed-in caller's Home token, including a Guest, and returns that principal's frame; the one check runs before the read and again before a frame is returned or after a wait; /api/residents/frame admits one attach shell on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
@@ -604,7 +617,7 @@ fn rows() -> Vec<AuthorityRow> {
             "launch_home_app",
             "require_carried_home_launch_token",
             1,
-            "app-grant:list not resolved: counted; target grant verified; conditional model+peer via Inbox services sync",
+            "app-grant:list not resolved: counted; target grant verified; conditional model+peer via Inbox services sync, conditional object via home_view",
         ),
         row(
             HOME_SYSTEM,
@@ -761,10 +774,6 @@ fn rows() -> Vec<AuthorityRow> {
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "viewer_library_object_get", "require_library_object_viewer_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
-        row(VIEWER, "viewer_library_object_post", "require_library_object_viewer_context", 1,
-            "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
-        row(VIEWER, "viewer_library_roots_get", "require_library_object_viewer_context", 1,
-            "app-grant:list not resolved: counted; archive-manager guard; object via viewer_object_provider_request"),
         row(
             "elastos-server/src/api/gateway_provider_proxy.rs",
             "third_party_provider_proxy",
@@ -999,18 +1008,8 @@ fn walk_provider_reach(
 
 fn provider_reach_exceptions(
 ) -> BTreeMap<(&'static str, &'static str, &'static str), (&'static str, &'static str)> {
-    // Each entry is (row key, scheme, "not reached because ...").
-    BTreeMap::from([(
-        (
-            "elastos-server/src/api/viewer_gateway.rs",
-            "viewer_library_roots_get",
-            "require_library_object_viewer_context",
-        ),
-        (
-            "content",
-            "not reached because this route fixes op to roots; the shared Library handler reaches content only for Repair",
-        ),
-    )])
+    // Each entry is (row key, scheme, "not reached because ..."). None now.
+    BTreeMap::new()
 }
 
 #[test]

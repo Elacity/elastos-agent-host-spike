@@ -568,6 +568,8 @@ mod tests {
         UnknownCall,
         /// The reply came and could not be read here.
         Unreadable,
+        /// A Home before 3.0: no file stream, and a whole file as one reply.
+        BeforeFileStream,
         /// No stream opens on any connection.
         NeverOpens,
         DropStream {
@@ -627,7 +629,16 @@ mod tests {
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if matches!(self.peer.answer, Answer::BeforeFileStream) {
+                if let Some(mut reply) = self.reply.take() {
+                    let line = b"{\"ok\":false,\"error\":\"unknown op\"}\n";
+                    assert!(Pin::new(&mut reply).poll_write(cx, line).is_ready());
+                }
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -741,6 +752,7 @@ mod tests {
                 Answer::Silent
                 | Answer::DropStream { .. }
                 | Answer::Unreadable
+                | Answer::BeforeFileStream
                 | Answer::NeverOpens => {}
                 Answer::Empty => reply.write_all(b"{\"ok\":true}\n").await?,
                 Answer::UnknownCall => {
@@ -786,6 +798,16 @@ mod tests {
             if matches!(send.peer.answer, Answer::DropStream { .. }) {
                 drop(send.reply.take());
             }
+            if matches!(send.peer.answer, Answer::BeforeFileStream) {
+                let mut reply = send.reply.take().unwrap();
+                tokio::spawn(async move {
+                    let data = "QUJD".repeat(WHOLE_FILE_BYTES / 3);
+                    let line = serde_json::json!({
+                        "ok":true,"result":{"status":"ok","data":{"data":data}}
+                    });
+                    reply.write_all(format!("{line}\n").as_bytes()).await
+                });
+            }
             Ok(())
         }
         fn dialable_addr(&self, addr: Address) -> Address {
@@ -800,6 +822,46 @@ mod tests {
         fn client_peer(_: &Client) -> String {
             "holder".into()
         }
+    }
+
+    /// More than one bounded reply can hold.
+    const WHOLE_FILE_BYTES: usize = 300_000;
+
+    /// A person on 3.0 opens a file that a contact shares from an earlier
+    /// version: the file comes, in the one way that version can send it.
+    #[tokio::test]
+    async fn a_whole_file_comes_from_a_home_without_the_file_stream() {
+        let backend = backend(Answer::BeforeFileStream);
+        let client = Backend::dial(&backend.peer, Address::from(1), 1)
+            .await
+            .unwrap();
+        let request = serde_json::json!({
+            "op":"fetch","cid":"bafyfixture","local_only":true,"transfer":"bytes",
+            "whole_max_bytes":WHOLE_FILE_BYTES
+        });
+        let invocation = ProviderInvocation {
+            source: "home-shared-content".into(),
+            target: "content".into(),
+            op: "fetch".into(),
+            request: request.clone(),
+            transfer: ProviderTransfer::Bytes,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Local,
+        };
+        let (reply, staged) = fetch_peer_content(async {
+            peer_wire::exchange::<Backend>(&client, &invocation, request)
+                .await
+                .map_err(|error| ProviderError::Provider(format!("{error:#}")))
+        })
+        .await
+        .unwrap();
+        assert!(staged.is_none());
+        assert_eq!(
+            reply["data"]["data"].as_str().unwrap().len(),
+            WHOLE_FILE_BYTES / 3 * 4
+        );
+        assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
     }
 
     fn backend(answer: Answer) -> Backend {

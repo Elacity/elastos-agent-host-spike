@@ -125,6 +125,20 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         expression: "Command::new(\"/bin/ps\")",
         os_path: "/bin/ps",
     },
+    HostCommand {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "end_left_turn",
+        label: "host command #1",
+        expression: "Command::new(\"/bin/ps\")",
+        os_path: "/bin/ps",
+    },
+    HostCommand {
+        file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
+        function: "no_process_holds",
+        label: "host command #1",
+        expression: "Command::new(\"/usr/sbin/lsof\")",
+        os_path: "/usr/sbin/lsof",
+    },
 ];
 
 pub(crate) fn is_host_file(file: &str) -> bool {

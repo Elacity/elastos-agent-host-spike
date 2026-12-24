@@ -256,12 +256,30 @@ fn an_older_copy_or_a_missing_part_is_refused() {
     home.refused("This Home's device key cannot be read");
 }
 
+/// The owner's list of earlier records: gone is told, and Home goes on.
+#[test]
+fn a_missing_list_of_the_owner_is_told_and_a_new_one_begins() {
+    let home = Home::with_events(513);
+    let earlier = "Owner's own:  1 from before, 1 to 1";
+    assert!(home.accepted().contains(earlier));
+    let mut state: Value = serde_json::from_slice(&fs::read(home.state()).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("owner_audit");
+    fs::write(home.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+    home.refused("The owner's list is missing or older than it was. Either an older version of Home was used here, or it was changed.");
+    home.write_event();
+    assert!(home
+        .accepted()
+        .contains("Home noted that the list was missing, or older than it was"));
+}
+
 #[test]
 fn a_record_from_another_home_is_refused() {
     let (home, other) = (Home::with_events(2), Home::with_events(2));
     let (state, mark) = (fs::read(home.state()), fs::read(home.mark()));
     fs::copy(other.mark(), home.mark()).unwrap();
-    home.refused("The signed end mark of the audit record was changed, or another key signed it.");
+    home.refused(
+        "The signed end mark of the audit record was changed or damaged, or another key signed it.",
+    );
     fs::copy(other.state(), home.state()).unwrap();
     home.refused("It was changed, or another key signed it.");
     fs::write(home.mark(), mark.unwrap()).unwrap();

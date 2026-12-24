@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(direct.app_inboxes()[bob].messages.len(), MAX_QUEUED);
 
         // The queue answers the person's own apps, and only them.
-        let registry = &direct.inner.registry;
+        let registry = &direct.inner.registry.held().unwrap();
         let owner = Some(b.store.principal_id());
         let next = AppCall::NextEvent(NextEvent::default());
         let ask = async |person, launch, call: &AppCall, stop: bool| {
@@ -1278,7 +1278,7 @@ mod tests {
                     "op": op, "principal_id": b.store.principal_id(),
                     "_runtime_invocation": stamp,
                 });
-                let registry = &direct.inner.registry;
+                let registry = direct.inner.registry.held().unwrap();
                 let answer = registry
                     .send_raw(DIRECT_MESSAGE_PROVIDER_SCHEME, &call)
                     .await;

@@ -93,9 +93,10 @@ async fn runtime_custody_creator_effect_progress(
             Ok(RuntimeTransactionEffectProgress::HandoffExpired) => {
                 RuntimeCustodyCreatorEffectProgress::HandoffExpired
             }
-            Ok(RuntimeTransactionEffectProgress::ClosedWithoutSignature) => {
-                RuntimeCustodyCreatorEffectProgress::ClosedWithoutTransaction
-            }
+            Ok(
+                RuntimeTransactionEffectProgress::ClosedWithoutSignature
+                | RuntimeTransactionEffectProgress::NumberUsed,
+            ) => RuntimeCustodyCreatorEffectProgress::ClosedWithoutTransaction,
             Ok(RuntimeTransactionEffectProgress::Signed) => {
                 RuntimeCustodyCreatorEffectProgress::Sent
             }

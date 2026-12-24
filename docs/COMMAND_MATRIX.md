@@ -41,7 +41,7 @@ it when it starts. A command must not silently start a competing host.
 | `elastos run` of an app, on a Home with a passphrase | Running Home | Asks the running Home whether it is open, before the start. A locked Home, or one that does not run, starts nothing, and the command says how to unlock it. While the app runs, the command asks Home every few seconds and ends the app when Home is locked or gone. An app of `elastos capsule` ends the same way. A Home without a passphrase is not asked. |
 | `elastos capsule init <name>` | Self-contained | Creates a Bus v2 app project with the app library in `lib/`, and names any tool that is missing. `--with-part` adds a part that the app runs. |
 | `elastos capsule build [dir]` | Self-contained | Compiles the project with its locked dependencies and writes a clean bundle to `dist/bundle`. `--replace` builds over an earlier build of the same app. Compiles the parts in `parts/` too, and signs an app with parts with this person's publisher key. |
-| `elastos capsule renew [dir]` | Self-contained | Replaces the project's copy of the app library and the interface with the ones of this elastos. Refuses a copy that was changed by hand. |
+| `elastos capsule renew [dir]` | Self-contained | Replaces the project's copy of the app library and the interface with the ones of this elastos. Refuses a copy that was changed by hand, and a project whose source uses the whole Bus v2 file itself. |
 | `elastos capsule sign [folder]` | Self-contained | Signs the bundle's CID with this person's publisher key, made at first use, and writes the signature beside the folder. Unavailable on Windows. |
 | `elastos capsule dev [bundle]` | Needs the installed app worker | Admits the signed bundle into a temporary store, runs it in that worker and shows it on a loopback address until Ctrl-C. Trusts only the key saved by `capsule sign` on this computer. Attaches to no Home and gives the app no providers. Unavailable on Windows. |
 | `elastos capsule <name>` with `--lifecycle interactive` or `--interactive` | Managed user lane | Reuses an active operator, managed Home, or managed Chat runtime recorded for the same data home. If none is recorded, it starts the managed Home runtime. Either option selects the interactive runtime path; `--interactive` also sets the capsule launch flag. |
@@ -83,10 +83,14 @@ running process directly and `wrap-keys` leaves Home open.
 
 The macOS Keychain and the Linux Secret Service do not unlock Home in this build.
 
-Home locks when the last owner session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS`
-on the gateway to lock Home sooner when all owners are idle. A successful
-unlock restarts the idle timer for the approving session. The session keeps
-its original expiry time.
+Home locks when the last owner session ends. A browser has one session: signing
+in there again, with a passkey or a wallet, signs out the one it had. Set
+`ELASTOS_HOME_LOCK_IDLE_SECS` on the gateway to lock Home sooner, when no owner
+session was renewed for that long. An open Home page renews its session every
+ten minutes, also when nobody is there. So above 600 seconds Home stays open
+beside an owner's open page, and below that it can lock while an owner works. A
+successful unlock restarts the idle timer for the approving session. The session
+keeps its original expiry time.
 
 All devices share one limit for `unlock` and `wrap-keys` on the same Home.
 The gateway accepts up to four attempts in one minute and eight in five
@@ -110,25 +114,13 @@ target.
 | Updates | `elastos update` | Checks the trusted source over Carrier only. No local runtime is required. See [INSTALL.md](INSTALL.md#how-updates-reach-your-home). |
 | Offline principal-root maintenance | hidden `elastos principal-root-migrate`, hidden `elastos principal-root-upgrade` | Operates on an explicit data directory. The Runtime must be offline and the command requires explicit backup inputs. |
 
-The host operator controls web terminal access with
-`elastos config set developer_mode true` and
-`elastos config set developer_mode false`. Runtime stores this boolean in
-`config.toml` in its data folder. The default is off. Home and apps use Runtime
-routes and app storage roots; the host CLI owns this setting. The separate
-`dev_mode` setting lets source and CI Homes run unsigned local capsules through
-the explicit `run --dev-unsigned-component` path; an installed signed release
-refuses that path.
-
-Runtime refuses all web terminal routes with HTTP 403 while developer mode is
-off or guest registration is enabled. This includes signed-in owners. A refused
-start request creates no host process. The next request uses the current
-setting. Runtime checks existing web terminal sessions each second and closes
-them when the policy refuses access. It also checks the policy before each
-input message. Home CLI shows a refusal with host operator guidance and a
-Return to Desktop button. On a Home without a passphrase the host CLI
-`elastos home` remains available. On a Home with a passphrase neither of them
-starts (see the table above), and the web terminal says so, whatever the
-developer mode is. A terminal program that the host set does start.
+Terminal in the browser is a sealed app, and no page starts a program on this
+computer. The setting `developer_mode`, which an earlier version needed for its
+web terminal, is still accepted by `elastos config set` and changes nothing.
+`elastos home` runs in a terminal window on this computer; on a Home with a
+passphrase it does not start (see the table above). The separate `dev_mode`
+setting lets source and CI Homes run unsigned local capsules through the explicit
+`run --dev-unsigned-component` path; an installed signed release refuses that path.
 
 The host operator sets accepted public gateway authorities with
 `elastos config set gateway_allowed_hosts '["home.example.com"]'`, then restarts

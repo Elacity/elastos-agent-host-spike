@@ -684,7 +684,11 @@ async fn wallet_session_role_change_requires_exact_fresh_passkey_approval() {
     );
 }
 
-fn install_real_approver(data: &std::path::Path, account: &str, name: &[u8]) -> (String, String) {
+pub(super) fn install_real_approver(
+    data: &std::path::Path,
+    account: &str,
+    name: &[u8],
+) -> (String, String) {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use elastos_identity::{IdentityStore, StoredCredential};
     let credential_id = URL_SAFE_NO_PAD.encode(name);
@@ -762,15 +766,28 @@ async fn real_step_up_for_launch(
         credential,
         count,
     } = key;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
     let (status,begin)=call(app,"/api/auth/passkey-step-up/begin",Some(token),Some(json!({"schema":"elastos.auth.passkey-step-up.begin.request/v1","app_token":app_token,"operation":operation,"request":request,"approving_passkey_id":approver}))).await;
     assert_eq!(status, StatusCode::OK, "{begin}");
     assert_eq!(
         begin["options"]["publicKey"]["allowCredentials"][0]["id"],
         credential
     );
-    let client=json!({"type":"webauthn.get","challenge":begin["options"]["publicKey"]["challenge"],"origin":ORIGIN,"crossOrigin":false}).to_string();
+    let response = signed_assertion(
+        &begin["options"]["publicKey"]["challenge"],
+        credential,
+        count,
+    );
+    let (status,done)=call(app,"/api/auth/passkey-step-up/complete",Some(token),Some(json!({"schema":"elastos.auth.passkey-step-up.complete.request/v1","ceremony_id":begin["ceremony_id"],"response":response}))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    done["step_up_token"].as_str().unwrap().into()
+}
+/// What the browser sends when the passkey of `install_real_approver` answers.
+pub(super) fn signed_assertion(challenge: &Value, credential: &str, count: u32) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    let client =
+        json!({"type":"webauthn.get","challenge":challenge,"origin":ORIGIN,"crossOrigin":false})
+            .to_string();
     let mut auth = Sha256::digest(b"localhost").to_vec();
     auth.push(0x05);
     auth.extend_from_slice(&count.to_be_bytes());
@@ -780,9 +797,7 @@ async fn real_step_up_for_launch(
     key[31] = 1;
     let key = SigningKey::from_bytes((&key).into()).unwrap();
     let signature: Signature = key.sign(&signed);
-    let (status,done)=call(app,"/api/auth/passkey-step-up/complete",Some(token),Some(json!({"schema":"elastos.auth.passkey-step-up.complete.request/v1","ceremony_id":begin["ceremony_id"],"response":{"id":credential,"rawId":credential,"type":"public-key","response":{"clientDataJson":URL_SAFE_NO_PAD.encode(client),"authenticatorData":URL_SAFE_NO_PAD.encode(auth),"signature":URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())}}}))).await;
-    assert_eq!(status, StatusCode::OK, "{done}");
-    done["step_up_token"].as_str().unwrap().into()
+    json!({"id":credential,"rawId":credential,"type":"public-key","response":{"clientDataJson":URL_SAFE_NO_PAD.encode(client),"authenticatorData":URL_SAFE_NO_PAD.encode(auth),"signature":URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())}})
 }
 #[tokio::test]
 async fn wallet_step_up_defaults_to_the_accounts_matching_relying_party() {
@@ -923,7 +938,7 @@ async fn wallet_session_guest_switch_requires_passkey_and_host_terminal_stays_wi
     assert!(!credential.is_empty());
 }
 
-fn new_passkey_response(challenge: &str, id: &[u8]) -> Value {
+pub(super) fn new_passkey_response(challenge: &str, id: &[u8]) -> Value {
     let r = crate::auth::passkey_attestation_with_id_for_test(challenge, "localhost", ORIGIN, id);
     json!({"id":r._id,"rawId":r._raw_id,"type":r._type,"response":{"clientDataJson":r.response.client_data_json,"attestationObject":r.response.attestation_object}})
 }

@@ -18,10 +18,15 @@ async function openPage(browser, home, device = {}) {
   await page.route("**/*", async route => {
     const request = route.request(), { pathname } = new URL(request.url());
     const locked = home.kek_backend === "passphrase-argon2id" && home.locked;
-    const status = () => ({ locked: home.locked, kek_backend: home.kek_backend, legacy_plaintext_keys_present: home.kek_backend === "legacy-plaintext", later: home.later === true, ...(!home.locked && home.walletClosed ? { wallet_closed: home.walletClosed } : {}) });
+    const status = () => ({ locked: home.locked, kek_backend: home.kek_backend, legacy_plaintext_keys_present: home.kek_backend === "legacy-plaintext", later: home.later === true, ...(!home.locked && home.walletClosed ? { wallet_closed: home.walletClosed } : {}), ...(home.locked && home.unfinished ? { lock_unfinished: home.unfinished } : {}), ...(home.locked && home.protectionStopped ? { protection_stopped: home.protectionStopped } : {}) });
+    if (home.signedOut && pathname === "/api/auth/sessions/refresh") return route.fulfill({ status: 401, json: {} });
+    if (home.signedOut && pathname === "/api/apps/home/summary") return route.fulfill({ json: { authority: { signed_in: false }, targets: [] } });
+    if (pathname === "/api/auth/passkey/status") return route.fulfill({ json: { registered: true } });
+    if (pathname.startsWith("/api/auth/owner-recovery/")) asked.push([pathname]);
     if (pathname === "/api/auth/sessions/refresh") return route.fulfill({ json: session });
     if (pathname === "/api/auth/passkeys") return route.fulfill({ json: { passkeys: [{ current: true, role: home.role }] } });
     if (pathname === "/api/auth/home/lock-status") {
+      if (home.statusHeld) return;
       return route.fulfill(home.statusError ? { status: 503, body: home.statusError } : { json: status() });
     }
     if (pathname.startsWith("/api/auth/home/")) {
@@ -63,6 +68,8 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
     await t.test("setup ends with a passphrase typed twice and leaves Home open", async () => {
       const home = { ...fresh }, view = await openPage(browser, home);
       await view.button("Set passphrase").waitFor();
+      // What it protects and what is lost with it come before the first letter.
+      assert.match(await view.message.innerText(), /^It protects your private files and Wallet\. If you forget it and have no Recovery Kit, they are lost for good\. Save the kit next\. Choose 12 to 128 characters\./);
       const [first, second] = [view.dialog.locator("input").nth(0), view.dialog.locator("input").nth(1)];
       await first.fill(PHRASE);
       await second.fill(PHRASE + "x");
@@ -80,11 +87,21 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       assert.deepEqual(view.errors, []);
     });
 
+    await t.test("a locked Home says that it will finish protecting files", async () => {
+      const sentence = "Home was stopped while it protected some of your files. Unlock Home, and it finishes that first.";
+      const home = { ...fresh, locked: true, kek_backend: "passphrase-argon2id", protectionStopped: sentence };
+      const view = await openPage(browser, home);
+      await view.message.getByText(sentence).waitFor();
+      await view.message.getByText("Home is locked.").waitFor();
+      assert.deepEqual(view.errors, []);
+    });
+
     await t.test("a locked Home shows only the unlock prompt", async () => {
       const home = { ...fresh, locked: true, kek_backend: "passphrase-argon2id" }, view = await openPage(browser, home);
       await view.button("Unlock Home").waitFor();
       assert.equal(await view.page.locator("#active-shell-frame").getAttribute("src"), null);
       assert.equal(await view.dialog.locator("input").nth(1).isVisible(), false);
+      assert.match(await view.message.innerText(), /If the passphrase is lost, Home cannot reset it\. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit\.$/);
       await view.dialog.locator("input").first().fill("not the passphrase");
       await view.button("Unlock Home").click();
       await view.message.getByText("Home unlock failed").waitFor();
@@ -155,6 +172,15 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       assert.equal(home.locked, false);
     });
 
+    await t.test("a lock that has not ended yet says what Home still does", async () => {
+      const home = { ...fresh, stuck: true, unfinished: "Home keeps trying to stop it." }, view = await openPage(browser, home);
+      await view.button("Set passphrase").waitFor();
+      await typeTwice(view);
+      await view.button("Set passphrase").click();
+      await view.message.getByText("Home keeps trying to stop it.").waitFor();
+      assert.deepEqual(view.errors, []);
+    });
+
     await t.test("Home counts characters, and an unfinished change shows the next step", async () => {
       const home = { ...fresh, stuck: true }, view = await openPage(browser, home);
       await view.button("Set passphrase").waitFor();
@@ -221,6 +247,39 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       const view = await openPage(browser, { ...fresh, locked: true, kek_backend: "passphrase-argon2id", statusError: missing });
       await view.message.getByText(missing).waitFor();
       assert.equal(await view.dialog.locator("input:visible").count(), 0);
+    });
+
+    await t.test("on a locked Home, Recover says first that it needs the passphrase too", async () => {
+      for (const device of [{}, { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }]) for (const locked of [true, false]) {
+        const view = await openPage(browser, { ...fresh, signedOut: true, locked, kek_backend: "passphrase-argon2id" }, device);
+        const checked = view.page.waitForResponse(response => response.url().endsWith("/api/auth/home/lock-status"), { timeout: 5_000 });
+        await view.page.getByRole("button", { name: "Recover this Home with your Recovery Kit" }).click();
+        await view.page.getByLabel("Code from the terminal").waitFor();
+        await checked;
+        const note = view.page.getByText("This Home is locked. Recovery needs its Home passphrase too. If the passphrase is lost, stop here: move this Home's data folder aside, start a new Home and choose Recover account.", { exact: true });
+        await note.waitFor({ state: locked ? "visible" : "hidden" });
+        await view.page.locator("#home-recovery-locked").waitFor({ state: locked ? "visible" : "hidden" });
+        const primary = view.page.locator("#home-unlock-primary");
+        await primary.scrollIntoViewIfNeeded();
+        assert.equal(await primary.isVisible(), true);
+        if (process.env.SMOKE_SCREENSHOTS) await view.page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/recover-${device.isMobile ? "phone" : "desktop"}-${locked ? "locked" : "open"}.png` });
+        assert.deepEqual(view.asked, [], "no passkey was started");
+        assert.deepEqual(view.errors, []);
+      }
+    });
+
+    await t.test("Recover warns about the passphrase until Home says that it is open", async () => {
+      for (const unread of [{ statusError: "Home lock status is unavailable" }, { statusHeld: true }]) {
+        const view = await openPage(browser, { ...fresh, signedOut: true, locked: true, kek_backend: "passphrase-argon2id", ...unread });
+        const refused = unread.statusError && view.page.waitForResponse(response => response.url().endsWith("/api/auth/home/lock-status"), { timeout: 5_000 });
+        await view.page.getByRole("button", { name: "Recover this Home with your Recovery Kit" }).click();
+        // A held answer never comes. The page gets a moment to use a refusal.
+        if (refused) await refused.then(() => view.page.waitForTimeout(200));
+        const note = view.page.getByText("Home has not confirmed whether it is locked. If it is, recovery needs its Home passphrase too. If the passphrase is lost, stop here: move this Home's data folder aside, start a new Home and choose Recover account.", { exact: true });
+        await note.waitFor({ timeout: 5_000 });
+        assert.deepEqual(view.asked, [], "no passkey was started");
+        assert.deepEqual(view.errors, []);
+      }
     });
 
     await t.test("a guest is not asked for a Home passphrase", async () => {

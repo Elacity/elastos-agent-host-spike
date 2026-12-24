@@ -1,5 +1,6 @@
-import { readHomeOrigin } from "./wallet-api.js?v=wallet-20260523a";
-import { pendingRequests } from "./wallet-activity.js?v=wallet-20261115a";
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
+import { homeAnswered, readHomeOrigin } from "./wallet-api.js?v=wallet-20261224d";
+import { pendingRequests } from "./wallet-activity.js?v=wallet-20261224d";
 import {
   isBitcoinProofRequest,
   isManagedRequest,
@@ -10,6 +11,7 @@ import {
   chainLabel,
   requestingAppName,
 } from "./wallet-format.js?v=wallet-20260523a";
+import { hasReviewHash, signingReview } from "./wallet-signing-review.js?v=wallet-20261224c";
 import { actionButton, setBusy, showChildren, textNode } from "./wallet-render.js?v=wallet-20261224a";
 
 export function createWalletRequests({
@@ -22,6 +24,7 @@ export function createWalletRequests({
   requestsPanelNode,
   shellHeaders,
   showStatus,
+  showMayHaveLeft = (_title, message) => showStatus(message, "error"),
   clearRequestSelection = () => {},
 }) {
   let acknowledgement = null;
@@ -90,7 +93,8 @@ export function createWalletRequests({
       result?.closest?.(".wallet-request")?.scrollIntoView({ block: "nearest" });
     }
     if (focused && focusRequestId !== lastFocusedRequestId) {
-      window.setTimeout(() => focused.scrollIntoView({ behavior: "smooth", block: "center" }), 0);
+      // The start: what a request signs can be long, and its warning stands above that.
+      window.setTimeout(() => focused.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
     }
     lastFocusedRequestId = focusRequestId;
     return Boolean(focused);
@@ -101,6 +105,7 @@ export function createWalletRequests({
     const approvedTransaction = request.status === "approved" && request.intent === "transaction_intent";
     const accountAccess = readText(request.intent) === "browser_account_access";
     const accountAccessReview = accountAccess ? requestAccountAccessReview(request.review) : null;
+    const signing = !accountAccess && isManagedRequest(request) && request.status === "pending" ? signingReview(request) : null;
     const answered = typeof request.localAcknowledgement === "string";
     const card = document.createElement("article");
     card.className = "wallet-request";
@@ -112,11 +117,17 @@ export function createWalletRequests({
     const detail = accountAccess ? "A site in Browser asks to see your account address." : readText(request.reason) || "Approval requested.";
     const chainNamespace=readText(request.chain_namespace)||(accountAccess?readText(request.review?.requested_chain_namespace):"");
     const site = readText(request.capsule_id) === "browser" ? requestSite(request.requesting_origin) : null;
-    main.append(
-      textNode("strong", purpose),
-      textNode("span", `${site?'':requestingAppName(request)+' · '}${shortAddress(request.address)} · ${chainLabel(chainNamespace.slice(0, 64))}`),
-    );
-    if (detail !== purpose && !accountAccessReview) main.append(textNode("small", detail));
+    const asks = textNode("span", "");
+    elastosSheet.fill(asks, [
+      ...(site ? [] : [{ name: requestingAppName(request) }, " · "]),
+      `${shortAddress(request.address)} · ${chainLabel(chainNamespace.slice(0, 64))}`,
+    ]);
+    main.append(textNode("strong", purpose), asks);
+    if (detail !== purpose && !accountAccessReview) {
+      const reason = textNode("small", "");
+      elastosSheet.fill(reason, [{ name: detail }]);
+      main.append(reason);
+    }
     if (site) main.append(site);
     if (!answered) {
       entry.time = textNode("small", requestTiming(request), "wallet-request-time");
@@ -125,6 +136,7 @@ export function createWalletRequests({
     if (accountAccessReview) {
       main.append(accountAccessReview);
     }
+    if (signing && !answered) main.append(signing);
     if (approvedTransaction && !answered) {
       main.append(textNode("small", "This transaction may already have been sent. Check your wallet before sending again. Dismiss closes this request but does not cancel the transaction in your wallet."));
     }
@@ -143,13 +155,17 @@ export function createWalletRequests({
     const connectorId = readText(request.connector_id);
     if (approvedTransaction) {
       // Keep an unfinished external send visible without offering another handoff.
-    } else if (isManagedRequest(request) && (!accountAccess || accountAccessReview)) {
+    } else if (isManagedRequest(request) && !(accountAccessReview && hasReviewHash(request)) && !signing) {
+      main.append(textNode("p", "Wallet cannot show what this would sign. This kind of request is not supported, so you can only reject it.", "wallet-signing-warning"));
+    } else if (isManagedRequest(request)) {
       const approve = actionButton(
         accountAccess ? "Allow" : "Approve",
         "walletRequestManagedApprove",
         requestId,
       );
       approve.dataset.walletRequestIntent = readText(request.intent);
+      // The passkey stands for exactly what this card shows.
+      approve.dataset.walletRequestReviewHash = readText(request.review_hash);
       actions.append(approve);
     } else if (isBitcoinProofRequest(request)) {
       actions.append(actionButton("Open UniSat", "walletOpenMethod", "wallet-unisat"));
@@ -161,7 +177,9 @@ export function createWalletRequests({
       fetchJson(`/api/apps/wallet/wallet/approvals/${encodeURIComponent(requestId)}/review`, { headers, cache: "no-store" })
         .then(({request_id, requesting_app, transaction:t, payload_hash:payloadHash, expires_at}) => {
           if (!current() || request_id !== requestId || !/^0x[0-9a-f]{64}$/.test(payloadHash) || expires_at*1000 <= Date.now()) throw Error();
-          main.append(textNode("div", `App ${requesting_app} · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payloadHash}`, "wallet-transaction"));
+          const review = textNode("div", "", "wallet-transaction");
+          elastosSheet.fill(review, ["App ", { name: requesting_app }, ` · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payloadHash}`]);
+          main.append(review);
           button.disabled = false;
           button.onclick = () => current() && window.top.postMessage({type:"home:review-transaction",homeToken,requestId,payloadHash},readHomeOrigin());
         }).catch(() => { entry.stale = true; if (current()) main.append(textNode("small", "Review unavailable. Refresh Wallet or reject this request.")); });
@@ -264,18 +282,37 @@ export function createWalletRequests({
         : "Confirm with your passkey to sign.",
       "muted",
     );
+    let asked = false;
     try {
-      const intent = { request_id: requestId, reason: "Approved in Wallet" };
+      const intent = { request_id: requestId, reason: "Approved in Wallet",
+        review_hash: readText(button.dataset.walletRequestReviewHash) };
       const stepUpToken = await requestPasskeyStepUp("wallet.approve", intent);
+      asked = true;
       await fetchJson(`/api/apps/wallet/wallet/managed-approvals/${encodeURIComponent(requestId)}/approve`, {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ reason: intent.reason, step_up_token: stepUpToken }),
+        body: JSON.stringify({ reason: intent.reason, review_hash: intent.review_hash, step_up_token: stepUpToken }),
       });
-      showStatus(accountAccess ? "Account access allowed." : "Request signed.", "success");
+      const done = accountAccess ? "Account access allowed." : "Request signed.";
+      showStatus(done, "success");
+      // The answered request leaves, so the refresh shows the waiting ones.
+      const request = visibleRequests.find(r => readText(r.request_id) === requestId);
+      if (request) decisions.set(requestId, { ...request, status: "completed" });
+      renderRequests(visibleRequests.filter(r => readText(r.request_id) !== requestId));
+      clearRequestSelection();
       notifyHomeSummaryChanged();
-      await refreshWalletState();
+      try {
+        await refreshWalletState();
+      } catch (_) {
+        showStatus(`${done} Wallet could not refresh other requests.`, "error");
+      }
     } catch (error) {
+      if (asked && !homeAnswered(error)) {
+        showMayHaveLeft("No answer from Home", accountAccess
+          ? "Access may have been allowed. Check Activity before you start a new request."
+          : "This request may have been signed. Check Activity before you start a new one.");
+        return;
+      }
       showStatus(String(error.message || error), "error");
     } finally {
       setBusy(button, false);

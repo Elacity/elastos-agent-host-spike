@@ -1,3 +1,4 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20260720k";
 
 export function createWalletFlows({
@@ -11,6 +12,9 @@ export function createWalletFlows({
 }) {
   const FLIP_MS = 420;
   const MORPH_FACE_MS = 200;
+  // Each sheet is one run. Closing it, or opening the next, ends its work.
+  const sheetRun = elastosSheet.run(() => closeModal());
+  let openSheet = null;
   let heroFlowActive = false;
   let accountsFlowActive = false;
   let heroResizeObserver = null;
@@ -63,6 +67,7 @@ export function createWalletFlows({
     if (!host) {
       return;
     }
+    openSheet = sheetRun.begin();
     host.replaceChildren();
     const header = document.createElement("header");
     header.className = options.headerInline
@@ -70,7 +75,7 @@ export function createWalletFlows({
       : "wallet-modal-header";
     const heading = options.headingNode || textNode("h2", title);
     heading.tabIndex = -1;
-    header.append(heading, textNode("p", subtitle, "wallet-state"));
+    header.append(heading, textNode("p", elastosSheet.clean(subtitle), "wallet-state"));
     const body = document.createElement("div");
     body.className = "wallet-modal-body";
     for (const node of nodes) {
@@ -418,16 +423,19 @@ export function createWalletFlows({
     return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   }
 
+  function currentSheet() {
+    return openSheet || { live: () => false };
+  }
+
   function closeModal() {
+    sheetRun.end();
     if (accountsFlowActive) {
       accountsFlowActive = false;
       hideAccountsBack();
-      return;
     }
     if (heroFlowActive) {
       heroFlowActive = false;
       hideHeroBack();
-      return;
     }
     modalNode.hidden = true;
     modalBackdropNode.hidden = true;
@@ -448,7 +456,7 @@ export function createWalletFlows({
     row.className = "wallet-flow-row";
     row.type = "button";
     row.append(textNode("div", "", ""));
-    row.firstChild.append(textNode("strong", title), textNode("span", subtitle));
+    row.firstChild.append(textNode("strong", elastosSheet.clean(title)), textNode("span", elastosSheet.clean(subtitle)));
     row.append(textNode("span", "›", "wallet-state"));
     row.addEventListener("click", () => {
       Promise.resolve(onClick(row)).catch((error) => {
@@ -462,7 +470,7 @@ export function createWalletFlows({
   function flowStaticRow(title, value) {
     const row = document.createElement("div");
     row.className = "wallet-flow-row";
-    row.append(textNode("strong", title), textNode("span", value));
+    row.append(textNode("strong", title), textNode("span", elastosSheet.clean(value)));
     return row;
   }
 
@@ -486,6 +494,7 @@ export function createWalletFlows({
 
   return {
     closeModal,
+    currentSheet,
     flowHost,
     flowRow,
     flowStaticRow,

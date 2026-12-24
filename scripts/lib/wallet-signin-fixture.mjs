@@ -196,10 +196,10 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
       if(path==='/fixture-host.mjs') {
         res.setHeader('content-type','text/javascript');res.end(`
 import {bindHomeUnlock,showHomeUnlock,hideHomeUnlock,manageWalletSignin,requestPasskeyStepUp} from '/apps/home/shell-auth.js?v=wallet-signin-fixture';
-import {handleWalletSigninRequest} from '/apps/home/wallet-signin-host.mjs?v=wallet-signin-2';
-import {walletSigninApi} from '/apps/home/wallet-signin-view.mjs?v=wallet-signin-2';
-import {selectConnectedWalletConnect} from '/apps/home/wallet-signin-connector.mjs?v=wallet-signin-2';
-import {openWalletSigninEntry} from '/apps/home/wallet-signin-window.mjs?v=wallet-signin-2';
+import {handleWalletSigninRequest} from '/apps/home/wallet-signin-host.mjs?v=wallet-signin-4';
+import {walletSigninApi} from '/apps/home/wallet-signin-view.mjs?v=wallet-signin-4';
+import {selectConnectedWalletConnect} from '/apps/home/wallet-signin-connector.mjs?v=wallet-signin-4';
+import {openWalletSigninEntry} from '/apps/home/wallet-signin-window.mjs?v=wallet-signin-4';
 import {homeGuiReply} from '/apps/home-gui/home-gui-authority.js';
 import {handleHomeWalletConnectorEffect,connectInventoryWallet} from '/apps/home/home-wallet-connector-host.js?v=home-sync202-1';
 import {handleWalletAppUse,retireWalletAppUse} from '/apps/home/wallet-app-use-host.mjs';

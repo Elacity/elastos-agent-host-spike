@@ -41,8 +41,16 @@ function decisionWasDismissed(request) {
   return request.wallet_outcome !== "declined" && (Boolean(request.approved_at) || request.localDecisionKind === "dismissed");
 }
 
+// Home signed this payment, and neither the chain nor another wallet said what
+// became of it.
+function signedOnly(request) {
+  return readText(request.status) === "completed" && request.intent === "transaction_intent" && !request.transaction_hash && request.wallet_outcome !== "number_used";
+}
+
 export function activityIcon(request) {
   const status = readText(request.status);
+  if (request.wallet_outcome === "number_used") return "×";
+  if (signedOnly(request)) return "!";
   if (request.transaction_hash || status === "completed") return "✓";
   if (status === "rejected" && decisionWasDismissed(request)) return "·";
   if (status === "rejected" || status === "expired") return "×";
@@ -57,6 +65,12 @@ export function activityTitle(request) {
   }
   if (request.transaction_hash) {
     return `${capsule} · Sent transaction`;
+  }
+  if (request.wallet_outcome === "number_used") {
+    return `${capsule} · Not sent. Another payment used its number.`;
+  }
+  if (signedOnly(request)) {
+    return `${capsule} · Signed. Home cannot confirm it was sent.`;
   }
   if (status === "completed") {
     return `${capsule} · Approved ${requestOutcomeName(request)}`;
@@ -82,6 +96,8 @@ export function activitySubtitle(request) {
   if (request.transaction_hash) {
     const dismissed = request.status === "rejected" && decisionWasDismissed(request);
     parts.push(`Transaction hash: ${dismissed ? readText(request.transaction_hash) : shortAddress(request.transaction_hash)}`);
+  } else if (signedOnly(request) && request.signed_transaction_hash) {
+    parts.push(`Transaction hash: ${readText(request.signed_transaction_hash)}`);
   } else if (request.reason) {
     parts.push(readText(request.reason));
   }

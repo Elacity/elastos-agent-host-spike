@@ -233,9 +233,8 @@ pub(super) fn apply_relay_pinned(
 
 fn transport_allowed(transport: &iroh::TransportAddr, relay: Option<&RelayUrl>) -> bool {
     match transport {
-        iroh::TransportAddr::Ip(_) => true,
         iroh::TransportAddr::Relay(url) => Some(url) == relay,
-        _ => false,
+        direct => super::module_link::is_direct(direct),
     }
 }
 
@@ -347,6 +346,8 @@ pub(super) struct LookupPolicy {
     /// every other lookup, so a remembered foreign relay is never resolved.
     pub tickets: iroh::address_lookup::memory::MemoryLookup,
     pub mdns: Option<iroh_mdns_address_lookup::MdnsAddressLookup>,
+    /// A connection module reaches every peer by its key.
+    pub by_key: bool,
 }
 
 impl LookupPolicy {
@@ -354,7 +355,9 @@ impl LookupPolicy {
     /// lookups, plus the pinned relay and mDNS when present. A gossip rebuild
     /// checks the endpoint holds exactly these plus the actor's own one.
     pub fn service_count(&self) -> usize {
-        2 + usize::from(self.relay.is_some()) + usize::from(self.mdns.is_some())
+        2 + usize::from(self.relay.is_some())
+            + usize::from(self.mdns.is_some())
+            + usize::from(self.by_key)
     }
 
     pub fn install(&self, endpoint: &iroh::Endpoint) -> Result<()> {
@@ -378,6 +381,9 @@ impl LookupPolicy {
                 relay: self.relay.clone(),
                 inner: mdns.clone(),
             });
+        }
+        if self.by_key {
+            services.add(super::module_link::ByKey);
         }
         Ok(())
     }
@@ -1696,6 +1702,7 @@ mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],
@@ -1791,6 +1798,7 @@ mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],

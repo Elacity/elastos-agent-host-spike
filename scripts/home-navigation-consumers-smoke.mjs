@@ -58,51 +58,6 @@ export async function exerciseNavigationConsumers(makeClient) {
   await library.loadCurrentFolder();
   assert.deepEqual(reports.library, { uri: folderB }, "stale/failed/picker list changed settled folder");
 
-  const archive = vm.createContext({
-    homeToken: "fixture", objectUri: "localhost://Users/fixture/Documents/B.zip", archiveSelectionSequence: 0,
-    homeNavigation: client("archive-manager"), state: { entries: [], selectedEntries: new Set(), policy: null },
-    URL, window: { location: { origin: "https://home.fixture" } },
-    fetch: async () => ({ ok: true, json: async () => ({ data: { object: { uri: archive.objectUri }, entries: [] } }) }),
-    render() {}, renderEntries() {}, parseArchiveSupport: () => null,
-    document: { querySelector: () => ({}) }, parentUri: () => "localhost://Users/fixture",
-    showWorkspace() {}, async hydrateDestinationRoots() {}, announceHomeChrome() {},
-  });
-  const archiveSource = read("capsules/archive-manager/browser/archive-manager.js");
-  vm.runInContext(["openLibraryObject", "hydrateStatOnly", "hydrateArchiveEntries"].map(name => selectionFunction(archiveSource, name)).join("\n"), archive);
-  await archive.openLibraryObject({ uri: archive.objectUri });
-  assert.deepEqual(reports["archive-manager"], { objectUri: archive.objectUri });
-  const archiveB = archive.objectUri;
-  let releaseArchive;
-  const normalArchiveFetch = archive.fetch;
-  archive.fetch = async () => { await new Promise(resolve => { releaseArchive = resolve; }); return { ok: true, json: async () => ({ data: { object: { uri: "localhost://Users/fixture/old.zip" }, entries: [] } }) }; };
-  const oldArchive = archive.openLibraryObject({ uri: "localhost://Users/fixture/old.zip" });
-  for (let turn = 0; turn < 20 && !releaseArchive; turn += 1) await Promise.resolve();
-  assert.ok(releaseArchive, "Archive stat did not start");
-  archive.fetch = normalArchiveFetch;
-  await archive.openLibraryObject({ uri: archiveB });
-  releaseArchive(); await oldArchive;
-  archive.fetch = async () => ({ ok: false, json: async () => ({ error: "stat failed" }) });
-  await assert.rejects(archive.openLibraryObject({ uri: "localhost://Users/fixture/fail.zip" }), /stat failed/);
-  for (const failure of ["list", "malformed"]) {
-    archive.fetch = async (url) => ({ ok: !url.includes("entries=true") || failure !== "list",
-      json: async () => ({ data: { object: { uri: archive.objectUri }, ...(failure === "malformed" ? {} : { entries: [] }) } }) });
-    await assert.rejects(archive.openLibraryObject({ uri: "localhost://Users/fixture/fail.zip" }), /could not be loaded/);
-  }
-  releaseArchive = null;
-  archive.fetch = async (url) => {
-    const uri = new URL(url, "https://home.fixture").searchParams.get("uri");
-    if (url.includes("entries=true")) await new Promise(resolve => { releaseArchive = resolve; });
-    return { ok: true, json: async () => ({ data: { object: { uri }, entries: [] } }) };
-  };
-  const oldEntries = archive.openLibraryObject({ uri: "localhost://Users/fixture/old.zip" });
-  for (let turn = 0; turn < 20 && !releaseArchive; turn += 1) await Promise.resolve();
-  assert.ok(releaseArchive, "Archive entries did not start");
-  archive.fetch = normalArchiveFetch;
-  await archive.openLibraryObject({ uri: archiveB });
-  releaseArchive();
-  assert.equal(await oldEntries, false, "Superseded Archive selection claimed acceptance");
-  assert.deepEqual(reports["archive-manager"], { objectUri: archiveB });
-
   const gba = vm.createContext({ homeToken: "fixture", openSequence: 0, saveSession: null,
     homeNavigation: client("gba-emulator"),
     readGame: async () => ({ bytes: new Uint8Array([1]), fileName: "B.gba" }),
@@ -158,7 +113,7 @@ export async function exerciseNavigationConsumers(makeClient) {
   chat.globalThis.elastosChatNavigation({});
   assert.deepEqual(reports["chat-room"], {}, "explicit default retained direct selection");
   chat.globalThis.elastosChatNavigation({ conversation_id: "direct:sha256:conversation-b" });
-  return { reports, library, archive, gba, chat };
+  return { reports, library, gba, chat };
 }
 
 if (process.argv[1] === new URL(import.meta.url).pathname) {

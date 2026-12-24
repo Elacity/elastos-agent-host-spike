@@ -172,18 +172,17 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
-"${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/documents"
-test ! -e "${REPO_ROOT}/capsules/documents/browser/index.html"
+for sealed in documents services people archive-manager home-cli; do
+    "${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/${sealed}"
+    test ! -e "${REPO_ROOT}/capsules/${sealed}/browser"
+done
 
 for capsule in \
     home \
-    home-cli \
     home-gui \
-    archive-manager \
     assistant \
     browser \
     system \
-    services \
     creator \
     custody \
     elacity-player \
@@ -661,14 +660,15 @@ for installed in \
     "${DATA_DIR}/bin/object-provider" \
     "${DATA_DIR}/capsules/home-cli/capsule.json" \
     "${DATA_DIR}/capsules/home/browser/index.html" \
-    "${DATA_DIR}/capsules/home-cli/browser/index.html" \
+    "${DATA_DIR}/capsules/home-cli/home-cli.component.wasm" \
     "${DATA_DIR}/capsules/home-gui/browser/home-gui.js" \
     "${DATA_DIR}/capsules/home-gui/browser/home-gui-template.html" \
     "${DATA_DIR}/capsules/home-gui/browser/style.css" \
     "${DATA_DIR}/capsules/system/browser/index.html" \
-    "${DATA_DIR}/capsules/people/browser/index.html" \
+    "${DATA_DIR}/capsules/people/people.component.wasm" \
     "${DATA_DIR}/capsules/browser/browser/index.html" \
     "${DATA_DIR}/capsules/documents/documents.component.wasm" \
+    "${DATA_DIR}/capsules/services/services.component.wasm" \
     "${DATA_DIR}/capsules/inbox/browser/index.html" \
     "${DATA_DIR}/capsules/chat-room/browser/index.html" \
     "${DATA_DIR}/capsules/chat-room/browser/chat_room_ui_bg.wasm" \
@@ -679,7 +679,7 @@ for installed in \
     "${DATA_DIR}/capsules/marketplace/browser/index.html" \
     "${DATA_DIR}/capsules/marketplace/browser/marketplace.css" \
     "${DATA_DIR}/capsules/marketplace/browser/marketplace.js" \
-    "${DATA_DIR}/capsules/archive-manager/browser/index.html" \
+    "${DATA_DIR}/capsules/archive-manager/archive-manager.component.wasm" \
     "${DATA_DIR}/capsules/assistant/browser/index.html" \
     "${DATA_DIR}/capsules/wallet/browser/index.html" \
     "${DATA_DIR}/capsules/wallet-metamask/browser/index.html" \
@@ -698,7 +698,6 @@ for absent in \
     "${DATA_DIR}/bin/protected-content-protect-provider" \
     "${DATA_DIR}/bin/protected-content-decrypt-provider" \
     "${DATA_DIR}/tools/media-tools" \
-    "${DATA_DIR}/capsules/services" \
     "${DATA_DIR}/capsules/elacity-player"
 do
     if [[ -e "${absent}" ]]; then

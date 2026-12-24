@@ -99,9 +99,17 @@ fn arm_model_timing(command: &mut Command, model_provider: bool) -> Stdio {
     payload_stderr(timing)
 }
 
+/// macOS puts this name behind the owner's cache folder. It is the one entry an
+/// engine's environment can hold, and only when the start has its own folder.
+const GRAPHICS_FOLDER: &str = "DIRHELPER_USER_DIR_SUFFIX";
+
 fn apply_payload_timing(command: &mut Command) {
     let timing = model_timing_diagnostics_requested();
+    let graphics = std::env::var_os(GRAPHICS_FOLDER);
     command.env_clear();
+    if let Some(name) = graphics {
+        command.env(GRAPHICS_FOLDER, name);
+    }
     if timing {
         command.env(MODEL_TIMING_DIAGNOSTICS, "1");
     }
@@ -176,6 +184,16 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let mut command = Command::new(&watch_binary);
     command.env_clear();
     let timing_stderr = arm_model_timing(&mut command, is_model_provider(&spec));
+    if let Some(kept) = spec
+        .engine
+        .and_then(|(_, inputs, ..)| inputs.graphics.as_ref())
+    {
+        let name = kept.dir.file_name();
+        command.env(
+            GRAPHICS_FOLDER,
+            name.ok_or("engine start refused: no graphics folder")?,
+        );
+    }
     let engine_args: Vec<_> = engine.get_args().map(|arg| arg.as_bytes()).collect();
     let (owner_read, owner_write) = pipe()?;
     let (report_read, report_write) = pipe()?;
@@ -1087,6 +1105,7 @@ int main(int argc, char **argv) {
                 (std::path::PathBuf::from("/model-journal"), 1, 2),
             ],
             sockets: Vec::new(),
+            own_network: true,
         };
         let authority = super::super::super::engine_owner::tests::authority();
         let engine_inputs = super::super::super::engine_plan::EngineInputs {
@@ -1095,6 +1114,7 @@ int main(int argc, char **argv) {
             weight: std::path::PathBuf::from("/engine-weight"),
             bind_dir: std::path::PathBuf::from("/engine-bind"),
             netns: Default::default(),
+            graphics: None,
         };
         let staged = super::super::super::engine_plan::StagedLibraries {
             files: Vec::new(),

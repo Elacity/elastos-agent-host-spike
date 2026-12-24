@@ -2225,23 +2225,28 @@ function walletInitScript(wallet) {
 `;
 }
 
+// The frame and the address that Chromium itself records for the page. It is
+// asked only when it has not reported a page on this connection yet.
+async function readBrowserFrame(cdp, timeoutMs) {
+  if (cdp.shown) return cdp.shown;
+  const frame = (await cdp.request("Page.getFrameTree", {}, timeoutMs)).frameTree?.frame;
+  return { id: frame?.id || "", url: frame?.url ? `${frame.url}${frame.urlFragment || ""}` : "" };
+}
+
+// A page may choose its title. It has no say in its address.
+async function readBrowserAddressAndTitle(cdp, timeoutMs) {
+  const boundMs = Math.min(timeoutMs, 5000);
+  const [frame, title] = await Promise.all([
+    readBrowserFrame(cdp, boundMs),
+    cdp.request("Runtime.evaluate", { expression: "document.title", returnByValue: true }, boundMs).catch(() => null),
+  ]);
+  return { url: frame.url, title: title?.result?.value };
+}
+
 async function readBrowserPageState(cdp, fallbackUrl, fallbackTitle, timeoutMs) {
-  const current = await cdp.request(
-    "Runtime.evaluate",
-    {
-      expression: "JSON.stringify({ url: window.location.href, title: document.title })",
-      returnByValue: true,
-    },
-    Math.min(timeoutMs, 5000),
-  );
-  let page = {};
-  try {
-    page = JSON.parse(current?.result?.value || "{}");
-  } catch {
-    page = {};
-  }
+  const page = await readBrowserAddressAndTitle(cdp, timeoutMs);
   return {
-    url: typeof page.url === "string" && page.url ? page.url : fallbackUrl,
+    url: page.url || fallbackUrl,
     title: typeof page.title === "string" && page.title ? page.title : fallbackTitle,
   };
 }
@@ -3868,6 +3873,8 @@ class CdpClient {
     this.events = [];
     this.waiters = [];
     this.eventHandlers = new Map();
+    this.scriptContexts = new Map();
+    this.shown = null;
     this.closed = true;
   }
 
@@ -3966,6 +3973,16 @@ class CdpClient {
     }
     if (message.method === "Page.javascriptDialogOpening") this.javascriptDialogOpen = true;
     if (message.method === "Page.javascriptDialogClosed") this.javascriptDialogOpen = false;
+    const { context, executionContextId, frame, frameId, url } = message.params || {};
+    // Which page the window shows. Chromium reports it by itself, but answers no
+    // question about it while that page waits for the next one.
+    if (message.method === "Page.frameNavigated" && !frame.parentId) this.shown = { id: frame.id, url: `${frame.url}${frame.urlFragment || ""}` };
+    if (message.method === "Page.navigatedWithinDocument" && frameId === this.shown?.id) this.shown = { id: frameId, url };
+    if (message.method === "Runtime.executionContextsCleared") this.scriptContexts.clear();
+    if (message.method === "Runtime.executionContextDestroyed") this.scriptContexts.delete(executionContextId);
+    if (message.method === "Runtime.executionContextCreated") this.scriptContexts.set(context.id, context);
+    // Name the caller now: the next page can have a context with the same number.
+    if (message.method === "Runtime.bindingCalled") message.params.context = this.scriptContexts.get(executionContextId);
     const waiter = this.waiters.find((entry) => entry.method === message.method);
     if (waiter) {
       this.waiters = this.waiters.filter((entry) => entry !== waiter);
@@ -4756,51 +4773,33 @@ async function dispatchWalletRuntimeBinding(runtime, message, context) {
   throw walletRuntimeHttpError("Unsupported Runtime wallet bridge action.", 4001);
 }
 
-async function walletRuntimeExecutionContext(cdp, executionContextId) {
-  const evaluated = await cdp.request(
-    "Runtime.evaluate",
-    {
-      expression: `(() => ({
-        marker: "elastos-wallet-context-v1",
-        page_url: typeof globalThis.location?.href === "string" ? globalThis.location.href : "",
-        is_document: typeof globalThis.document === "object" && globalThis.document !== null,
-        is_top_level: typeof globalThis.window === "object" && globalThis.window === globalThis.top
-      }))()`,
-      contextId: executionContextId,
-      returnByValue: true,
-      awaitPromise: false,
-    },
-    5000,
-  );
-  const description = evaluated?.result?.value;
-  if (
-    evaluated?.exceptionDetails ||
-    !description ||
-    typeof description !== "object" ||
-    Array.isArray(description) ||
-    description.marker !== "elastos-wallet-context-v1" ||
-    typeof description.page_url !== "string" ||
-    !description.page_url
-  ) {
-    throw walletRuntimeHttpError("Runtime wallet execution context is invalid.", 4100);
-  }
+// Which page asks is what Chromium recorded for the calling context. The page
+// itself is not asked: it can replace every object that such a question uses.
+async function walletRuntimeExecutionContext(cdp, context) {
+  const frame = await readBrowserFrame(cdp, 5000);
   let pageUrl;
   try {
-    pageUrl = new URL(description.page_url);
+    pageUrl = new URL(frame.url);
   } catch {
     throw walletRuntimeHttpError("Runtime wallet execution context URL is invalid.", 4100);
   }
+  const isTopLevel = Boolean(frame.id) && context.auxData?.frameId === frame.id;
+  // The window can already show the next page, and a page that its own site keeps
+  // apart (a sandbox header) does not speak for that site.
+  if (isTopLevel && context.origin !== pageUrl.origin) {
+    throw walletRuntimeHttpError("Runtime wallet execution context is invalid.", 4100);
+  }
   return {
-    executionContextId,
+    executionContextId: context.id,
     pageUrl: pageUrl.href,
     pageOrigin: pageUrl.origin === "null" ? null : pageUrl.origin,
     protocol: pageUrl.protocol,
-    isDocument: description.is_document === true,
-    isTopLevel: description.is_top_level === true,
+    isDocument: context.auxData?.isDefault === true,
+    isTopLevel,
   };
 }
 
-async function resolveWalletRuntimeBinding(cdp, executionContextId, id, response) {
+async function resolveWalletRuntimeBinding(cdp, context, id, response) {
   const payload = JSON.stringify({ id, ...response });
   await cdp.request(
     "Runtime.evaluate",
@@ -4809,7 +4808,7 @@ async function resolveWalletRuntimeBinding(cdp, executionContextId, id, response
         `globalThis[${JSON.stringify(WALLET_RUNTIME_RESULT)}] && ` +
         `globalThis[${JSON.stringify(WALLET_RUNTIME_RESULT)}](${JSON.stringify(payload)})`,
       awaitPromise: false,
-      contextId: executionContextId,
+      uniqueContextId: context.uniqueId,
     },
     5000,
   );
@@ -4826,21 +4825,16 @@ async function handleWalletRuntimeBinding(cdp, runtime, params) {
     message = {};
   }
   const id = typeof message.id === "string" && message.id ? message.id : "";
-  const executionContextId = params.executionContextId;
-  if (
-    !safeId(id) ||
-    id.length > 160 ||
-    !Number.isInteger(executionContextId) ||
-    executionContextId <= 0
-  ) {
+  const caller = params.context;
+  if (!safeId(id) || id.length > 160 || !caller?.uniqueId) {
     return;
   }
   try {
-    const context = await walletRuntimeExecutionContext(cdp, executionContextId);
+    const context = await walletRuntimeExecutionContext(cdp, caller);
     const result = await dispatchWalletRuntimeBinding(runtime, message, context);
-    await resolveWalletRuntimeBinding(cdp, executionContextId, id, { ok: true, result });
+    await resolveWalletRuntimeBinding(cdp, caller, id, { ok: true, result });
   } catch (error) {
-    await resolveWalletRuntimeBinding(cdp, executionContextId, id, {
+    await resolveWalletRuntimeBinding(cdp, caller, id, {
       ok: false,
       error: {
         message: error instanceof Error ? error.message : String(error),
@@ -5108,7 +5102,7 @@ function validateBrowserFileUploadEvent(event) {
   };
 }
 
-async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, suppliedCdp = null) {
+export async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, suppliedCdp = null) {
   if (!browserPage?.debugger_url) {
     throw new Error("browser page debugger URL is unavailable");
   }
@@ -5124,7 +5118,7 @@ async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, suppliedC
   if (suppliedCdp) await insert(suppliedCdp);
   else await withBrowserCdp(browserPage, timeoutMs, insert);
   return {
-    url: browserPage.url || "",
+    url: browserPage._cdp?.shown?.url || browserPage.url || "",
     title: browserPage.title || "Selkies Browser",
     can_go_back: browserPage.can_go_back === true,
     can_go_forward: browserPage.can_go_forward === true,
@@ -5133,24 +5127,11 @@ async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, suppliedC
 }
 
 async function browserPageStateFromCdp(browserPage, cdp, timeoutMs) {
-  const current = await cdp.request(
-    "Runtime.evaluate",
-    {
-      expression: "JSON.stringify({ url: window.location.href, title: document.title })",
-      returnByValue: true,
-    },
-    Math.min(timeoutMs, 5000),
-  );
+  const page = await readBrowserAddressAndTitle(cdp, timeoutMs);
   const history = await cdp.request("Page.getNavigationHistory").catch(() => ({}));
-  let page = {};
-  try {
-    page = JSON.parse(current?.result?.value || "{}");
-  } catch {
-    page = {};
-  }
   const currentIndex = Number(history.currentIndex ?? -1);
   const entryCount = Array.isArray(history.entries) ? history.entries.length : 0;
-  browserPage.url = typeof page.url === "string" ? page.url : browserPage.url;
+  browserPage.url = page.url || browserPage.url;
   browserPage.title = typeof page.title === "string" ? page.title : browserPage.title;
   browserPage.can_go_back = currentIndex > 0;
   browserPage.can_go_forward = currentIndex >= 0 && currentIndex < entryCount - 1;
@@ -5163,9 +5144,9 @@ async function browserPageStateFromCdp(browserPage, cdp, timeoutMs) {
   };
 }
 
-function cachedBrowserPageState(browserPage) {
+export function cachedBrowserPageState(browserPage) {
   return {
-    url: browserPage?.url || "",
+    url: browserPage?._cdp?.shown?.url || browserPage?.url || "",
     title: browserPage?.title || "Selkies Browser",
     can_go_back: browserPage?.can_go_back === true,
     can_go_forward: browserPage?.can_go_forward === true,
@@ -5257,7 +5238,7 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
   });
 }
 
-async function refreshBrowserPageState(browserPage, timeoutMs) {
+export async function refreshBrowserPageState(browserPage, timeoutMs) {
   if (!browserPage?.debugger_url) {
     return cachedBrowserPageState(browserPage);
   }

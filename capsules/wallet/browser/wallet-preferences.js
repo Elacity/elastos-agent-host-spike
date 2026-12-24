@@ -1,3 +1,4 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import {
   DISPLAY_CURRENCY_STORAGE_KEY,
   METHOD_MONOGRAMS,
@@ -20,8 +21,8 @@ import {
   walletDisplayMark,
   textNode,
 } from "./wallet-render.js?v=wallet-20261224a";
-import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
+import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
+import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-4";
 
 export function createWalletPreferences({
   closeModal,
@@ -465,10 +466,7 @@ export function createWalletPreferences({
     const displayName = readStoredValueFromDataset(remove.dataset.walletDisplayName) || name;
     // Keep peer identity separate from the trusted confirmation sentence.
     const heading = textNode("h2", "");
-    const identity = textNode("bdi", displayName);
-    identity.dir = "auto";
-    identity.style.unicodeBidi = "isolate";
-    heading.append("Remove ", identity, "?");
+    heading.append("Remove ", elastosSheet.nameNode(displayName), "?");
     // In-window confirm sheet (same modal the flows use); the passkey prompt
     // that follows remains the real authority gate.
     openFlowModal(

@@ -10,6 +10,8 @@ const OFF = "Off until you turn it on";
 const REASON = "owner already has the most agents a Home allows";
 const NOT_BUILT = "agents are not built into this Runtime";
 const NOT_ON = "agents are not turned on for this Home";
+const NOT_TEXT = "This file is not text, so Home cannot show it here.";
+const NOT_OPENED = "Home could not open this file. It is missing, damaged or too large.";
 const CREATE_ON_REFUSED = "create_reply_that_is_on_is_refused";
 const AGENT_ID = "agent:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_ID = "agent:v2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -62,6 +64,8 @@ function matches(node, selector) {
   if (selector.startsWith("#")) return node.id === selector.slice(1);
   const state = selector.match(/^\[data-agent-state="(.*)"\]$/);
   if (state) return Boolean(node.dataset && node.dataset.agentState === state[1]);
+  const files = selector.match(/^\[data-agent-files="(.*)"\]$/);
+  if (files) return Boolean(node.dataset && node.dataset.agentFiles === files[1]);
   const id = selector.match(/^\[data-agent-id="(.*)"\]$/);
   return Boolean(id && node.dataset && node.dataset.agentId === id[1]);
 }
@@ -1030,7 +1034,7 @@ test("a build without agents does not show that sentence", async () => {
   assert.equal(shown.includes("another Home"), false);
 });
 
-test("the page's two refusal sentences are the server's", () => {
+test("the page's refusal sentences are the server's", () => {
   const rust = sourceLines(new URL("../elastos/crates/elastos-server/src/agents.rs", import.meta.url));
   const page = sourceLines(new URL("../capsules/system/browser/agents-section.js", import.meta.url));
   const count = (lines, line) => lines.filter((item) => item === line).length;
@@ -1038,4 +1042,53 @@ test("the page's two refusal sentences are the server's", () => {
   assert.equal(count(rust, `pub(crate) const NOT_ENABLED: &str = "${NOT_ON}";`), 1);
   assert.equal(count(page, `const NOT_BUILT = "${NOT_BUILT}";`), 1);
   assert.equal(count(page, `const NOT_ON = "${NOT_ON}";`), 1);
+  const files = readFileSync(new URL("../elastos/crates/elastos-server/src/api/gateway_agents.rs", import.meta.url), "utf8");
+  for (const said of [NOT_TEXT, NOT_OPENED]) assert.ok(files.includes(`"${said}".into()`), said);
+});
+
+test("the owner opens a file that the agent wrote, and closes the files again", async () => {
+  const asked = [];
+  const page = mount(async (path, init) => {
+    if (path !== "/api/apps/system/agents/document") {
+      return { agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }, { agent_id: OTHER_ID, active: false }] };
+    }
+    const body = JSON.parse(init.body);
+    asked.push(body);
+    return body.path === "Documents/" ? { names: ["a.md", "b.md"] } : { path: body.path, content: "<b>Bread</b>\nand milk" };
+  });
+  const shown = () => query(page.list, `[data-agent-files="${AGENT_ID}"]`);
+  await page.load();
+  assert.equal(shown(), null);
+  page.button("Files").click();
+  await flush();
+  assert.deepEqual(shown().children.map((node) => node.textContent), ["a.md", "b.md"]);
+  assert.equal(query(page.list, `[data-agent-files="${OTHER_ID}"]`), null, "another agent's row shows these files");
+  page.button("b.md").click();
+  await flush();
+  const text = shown().children.at(-1);
+  assert.deepEqual([text.tag, text.textContent], ["pre", "<b>Bread</b>\nand milk"], "the text is shown as it is");
+  assert.deepEqual(asked, ["Documents/", "Documents/b.md"].map((path) => ({ agent_id: AGENT_ID, path })));
+  page.button("Close files").click();
+  assert.equal(shown(), null);
+});
+
+test("an agent without files says so, and a refused file shows the server's reason", async () => {
+  let names = [];
+  const page = mount(async (path, init) => {
+    if (path !== "/api/apps/system/agents/document") return { agents: [{ agent_id: AGENT_ID, active: true }] };
+    if (JSON.parse(init.body).path === "Documents/") return { names };
+    throw new Error(`request failed: 409 ${NOT_TEXT}`);
+  });
+  await page.load();
+  page.button("Files").click();
+  await flush();
+  assert.equal(query(page.list, `[data-agent-files="${AGENT_ID}"]`).children[0].textContent, "This agent has written no files.");
+  page.button("Close files").click();
+  names = ["picture.png"];
+  page.button("Files").click();
+  await flush();
+  page.button("picture.png").click();
+  await flush();
+  assert.equal(page.status.textContent, NOT_TEXT);
+  assert.equal(page.retry.hidden, true);
 });

@@ -54,6 +54,44 @@ fn write_test_capsule_manifest(data_dir: &std::path::Path, name: &str) {
     write_test_browser_capsule(data_dir, name, role, "Installed test capsule", None);
 }
 
+/// A Home view that is a sealed app, as `home-cli` is.
+fn write_test_view_capsule(data_dir: &std::path::Path, name: &str, description: &str) {
+    activate_test_capsule(data_dir, name);
+    let dir = data_dir.join("capsules").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+        "description": description, "author": "elastos", "role": "shell", "type": "wasm",
+        "runtime_abi": "elastos.component/v1", "execution": "component",
+        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "entrypoint": "view.component.wasm"
+    });
+    std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+    std::fs::write(dir.join("view.component.wasm"), b"\0asm").unwrap();
+}
+
+/// The page of Terminal that an earlier version had, as an update can leave it.
+fn write_test_old_view_page(data_dir: &std::path::Path) {
+    write_test_view_capsule(data_dir, HOME_CLI_SHELL_ID, "Terminal");
+    let dir = data_dir.join("capsules").join(HOME_CLI_SHELL_ID);
+    std::fs::create_dir(dir.join("browser")).unwrap();
+    std::fs::write(dir.join("browser/index.html"), "an old page").unwrap();
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();
+    for (key, value) in [
+        ("runtime_abi", "elastos.runtime-projection/v1"),
+        ("bus_contract", "elastos.runtime-projection/v1"),
+        ("execution", "web-projection"),
+        ("entrypoint", "browser/index.html"),
+    ] {
+        manifest[key] = value.into();
+    }
+    manifest["projections"] = json!(["web"]);
+    manifest.as_object_mut().unwrap().remove("wit_world_sha256");
+    std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+}
+
 fn write_test_browser_capsule(
     data_dir: &std::path::Path,
     name: &str,
@@ -61,6 +99,9 @@ fn write_test_browser_capsule(
     description: &str,
     index_html: Option<&str>,
 ) {
+    if name == HOME_CLI_SHELL_ID {
+        return write_test_view_capsule(data_dir, name, description);
+    }
     activate_test_capsule(data_dir, name);
     let capsule_dir = data_dir.join("capsules").join(name);
     let browser_dir = capsule_dir.join("browser");
@@ -106,6 +147,20 @@ fn write_test_wasm_entrypoint(data_dir: &std::path::Path, name: &str) {
     .unwrap();
 }
 
+/// A sealed app with its real manifest and a program that does nothing.
+fn write_test_sealed_capsule(data_dir: &std::path::Path, name: &str, manifest: &str) {
+    activate_test_capsule(data_dir, name);
+    let folder = data_dir.join("capsules").join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let parsed: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+    std::fs::write(folder.join("capsule.json"), manifest).unwrap();
+    std::fs::write(
+        folder.join(parsed.entrypoint),
+        crate::runtime::tests::quiet_component(),
+    )
+    .unwrap();
+}
+
 fn write_test_static_capsule(
     data_dir: &std::path::Path,
     name: &str,
@@ -113,6 +168,11 @@ fn write_test_static_capsule(
     description: &str,
     index_html: &str,
 ) {
+    // Documents as it ships. Its old page is not offered any more.
+    if name == DOCUMENTS_CAPSULE_ID {
+        let manifest = include_str!("../../../../../../capsules/documents/capsule.json");
+        return write_test_sealed_capsule(data_dir, name, manifest);
+    }
     activate_test_capsule(data_dir, name);
     let capsule_dir = data_dir.join("capsules").join(name);
     std::fs::create_dir_all(&capsule_dir).unwrap();
@@ -249,14 +309,11 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         Some("<!doctype html><title>System</title>"),
     );
     write_test_wasm_entrypoint(data_dir, SYSTEM_CAPSULE_ID);
-    write_test_browser_capsule(
+    write_test_sealed_capsule(
         data_dir,
         SERVICES_CAPSULE_ID,
-        "app",
-        "Test Services capsule",
-        Some("<!doctype html><title>Services</title>"),
+        include_str!("../../../../../../capsules/services/capsule.json"),
     );
-    write_test_wasm_entrypoint(data_dir, SERVICES_CAPSULE_ID);
     write_test_browser_capsule(
         data_dir,
         PEOPLE_CAPSULE_ID,
@@ -265,17 +322,11 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         Some("<!doctype html><title>People</title>"),
     );
     write_test_wasm_entrypoint(data_dir, PEOPLE_CAPSULE_ID);
-    activate_test_capsule(data_dir, DOCUMENTS_CAPSULE_ID);
-    let documents_dir = data_dir.join("capsules").join(DOCUMENTS_CAPSULE_ID);
-    std::fs::create_dir_all(&documents_dir).unwrap();
-    let manifest = include_str!("../../../../../../capsules/documents/capsule.json");
-    let documents: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
-    std::fs::write(documents_dir.join("capsule.json"), manifest).unwrap();
-    std::fs::write(
-        documents_dir.join(documents.entrypoint),
-        crate::runtime::tests::quiet_component(),
-    )
-    .unwrap();
+    write_test_sealed_capsule(
+        data_dir,
+        DOCUMENTS_CAPSULE_ID,
+        include_str!("../../../../../../capsules/documents/capsule.json"),
+    );
     // Generic web-viewer launch tests use Archive after Documents moved to a
     // component. Keep that viewer installed in the shared Home fixture.
     write_test_browser_capsule(
@@ -333,6 +384,19 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         "ucity.gba",
         "uCity",
     );
+}
+
+/// Archive as the release ships it: a sealed app without a page of its own.
+pub(in crate::api) fn seed_test_archive(data_dir: &std::path::Path) {
+    activate_test_capsule(data_dir, "archive-manager");
+    let folder = data_dir.join("capsules/archive-manager");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = include_str!("../../../../../../capsules/archive-manager/capsule.json");
+    let archive: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+    std::fs::write(folder.join("capsule.json"), manifest).unwrap();
+    let component = crate::runtime::tests::quiet_component();
+    std::fs::write(folder.join(archive.entrypoint), component).unwrap();
 }
 
 fn write_test_viewer_capsule(
@@ -847,6 +911,31 @@ struct FakeRuntimeHandle {
 
 fn verifying_key_from_did(did: &str) -> Option<ed25519_dalek::VerifyingKey> {
     elastos_identity::decode_did_key(did).ok()
+}
+
+/// A Runtime that answers and starts no app.
+async fn start_refusing_runtime(data_dir: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    let version = json!({ "version": env!("ELASTOS_VERSION") });
+    let app = Router::new()
+        .route("/api/health", get(move || async move { AxumJson(version) }))
+        .route(
+            "/api/auth/attach",
+            post(|| async { AxumJson(json!({ "token": "shell-refusing" })) }),
+        )
+        .route(
+            "/api/capsules",
+            post(|| async { (StatusCode::BAD_REQUEST, "this app does not start") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coords = json!({
+        "api_url": format!("http://{}", listener.local_addr().unwrap()),
+        "attach_secret": "refusing", "pid": std::process::id(),
+        "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+        "binary_sha256": "", "policy_sha256": "",
+    });
+    let path = crate::runtime_control::home_runtime_coord_path(data_dir);
+    std::fs::write(path, coords.to_string()).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
 }
 
 async fn start_fake_runtime(

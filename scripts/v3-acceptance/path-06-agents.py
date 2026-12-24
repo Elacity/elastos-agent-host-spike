@@ -21,7 +21,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import people_app
 import v3home
+from app_interfaces import whole_interface
 from v3home import ROOT, Case, NoResult, NotConnected, Passkey, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
@@ -223,6 +225,7 @@ def build(home, name, agent):
     """The program above, built with the installed `elastos`: its bundle folder."""
     home.run("capsule", "init", name)
     project = home.folder / name
+    whole_interface(project)
     # KIT-1 brings the interface's field for the identity. Without it the program can only say that it is not there.
     offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
     code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
@@ -249,11 +252,8 @@ def install(home):
         manifest["external"]["agent-probe"] = {"install_path": "capsules/agent-probe", "platforms": {"*": {}}}
         shutil.copytree(build(home, SHARED, False), home.data / "capsules" / SHARED)
         manifest["external"][SHARED] = {"install_path": f"capsules/{SHARED}", "platforms": {home.platform_key(): {}}}
-        people = json.loads((ROOT / "components.json").read_text())["external"]["people"]
-        manifest["external"]["people"] = people
-        shutil.copytree(ROOT / "capsules/people", home.data / "capsules/people",
-                        ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
         rows.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+        people_app.lay_out(home)
 
     def sign_release():
         signer, helper = script("holder-canary-fixture"), script("release-fixture-records")
@@ -270,6 +270,7 @@ def install(home):
                             freeze_installed=True, bundle_cid_bin=pinned)
     home.sign_release = sign_release
     home.install(add_program)
+    people_app.record(home)
     # Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
     # folder as a bundle that the release's key signed.
     folder, key, note = home.data / "capsules" / SHARED, home.folder / "release.key", home.folder / "shared.sig.json"
@@ -319,8 +320,8 @@ def computer_of(home):
 
 def person_of(home):
     """The identity that People shows the signed-in person."""
-    person = home.app("/api/apps/people/summary", token=home.open_app("people")).json.get("profile_id")
-    assert person and re.fullmatch(DID, person), f"People does not show the person their identity: {person}"
+    person = people_app.People(home).own_id()
+    assert re.fullmatch(DID, person), f"People does not show the person their identity: {person}"
     return person
 
 

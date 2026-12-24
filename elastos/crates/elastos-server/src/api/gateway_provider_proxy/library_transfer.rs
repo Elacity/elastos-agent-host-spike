@@ -1,6 +1,10 @@
 use super::*;
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use rand::RngCore;
 
 const LIBRARY_EVENTS_STREAM_KEEPALIVE_SECS: u64 = 15;
+const LIBRARY_EVENTS_STREAM_SESSION_CHECK_SECS: u64 = 1;
 
 const LIBRARY_TRANSFER_RECEIPT_SCHEMA: &str = "elastos.object.transfer.receipt/v1";
 
@@ -34,22 +38,17 @@ pub(in crate::api::gateway) struct LibraryUploadStartBody {
     if_revision: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct LibraryUploadSession {
-    schema: String,
     upload_id: String,
     principal_id: String,
     session_id: String,
     uri: String,
-    #[serde(default)]
     mime: Option<String>,
-    #[serde(default)]
     if_revision: Option<String>,
-    #[serde(default)]
     total_bytes: Option<u64>,
     received_bytes: u64,
     chunk_count: u64,
-    created_at: u64,
     updated_at: u64,
 }
 
@@ -246,9 +245,10 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
 
     let upload_id = new_library_upload_session_id();
     let now = now_ts();
-    let _ = cleanup_expired_library_upload_sessions(&state.data_dir, now);
+    let _ = drop_library_uploads(&state.data_dir, |session| {
+        now.saturating_sub(session.updated_at) > LIBRARY_UPLOAD_SESSION_TTL_SECS
+    });
     let session = LibraryUploadSession {
-        schema: LIBRARY_UPLOAD_SESSION_SCHEMA.to_string(),
         upload_id: upload_id.clone(),
         principal_id: context.principal_id().to_string(),
         session_id: context.session_id().to_string(),
@@ -268,7 +268,6 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
         total_bytes: body.size_bytes,
         received_bytes: 0,
         chunk_count: 0,
-        created_at: now,
         updated_at: now,
     };
     if let Err(err) = create_library_upload_session(&state.data_dir, &session) {
@@ -348,6 +347,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
                 "expected upload offset {}, got {}",
                 session.received_bytes, offset
             ),
+        );
+    }
+    if body.is_empty() || session.chunk_count >= STAGED_PARTS {
+        return library_upload_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_chunk",
+            "an upload takes a limited number of parts, and none without content",
         );
     }
     let projected = session.received_bytes.saturating_add(body.len() as u64);
@@ -959,15 +965,36 @@ fn library_upload_safe_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn library_upload_session_metadata_path(
-    data_dir: &FsPath,
-    upload_id: &str,
-) -> anyhow::Result<PathBuf> {
-    Ok(library_upload_session_dir(data_dir, upload_id)?.join("session.json"))
-}
-
 fn library_upload_session_data_path(data_dir: &FsPath, upload_id: &str) -> anyhow::Result<PathBuf> {
     Ok(library_upload_session_dir(data_dir, upload_id)?.join("payload.bin"))
+}
+
+/// An upload that Library sends in parts. What has arrived waits in a file.
+/// Only this process can read it: the key is kept here and nowhere else, and
+/// goes with the upload, when Home locks and when Home ends.
+struct StagedUpload {
+    session: LibraryUploadSession,
+    key: Aes256Gcm,
+}
+
+type StagedUploads = std::collections::HashMap<(PathBuf, String), StagedUpload>;
+
+/// Before each part in the file: its length and its own random number.
+const STAGED_PART_HEAD: usize = 4 + 12;
+/// Library sends 200 parts at most. More cost only their heads on the disk.
+const STAGED_PARTS: u64 = if cfg!(test) { 4 } else { 16 * 1024 };
+/// With the tag that `Aes256Gcm` puts after it.
+const STAGED_PART_EXTRA: usize = STAGED_PART_HEAD + 16;
+
+fn staged_uploads() -> std::sync::MutexGuard<'static, StagedUploads> {
+    static STAGED: std::sync::LazyLock<std::sync::Mutex<StagedUploads>> =
+        std::sync::LazyLock::new(Default::default);
+    STAGED.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn staged_upload_key(data_dir: &FsPath, upload_id: &str) -> (PathBuf, String) {
+    let home = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    (home, upload_id.to_string())
 }
 
 fn create_library_upload_session(
@@ -975,97 +1002,135 @@ fn create_library_upload_session(
     session: &LibraryUploadSession,
 ) -> anyhow::Result<()> {
     let dir = library_upload_session_dir(data_dir, &session.upload_id)?;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::File::create(dir.join("payload.bin"))?;
-    write_library_upload_session(data_dir, session)
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(key.as_mut_slice());
+    let staged = StagedUpload {
+        session: session.clone(),
+        key: Aes256Gcm::new_from_slice(key.as_slice()).expect("a key of 32 bytes"),
+    };
+    // Kept first: what has no key here is removed as a leftover.
+    let place = staged_upload_key(data_dir, &session.upload_id);
+    staged_uploads().insert(place.clone(), staged);
+    let made = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::File::create(dir.join("payload.bin")).map(drop));
+    if made.is_err() {
+        staged_uploads().remove(&place);
+    }
+    Ok(made?)
 }
 
 fn read_library_upload_session(
     data_dir: &FsPath,
     upload_id: &str,
 ) -> anyhow::Result<LibraryUploadSession> {
-    let path = library_upload_session_metadata_path(data_dir, upload_id)?;
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|err| anyhow::anyhow!("invalid upload session: {err}"))
+    staged_uploads()
+        .get(&staged_upload_key(data_dir, upload_id))
+        .map(|staged| staged.session.clone())
+        .ok_or_else(|| anyhow::anyhow!("upload session not found"))
 }
 
-fn write_library_upload_session(
-    data_dir: &FsPath,
-    session: &LibraryUploadSession,
-) -> anyhow::Result<()> {
-    let path = library_upload_session_metadata_path(data_dir, &session.upload_id)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(session)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
+/// The caller checked `session` as it was read. Another part that came in
+/// between has the place of this one, which is refused.
 fn append_library_upload_chunk(
     data_dir: &FsPath,
     session: &mut LibraryUploadSession,
     bytes: &[u8],
 ) -> anyhow::Result<()> {
     let path = library_upload_session_data_path(data_dir, &session.upload_id)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .read(true)
-        .open(&path)?;
-    file.seek(SeekFrom::Start(session.received_bytes))?;
-    file.write_all(bytes)?;
+    let mut uploads = staged_uploads();
+    let staged = uploads
+        .get_mut(&staged_upload_key(data_dir, &session.upload_id))
+        .filter(|staged| staged.session.chunk_count == session.chunk_count)
+        .ok_or_else(|| anyhow::anyhow!("upload session changed"))?;
+    let mut number = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut number);
+    let part = Payload {
+        msg: bytes,
+        aad: &session.chunk_count.to_be_bytes(),
+    };
+    let sealed = staged
+        .key
+        .encrypt(Nonce::from_slice(&number), part)
+        .map_err(|_| anyhow::anyhow!("the upload cannot be sealed"))?;
+    let length = u32::try_from(sealed.len())?.to_be_bytes();
+    let written = session.received_bytes + session.chunk_count * STAGED_PART_EXTRA as u64;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.seek(SeekFrom::Start(written))?;
+    file.write_all(&[&length[..], &number, &sealed].concat())?;
     session.received_bytes = session.received_bytes.saturating_add(bytes.len() as u64);
     session.chunk_count = session.chunk_count.saturating_add(1);
     session.updated_at = now_ts();
-    write_library_upload_session(data_dir, session)
+    staged.session = session.clone();
+    Ok(())
 }
 
 fn read_library_upload_session_bytes(
     data_dir: &FsPath,
     upload_id: &str,
 ) -> anyhow::Result<Vec<u8>> {
+    let broken = || anyhow::anyhow!("the upload cannot be read back");
     let path = library_upload_session_data_path(data_dir, upload_id)?;
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let (parts, key) = staged_uploads()
+        .get(&staged_upload_key(data_dir, upload_id))
+        .map(|staged| (staged.session.chunk_count, staged.key.clone()))
+        .ok_or_else(broken)?;
+    let sealed = std::fs::read(path)?;
+    let (mut rest, mut bytes) = (sealed.as_slice(), Vec::with_capacity(sealed.len()));
+    for number in 0..parts {
+        let (head, tail) = rest.split_at_checked(STAGED_PART_HEAD).ok_or_else(broken)?;
+        let (length, nonce) = head.split_at(4);
+        let length = u32::from_be_bytes(length.try_into()?) as usize;
+        let (msg, tail) = tail.split_at_checked(length).ok_or_else(broken)?;
+        let aad = &number.to_be_bytes();
+        let part = key.decrypt(Nonce::from_slice(nonce), Payload { msg, aad });
+        bytes.extend_from_slice(&part.map_err(|_| broken())?);
+        rest = tail;
+    }
     Ok(bytes)
 }
 
 fn remove_library_upload_session(data_dir: &FsPath, upload_id: &str) -> anyhow::Result<()> {
     let dir = library_upload_session_dir(data_dir, upload_id)?;
+    staged_uploads().remove(&staged_upload_key(data_dir, upload_id));
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
     }
     Ok(())
 }
 
-fn cleanup_expired_library_upload_sessions(data_dir: &FsPath, now: u64) -> anyhow::Result<()> {
-    let dir = library_upload_sessions_dir(data_dir);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+/// Every upload that is not finished ends here, for a Home that locks or
+/// starts. The keys go first, so a file that cannot be removed says nothing.
+pub(crate) fn end_library_uploads(data_dir: &FsPath) {
+    if let Err(error) = drop_library_uploads(data_dir, |_| true) {
+        tracing::warn!(%error, "an unfinished upload was not removed");
+    }
+}
+
+/// Ends the uploads that are `over`, and removes each folder that no open
+/// upload has.
+fn drop_library_uploads(
+    data_dir: &FsPath,
+    over: impl Fn(&LibraryUploadSession) -> bool,
+) -> anyhow::Result<()> {
+    let (home, _) = staged_upload_key(data_dir, "");
+    staged_uploads().retain(|(of, _), staged| *of != home || !over(&staged.session));
+    let entries = match std::fs::read_dir(library_upload_sessions_dir(data_dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
+    let mut result = Ok(());
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(upload_id) = path.file_name().and_then(|value| value.to_str()) else {
+        let name = entry.file_name();
+        let Some(upload_id) = name.to_str().filter(|id| library_upload_safe_id(id)) else {
             continue;
         };
-        if !library_upload_safe_id(upload_id) {
-            continue;
-        }
-        let Ok(session) = read_library_upload_session(data_dir, upload_id) else {
-            continue;
-        };
-        if now.saturating_sub(session.updated_at) > LIBRARY_UPLOAD_SESSION_TTL_SECS {
-            let _ = std::fs::remove_dir_all(path);
+        let open = staged_uploads().contains_key(&(home.clone(), upload_id.to_string()));
+        if !open && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            result = result.and(std::fs::remove_dir_all(entry.path()));
         }
     }
-    Ok(())
+    Ok(result?)
 }
 
 fn require_library_upload_session_context(
@@ -1224,19 +1289,28 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
         registry,
         data_dir: state.data_dir.clone(),
         principal_id: context.principal_id().to_string(),
+        context,
         cursor: String::new(),
         initialized: false,
     };
     let stream = futures_lite::stream::unfold(stream_state, |mut stream_state| async move {
         loop {
-            match library_events_since_cursor(
-                &stream_state.registry,
-                &stream_state.data_dir,
-                &stream_state.principal_id,
-                &stream_state.cursor,
+            let fetched = fetch_library_events_if_session_live(
+                || {
+                    ensure_live_stream_session(&stream_state.data_dir, &stream_state.context)
+                        .is_ok()
+                },
+                || {
+                    library_events_since_cursor(
+                        &stream_state.registry,
+                        &stream_state.data_dir,
+                        &stream_state.principal_id,
+                        &stream_state.cursor,
+                    )
+                },
             )
-            .await
-            {
+            .await?;
+            match fetched {
                 Ok((_events, cursor)) if !stream_state.initialized => {
                     stream_state.cursor = cursor;
                     stream_state.initialized = true;
@@ -1261,7 +1335,12 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
                     return Some((Ok::<SseEvent, Infallible>(event), stream_state));
                 }
             }
-            crate::library::library_event_notifier().notified().await;
+            tokio::select! {
+                _ = crate::library::library_event_notifier().notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(
+                    LIBRARY_EVENTS_STREAM_SESSION_CHECK_SECS,
+                )) => {}
+            }
         }
     });
 
@@ -1288,6 +1367,7 @@ struct LibraryEventsStreamState {
     registry: Arc<ProviderRegistry>,
     data_dir: std::path::PathBuf,
     principal_id: String,
+    context: HomeLaunchTokenContext,
     cursor: String,
     initialized: bool,
 }
@@ -1347,9 +1427,73 @@ async fn library_events_since_cursor(
     Ok((filtered, next_cursor))
 }
 
+async fn fetch_library_events_if_session_live<S, F, Fut>(
+    mut session_live: S,
+    fetch: F,
+) -> Option<anyhow::Result<(Vec<serde_json::Value>, String)>>
+where
+    S: FnMut() -> bool,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Vec<serde_json::Value>, String)>>,
+{
+    if !session_live() {
+        return None;
+    }
+    let fetched = fetch().await;
+    if !session_live() {
+        return None;
+    }
+    Some(fetched)
+}
+
 fn library_events_sse_event(payload: serde_json::Value) -> SseEvent {
     let data = serde_json::to_string(&payload).unwrap_or_else(|_| {
         r#"{"schema":"elastos.library.events/v1","status":"error","events":[]}"#.to_string()
     });
     SseEvent::default().event("library-events").data(data)
+}
+
+#[cfg(test)]
+mod library_events_session_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn library_events_drop_a_read_fetched_after_the_session_ends() {
+        let live = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let live_for_fetch = live.clone();
+        let entered_for_fetch = entered.clone();
+        let release_for_fetch = release.clone();
+        let live_for_session = live.clone();
+        let fetch = fetch_library_events_if_session_live(
+            || live_for_session.load(Ordering::SeqCst),
+            || async move {
+                entered_for_fetch.notify_one();
+                release_for_fetch.notified().await;
+                let _ = live_for_fetch.load(Ordering::SeqCst);
+                Ok((
+                    vec![serde_json::json!({"event_id": "after-end"})],
+                    "after-end".to_string(),
+                ))
+            },
+        );
+        tokio::pin!(fetch);
+        tokio::select! {
+            result = &mut fetch => {
+                panic!("Library events finished before the held read: {result:?}");
+            }
+            _ = entered.notified() => {}
+        }
+        live.store(false, Ordering::SeqCst);
+        release.notify_one();
+        let result = fetch.await;
+        assert!(
+            result.is_none(),
+            "Library stream kept a read fetched after the session ended"
+        );
+    }
 }

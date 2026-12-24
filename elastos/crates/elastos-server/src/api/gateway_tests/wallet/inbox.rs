@@ -1,11 +1,11 @@
 use super::super::*;
 
-/// Inbox signs only with a built-in wallet, so a request for an external
-/// wallet account must not offer Approve there. It stays a pending wallet
+/// Only Wallet shows what a request signs, so Inbox offers Approve for no
+/// wallet account. A request stays a pending wallet
 /// approval, so Home's toast and Wallet badge still count it. A request
 /// Runtime raised itself names no app to open.
 #[test]
-fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets() {
+fn test_inbox_wallet_approval_is_given_in_wallet_only() {
     let request =
         |request_id: &str, capsule_id: &str, proof_type: &str, connector_id: Option<&str>| {
             SystemWalletApprovalSummary {
@@ -24,11 +24,13 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
                 proof_type: proof_type.to_string(),
                 connector_id: connector_id.map(str::to_string),
                 review: None,
+                review_hash: None,
                 created_at: 10,
                 expires_at: 20,
                 completed_at: None,
                 approved_at: None,
                 transaction_hash: None,
+                signed_transaction_hash: None,
             }
         };
     let mut notifications = HomeNotificationsSummary::default();
@@ -42,7 +44,7 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
     );
     let entries = serde_json::to_value(&notifications.entries).unwrap();
 
-    assert_eq!(entries[0]["passkey_approval"], true);
+    assert!(entries[0].get("passkey_approval").is_none());
     assert_eq!(
         entries[0]["action_ref"]["action_id"],
         "wallet-approve-request:built-in"
@@ -69,7 +71,7 @@ fn test_inbox_wallet_approval_offers_passkey_approval_only_for_built_in_wallets(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
+async fn test_inbox_sends_wallet_requests_to_wallet_and_signs_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let token =
@@ -137,32 +139,10 @@ async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
     );
     assert_eq!(
         home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
-            ["passkey_approval"],
-        true,
-        "a built-in wallet request is approvable in Inbox with a passkey"
+            .get("passkey_approval"),
+        None,
+        "a built-in wallet request is approved in Wallet"
     );
-
-    let missing_fresh_token = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/apps/inbox/actions")
-                .header("x-elastos-home-token", token.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"action_id":"wallet-approve-request:wallet-approval:test"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(missing_fresh_token.status(), StatusCode::FORBIDDEN);
-    let missing_body = axum::body::to_bytes(missing_fresh_token.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let missing_text = String::from_utf8(missing_body.to_vec()).unwrap();
-    assert!(missing_text.contains("fresh passkey verification is required"));
 
     let approval_token = step_up_token_for_app_context(
         dir.path(),
@@ -189,33 +169,28 @@ async fn test_inbox_approves_wallet_requests_through_runtime_wallet_signing() {
         )
         .await
         .unwrap();
-    assert_eq!(approved.status(), StatusCode::OK);
+    assert_ne!(approved.status(), StatusCode::OK);
     let approved_body = axum::body::to_bytes(approved.into_body(), usize::MAX)
         .await
         .unwrap();
-    let approved_json: serde_json::Value = serde_json::from_slice(&approved_body).unwrap();
+    assert!(String::from_utf8(approved_body.to_vec())
+        .unwrap()
+        .contains("Review this request in Wallet"));
     assert_eq!(
-        approved_json["message"].as_str().unwrap(),
-        "Approved and signed by built-in wallet."
+        wallet_provider.provider.approvals.lock().await[0]["status"],
+        "pending"
     );
     let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
-    let event = auth_state
+    assert!(!auth_state
         .audit
         .iter()
-        .find(|event| {
-            event.event_type == "wallet.approval.completed"
-                && event.challenge_id.as_deref() == Some("wallet-approval:test")
-        })
-        .expect("wallet approval completion audit event");
-    assert_eq!(event.capsule_id.as_deref(), Some(INBOX_CAPSULE_ID));
+        .any(|event| event.event_type == "wallet.approval.completed"));
     wallet_provider
         .assert_v2_approval_operations(
             &wallet_authority,
             &[
                 WalletOperationKind::ListApprovals,
                 WalletOperationKind::ListApprovals,
-                WalletOperationKind::ListApprovals,
-                WalletOperationKind::ApproveAndSignManaged,
             ],
         )
         .await;
@@ -313,6 +288,19 @@ impl CapabilityRuntime {
                                     row["principal_did"] = json!(did);
                                     row["resource"] = json!("localhost://people/self/identity");
                                     row["action"] = json!("read");
+                                } else if let Some(asked) = request_id.strip_prefix("wants:") {
+                                    // `wants:<person>|<action>|<name>`, where the person is
+                                    // their identity or, without one, their folder.
+                                    let mut asked = asked.splitn(3, '|');
+                                    let person = asked.next().unwrap();
+                                    let known = match person.starts_with("did:") {
+                                        true => "principal_did",
+                                        false => "folder",
+                                    };
+                                    row[known] = json!(person);
+                                    row["app"] = json!("Reader");
+                                    row["action"] = json!(asked.next().unwrap());
+                                    row["resource"] = json!(asked.next().unwrap());
                                 } else if let Some(asked) = request_id.strip_prefix("files-of:") {
                                     let (launch, root) = asked.split_once('|').unwrap();
                                     row["session_id"] = json!(launch);
@@ -668,6 +656,97 @@ async fn test_inbox_asks_each_person_alone_for_their_files() {
     }
 }
 
+/// An app that asks for a person's conversations with Assistant, or for their
+/// Library, asks that person, with and without a Profile. An admin of the Home
+/// neither sees nor answers it, and the card says whose conversations it means.
+/// Another name in Assistant reaches no conversations, so its card quotes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_asks_each_person_alone_for_their_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let guest_role = crate::auth::RuntimePrincipalRole::Guest;
+    let admin = passkey_authority_with_name(dir, Some("admin"));
+    let guest = passkey_authority_with_name_role(dir, Some("guest"), guest_role);
+    let other =
+        passkey_authority_with_name_role_credential(dir, Some("other"), guest_role, "other-key");
+    let folder = |person: &TestPasskeyAuthority| {
+        let root = crate::auth::principal_stored_localhost_root(Some(dir), &person.principal_id);
+        root.unwrap()["localhost://Users/".len()..].to_string()
+    };
+    provision_signed_profile(dir, &admin, "Admin");
+    provision_signed_profile(dir, &guest, "Guest");
+    let (admins, admin_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &admin);
+    let (guests, guest_inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &guest);
+    let other_inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &other);
+    let runtime = CapabilityRuntime::start(dir).await;
+    let talks = "localhost://assistant/workspace-v2";
+    let theirs = "your conversations with Assistant, with your drafts and notes.";
+    for (name, action, says) in [
+        (talks, "read", format!("wants to read {theirs}")),
+        (talks, "write", format!("wants to change {theirs}")),
+        (
+            "localhost://assistant/*",
+            "read",
+            format!("wants to read {theirs}"),
+        ),
+        (
+            "localhost://assistant",
+            "read",
+            "asks to read \"localhost://assistant\".".into(),
+        ),
+        (
+            "localhost://assistant/workspace",
+            "read",
+            "asks to read \"localhost://assistant/workspace\".".into(),
+        ),
+        (
+            "localhost://assistant/other/*",
+            "write",
+            "asks to write \"localhost://assistant/other/*\".".into(),
+        ),
+        (
+            "localhost://object/*",
+            "read",
+            "asks to read \"localhost://object/*\" in your Library.".into(),
+        ),
+    ] {
+        for (person, asker) in [
+            (guests.clone(), &guest_inbox),
+            (folder(&other), &other_inbox),
+            (admins.clone(), &admin_inbox),
+        ] {
+            let request = format!("wants:{person}|{action}|{name}");
+            runtime.file_request(dir, &request).await;
+            let approve = format!("capability-approve-request:{request}");
+            for inbox in [&guest_inbox, &other_inbox, &admin_inbox] {
+                let summary = get_json(&app, "null", "/api/apps/inbox/summary", inbox).await;
+                let entries = summary["notifications"]["entries"].as_array().unwrap();
+                let cards: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry["kind"] == "capability_request")
+                    .collect();
+                if inbox != asker {
+                    assert!(cards.is_empty(), "{request} is shown to another: {cards:?}");
+                    for tried in [&approve, &format!("capability-deny-request:{request}")] {
+                        let refused = inbox_capability_action(&app, inbox, tried).await;
+                        assert_eq!(refused, StatusCode::FORBIDDEN, "{request}");
+                    }
+                    continue;
+                }
+                assert_eq!(cards.len(), 1, "{request}");
+                assert_eq!(cards[0]["action_ref"]["action_id"], approve.as_str());
+                assert_eq!(cards[0]["body"], format!("\"Reader\" {says}"));
+            }
+            assert_eq!(*runtime.pending.lock().await, [request.as_str()]);
+            let answered = inbox_capability_action(&app, asker, &approve).await;
+            assert_eq!(answered, StatusCode::OK);
+            assert_eq!(runtime.granted.lock().await.last(), Some(&request));
+        }
+    }
+}
+
 /// One person opens an app from Home, and it asks for the folder of another.
 /// The owner of the folder sees and answers that, as an admin and as a guest.
 /// Who opened the app reads that it waits, and has nothing to press.
@@ -809,12 +888,14 @@ async fn test_wallet_approval_journey_creates_request_reviews_in_inbox_and_signs
         WalletProviderOperationV2::RequestApproval {
             account_id: account_id.to_string(),
             chain_namespace: "eip155:20".to_string(),
-            intent: "capability_grant".to_string(),
-            resource: "elastos://wallet/eip155:20/sign/capability_grant".to_string(),
+            intent: "browser_personal_sign".to_string(),
+            resource: "elastos://wallet/eip155:20/sign/browser_personal_sign".to_string(),
             reason: "Documents publish approval".to_string(),
             payload: json!({
-                "schema": "elastos.wallet.capability-request/v1",
-                "requested_by": "documents",
+                "schema": "elastos.browser.wallet-signature-request/v1",
+                "method": "personal_sign",
+                "address": managed_json["accounts"][0]["address"],
+                "message": "Publish this document",
             }),
             expires_at: crate::auth::now_ts().saturating_add(WALLET_APPROVAL_REQUEST_TTL_SECS),
         },
@@ -884,6 +965,7 @@ async fn test_wallet_approval_journey_creates_request_reviews_in_inbox_and_signs
         &json!({
             "request_id": request_id,
             "reason": "Approved in Wallet",
+            "review_hash": request_json["approval_request"]["payload_hash"],
         }),
     );
     let approved = app
@@ -898,8 +980,8 @@ async fn test_wallet_approval_journey_creates_request_reviews_in_inbox_and_signs
                 .header("x-elastos-home-token", wallet_token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"reason":"Approved in Wallet","step_up_token":"{}"}}"#,
-                    approval_token
+                    r#"{{"reason":"Approved in Wallet","step_up_token":"{}","review_hash":{}}}"#,
+                    approval_token, request_json["approval_request"]["payload_hash"]
                 )))
                 .unwrap(),
         )
@@ -1123,6 +1205,7 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
         &json!({
             "request_id": request_id,
             "reason": "Approved in Wallet",
+            "review_hash": request_json["approval_request"]["payload_hash"],
         }),
     );
     let approved = app
@@ -1137,8 +1220,8 @@ async fn test_btc_wallet_approval_journey_reviews_in_inbox_and_signs() {
                 .header("x-elastos-home-token", wallet_token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"reason":"Approved in Wallet","step_up_token":"{}"}}"#,
-                    approval_token
+                    r#"{{"reason":"Approved in Wallet","step_up_token":"{}","review_hash":{}}}"#,
+                    approval_token, request_json["approval_request"]["payload_hash"]
                 )))
                 .unwrap(),
         )
@@ -1328,4 +1411,24 @@ fn test_wallet_activity_summary_preserves_approval_and_late_receipt() {
         summary["transaction_hash"],
         request["signed_result"]["transaction_hash"]
     );
+}
+
+/// A payment that Home signed counts as sent once the chain answered for it.
+/// Until then its hash goes to Wallet under a name of its own.
+#[test]
+fn test_wallet_activity_summary_calls_a_signed_payment_sent_once_the_chain_answered() {
+    let hash = format!("0x{}", "a".repeat(64));
+    let mut request = json!({"request_id":"fixture", "status":"completed", "intent":"transaction_intent",
+        "requested_by_actor":"browser", "resource":"elastos://transaction", "reason":"Pay",
+        "account_id":"fixture", "address":"0xabc", "created_at":10, "expires_at":20, "completed_at":15,
+        "proof_type":"managed_evm", "signed_result":{"transaction_hash":hash, "signed_transaction":"0x02"}});
+    let summary =
+        |request: &Value| serde_json::to_value(system_wallet_approval_summary(request).unwrap());
+    let signed = summary(&request).unwrap();
+    assert_eq!(signed["transaction_hash"], Value::Null);
+    assert_eq!(signed["signed_transaction_hash"], hash.as_str());
+    request["validated_chain_outcome"] = json!({"transaction_hash":hash});
+    let sent = summary(&request).unwrap();
+    assert_eq!(sent["transaction_hash"], hash.as_str());
+    assert_eq!(sent["signed_transaction_hash"], Value::Null);
 }

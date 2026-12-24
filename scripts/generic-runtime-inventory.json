@@ -435,6 +435,11 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/api/gateway_wallet_review.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/api/handlers/capability.rs",
       "name": "elacity-sdk",
       "slice": 3

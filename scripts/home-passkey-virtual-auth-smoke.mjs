@@ -28,6 +28,7 @@ import { censusBrowserViewerReload, diagnoseBrowserViewerReload, readBrowserView
 import { runBrowserOperatorJourney } from "./lib/browser-journey-operator.mjs";
 import { qualificationOptions, createQualificationHarness, createQualificationCancellation, qualificationInteraction } from "./lib/browser-qualification-observer.mjs";
 import { readSystemUpdateState } from "./lib/system-update-observer.mjs";
+import { keptByUpdates } from "./lib/update-hop-kept.mjs";
 import { launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 import { cleanupVirtualPasskey, shouldRetainVirtualAuthProfile, retainedFirstOwnerProfileMessage,
@@ -619,7 +620,6 @@ function parseAppMatrixTargets(raw) {
     "chat-room",
     "wallet",
     "library",
-    "archive-manager",
     "marketplace",
     "browser",
     "documents",
@@ -4454,6 +4454,23 @@ async function systemWallet(token) {
   return { status: response.status, body: await response.json().catch(() => null) };
 }
 
+// A request that an app's own page sends, with that app's token.
+async function appRequest(path, token, body) {
+  const response = await fetch("http://localhost:8090/api/apps/" + path, {
+    method: body === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers: { origin: "null", "sec-fetch-site": "cross-site", "content-type": "application/json", "x-elastos-home-token": token },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: await response.json().catch(() => null) };
+}
+
+// System's own reads and its switch for guest accounts, with System's token.
+async function systemGuests(token, enabled) {
+  const { status, body } = enabled === undefined ? await appRequest("system/summary", token)
+    : await appRequest("system/access/guest-registration", token, { enabled });
+  return { status, allowed: (enabled === undefined ? body?.access : body)?.guest_registration_enabled };
+}
+
 // Use the installed Home's terminal approval flow in the isolated hop. Only
 // the virtual owner can approve this request. Keep all key material in memory.
 async function wrapUpdateRecoveryKey(page, passphrase) {
@@ -4546,7 +4563,7 @@ async function checkSystemUpdate(page, passkey) {
     // Home asks the virtual authenticator for the owner's step-up proof.
     await frame.locator("#runtime-update-apply").evaluate((button) => button.click());
   };
-  let same_passkey, same_principal, binding, root, preference, wallet_account_sha256;
+  let same_passkey, same_principal, binding, root, preference, wallet_account_sha256, guests_allowed, messages_sha256;
   const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? HOME_PASSPHRASE : null;
   const sameAccount = async (message) => {
     const refreshed = await refreshCurrentHomeToken(page);
@@ -4563,6 +4580,15 @@ async function checkSystemUpdate(page, passkey) {
   // loads the page and types the passphrase. Returns whether that was needed.
   let unlocks = 0, passphraseSet = false, pageLoads = 0;
   page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) pageLoads += 1; });
+  // Home's page loads itself anew when it learns that Home is locked. What was asked in that moment is asked again.
+  const unlessLoading = async (ask) => {
+    try {
+      return await ask();
+    } catch (error) {
+      if (/Execution context was destroyed|interrupted by another navigation|ERR_ABORTED/.test(error.message)) return null;
+      throw error;
+    }
+  };
   // What a locked Home answers when asked for its apps. Null: it is not locked.
   const lockedHomeAnswer = async () => {
     await page.waitForLoadState("domcontentloaded");
@@ -4604,6 +4630,16 @@ async function checkSystemUpdate(page, passkey) {
     if (refused.status === 423 && refused.body?.code === "home_locked") unlocks += 1;
     return true;
   };
+  // Home may not answer in its first moment. Until its owner has unlocked it, the page can show no window.
+  // A page that stays like that says which of its own files Home refused.
+  const missed = [];
+  page.on?.("response", (answer) => {
+    const { pathname } = new URL(answer.url());
+    if (answer.status() >= 400 && /^\/(home|apps)\//.test(pathname)) missed.push([Math.round(performance.now()), answer.status(), pathname]);
+  });
+  page.on?.("requestfailed", (request) => missed.push([Math.round(performance.now()), "no answer", new URL(request.url()).pathname]));
+  const stillLocked = async () => ({ controller: "ready", home: await unlessLoading(() => page.evaluate(() => ({ ...document.body?.dataset }))),
+    now: Math.round(performance.now()), missed: missed.slice(-40) });
   const wasLocked = (name) => {
     assert(unlocks > 0, `Home did not refuse its apps before the owner unlocked it at ${name}`);
     unlocks = 0;
@@ -4634,6 +4670,7 @@ async function checkSystemUpdate(page, passkey) {
     const sample = async () => {
       if (!existsSync(ready)) return { controller: "pending" };
       if (!unlocked) unlocked = await unlockAfterRestart();
+      if (passphraseSet && !unlocked) return stillLocked();
       if (!opened && !capsuleFrameForTarget(page, "system")) {
         // openDesktopAppWindow would navigate back to Home from another page.
         await verifyHome();
@@ -4674,6 +4711,49 @@ async function checkSystemUpdate(page, passkey) {
     assert(found === wallet_account_sha256, `Home changed the wallet account at ${name}`);
     return token;
   };
+  // A permission that only the owner gives: other people may make an account on this Home.
+  // It is off in a new Home. The owner turns it on once, on the published release.
+  const checkGuests = async (name, token, turnOn) => {
+    if (turnOn) {
+      assert((await systemGuests(token)).allowed === false, "A new Home already lets other people make an account");
+      const saved = await systemGuests(token, true);
+      assert(saved.allowed === true, "Home did not save the owner's permission for guests", { status: saved.status });
+    }
+    guests_allowed = (await systemGuests(token)).allowed === true;
+    assert(guests_allowed, `Home lost the owner's permission for guests at ${name}`);
+  };
+  // What the person wrote in Chat's own room on this Home. It needs no other Home. The room has lines of its own too.
+  const sentMessages = [];
+  const checkMessages = async (name, token, write) => {
+    const launched = await browserApi(page, token, "/api/apps/home/launch",
+      { method: "POST", body: { target: "chat-room", query: { home_origin: new URL(HOME_URL).origin } } });
+    const chat = launched.ok && launchTokenFromRoute(launched.body?.route || "");
+    assert(chat, `Home did not open Chat at ${name}`, { status: launched.status });
+    const ask = (path, body) => appRequest("chat-room/" + path, chat, body);
+    assert((await ask("session/start", {})).status === 200, `Chat did not open its room at ${name}`);
+    for (const text of write ? ["First message before the update.", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d."] : []) {
+      const sent = await ask("objects/send", { request_id: "upgrade:" + randomUUID(), body: text });
+      assert(sent.status === 200 && sent.body?.seq > 0, "Chat did not keep a message", { status: sent.status });
+      sentMessages.push(sent.body.seq);
+    }
+    const { status, body } = await ask("poll", { since: 0, mark_read: false });
+    const kept = (body?.objects || []).filter((row) => sentMessages.includes(row.seq)).map((row) => [row.seq, row.sender, row.body, row.created_at]);
+    assert(status === 200 && kept.length === 2, `Chat did not show the person's two messages at ${name}`, { status, shown: kept.length });
+    const found = createHash("sha256").update(JSON.stringify(kept)).digest("hex");
+    messages_sha256 ??= found;
+    assert(found === messages_sha256, `Chat changed the person's messages at ${name}`);
+  };
+  // The person's contact, and what the person allowed and refused the apps.
+  const kept = keptByUpdates({ page, folder: process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT || "", request: appRequest });
+  const launcher = (name, token) => Object.assign(async (target) => {
+    const launched = await browserApi(page, token, "/api/apps/home/launch",
+      { method: "POST", body: { target, query: { home_origin: new URL(HOME_URL).origin } } });
+    const { attach_kind, opening, route } = launched.body || {};
+    // An app that Home draws itself has no page and no token. Home's page asks for its screen by this opening.
+    const app = launched.ok && (attach_kind === "component" && opening ? { opening } : launchTokenFromRoute(route || ""));
+    assert(app, `Home did not open ${target} at ${name}`, { status: launched.status, code: launched.body?.code });
+    return app;
+  }, { home: (path) => browserApi(page, token, path) });
   const checkData = async (name, token) => {
     const initial = name === "before";
     if (passphraseSet) wasLocked(name);
@@ -4705,6 +4785,7 @@ async function checkSystemUpdate(page, passkey) {
     const system = await openDesktopAppWindow(page, "system");
     // Before the export, so that the first Recovery Kit is newer than the account.
     const systemToken = await checkWallet(name, system);
+    await checkGuests(name, systemToken, initial);
     const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, material) => {
       if (initial) [root, binding] = [currentRoot, material];
       // Only this in-memory binding holds the original recovery material.
@@ -4728,13 +4809,43 @@ async function checkSystemUpdate(page, passkey) {
       assert(await unlockAfterRestart(), "Home stayed open after the owner set a passphrase");
       wasLocked(name);
       passphraseSet = true;
-      await sameAccount("Home lost the account while wrapping the recovery key");
+      token = await sameAccount("Home lost the account while wrapping the recovery key");
     }
+    // Home opens an app only from its own release's page, so after the update the person loads that one first.
+    await checkMessages(name, token, initial);
+    const others = await kept.check(name, launcher(name, token));
     await checkWallet(name, await openDesktopAppWindow(page, "system"));
     shownFrame = null;
     record("data-" + name, { ...preference, localhost_file_sha256: sha, wallet_account_sha256, same_passkey,
-      same_principal, recovery_binding_matches, root_encrypted });
+      same_principal, recovery_binding_matches, root_encrypted, guests_allowed, messages_sha256, ...others });
     return summary;
+  };
+  // A signed release whose Home never becomes ready. The owner approves it and then does nothing:
+  // Home comes back on the release before, and System says so. A Home with a passphrase comes back
+  // locked, as after any start; its owner unlocks it and opens System.
+  const neverReady = async (name, current) => {
+    const sentence = process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY;
+    if (!sentence) return;
+    await reach(name + "-offer", offered("never-ready", current, SYSTEM_UPDATE_NEXT),
+      "System did not offer the release that never becomes ready", 420);
+    await approve();
+    const checked = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
+    let unlocked = false, opened = false;
+    const returned = await observe(name, (state) => state.shown && state.can_apply
+      && state.current_version === current && state.installed_version === current && state.status === sentence,
+    "System did not say that the release before is back", 420, async () => {
+      if (!existsSync(checked)) return { controller: "pending" };
+      if (!unlocked) unlocked = await unlockAfterRestart();
+      if (passphraseSet && !unlocked) return stillLocked();
+      if (!opened && !capsuleFrameForTarget(page, "system")) {
+        await waitForSignedHome(page, 60_000);
+        opened = true;
+        await openDesktopAppWindow(page, "system");
+      }
+      return read();
+    });
+    record(name, returned);
+    await checkData(name, await sameAccount("Home lost the account when it returned by itself"));
   };
   await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
@@ -4762,6 +4873,11 @@ async function checkSystemUpdate(page, passkey) {
         await reach(name + "-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
           "Home did not offer the same upgrade after " + name);
       }
+    }
+    await neverReady("never-ready-first", SYSTEM_UPDATE_CURRENT);
+    if (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY) {
+      await reach("never-ready-first-again", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
+        "Home did not offer the good update after the broken one", 240);
     }
     await waitForRunner("retry");
     await approve();
@@ -4836,11 +4952,13 @@ async function checkSystemUpdate(page, passkey) {
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
+  await neverReady("never-ready", SYSTEM_UPDATE_NEW);
   if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
     await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
       "System did not offer the next release after Undo", 420);
     await approve();
-    await checkData("crash", await reopen("crash", "Home did not recover after the update stopped"));
+    const token = await reopen("crash", "Home did not recover after the update stopped");
+    record("contact-message", await checkData("crash", token).then(() => kept.message(launcher("crash", token))));
   }
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };
@@ -5048,10 +5166,7 @@ async function checkShellSwitchJourney(page, homeToken) {
   };
   const captureResponse = (response) => {
     const url = response.url();
-    if (
-      url.includes("/api/apps/home/active-shell") ||
-      url.includes("/api/apps/home-cli/terminal/")
-    ) {
+    if (url.includes("/api/apps/home/active-shell")) {
       shellResponses.push({
         method: response.request().method(),
         status: response.status(),
@@ -5115,11 +5230,7 @@ async function checkShellSwitchJourney(page, homeToken) {
     markStage("shell-switch:load-home-cli");
     await page.goto(HOME_URL, { waitUntil: "domcontentloaded" });
     await waitForSignedHome(page);
-    const cliFrame = await waitForCapsuleFrame(page, "home-cli");
-    await cliFrame.waitForFunction(() => (
-      document.body?.dataset?.runtimeTerminal === "attached" &&
-      document.querySelector("#xterm-terminal")?.hidden === false
-    ), null, { timeout: 20_000 });
+    const terminal = await waitForTerminalView(page);
     const cliRoot = await page.evaluate(() => {
       const root = document.querySelector("#active-shell-root");
       const rect = root?.getBoundingClientRect();
@@ -5128,6 +5239,7 @@ async function checkShellSwitchJourney(page, homeToken) {
         root: rect ? { top: rect.top, left: rect.left, width: rect.width, height: rect.height } : null,
         viewport: { width: window.innerWidth, height: window.innerHeight },
         frame_src: document.querySelector("#active-shell-frame")?.getAttribute("src") || "",
+        view_app: document.querySelector("#home-view-frame")?.dataset?.app || "",
         root_hidden: root?.hidden !== false,
         host_gui_dom_present: Boolean(document.querySelector(
           "#desktop, .desktop-backdrop, .toolbar, .desktop-workspace, .taskbar, #launcher, #window-template",
@@ -5135,13 +5247,6 @@ async function checkShellSwitchJourney(page, homeToken) {
         unlock_visible: document.querySelector("#home-unlock")?.hidden === false,
       };
     });
-    const cliState = await cliFrame.evaluate(() => ({
-      // window.origin is the effective origin — "null" inside the opaque
-      // sandbox — while location.origin would echo the Home URL either way.
-      origin: window.origin,
-      runtime_terminal: document.body?.dataset?.runtimeTerminal || "",
-      terminal_visible: document.querySelector("#xterm-terminal")?.hidden === false,
-    }));
     assert(cliRoot.root && !cliRoot.root_hidden, "Home CLI root was not visible", cliRoot);
     assert(
       Math.abs(cliRoot.root.top) <= 1 &&
@@ -5153,15 +5258,18 @@ async function checkShellSwitchJourney(page, homeToken) {
     );
     assert(!cliRoot.host_gui_dom_present, "trusted Home host contained Home GUI DOM", cliRoot);
     assert(!cliRoot.unlock_visible, "Home unlock prompt remained visible behind Home CLI", cliRoot);
-    assert(cliRoot.frame_src.includes("/apps/home-cli/"), "Home CLI was not the active root", cliRoot);
-    assert(cliState.origin !== new URL(HOME_URL).origin, "Home CLI reused the trusted Home origin", cliState);
-    assert(cliState.runtime_terminal === "attached" && cliState.terminal_visible, "Home CLI terminal was not ready", cliState);
+    assert(cliRoot.view_app === "home-cli", "Home CLI was not the active root", cliRoot);
+    // A sealed view has no document of its own, so nothing of it runs in Home's page.
+    assert(!cliRoot.frame_src.includes("/apps/"), "a page was loaded behind Home CLI", cliRoot);
+    assert(!capsuleFrameForTarget(page, "home-cli"), "Home CLI still has a page", {
+      frames: page.frames().map((frame) => frame.url()),
+    });
     assert(!capsuleFrameForTarget(page, "home-gui"), "Home GUI remained loaded behind Home CLI", {
       frames: page.frames().map((frame) => frame.url()),
     });
 
     markStage("shell-switch:cli-switch-home-gui");
-    await pressHomeCliKey(cliFrame, "q");
+    await terminal.getByRole("button", { name: "Desktop", exact: true }).click();
     try {
       await page.waitForFunction(() => (
         document.body?.dataset?.homeStatus === "ready" &&
@@ -5185,11 +5293,7 @@ async function checkShellSwitchJourney(page, homeToken) {
             })).catch(() => null),
           };
         }).catch((detailError) => ({ error: detailError.message || String(detailError) })),
-        cli: await cliFrame.evaluate(() => ({
-          body: { ...(document.body?.dataset || {}) },
-          terminal_text_tail: document.querySelector("#xterm-terminal")?.textContent?.slice(-3000) || "",
-          fallback_text_tail: document.querySelector("#terminal-output")?.textContent?.slice(-3000) || "",
-        })).catch((detailError) => ({ error: detailError.message || String(detailError) })),
+        cli: await terminalViewText(page),
         frames: page.frames().map((frame) => redactSensitiveString(frame.url())),
         console: [...shellConsole],
         page_errors: [...shellPageErrors],
@@ -5250,8 +5354,8 @@ async function checkShellSwitchJourney(page, homeToken) {
       "Home GUI did not restore as the root shell",
       restored,
     );
-    assert(!capsuleFrameForTarget(page, "home-cli"), "Home CLI remained loaded behind Home GUI", {
-      frames: page.frames().map((frame) => frame.url()),
+    assert(!await terminal.isVisible(), "Home CLI remained on the screen behind Home GUI", {
+      text: await terminalViewText(page),
     });
 
     markStage("shell-switch:direct-home-cli");
@@ -5263,45 +5367,39 @@ async function checkShellSwitchJourney(page, homeToken) {
     switchedToCli = true;
     await page.goto(HOME_URL, { waitUntil: "domcontentloaded" });
     await waitForSignedHome(page);
-    const directCliFrame = await waitForCapsuleFrame(page, "home-cli");
-    await directCliFrame.waitForFunction(() => (
-      document.body?.dataset?.runtimeTerminal === "attached" &&
-      document.querySelector("#xterm-terminal")?.hidden === false
-    ), null, { timeout: 20_000 });
+    await waitForTerminalView(page);
 
     markStage("shell-switch:cli-home-tabs");
-    await directCliFrame.waitForFunction(() => (
-      /Home\s+Inbox\s+People\s+Apps\s+System/.test(document.querySelector("#xterm-terminal")?.textContent || "")
-    ), null, { timeout: 20_000 });
-    const cliHome = await directCliFrame.evaluate(() => ({
-      offers_native_chat: (document.querySelector("#xterm-terminal")?.textContent || "").includes("Chat [ready]"),
-    }));
+    await typeTerminalCommand(page, "help");
+    for (const command of ["home", "inbox", "people", "apps", "system"]) {
+      await terminal.getByRole("cell", { name: command, exact: true }).waitFor({ state: "visible", timeout: 20_000 });
+    }
+    const cliHome = { offers_native_chat: (await terminalViewText(page)).includes("Chat [ready]") };
     assert(!cliHome.offers_native_chat, "Home CLI still offers the native #general Chat", cliHome);
 
     markStage("shell-switch:cli-browser-boundary");
-    await pressHomeCliKey(directCliFrame, "b");
+    await typeTerminalCommand(page, "browser");
+    await terminal.getByRole("button", { name: "Open Browser", exact: true }).waitFor({ state: "visible", timeout: 20_000 });
     await page.waitForTimeout(500);
     const browserBoundary = {
       host: await page.evaluate(() => ({
         body: { ...document.body.dataset },
         frame_src: document.querySelector("#active-shell-frame")?.getAttribute("src") || "",
+        view_app: document.querySelector("#home-view-frame")?.dataset?.app || "",
         host_gui_dom_present: Boolean(document.querySelector(
           "#desktop, .desktop-backdrop, .toolbar, .desktop-workspace, .taskbar, #launcher, #window-template",
         )),
       })),
-      cli: await directCliFrame.evaluate(() => ({
-        runtime_terminal: document.body?.dataset?.runtimeTerminal || "",
-        terminal_text_tail: (document.querySelector("#xterm-terminal")?.textContent || "").slice(-2000),
-      })),
+      cli: await terminalViewText(page),
       gui_frame_present: Boolean(capsuleFrameForTarget(page, "home-gui")),
     };
-    assert(browserBoundary.host.frame_src.includes("/apps/home-cli/"), "CLI Browser action replaced the root shell", browserBoundary);
+    assert(browserBoundary.host.view_app === "home-cli", "CLI Browser action replaced the root shell", browserBoundary);
     assert(!browserBoundary.host.host_gui_dom_present, "CLI Browser action instantiated Home GUI DOM", browserBoundary);
     assert(!browserBoundary.gui_frame_present, "CLI Browser action loaded Home GUI", browserBoundary);
 
     return {
       shell_options: shellOptions,
-      cli_root: { fills_viewport: true, origin: cliState.origin, terminal_ready: true },
+      cli_root: { fills_viewport: true, sealed: true, terminal_ready: true },
       restored,
       cli_home: cliHome,
       browser_boundary: browserBoundary,
@@ -5321,36 +5419,22 @@ async function checkShellSwitchJourney(page, homeToken) {
   }
 }
 
-async function homeCliXtermTextarea(frame) {
-  await frame.locator("#xterm-terminal").click();
-  const textarea = frame.locator("#xterm-terminal textarea").first();
-  await textarea.waitFor({ state: "attached", timeout: 5_000 });
-  await textarea.focus();
-  return textarea;
+// Terminal is a sealed app: Home's own page draws its screen.
+async function waitForTerminalView(page) {
+  const terminal = page.locator('#home-view-frame[data-app="home-cli"]');
+  await terminal.getByLabel("Type a command, or help").waitFor({ state: "visible", timeout: 60_000 });
+  return page.locator("#home-view-frame");
 }
 
-async function pressHomeCliKey(frame, key) {
-  try {
-    const textarea = await homeCliXtermTextarea(frame);
-    await textarea.press(key);
-  } catch (error) {
-    error.details = {
-      ...(error.details || {}),
-      home_cli_keypress: await frame.evaluate(() => ({
-        url: window.location.href,
-        body: { ...(document.body?.dataset || {}) },
-        terminal_text_tail: document.querySelector("#xterm-terminal")?.textContent?.slice(-2000) || "",
-        fallback_text_tail: document.querySelector("#terminal-output")?.textContent?.slice(-2000) || "",
-        textarea_present: Boolean(document.querySelector("#xterm-terminal textarea")),
-      })).catch((detailError) => ({ error: detailError.message || String(detailError) })),
-    };
-    throw error;
-  }
+async function typeTerminalCommand(page, text) {
+  const field = page.locator("#home-view-frame").getByLabel("Type a command, or help");
+  await field.fill(text);
+  await field.press("Enter");
 }
 
-async function typeHomeCliText(frame, text) {
-  const textarea = await homeCliXtermTextarea(frame);
-  await textarea.pressSequentially(text);
+async function terminalViewText(page) {
+  return page.evaluate(() => (document.querySelector("#home-view-frame")?.textContent || "").slice(-3000))
+    .catch((detailError) => detailError.message || String(detailError));
 }
 
 async function checkBrowserViewerPreflight(page) {

@@ -4292,9 +4292,7 @@ impl App {
                 Some(REQUEST_DEADLINE_MS),
             )
             .await
-            .map_err(|error| {
-                contact_failure_message(&error, "DID could not be copied. Try again.")
-            });
+            .map_err(|error| contact_failure_message(&error, "ID could not be copied. Try again."));
             if app.home_token() != request_token || app.participant_card_opening.get() != opening {
                 app.participant_profile_copying.set(false);
                 app.refresh_open_participant_card();
@@ -4305,8 +4303,8 @@ impl App {
                     write_home_clipboard(
                         "elastosChatCopyProfileId",
                         &response.profile_id,
-                        "Open Chat from Home to copy a DID.",
-                        "DID could not be copied. Try again.",
+                        "Open Chat from Home to copy an ID.",
+                        "ID could not be copied. Try again.",
                     )
                     .await
                 }
@@ -4318,7 +4316,7 @@ impl App {
                     *app.participant_card_notice.borrow_mut() = Some((
                         current.relationship,
                         copied
-                            .map(|()| "DID copied.".to_string())
+                            .map(|()| "ID copied.".to_string())
                             .unwrap_or_else(|error| error),
                     ));
                 }
@@ -6339,7 +6337,7 @@ fn external_link_attributes(
         attributes.extend([
             ("role", "link".to_string()),
             ("tabindex", "0".to_string()),
-            ("aria-label", format!("Add by DID in People: {url}")),
+            ("aria-label", format!("Add by ID in People: {url}")),
         ]);
     } else if shell_mode {
         let label = match title.map(str::trim).filter(|title| !title.is_empty()) {
@@ -8323,7 +8321,7 @@ mod tests {
             };
             assert_eq!(*text, did);
             assert!(attributes.iter().all(|(name, _)| *name != "href"));
-            assert!(attributes.contains(&("aria-label", format!("Add by DID in People: {did}"))));
+            assert!(attributes.contains(&("aria-label", format!("Add by ID in People: {did}"))));
         }
     }
 
@@ -11063,10 +11061,13 @@ mod participant_card_tests {
     #[test]
     fn contact_errors_trust_only_public_refusals_and_name_the_action() {
         for (error, expected) in [
-            ("request failed: 400 That isn't a DID.", "That isn't a DID."),
             (
-                "request failed: 409 That's your own DID.",
-                "That's your own DID.",
+                "request failed: 400 That isn't a person's ID.",
+                "That isn't a person's ID.",
+            ),
+            (
+                "request failed: 409 That's your own ID.",
+                "That's your own ID.",
             ),
             (
                 "request failed: 500 private diagnostic",
@@ -11084,11 +11085,8 @@ mod participant_card_tests {
             );
         }
         assert_eq!(
-            super::contact_failure_message(
-                "Failed to fetch",
-                "DID could not be copied. Try again."
-            ),
-            "DID could not be copied. Try again."
+            super::contact_failure_message("Failed to fetch", "ID could not be copied. Try again."),
+            "ID could not be copied. Try again."
         );
     }
 

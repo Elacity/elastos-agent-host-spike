@@ -9,7 +9,7 @@
 
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -265,18 +265,37 @@ fn running(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// The data folder of the account whose own folder is `root`.
+fn data_in(root: &Path) -> PathBuf {
+    root.join(if cfg!(target_os = "macos") {
+        "Library/Application Support/elastos"
+    } else {
+        ".local/share/elastos"
+    })
+}
+
+fn files_in(folder: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files_in(&entry.path(), found);
+        } else if kind.is_file() {
+            found.insert(entry.path(), fs::read(entry.path()).unwrap());
+        }
+    }
+}
+
 /// Install the built Runtime, start its Home, approve a signed release whose
 /// Runtime runs `start`, and return how long the previous Home took to return.
 /// With `interrupt`, the owner presses Ctrl+C while that release starts, reads
-/// the terminal and runs the command it names.
-async fn update_to(start: &str, interrupt: bool) -> Duration {
+/// the terminal and runs the command it names. With `copy`, the owner then takes
+/// a copy of the whole data folder to another place and opens it there, first
+/// while the journal of that update is still beside the program.
+async fn update_to(start: &str, interrupt: bool, copy: bool) -> Duration {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
-    let data = if cfg!(target_os = "macos") {
-        root.join("Library/Application Support/elastos")
-    } else {
-        root.join(".local/share/elastos")
-    };
+    let data = data_in(&root);
     let binary = root.join(".local/bin/elastos");
     let runtime = fs::read(env!("CARGO_BIN_EXE_elastos")).unwrap();
     private(&binary, &runtime, 0o755);
@@ -373,13 +392,13 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
         private(path, bytes, 0o600);
     }
 
-    let open_home = |terminal: &str| {
+    let open_home = |account: &Path, terminal: &str| {
         let log = root.join(terminal);
         let output = fs::File::create(&log).unwrap();
         let child = Command::new(&binary)
             .args(["home", "--browser", "--no-open"])
             .env_clear()
-            .env("HOME", &root)
+            .env("HOME", account)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("TMPDIR", &root)
             .env("ELASTOS_CARRIER_NETWORK", "direct")
@@ -394,10 +413,10 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
         Home {
             child,
             log,
-            data: data.clone(),
+            data: data_in(account),
         }
     };
-    let mut home = open_home("controller.log");
+    let mut home = open_home(&root, "controller.log");
     let before = home.wait("ready", Duration::from_secs(300));
     assert_eq!(before.current_version, version);
     // The failed update must leave every one of these files as it is now.
@@ -426,8 +445,9 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
         std::thread::sleep(Duration::from_millis(20));
     }
     let started = Instant::now();
+    let journal = binary.with_file_name(".elastos.update-journal.json");
+    let open_update = fs::read(&journal).unwrap();
     if interrupt {
-        let journal = binary.with_file_name(".elastos.update-journal.json");
         while !fs::read_to_string(&journal).is_ok_and(|text| text.contains("candidate_running")) {
             assert!(Instant::now() < deadline, "{}", home.evidence());
             std::thread::sleep(Duration::from_millis(20));
@@ -446,7 +466,7 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
             ),
             "{terminal}"
         );
-        home = open_home("next-controller.log");
+        home = open_home(&root, "next-controller.log");
     }
     let after = home.wait("restored", READY_TIMEOUT + Duration::from_secs(180));
     let elapsed = started.elapsed();
@@ -519,6 +539,51 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
     eprintln!("20 Home pages during {saves} saves: refused {refused:?}");
     assert!(saves >= 20 && refused.is_empty(), "{}", home.evidence());
     home.stop();
+    if copy {
+        let place = root.join("another account");
+        let brought = data_in(&place);
+        fs::create_dir_all(brought.parent().unwrap()).unwrap();
+        let mut copied = Command::new("cp");
+        copied.arg("-Rp").args([&data, &brought]);
+        assert!(copied.status().unwrap().success());
+        let files = |folder: &Path| {
+            let mut found = BTreeMap::new();
+            files_in(folder, &mut found);
+            found
+        };
+        let old_place = files(&data);
+        let as_copied = files(&brought);
+        private(&journal, &open_update, 0o600);
+        let mut refused = open_home(&place, "refused.log");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while refused.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{}", refused.evidence());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!refused.child.wait().unwrap().success());
+        let terminal = fs::read_to_string(&refused.log).unwrap();
+        let open = format!("An update is still open from {}", data.display());
+        assert!(terminal.contains(&open), "{terminal}");
+        assert!(files(&brought) == as_copied, "the copy was changed");
+        assert_eq!(fs::read(&journal).unwrap(), open_update);
+        fs::remove_file(&journal).unwrap();
+        for terminal in ["brought.log", "again.log"] {
+            let mut home = open_home(&place, terminal);
+            let ready = home.wait("ready", Duration::from_secs(300));
+            assert_eq!(ready.current_version, version);
+            home.stop();
+        }
+        let receipt = fs::read(brought.join("update-controller/receipt.json")).unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["data_dir"], json!(brought));
+        let user_file = brought.join("state/written-by-the-owner");
+        assert_eq!(fs::read(user_file).unwrap(), b"kept");
+        assert!(files(&data) == old_place, "the old place was changed");
+        // The Home in the old place still opens too.
+        let mut home = open_home(&root, "old-place.log");
+        home.wait("ready", Duration::from_secs(300));
+        home.stop();
+    }
     server.close().await;
     elapsed
 }
@@ -527,15 +592,15 @@ async fn update_to(start: &str, interrupt: bool) -> Duration {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy() {
     // A crash is seen at once; it does not wait for the readiness deadline.
-    let died = update_to("exit 1", false).await;
+    let died = update_to("exit 1", false, true).await;
     eprintln!("a release that dies: previous Home back after {died:?}");
     assert!(died < READY_TIMEOUT / 2, "crash rollback took {died:?}");
 
     // This release stays alive, ignores a polite stop and never serves Home.
     let hangs = "trap '' TERM\nwhile :; do sleep 1; done";
-    let interrupted = update_to(hangs, true).await;
+    let interrupted = update_to(hangs, true, false).await;
     eprintln!("Ctrl+C and a new start: previous Home back after {interrupted:?}");
-    let hung = update_to(hangs, false).await;
+    let hung = update_to(hangs, false, false).await;
     eprintln!("a release that hangs: previous Home back after {hung:?}");
     assert!(
         hung >= READY_TIMEOUT - Duration::from_secs(5),

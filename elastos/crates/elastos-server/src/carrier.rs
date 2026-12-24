@@ -75,12 +75,14 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const DID_MESSAGE_TARGET: &str = "did-message";
 #[path = "carrier_bundle_transfer.rs"]
 mod bundle_transfer;
-pub(crate) use bundle_transfer::FETCHED_OTHER_FILES;
+pub(crate) use bundle_transfer::{offered, FETCHED_OTHER_FILES};
 #[path = "carrier_content_stream.rs"]
 mod content_stream;
 pub use content_stream::{receive_content_stream, request_content_stream};
 #[path = "carrier_file.rs"]
 mod file_transfer;
+#[path = "carrier_module.rs"]
+pub mod module_link;
 #[path = "carrier_peer_receive.rs"]
 mod peer_receive;
 #[path = "carrier_peer_route.rs"]
@@ -789,11 +791,16 @@ pub struct CarrierNode {
     ticket_lookup: MemoryLookup,
     relay_server: Option<iroh_relay::server::Server>,
     relay_pin: Option<iroh::RelayUrl>,
+    /// The Home whose chosen connection module carries this node's packets.
+    module_home: Option<PathBuf>,
 }
 
 impl CarrierNode {
     pub(crate) async fn shutdown(self) {
-        let (tasks, gossip) = self.gossip_state.lock().await.close();
+        let ((tasks, gossip), home) = {
+            let mut state = self.gossip_state.lock().await;
+            (state.close(), state.publication_root.clone())
+        };
         for task in tasks {
             task.abort();
             let _ = task.await;
@@ -806,6 +813,10 @@ impl CarrierNode {
             Err(_) => tracing::warn!("carrier gossip did not shut down in time; dropping it"),
         }
         self.endpoint.close().await;
+        crate::api::gateway::forget_served_browser_pages(&home).await;
+        if let Some(home) = self.module_home {
+            crate::connection_module::finish(&home).await;
+        }
         if let Some(server) = self.relay_server {
             if let Err(error) = server.shutdown().await {
                 tracing::warn!("Carrier relay shutdown: {error:#}");
@@ -1900,7 +1911,7 @@ fn endpoint_addr_for_network(
         return Ok(addr);
     }
     let mut next = addr;
-    next.addrs.retain(|transport| transport.is_ip());
+    next.addrs.retain(module_link::is_direct);
     anyhow::ensure!(
         !next.addrs.is_empty(),
         "direct-only Carrier has no IP route to the peer"
@@ -1998,7 +2009,7 @@ fn retain_network_ticket_endpoints(
 
 fn published_direct_endpoint_addr(addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
     let mut next = addr;
-    next.addrs.retain(|transport| transport.is_ip());
+    next.addrs.retain(module_link::is_direct);
     next
 }
 
@@ -2016,7 +2027,7 @@ pub(crate) fn exported_endpoint_addr(addr: iroh::EndpointAddr) -> iroh::Endpoint
         next.addrs
             .retain(|transport| !transport.is_ip() || public(transport));
     }
-    next.addrs.retain(|transport| transport.is_ip());
+    next.addrs.retain(module_link::is_direct);
     next
 }
 
@@ -2067,79 +2078,7 @@ pub(crate) fn export_connect_ticket(ticket: &str) -> Result<String> {
     Ok(encoded)
 }
 
-/// Global unicast, excluding the IANA special-use ranges.
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96) carry an
-            // IPv4 address. IPv4-compatible (::/96) is deprecated: never public.
-            let embedded = std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
-            if s[..5] == [0; 5] && s[5] == 0xffff {
-                return is_public_ipv4(embedded);
-            }
-            if s[..6] == [0; 6] {
-                return false;
-            }
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public_ipv4(embedded);
-            }
-            // 6to4 (2002::/16) carries an IPv4 address in bits 16..48.
-            if s[0] == 0x2002 {
-                return is_public_ipv4(std::net::Ipv4Addr::from(
-                    (u32::from(s[1]) << 16) | u32::from(s[2]),
-                ));
-            }
-            let bits = u128::from(v6);
-            let within =
-                |net: &(u128, u32)| bits & !u128::MAX.checked_shr(net.1).unwrap_or(0) == net.0;
-            // Globally reachable blocks inside the IETF 2001::/23 assignment.
-            if GLOBAL_IPV6_IN_IETF.iter().any(within) {
-                return true;
-            }
-            (bits >> 125) == 1 && !SPECIAL_USE_IPV6.iter().any(within)
-        }
-    }
-}
-
-/// IANA IPv6 Special-Purpose Address Registry entries inside 2000::/3 that
-/// are not globally reachable, as (prefix, length). Everything outside
-/// 2000::/3 (::, ::1, 100::/64, fc00::/7, fe80::/10, multicast) is excluded
-/// by the 2000::/3 check; mapped, compatible, NAT64 and 6to4 are judged by
-/// their IPv4 address above.
-const SPECIAL_USE_IPV6: [(u128, u32); 3] = [
-    (0x2001_0000 << 96, 23), // IETF assignments: Teredo, benchmarking, ORCHID
-    (0x2001_0db8 << 96, 32), // documentation
-    (0x3fff_0000 << 96, 20), // documentation
-];
-
-/// Globally reachable sub-blocks of 2001::/23 (PCP, TURN and DNS-SD anycast,
-/// AMT, AS112-v6).
-const GLOBAL_IPV6_IN_IETF: [(u128, u32); 5] = [
-    ((0x2001_0001 << 96) | 1, 128),
-    ((0x2001_0001 << 96) | 2, 128),
-    ((0x2001_0001 << 96) | 3, 128),
-    (0x2001_0003 << 96, 32),
-    (0x2001_0004_0112 << 80, 48),
-];
-
-fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let [a, b, c, _] = v4.octets();
-    !(a == 0
-        || a == 10
-        || (a == 100 && (b & 0xc0) == 64)
-        || a == 127
-        || (a == 169 && b == 254)
-        || (a == 172 && (b & 0xf0) == 16)
-        || (a == 192 && b == 0 && (c == 0 || c == 2))
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b & 0xfe) == 18)
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224)
-}
+use elastos_common::public_ip::is_public_ip;
 
 fn direct_only_relay_only_error(endpoints: &[iroh::EndpointAddr]) -> Option<serde_json::Value> {
     let has_relay = endpoints
@@ -2231,6 +2170,24 @@ async fn bind_carrier_endpoint(
         None,
     )
     .await
+}
+
+/// The endpoint of a Home that connects through the module its owner chose:
+/// no socket, no relay and no port mapping of its own.
+async fn bind_module_endpoint(
+    secret_key: SecretKey,
+    link: Arc<module_link::ModuleLink>,
+) -> anyhow::Result<Endpoint> {
+    let own = *secret_key.public().as_bytes();
+    let transport = module_link::ModuleTransport { link, own };
+    short_lived_endpoint_builder_with_pin(secret_key, CarrierNodeNetwork::Isolated, None, None)?
+        .clear_ip_transports()
+        .clear_relay_transports()
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .add_custom_transport(Arc::new(transport))
+        .bind()
+        .await
+        .context("Failed to bind the connection module")
 }
 
 async fn bind_carrier_endpoint_with_pin(
@@ -2453,8 +2410,38 @@ pub async fn start_carrier_node_with_registry_bound(
             relay: approved,
             certificate: selected.certificate,
             lan_discovery: carrier_mdns_enabled(),
+            module: None,
         },
         bind_addr,
+        community_bootstrap_node_ids,
+    )
+    .await
+}
+
+/// The same node, whose packets go through the module the owner chose. The
+/// built-in sockets, relay and LAN discovery stay off.
+pub async fn start_carrier_node_over_module(
+    signing_key: &ed25519_dalek::SigningKey,
+    did: &str,
+    data_dir: PathBuf,
+    provider_registry: Option<Weak<ProviderRegistry>>,
+    link: Arc<module_link::ModuleLink>,
+    community_bootstrap_node_ids: &[String],
+) -> Result<CarrierNode> {
+    web_gateway_policy::load_from_data_dir(&data_dir)?;
+    start_carrier_node_with_network(
+        signing_key,
+        did,
+        data_dir,
+        provider_registry,
+        CarrierNetworkPolicy {
+            network: CarrierNodeNetwork::Isolated,
+            relay: None,
+            certificate: None,
+            lan_discovery: false,
+            module: Some(link),
+        },
+        None,
         community_bootstrap_node_ids,
     )
     .await
@@ -2482,6 +2469,7 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
             relay: None,
             certificate: None,
             lan_discovery: false,
+            module: None,
         },
         Some("0.0.0.0:0".parse()?),
         &[],
@@ -2498,6 +2486,8 @@ struct CarrierNetworkPolicy {
     /// isolated test nodes run none, so a fixed test key on this LAN cannot
     /// answer another run's dials.
     lan_discovery: bool,
+    /// The one connection in use, when it is not the built-in one.
+    module: Option<Arc<module_link::ModuleLink>>,
 }
 
 async fn start_carrier_node_with_network(
@@ -2514,6 +2504,7 @@ async fn start_carrier_node_with_network(
         relay: approved,
         certificate,
         lan_discovery,
+        module,
     } = policy;
     let expected_did = crate::crypto::encode_signing_key_did(signing_key);
     let decoded_did =
@@ -2528,17 +2519,25 @@ async fn start_carrier_node_with_network(
             .parse::<std::net::SocketAddr>()
             .context("default Carrier bind address must parse")?,
     );
-    let relay_server = relay::configured_server(&data_dir).await?;
-    let endpoint = match bind_carrier_endpoint_with_pin(
-        secret_key,
-        network,
-        approved.as_ref(),
-        requested_bind_addr,
-        bind_addr.is_none(),
-        certificate,
-    )
-    .await
-    {
+    let relay_server = match module {
+        Some(_) => None,
+        None => relay::configured_server(&data_dir).await?,
+    };
+    let bound = match module.clone() {
+        Some(link) => bind_module_endpoint(secret_key, link).await,
+        None => {
+            bind_carrier_endpoint_with_pin(
+                secret_key,
+                network,
+                approved.as_ref(),
+                requested_bind_addr,
+                bind_addr.is_none(),
+                certificate,
+            )
+            .await
+        }
+    };
+    let endpoint = match bound {
         Ok(endpoint) => endpoint,
         Err(error) => {
             if let Some(server) = relay_server {
@@ -2601,6 +2600,7 @@ async fn start_carrier_node_with_network(
         memory: memory_lookup.clone(),
         tickets: ticket_lookup.clone(),
         mdns: mdns_lookup.clone(),
+        by_key: module.is_some(),
     };
     if let Err(error) = policy.install(&endpoint) {
         endpoint.close().await;
@@ -2721,6 +2721,7 @@ async fn start_carrier_node_with_network(
         ticket_lookup,
         relay_server,
         relay_pin: approved.map(iroh::RelayUrl::from),
+        module_home: module.map(|_| data_dir),
     })
 }
 
@@ -3275,7 +3276,21 @@ where
             };
             let mut data = msg.data;
             let legacy = data["target"] == "content" && data["operation"] == "fetch";
-            if legacy && !limit_legacy_content_read(&mut data["request"]) {
+            let slot = if legacy && content_stream::asks_for_one_reply(&data) {
+                let peer = &transport.sending_runtime_did;
+                match content_stream::ReadSlot::reserve(data_dir, peer) {
+                    Ok(slot) => Some(slot),
+                    Err(reason) => {
+                        let busy = serde_json::json!({
+                            "ok":false,"code":CARRIER_CONTENT_BUSY,"error":reason
+                        });
+                        return peer_receive::reply::<K, S, R, H>(send, &busy, context.hooks).await;
+                    }
+                }
+            } else {
+                None
+            };
+            if legacy && slot.is_none() && !limit_legacy_content_read(&mut data["request"]) {
                 let refusal = serde_json::json!({
                     "ok":false,"code":"invalid_provider_invocation","error":"Invalid file read limit."
                 });
@@ -3285,6 +3300,11 @@ where
                 .hooks
                 .invoke(registry, data_dir, source_endpoint_id, &data, transport)
                 .await?;
+            if let Some(slot) = slot {
+                content_stream::write_one_reply(send, response).await?;
+                drop(slot);
+                return context.hooks.finish(send, false).await;
+            }
             if legacy {
                 let response = if data["request"]["bounded_read"] == true {
                     peer_wire::bounded_content_line(&response)
@@ -18609,6 +18629,94 @@ pub(crate) mod tests {
         assert_eq!(error["code"], CARRIER_PEER_REFUSED);
     }
 
+    /// A person on a version before 3.0 opens a file that a contact shares from
+    /// 3.0: that version asks for one reply with the whole file. One contact
+    /// gets one such reply at a time, as with the file stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_home_gets_a_shared_file_as_one_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let cid = raw_bytes_cid(&bytes);
+        crate::library::publish_cid_for_test(home.path(), &cid);
+        let content = crate::content::ContentProvider::new(
+            home.path().to_path_buf(),
+            Arc::downgrade(&registry),
+        );
+        registry
+            .register_sub_provider("content", Arc::new(content))
+            .await
+            .unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        registry
+            .register_sub_provider(
+                "ipfs",
+                Arc::new(BoundedClosureBackend {
+                    files: std::collections::BTreeMap::from([(String::new(), bytes.clone())]),
+                    requests: requests.clone(),
+                    delay: Duration::ZERO,
+                    serial: None,
+                    stall_once: Default::default(),
+                    gate_once: Default::default(),
+                    gate: None,
+                    stall_always: Default::default(),
+                    refuse_once: Default::default(),
+                    refuse_always: Default::default(),
+                    oversize: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        let invocation = ProviderInvocation {
+            source: "home-shared-content".into(),
+            target: "content".into(),
+            op: "fetch".into(),
+            request: serde_json::Value::Null,
+            transfer: ProviderTransfer::Stream,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Local,
+        };
+        let request = serde_json::json!({
+            "op":"fetch","cid":cid,"local_only":true,"transfer":"stream",
+            "whole_max_bytes":crate::content::HOME_SHARED_CONTENT_MAX_BYTES,
+            "_runtime_invocation":{"schema":"elastos.provider.invocation/v1",
+                "source":"home-shared-content","target":"content","op":"fetch",
+                "transfer":"stream","capability":"provider:home-shared-content->content:fetch",
+                "transport":"carrier-provider-plane","carrier":null,
+                "stream":{"schema":"elastos.provider.stream/v1","encoding":"base64-chunks",
+                    "chunk_size":65536}}
+        });
+        let line = carrier_provider_invoke_line(&invocation, request).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        let reply = content_stream_reply(home.path(), &registry, line.clone()).await;
+        let mut reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["ok"], true, "{}", reply["code"]);
+        let import = serde_json::json!({
+            "stream": reply["result"]["data"]["stream"].take()
+        });
+        assert_eq!(
+            crate::content::import_exact_payload_bytes(&import).unwrap(),
+            bytes
+        );
+
+        // More than a shared file may have is no such question.
+        let mut more = line.clone();
+        more["request"]["whole_max_bytes"] =
+            (crate::content::HOME_SHARED_CONTENT_MAX_BYTES + 1).into();
+        assert!(content_stream::asks_for_one_reply(&line));
+        assert!(!content_stream::asks_for_one_reply(&more));
+
+        let peer = iroh_transport_observation(&iroh::SecretKey::from_bytes(&[42; 32]).public())
+            .unwrap()
+            .sending_runtime_did;
+        let _reading = content_stream::ReadSlot::reserve(home.path(), &peer).unwrap();
+        let reply = content_stream_reply(home.path(), &registry, line).await;
+        assert_stream_busy(&reply, "This Home is already sending you content.");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn legacy_fetch_limits_provider_read() {
@@ -26516,6 +26624,7 @@ pub(crate) mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some(carrier_bind),
             &[],
@@ -26540,6 +26649,7 @@ pub(crate) mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some(carrier_bind),
             &[],
@@ -26587,6 +26697,7 @@ pub(crate) mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[hub_id],
@@ -29046,6 +29157,7 @@ pub(crate) mod tests {
             b"PUBLISHED-SIG-U4",
         )
         .unwrap();
+        std::fs::write(published_root.join(format!("{cid}.notice")), b"{}").unwrap();
         let index = home.path().join("marketplace-published-capsules.json");
         let listed = |id: &str| {
             serde_json::json!({
@@ -29082,6 +29194,8 @@ pub(crate) mod tests {
             b"other",
         )
         .unwrap();
+        let notice = published_root.join(format!("{unpublished}.notice"));
+        std::fs::write(&notice, b"{}").unwrap();
         let refused = bundle_fetch_reply(home.path(), &unpublished, "fixture", |_| {}).await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
@@ -29098,7 +29212,9 @@ pub(crate) mod tests {
 
         // Even a stale listing cannot make an installed-only bundle public.
         std::fs::create_dir_all(home.path().join("capsules")).unwrap();
-        std::fs::rename(published_root, home.path().join("capsules/by-cid")).unwrap();
+        std::fs::rename(&published_root, home.path().join("capsules/by-cid")).unwrap();
+        std::fs::create_dir(published_root).unwrap();
+        std::fs::write(notice, b"{}").unwrap();
         std::fs::write(&index, listed(&unpublished)).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(

@@ -990,7 +990,7 @@ impl Supervisor {
             )
         })?;
         self.verify_host_artifact("crosvm", &self.crosvm_config.crosvm_bin)?;
-        self.verify_host_artifact("vmlinux", &self.crosvm_config.kernel_path)?;
+        crate::setup::verify_guest_kernel_in(&self.data_dir, &self.crosvm_config.kernel_path)?;
 
         // Assign vsock CID (unique per VM)
         let cid = {
@@ -3980,6 +3980,92 @@ pub(crate) mod claim_lifecycle_tests {
         supervisor.set_provider_registry(registry);
         supervisor
     }
+    /// The stopped gateway has closed `addr`, and the next one can have it.
+    /// A program that another test starts has a copy of each socket that is open
+    /// here, until its own code runs. Such a copy may go a moment later. The one
+    /// of this process must be gone by now.
+    async fn released(addr: &str) {
+        let addr: std::net::SocketAddr = addr.parse().unwrap();
+        #[cfg(unix)]
+        for open in std::fs::read_dir("/dev/fd").unwrap() {
+            use std::os::fd::FromRawFd as _;
+            let Ok(fd) = open.unwrap().file_name().to_str().unwrap().parse() else {
+                continue;
+            };
+            // Inspect without owning: the descriptor is never closed here.
+            let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+            let socket = std::mem::ManuallyDrop::new(socket);
+            // A datagram socket (it has no such option) or a connection (it has
+            // a peer) may have the same address. Neither keeps the port.
+            let listens = socket.nodelay().is_ok() && socket.peer_addr().is_err();
+            let bound = socket.local_addr();
+            let open = listens && bound.is_ok_and(|bound| bound == addr);
+            assert!(!open, "{addr} is open");
+        }
+        while let Err(error) = std::net::TcpListener::bind(addr) {
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_listener_of_this_process_keeps_a_port() {
+        use futures_util::FutureExt as _;
+        // Another test may have the datagram socket of the same number.
+        let (open, _datagrams) = (0..100)
+            .find_map(|_| {
+                let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let datagrams = std::net::UdpSocket::bind(open.local_addr().unwrap());
+                Some((open, datagrams.ok()?))
+            })
+            .unwrap();
+        let addr = open.local_addr().unwrap().to_string();
+        let _near = std::net::TcpStream::connect(&addr).unwrap();
+        let _far = open.accept().unwrap();
+        let refused = std::panic::AssertUnwindSafe(released(&addr))
+            .catch_unwind()
+            .now_or_never();
+        assert!(refused.unwrap().is_err());
+        drop(open);
+        // The gateway tests wait as long.
+        tokio::time::timeout(std::time::Duration::from_secs(20), released(&addr))
+            .await
+            .unwrap();
+    }
+    /// The program here is held between its fork and its exec.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_port_is_free_when_a_program_that_starts_has_let_it_go() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = open.local_addr().unwrap().to_string();
+        let (mut begun, mut begin) = std::io::pipe().unwrap();
+        let (mut held, mut let_go) = std::io::pipe().unwrap();
+        let program = std::thread::spawn(move || {
+            let mut program = std::process::Command::new("true");
+            unsafe {
+                program.pre_exec(move || {
+                    begin.write_all(b"1")?;
+                    held.read_exact(&mut [0])
+                });
+            }
+            program.status().unwrap()
+        });
+        begun.read_exact(&mut [0]).unwrap();
+        drop(open);
+        let taken = std::net::TcpListener::bind(&addr).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        let free = released(&addr);
+        tokio::pin!(free);
+        assert!(futures_util::poll!(&mut free).is_pending());
+        let_go.write_all(b"1").unwrap();
+        // The gateway tests wait as long.
+        tokio::time::timeout(std::time::Duration::from_secs(20), free)
+            .await
+            .unwrap();
+        assert!(program.join().unwrap().success());
+    }
     #[test]
     fn launch_handles_are_distinct_for_the_same_provider() {
         let handles: HashSet<_> = (0..1000)
@@ -4052,7 +4138,11 @@ pub(crate) mod claim_lifecycle_tests {
         // The 20 s test deadline includes the gateway's 2 s connection drain.
         let (first, second, stopped) =
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                tokio::join!(first, second, stop)
+                let ended = tokio::join!(first, second, stop);
+                if let Some(addr) = &ended.0.path {
+                    released(addr).await;
+                }
+                ended
             })
             .await
             .unwrap();
@@ -4063,7 +4153,6 @@ pub(crate) mod claim_lifecycle_tests {
         assert_eq!(second.path.as_deref(), Some(addr.as_str()));
         assert!(sup.gateway.read().await.is_none());
         assert!(!crate::runtime_control::gateway_runtime_coord_path(home.path()).exists());
-        std::net::TcpListener::bind(addr).unwrap();
     }
 
     #[tokio::test]
@@ -4087,10 +4176,10 @@ pub(crate) mod claim_lifecycle_tests {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             assert_eq!(restart.await.unwrap(), addr);
             sup.shutdown_gateway().await.unwrap();
+            released(&addr).await;
         })
         .await
         .unwrap();
-        std::net::TcpListener::bind(addr.as_str()).unwrap();
     }
 
     #[tokio::test]
@@ -4103,13 +4192,13 @@ pub(crate) mod claim_lifecycle_tests {
         let running = sup.gateway.write().await.take().unwrap();
         drop(running.stop);
         // Allow 20 s for startup and cleanup, including the 2 s HTTP drain.
-        tokio::time::timeout(std::time::Duration::from_secs(20), running.task)
-            .await
-            .expect("losing the supervisor must stop the gateway")
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            running.task.await.unwrap().unwrap();
+            released(&addr).await;
+        })
+        .await
+        .expect("losing the supervisor must stop the gateway");
         assert!(!crate::runtime_control::gateway_runtime_coord_path(home.path()).exists());
-        std::net::TcpListener::bind(addr).unwrap();
     }
 
     #[tokio::test]

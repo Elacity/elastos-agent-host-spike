@@ -27,6 +27,38 @@
 //!   run the request/response pass.
 
 use std::future::Future;
+use std::sync::{Arc, Weak};
+
+use elastos_runtime::provider::{ProviderError, ProviderInvocation, ProviderRegistry};
+
+/// The provider registry, as a service keeps it that the registry itself holds.
+/// Held fully, the two would keep each other and with that every helper program
+/// of this Home, also after Home let go of the registry, and Home would not end.
+#[derive(Clone)]
+pub(crate) struct DeliveryRegistry(Weak<ProviderRegistry>);
+
+impl DeliveryRegistry {
+    pub(crate) fn new(registry: &Arc<ProviderRegistry>) -> Self {
+        Self(Arc::downgrade(registry))
+    }
+
+    /// `None` when Home has let go of the registry, because it is ending.
+    pub(crate) fn held(&self) -> Option<Arc<ProviderRegistry>> {
+        self.0.upgrade()
+    }
+
+    /// A delivery of a Home that is ending stays pending, as it does when the
+    /// other Home cannot be reached.
+    pub(crate) async fn invoke_provider(
+        &self,
+        invocation: ProviderInvocation,
+    ) -> Result<serde_json::Value, ProviderError> {
+        let Some(registry) = self.held() else {
+            return Err(ProviderError::Unavailable("this Home is ending".into()));
+        };
+        registry.invoke_provider(invocation).await
+    }
+}
 
 /// What a delivery source does when an artifact's envelope reaches the end
 /// of its signed lifetime. This is a product decision each source declares

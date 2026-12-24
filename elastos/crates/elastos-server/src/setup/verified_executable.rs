@@ -23,6 +23,9 @@ pub struct VerifiedExecutable {
     #[cfg(target_os = "macos")]
     _private_dir: Option<tempfile::TempDir>,
     exec_path: PathBuf,
+    /// What the process list names, whatever copy runs. The installer finds
+    /// the Home it has to stop by this name.
+    installed_path: PathBuf,
     content_sha256: String,
     /// The signed release digest these held bytes matched (none for a source
     /// Home's `dev_mode = true` start). A native provider start pins its
@@ -61,6 +64,7 @@ impl VerifiedExecutable {
             Ok(Self {
                 _copy_lock: None,
                 _private_dir: None,
+                installed_path: exec_path.clone(),
                 exec_path,
                 content_sha256,
                 checksum: Some(checksum.to_owned()),
@@ -120,6 +124,7 @@ impl VerifiedExecutable {
             Ok(Self {
                 file: unsafe { File::from_raw_fd(fd) },
                 exec_path: format!("/proc/self/fd/{fd}").into(),
+                installed_path: path.to_path_buf(),
                 content_sha256,
                 checksum: checksum.map(str::to_owned),
             })
@@ -133,6 +138,7 @@ impl VerifiedExecutable {
                     _copy_lock: None,
                     _private_dir: None,
                     exec_path: path.to_path_buf(),
+                    installed_path: path.to_path_buf(),
                     content_sha256,
                     checksum: None,
                 });
@@ -175,6 +181,7 @@ impl VerifiedExecutable {
                 _copy_lock: Some(copy_lock),
                 _private_dir: Some(private_dir),
                 exec_path,
+                installed_path: path.to_path_buf(),
                 content_sha256,
                 checksum: checksum.map(str::to_owned),
             })
@@ -222,7 +229,7 @@ impl VerifiedExecutable {
             use std::os::unix::process::CommandExt;
 
             let mut argv = Vec::new();
-            argv.push(CString::new(command.get_program().as_bytes())?);
+            argv.push(CString::new(self.installed_path.as_os_str().as_bytes())?);
             for arg in command.get_args() {
                 argv.push(CString::new(arg.as_bytes())?);
             }
@@ -269,7 +276,13 @@ impl VerifiedExecutable {
                 });
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::CommandExt;
+            let _ = clear_env;
+            command.arg0(&self.installed_path);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (command, clear_env);
         }
@@ -322,9 +335,13 @@ mod tests {
     }
 
     fn private_dir() -> PathBuf {
+        private_dir_in(&std::env::temp_dir())
+    }
+
+    fn private_dir_in(temp: &Path) -> PathBuf {
         let dir = tempfile::Builder::new()
             .prefix(EXEC_COPY_PREFIX)
-            .tempdir()
+            .tempdir_in(temp)
             .unwrap();
         let mut mode = fs::metadata(dir.path()).unwrap().permissions();
         mode.set_mode(0o700);
@@ -372,6 +389,201 @@ mod tests {
         drop(lock);
         reap_dead_exec_copies();
         wait_until_reaped(&path, "an old unlocked copy was left behind");
+    }
+
+    #[test]
+    fn a_running_copy_whose_program_does_not_know_the_lock_is_kept_until_it_ends() {
+        const RUNS: &str = "ELASTOS_TEST_RUNS_FROM_A_COPY";
+        if std::env::var_os(RUNS).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
+        // This test's own program, started from a copy as an older updater is. It never takes the lock.
+        let program = std::env::current_exe().unwrap();
+        let checksum = sha256_hex(&mut File::open(&program).unwrap()).unwrap();
+        let mut prepared =
+            VerifiedExecutable::prepare(&program, &format!("sha256:{checksum}")).unwrap();
+        let copy = prepared.exec_path().to_path_buf();
+        let dir = copy.parent().unwrap().to_path_buf();
+        let mut child = std::process::Command::new(&copy)
+            .args(["--exact", "setup::verified_executable::tests::a_running_copy_whose_program_does_not_know_the_lock_is_kept_until_it_ends"])
+            .env(RUNS, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        prepared.persist_private_copy();
+        drop(prepared); // exec closes the lock of the program before it in the same way
+
+        age(&dir);
+        age(&dir.join(EXEC_COPY_LOCK));
+        reap_dead_exec_copies();
+        let kept = copy.exists();
+        let running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let left = dir.exists();
+        let _open = File::open(&copy); // a process that only reads it does not keep it
+        reap_dead_exec_copies();
+        if left {
+            wait_until_reaped(
+                &dir,
+                "the copy of an updater that was killed was left behind",
+            );
+        }
+        assert!(running, "the program did not run");
+        assert!(kept, "the copy was removed under the running program");
+    }
+
+    #[test]
+    fn a_running_lockless_copy_is_kept_until_the_program_ends() {
+        const RUNS: &str = "ELASTOS_TEST_RUNS_FROM_A_LOCKLESS_COPY";
+        if std::env::var_os(RUNS).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
+        struct RunningCopy {
+            child: std::process::Child,
+            dir: PathBuf,
+        }
+        impl Drop for RunningCopy {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        let dir = private_dir();
+        let copy = dir.join("executable");
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            fs::symlink_metadata(dir.join(EXEC_COPY_LOCK)).is_err(),
+            "the lockless copy still has a lock file"
+        );
+        let child = std::process::Command::new(&copy)
+            .args(["--exact", "setup::verified_executable::tests::a_running_lockless_copy_is_kept_until_the_program_ends"])
+            .env(RUNS, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut running = RunningCopy {
+            child,
+            dir: dir.clone(),
+        };
+        let started = fs::canonicalize(&copy).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while running_programs().is_none_or(|programs| !programs.contains(&started)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program did not start from the lockless copy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        age(&dir);
+        reap_dead_exec_copies();
+        let kept = copy.exists();
+        let still = running.child.try_wait().unwrap().is_none();
+        running.child.kill().unwrap();
+        running.child.wait().unwrap();
+        let left = dir.exists();
+        reap_dead_exec_copies();
+        if left {
+            wait_until_reaped(
+                &dir,
+                "the lockless copy of a program that was killed was left behind",
+            );
+        }
+        assert!(still, "the program did not run");
+        assert!(
+            kept,
+            "the lockless copy was removed under the running program"
+        );
+    }
+
+    #[test]
+    fn the_program_list_is_read_once_only_when_an_old_copy_needs_it() {
+        struct ReadableAgain;
+        impl Drop for ReadableAgain {
+            fn drop(&mut self) {
+                PROGRAM_LIST_UNREADABLE.with(|flag| flag.set(false));
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let young = private_dir_in(temp.path());
+        PROGRAM_LIST_READS.with(|reads| reads.set(0));
+        reap_dead_exec_copies_in(temp.path());
+        assert_eq!(
+            PROGRAM_LIST_READS.with(|reads| reads.get()),
+            0,
+            "the program list was read when no old copy needed it"
+        );
+        assert!(young.exists(), "a new lockless copy was reaped");
+
+        age(&young);
+        let old = private_dir_in(temp.path());
+        fs::write(old.join("executable"), b"copy").unwrap();
+        age(&old);
+        PROGRAM_LIST_READS.with(|reads| reads.set(0));
+        reap_dead_exec_copies_in(temp.path());
+        assert_eq!(
+            PROGRAM_LIST_READS.with(|reads| reads.get()),
+            1,
+            "the program list was not read once for the old copies"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while young.exists() || old.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an old unused copy was left behind"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            reap_dead_exec_copies_in(temp.path());
+        }
+
+        let kept = private_dir_in(temp.path());
+        fs::write(kept.join("executable"), b"copy").unwrap();
+        age(&kept);
+        PROGRAM_LIST_UNREADABLE.with(|flag| flag.set(true));
+        let _restore = ReadableAgain;
+        PROGRAM_LIST_READS.with(|reads| reads.set(0));
+        reap_dead_exec_copies_in(temp.path());
+        assert_eq!(
+            PROGRAM_LIST_READS.with(|reads| reads.get()),
+            1,
+            "an unreadable program list was not asked once"
+        );
+        assert!(
+            kept.exists(),
+            "a copy was removed when the program list could not be read"
+        );
+        drop(_restore);
+        reap_dead_exec_copies_in(temp.path());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kept.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an old unused copy stayed after the program list could be read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            reap_dead_exec_copies_in(temp.path());
+        }
+        let _ = fs::remove_dir_all(&young);
+    }
+
+    #[test]
+    fn a_copy_stays_when_nobody_can_tell_what_runs() {
+        let dir = private_dir();
+        let copy = dir.join("executable");
+        fs::write(&copy, b"copy").unwrap();
+        assert!(is_running(&copy, None));
+        let other = [dir.join("another")];
+        assert!(!is_running(&copy, Some(&other)));
+        let same = [fs::canonicalize(&copy).unwrap()];
+        assert!(is_running(&copy, Some(&same)));
+        fs::remove_dir_all(&dir).unwrap();
+        // This process is one of them, so the list tells something.
+        let own = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(running_programs().is_some_and(|programs| programs.contains(&own)));
     }
 
     #[test]
@@ -570,13 +782,98 @@ fn copy_is_old(meta: &fs::Metadata) -> bool {
     matches!(meta.modified().ok().and_then(|m| m.elapsed().ok()), Some(age) if age >= COPY_REAP_AFTER)
 }
 
-/// Deletes old unused copies. No lock: name and owner only. A young or held lock stays.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static PROGRAM_LIST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROGRAM_LIST_UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The program file of every process of this user. `None` when that cannot be told.
+#[cfg(target_os = "macos")]
+fn running_programs() -> Option<Vec<PathBuf>> {
+    #[cfg(test)]
+    {
+        PROGRAM_LIST_READS.with(|reads| reads.set(reads.get() + 1));
+        if PROGRAM_LIST_UNREADABLE.with(|flag| flag.get()) {
+            return None;
+        }
+    }
+    use std::os::unix::ffi::OsStrExt;
+    // PROC_UID_ONLY from the SDK's sys/proc_info.h; libc exports the API.
+    const PROC_UID_ONLY: u32 = 4;
+    // SAFETY: a buffer of `size` bytes, or none when only the size is asked for.
+    let list = |pids: *mut libc::pid_t, size: usize| unsafe {
+        let user = libc::geteuid();
+        libc::proc_listpids(PROC_UID_ONLY, user, pids.cast(), size as libc::c_int).max(0) as usize
+    };
+    // Room for processes that start between the two questions.
+    let mut pids = vec![0; list(std::ptr::null_mut(), 0) / size_of::<libc::pid_t>() + 1024];
+    let size = std::mem::size_of_val(pids.as_slice());
+    let found = list(pids.as_mut_ptr(), size) / size_of::<libc::pid_t>();
+    if found == 0 || found == pids.len() {
+        return None;
+    }
+    let mut programs = Vec::new();
+    for pid in &pids[..found] {
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is `path`, writable and exactly as long as stated.
+        let length =
+            unsafe { libc::proc_pidpath(*pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if length > 0 {
+            let path = std::ffi::OsStr::from_bytes(&path[..length as usize]);
+            programs.push(PathBuf::from(path));
+        } else if !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH | libc::ENOENT) // it has ended, or its file is gone already
+        ) {
+            return None;
+        }
+    }
+    Some(programs)
+}
+
+/// Whether a process runs from this file; one that only has it open does not count.
+/// Not being able to tell counts as yes.
+#[cfg(target_os = "macos")]
+fn is_running(exe: &Path, programs: Option<&[PathBuf]>) -> bool {
+    programs.is_none_or(|programs| match fs::canonicalize(exe) {
+        Ok(exe) => programs.contains(&exe),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// An old copy that clean-up may remove once it knows what runs.
+#[cfg(target_os = "macos")]
+enum OldCopy {
+    WithoutLock {
+        dir: PathBuf,
+        dir_meta: fs::Metadata,
+    },
+    WithLock {
+        dir: PathBuf,
+        dir_meta: fs::Metadata,
+        lock_path: PathBuf,
+        lock_meta: fs::Metadata,
+        _lock: File,
+    },
+}
+
+/// Deletes old unused copies. No lock: name and owner only. A young or held lock stays, and so
+/// does a copy that runs, with or without a lock file: an updater from 2.0.2 does not know the
+/// lock of the copy it was started from. The program list is read once, and only when an old
+/// copy needs that answer. When the list cannot be read, every copy stays.
 #[cfg(target_os = "macos")]
 pub(crate) fn reap_dead_exec_copies() {
+    reap_dead_exec_copies_in(&std::env::temp_dir());
+}
+
+#[cfg(target_os = "macos")]
+fn reap_dead_exec_copies_in(temp: &Path) {
     use std::os::unix::fs::MetadataExt;
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+    let Ok(entries) = fs::read_dir(temp) else {
         return;
     };
+    let mut old_copies = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(text) = name.to_str() else {
@@ -604,14 +901,7 @@ pub(crate) fn reap_dead_exec_copies() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && copy_is_old(&dir_meta) =>
             {
-                if fs::symlink_metadata(&dir).is_ok_and(|again| {
-                    (again.dev(), again.ino(), again.uid(), again.mode() & 0o777)
-                        == (dir_meta.dev(), dir_meta.ino(), dir_meta.uid(), 0o700)
-                }) && fs::symlink_metadata(&lock_path)
-                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-                {
-                    let _ = fs::remove_dir_all(&dir);
-                }
+                old_copies.push(OldCopy::WithoutLock { dir, dir_meta });
                 continue;
             }
             Err(_) => continue,
@@ -641,31 +931,116 @@ pub(crate) fn reap_dead_exec_copies() {
         if lock.try_lock().is_err() {
             continue;
         }
-        let Ok(current_dir) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        let Ok(current_lock) = fs::symlink_metadata(&lock_path) else {
-            continue;
-        };
-        if (current_dir.dev(), current_dir.ino()) != (dir_meta.dev(), dir_meta.ino())
-            || (current_lock.dev(), current_lock.ino()) != (lock_meta.dev(), lock_meta.ino())
-        {
-            continue;
+        old_copies.push(OldCopy::WithLock {
+            dir,
+            dir_meta,
+            lock_path,
+            lock_meta,
+            _lock: lock,
+        });
+    }
+    if old_copies.is_empty() {
+        return;
+    }
+    let Some(programs) = running_programs() else {
+        return;
+    };
+    for copy in old_copies {
+        match copy {
+            OldCopy::WithoutLock { dir, dir_meta } => {
+                if is_running(&dir.join("executable"), Some(programs.as_slice())) {
+                    continue;
+                }
+                let lock_path = dir.join(EXEC_COPY_LOCK);
+                if fs::symlink_metadata(&dir).is_ok_and(|again| {
+                    (again.dev(), again.ino(), again.uid(), again.mode() & 0o777)
+                        == (dir_meta.dev(), dir_meta.ino(), dir_meta.uid(), 0o700)
+                }) && fs::symlink_metadata(&lock_path)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+            OldCopy::WithLock {
+                dir,
+                dir_meta,
+                lock_path,
+                lock_meta,
+                _lock,
+            } => {
+                if is_running(&dir.join("executable"), Some(programs.as_slice())) {
+                    continue;
+                }
+                let Ok(current_dir) = fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                let Ok(current_lock) = fs::symlink_metadata(&lock_path) else {
+                    continue;
+                };
+                if (current_dir.dev(), current_dir.ino()) != (dir_meta.dev(), dir_meta.ino())
+                    || (current_lock.dev(), current_lock.ino())
+                        != (lock_meta.dev(), lock_meta.ino())
+                {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
 fn sha256_hex(file: &mut File) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut digest = sha2::Sha256::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+    crate::running_executable::sha256_of_all(file)
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// `install.sh` stops only a process whose command names the installed file.
+    #[test]
+    fn the_process_list_names_the_installed_file_not_the_checked_copy() {
+        const CHILD: &str = "ELASTOS_NAMED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Until the test ends it. The end of its input could stay away, as a
+            // program that another test starts at that moment holds a copy.
+            loop {
+                std::thread::park();
+            }
         }
-        digest.update(&buffer[..n]);
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("elastos");
+        let this = std::env::current_exe().unwrap();
+        crate::test_support::copy_program(&this, &installed, 0o755);
+        let checksum = format!(
+            "sha256:{}",
+            sha256_hex(&mut File::open(&installed).unwrap()).unwrap()
+        );
+        let image = VerifiedExecutable::prepare(&installed, &checksum).unwrap();
+        assert_ne!(image.exec_path(), installed);
+        let name = "setup::verified_executable::name_tests::the_process_list_names_the_installed_file_not_the_checked_copy";
+        let mut command = Command::new(image.exec_path());
+        command
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        image.attach_std(&mut command, false).unwrap();
+        let mut child = command.spawn().unwrap();
+        let listed = Command::new("ps")
+            .args(["-ww", "-p", &child.id().to_string(), "-o", "command="])
+            .output()
+            .unwrap();
+        // It still ran when it was listed.
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert!(
+            listed.starts_with(&format!("{} --exact ", installed.display())),
+            "{listed}"
+        );
     }
-    Ok(hex::encode(digest.finalize()))
 }

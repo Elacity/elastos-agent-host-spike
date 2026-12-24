@@ -1,6 +1,7 @@
+import './yes-no-sheet.js?v=yes-no-sheet-1';
 // Home owns the sign-in ceremony; this view presents System's account operation.
 const names = {metamask:'MetaMask',unisat:'UniSat',walletconnect:'WalletConnect'};
-const node = (tag,value,className='') => {const el=document.createElement(tag);el.textContent=value;el.className=className;return el;};
+const node = (tag,value,className='') => {const el=document.createElement(tag);el.textContent=elastosSheet.clean(value);el.className=className;return el;};
 export function renderWalletSigninManagement(body, footer, state, {account, choose, confirm, approve, cancel, retry, methods, showRequest}) {
   const heading=node('h2', 'Add wallet for sign-in');heading.id='wallet-signin-title';body.append(heading);
   const button=(label,action,primary=false)=>{const b=node('button',label,'el-button'+(primary?' el-button-primary':''));b.type='button';b.onclick=action;return b;};
@@ -34,12 +35,12 @@ export function renderWalletSigninManagement(body, footer, state, {account, choo
       body.append(node('div','Add this wallet as a way to sign in to this Home.','one-message'));
       const fields=node('dl','','one-proof-fields');
       for(const[label,value]of [['Home',`${account}'s Home`],['Account',account],['Requested by','System']]){const row=node('div','');row.append(node('dt',label),node('dd',value));fields.append(row);}body.append(fields);
-    } else if(['approval','passkey'].includes(state.stage)) body.append(node('p',`Allow this wallet to sign in to ${account}'s account.`));
+    } else if(['approval','passkey'].includes(state.stage)) {const allow=node('p','');elastosSheet.fill(allow,['Allow this wallet to sign in to ',{name:account},"'s account."]);body.append(allow);}
     if(state.approvalNotice)body.append(node('p',state.approvalNotice,'connection-note'));
     if(state.message){const message=node('p',state.message,'connection-note');message.setAttribute('role','status');body.append(message);}
   }
   const actions=node('div','','connection-actions');
-  if(!['completing','unknown'].includes(state.stage))actions.append(button('Cancel',cancel));
+  actions.append(button('Cancel',cancel));
   if(['internet-pending','internet-off','internet-clearing'].includes(state.stage))actions.append(button('Show request',showRequest,true));
   if(state.stage==='review')actions.append(button('Sign message',confirm,true));
   if(state.stage==='approval')actions.append(button('Approve with passkey',approve,true));

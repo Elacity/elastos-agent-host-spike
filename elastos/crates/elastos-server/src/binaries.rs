@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use elastos_common::{localhost::canonicalize_resource_uri, CapsuleManifest, ProviderAuthority};
 use elastos_runtime::provider::CheckedExecutable;
 
@@ -18,8 +19,7 @@ pub(crate) fn signed_runtime_install(data_dir: &Path) -> anyhow::Result<Option<(
     let Some(source) = setup::installed_release_source(data_dir)? else {
         return Ok(None);
     };
-    let path = std::fs::canonicalize(&source.install_path)
-        .map_err(|error| anyhow::anyhow!("installed release binary: {error}"))?;
+    let path = installed_program(&source)?;
     let (release_bytes, _) =
         crate::installed_release::read_signed_release(data_dir, &path, &source, false, true)?;
     let release: serde_json::Value = serde_json::from_slice(&release_bytes)?;
@@ -32,6 +32,15 @@ pub(crate) fn signed_runtime_install(data_dir: &Path) -> anyhow::Result<Option<(
     Ok(Some((path, sha256)))
 }
 
+pub(crate) fn installed_program(source: &crate::sources::TrustedSource) -> anyhow::Result<PathBuf> {
+    std::fs::canonicalize(&source.install_path).map_err(|error| {
+        anyhow::anyhow!(
+            "This Home's program is not at {} ({error}). If you brought this Home from another computer or account, run the ElastOS installer here once; your files stay",
+            source.install_path
+        )
+    })
+}
+
 impl AdmittedRuntime {
     /// Hold the admitted bytes. A `dev_mode` source Home holds that path unchecked.
     pub fn prepare(&self) -> anyhow::Result<setup::verified_executable::VerifiedExecutable> {
@@ -39,6 +48,22 @@ impl AdmittedRuntime {
             return setup::verified_executable::VerifiedExecutable::unchecked(&self.path);
         }
         setup::verified_executable::VerifiedExecutable::prepare(&self.path, self.signed_checksum()?)
+    }
+
+    /// Compare the check's result with the signed release that is installed now.
+    /// An update can have put another one there since the check was made. Call
+    /// this last, right before a Runtime is used.
+    #[cfg(unix)]
+    pub(crate) fn ensure_still_installed(&self, data_dir: &Path) -> anyhow::Result<()> {
+        let same = match (signed_runtime_install(data_dir)?, &self.checksum) {
+            (Some((path, sha256)), Some(checked)) => {
+                path == self.path && *checked == format!("sha256:{sha256}")
+            }
+            (None, None) => setup::source_home_dev_mode(data_dir),
+            _ => false,
+        };
+        anyhow::ensure!(same, "running binary is not the installed release");
+        Ok(())
     }
 
     pub fn signed_checksum(&self) -> anyhow::Result<&str> {
@@ -57,6 +82,61 @@ pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntim
         || Ok(crate::running_executable::RunningExecutable::current()?.sha256),
         || Ok(std::env::current_exe()?),
     )
+}
+
+/// What became of each early check that a Home began.
+#[cfg(all(test, unix))]
+pub(crate) mod early_admission_test_steps {
+    use std::path::{Path, PathBuf};
+
+    static STEPS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn note(data_dir: &Path, step: &'static str) {
+        STEPS.lock().unwrap().push((data_dir.into(), step));
+    }
+
+    pub(crate) fn of(data_dir: &Path) -> Vec<&'static str> {
+        let steps = STEPS.lock().unwrap();
+        let of_this_home = steps.iter().filter(|(home, _)| home == data_dir);
+        of_this_home.map(|(_, step)| *step).collect()
+    }
+}
+
+/// The same check, started while a launch still does its other work, because
+/// reading the whole running program takes a while. It says nothing before it
+/// has ended: whoever needs a Runtime waits for [`Self::finish`] first.
+pub(crate) struct EarlyAdmission {
+    data_dir: PathBuf,
+    check: tokio::task::JoinHandle<anyhow::Result<AdmittedRuntime>>,
+}
+
+impl EarlyAdmission {
+    pub(crate) fn begin(data_dir: &Path) -> EarlyAdmission {
+        EarlyAdmission::begin_with(data_dir, checked_running_runtime)
+    }
+
+    pub(crate) fn begin_with(
+        data_dir: &Path,
+        check: impl FnOnce(&Path) -> anyhow::Result<AdmittedRuntime> + Send + 'static,
+    ) -> EarlyAdmission {
+        #[cfg(all(test, unix))]
+        early_admission_test_steps::note(data_dir, "begun");
+        let home = data_dir.to_path_buf();
+        EarlyAdmission {
+            data_dir: data_dir.to_path_buf(),
+            check: tokio::task::spawn_blocking(move || check(&home)),
+        }
+    }
+
+    pub(crate) async fn finish(self, data_dir: &Path) -> anyhow::Result<AdmittedRuntime> {
+        anyhow::ensure!(
+            self.data_dir == data_dir,
+            "the running program was checked for another Home"
+        );
+        #[cfg(all(test, unix))]
+        early_admission_test_steps::note(data_dir, "used");
+        self.check.await.context("check the running program")?
+    }
 }
 
 fn admit_runtime(
@@ -1929,6 +2009,66 @@ ns['main']()
         std::fs::write(&path, b"replaced-path").unwrap();
         let digest = held.held_content_sha256();
         assert_eq!(digest, hex::encode(sha2::Sha256::digest(b"held-bytes")));
+    }
+
+    /// The kept hash speeds up the launch check only. Here it is as wrong as it
+    /// can be: it says "good" for bytes that are not. The start check refuses
+    /// them by reading them, with that kept result still in memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_good_hash_never_lets_changed_bytes_start() {
+        use crate::program_digest::tests::{
+            full_reads, let_the_clock_move, needs_fine_times, plant, rely_on_this_machine,
+        };
+        let _relied = rely_on_this_machine();
+        let folder = tempfile::tempdir().unwrap();
+        let install = folder.path().join("runtime");
+        std::fs::write(&install, b"signed program").unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        needs_fine_times(&install);
+        let install = std::fs::canonicalize(install).unwrap();
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
+        let good = hex::encode(sha2::Sha256::digest(b"signed program"));
+        let admit = || admit_runtime(&fixture.data, || Ok(good.clone()), || Ok(install.clone()));
+
+        // An unchanged program is read once, checked every time, and starts.
+        admit().unwrap();
+        let reads = full_reads();
+        let admitted = admit().unwrap();
+        assert_eq!(full_reads(), reads, "the kept hash answered");
+        admitted.prepare().unwrap();
+
+        // Changed bytes: the launch check reads them and refuses.
+        let_the_clock_move();
+        std::fs::write(&install, b"forged program").unwrap();
+        assert!(admit().is_err());
+
+        // The worst case: "good" is kept for exactly these changed bytes.
+        plant(&install, &good);
+        let reads = full_reads();
+        let admitted = admit().expect("the kept result says the installation matches");
+        let Err(refused) = admitted.prepare() else {
+            panic!("changed bytes were started");
+        };
+        assert!(
+            format!("{refused:#}").contains("differs from signed release digest"),
+            "{refused:#}"
+        );
+        admit().expect("the kept result was not dropped");
+        assert_eq!(full_reads(), reads, "the start check refused on its own");
+
+        // Setup, update and repair do not ask the kept result.
+        let source = setup::installed_release_source(&fixture.data)
+            .unwrap()
+            .unwrap();
+        let full = crate::installed_release::read_signed_release(
+            &fixture.data,
+            &install,
+            &source,
+            false,
+            false,
+        );
+        assert!(full.is_err(), "a full check used the kept hash");
     }
 
     /// Parent admits the test binary, `prepare` makes the macOS private copy,

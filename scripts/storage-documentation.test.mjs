@@ -27,7 +27,20 @@ const browser = read("elastos/crates/elastos-server/src/api/gateway_browser.rs")
 const PRINCIPAL_ROOT_ENCRYPTION_LEAD =
   "After protection exists, Home encrypts a write only when the write goes through\nprincipal-root protection.";
 
-const UPLOAD_STAGING_WARNING =
+// The whole paragraph of each document, word for word.
+const UPLOAD_STAGING_LEAD =
+  "While an upload over 512 KiB arrives, Home keeps its parts in `Runtime/ObjectUploadSessions/<id>/payload.bin`, sealed with a key that is only in Home's memory. An interrupted upload cannot be resumed.";
+const UPLOAD_STAGING_OLDER =
+  "Older versions kept these parts readable. This version removes what they left when it starts.";
+const UPLOAD_STAGING_WARNINGS = {
+  "SECURITY.md":
+    `${UPLOAD_STAGING_LEAD} Home drops the key and removes the parts when it locks. If they cannot be removed then, they stay sealed until Home starts again. A later chunked upload removes parts that have received no data for 24 hours. ${UPLOAD_STAGING_OLDER}`,
+  "docs/PROTECTED_CONTENT.md":
+    `${UPLOAD_STAGING_LEAD} Home removes it when it locks, when it starts and, at a later chunked upload, 24 hours after it last received data. ${UPLOAD_STAGING_OLDER}`,
+};
+
+// True until Home began to seal the parts of an upload.
+const FORMER_UPLOAD_STAGING_WARNING =
   "An interrupted upload over 512 KiB can leave a readable copy in Home's `Runtime/ObjectUploadSessions/<id>/payload.bin`. Library cannot resume that upload, and uploading the file again leaves the old copy. Home deletes it only when a later chunked upload starts more than 24 hours after the interrupted one last received data. To remove it sooner, stop Home and delete that `<id>` folder.";
 
 const UNPUBLISH_RETENTION_WARNING =
@@ -63,9 +76,12 @@ test("the retention wording check rejects both round-eleven cleanup claims and t
 });
 
 // Exact wording check only; this does not exercise upload cleanup or encryption.
-function checkUploadStagingWarning(document) {
-  assert.ok(document.replace(/\s+/g, " ").includes(UPLOAD_STAGING_WARNING),
-    "Library re-upload advice must include the qualified upload staging warning");
+function checkUploadStagingWarning(path, document) {
+  const flat = document.replace(/\s+/g, " ");
+  assert.ok(flat.includes(UPLOAD_STAGING_WARNINGS[path]),
+    `${path}: Library re-upload advice must include the qualified upload staging warning`);
+  assert.ok(!flat.includes("can leave a readable copy in Home's `Runtime/ObjectUploadSessions"),
+    `${path}: the former upload staging warning is still there`);
 }
 
 const STORAGE_TABLE_ROWS = [
@@ -131,6 +147,11 @@ const STORAGE_TABLE_ROWS = [
     name: "Model provider credentials:",
     encrypted: "No; files restricted to the host account",
     recovery: "Omitted",
+  },
+  {
+    name: "Publisher key and app catalog:",
+    encrypted: "No; files restricted to the host account",
+    recovery: "Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal",
   },
   {
     name: "Home settings:",
@@ -297,6 +318,7 @@ test("Security storage path parts occur in source literals (not a write or encry
     ["Browser profile", "api/gateway_browser.rs"],
     ["Model run records", "api/model_provider_config.rs"],
     ["Model provider credentials", "api/model_provider_config.rs"],
+    ["Publisher key and app catalog", "publisher_key.rs"],
     ["Home settings", "api/gateway_home_system.rs"],
   ];
   const table = securityTableSlice(security);
@@ -362,22 +384,37 @@ test("Security storage table locks every encrypted and recovery cell exactly", (
 
 test("Library re-upload advice includes the exact upload staging warning in both documents", () => {
   for (const path of ["SECURITY.md", "docs/PROTECTED_CONTENT.md"]) {
-    checkUploadStagingWarning(read(path));
+    checkUploadStagingWarning(path, read(path));
   }
 });
 
 test("the upload warning wording check rejects missing and misleading recovery or cleanup advice", () => {
-  for (const warning of [
-    "",
-    UPLOAD_STAGING_WARNING.replace("over 512 KiB", "of any size"),
-    "An interrupted upload over 512 KiB can leave a readable copy in Home's `Runtime/ObjectUploadSessions/<id>/payload.bin`; finish or restart it, and the next chunked upload after 24 hours of inactivity attempts cleanup.",
-    UPLOAD_STAGING_WARNING.replace("Library cannot resume that upload", "Library can resume that upload"),
-    UPLOAD_STAGING_WARNING.replace("leaves the old copy", "removes the old copy"),
-    UPLOAD_STAGING_WARNING.replace("later chunked upload", "later upload"),
-    UPLOAD_STAGING_WARNING.replace("more than 24 hours after the interrupted one last received data", "immediately"),
-    UPLOAD_STAGING_WARNING.replace("To remove it sooner, stop Home and delete that `<id>` folder.", ""),
-  ]) {
-    assert.throws(() => checkUploadStagingWarning(warning), /upload staging warning/);
+  for (const [path, warning] of Object.entries(UPLOAD_STAGING_WARNINGS)) {
+    checkUploadStagingWarning(path, warning);
+    const wrong = [
+      ["over 512 KiB", "of any size"],
+      ["sealed with a key that is only in Home's memory", "readable"],
+      ["cannot be resumed", "can be resumed"],
+      ["when it locks", "when you sign out"],
+      ["later chunked upload", "later upload"],
+      ["24 hours", "a moment"],
+      [` ${UPLOAD_STAGING_OLDER}`, ""],
+      ...(path === "SECURITY.md"
+        ? [[" If they cannot be removed then, they stay sealed until Home starts again.", ""]]
+        : [["when it starts and,", ""]]),
+    ].map(([from, to]) => {
+      assert.ok(warning.includes(from), `${path}: ${from}`);
+      return warning.replace(from, to);
+    });
+    for (const text of [
+      "",
+      FORMER_UPLOAD_STAGING_WARNING,
+      `${warning} ${FORMER_UPLOAD_STAGING_WARNING}`,
+      "An interrupted upload over 512 KiB can leave a readable copy in Home's `Runtime/ObjectUploadSessions/<id>/payload.bin`; finish or restart it, and the next chunked upload after 24 hours of inactivity attempts cleanup.",
+      ...wrong,
+    ]) {
+      assert.throws(() => checkUploadStagingWarning(path, text), /upload staging warning/);
+    }
   }
 });
 

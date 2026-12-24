@@ -147,6 +147,7 @@ mod modular {
                 "elastos:ui/ui@0.2.0" if pinned("elastos:ui@0.2") => {
                     elastos::ui::ui::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
                 }
+                "elastos:modules/modules@0.1.0" if pinned("elastos:modules@0.1") => bind!(modules),
                 "elastos:messaging/types@0.1.0" if pinned("elastos:messaging@0.1") => {
                     messaging::types::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
                 }
@@ -1063,6 +1064,12 @@ impl HostState {
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
         self.try_read_v2_frame(caller, id).ok()
+    }
+
+    /// Whether `id` has painted anything yet. This reads no frame; reading one
+    /// checks the caller.
+    pub fn has_v2_frame(&self, id: &str) -> bool {
+        self.frames.lock().expect("frames").contains_key(id)
     }
 
     /// Keep the refusal cause for input to components without a Runtime registry entry.
@@ -2020,6 +2027,14 @@ impl ComponentProvider {
             return LaunchRead::Spent;
         }
         LaunchRead::Absent
+    }
+
+    /// Whether this activation is the app of this name. Home reserves the names
+    /// of its own apps, so no other publisher's app has one of them.
+    pub async fn runs_as(&self, id: &CapsuleId, name: &str) -> bool {
+        let instances = self.instances.read().await;
+        let instance = instances.get(id);
+        instance.is_some_and(|instance| instance.manifest.name == name)
     }
 
     /// The exact document selected by Runtime's verified launch, for this activation.
@@ -3087,7 +3102,10 @@ impl ComponentProvider {
         for id in manifest.wit_interfaces.keys() {
             if !matches!(
                 id.as_str(),
-                "elastos:core@0.1" | "elastos:ui@0.2" | "elastos:messaging@0.1"
+                "elastos:core@0.1"
+                    | "elastos:ui@0.2"
+                    | "elastos:modules@0.1"
+                    | "elastos:messaging@0.1"
             ) {
                 let reason = format!("This Runtime cannot link {id}");
                 return Err(ElastosError::InvalidManifest(reason));
@@ -3129,6 +3147,7 @@ impl ComponentProvider {
         self: Arc<Self>,
         bytes: Vec<u8>,
         manifest: CapsuleManifest,
+        parts: Option<ModuleBundle>,
     ) -> Result<()> {
         if LOCAL_ENGINE && !self.compiles_at_start() {
             return Self::check_v2_startable(bytes).await;
@@ -3137,8 +3156,15 @@ impl ComponentProvider {
         let check = tokio::spawn(async move {
             let handle = self.load_admitted_sealed(bytes, manifest).await?;
             self.set_activation_order(&handle.id, Arc::default()).await;
-            let checked = match self.start_resident(&handle).await {
-                Ok(_ready) => self.stop(&handle).await,
+            let attached = match parts {
+                Some(parts) => self.set_module_bundle(&handle.id, parts).await,
+                None => Ok(()),
+            };
+            let checked = match attached {
+                Ok(()) => match self.start_resident(&handle).await {
+                    Ok(_ready) => self.stop(&handle).await,
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
             };
             self.forget_instance(&handle.id).await;
@@ -5445,7 +5471,8 @@ fn sync_bridge(bridge: &OpenBridge) -> std::result::Result<String, String> {
 #[rustfmt::skip]
 fn grant_line(grant: &str, resource: &str, spend: bool) -> String {
     let mark = ["\"count_use\":false", "\"use_grant\":true"][usize::from(spend)];
-    format!(r#"{{"id":1,"request":{{"type":"resource_invoke","uri":{resource:?},"operation":"read","token":{grant:?},"body":{{"path":{resource:?},{mark}}}}}}}"#) }
+    let (resource, grant) = (serde_json::Value::from(resource), serde_json::Value::from(grant));
+    format!(r#"{{"id":1,"request":{{"type":"resource_invoke","uri":{resource},"operation":"read","token":{grant},"body":{{"path":{resource},{mark}}}}}}}"#) }
 
 #[rustfmt::skip]
 fn grant_counted(raw: &HostAnswer, spend: bool) -> V2Result<()> {
@@ -5992,6 +6019,16 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
                 return V2_APPROVAL_DEADLINE;
             }
         }
+    }
+    // Home waits for news about people, and a contact request or a question about
+    // sharing goes to another Home. For Archive it reads the whole file each
+    // time. It answers in 28 s. Only Home's own apps have these names.
+    if resource.starts_with("localhost://people/app/")
+        || resource == "localhost://services/offers" && matches!(operation, "list" | "change")
+        || operation.starts_with("archive_")
+            && resource.strip_prefix("localhost://object/") == Some(operation)
+    {
+        return V2_APPROVAL_DEADLINE;
     }
     V2_HOST_DEADLINE
 }
@@ -6595,7 +6632,7 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
                 };
                 accessor.with(|mut access| {
                     release_access(&mut access);
-                    access.get().finish_messaging(pending?, raw)
+                    access.get().finish_next_event(pending?, raw)
                 })?
             }
         };
@@ -6682,6 +6719,26 @@ impl ComponentState {
             None => serde_json::json!({}),
         };
         self.begin_messaging(MESSAGING_NEXT_EVENT_URI, "next_event", request)
+    }
+
+    /// The wait may outlive the right it began with. A message that comes
+    /// after a revoke or the grant's expiry stays in Home.
+    fn finish_next_event(
+        &self,
+        pending: PendingMessaging,
+        raw: HostAnswer,
+    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
+        let grant = pending.grant.clone();
+        let event = self.finish_messaging(pending, raw)?;
+        if !self
+            .grants
+            .lock()
+            .expect("grant book")
+            .holds_unexpired(&grant)
+        {
+            return Err(V2MessagingError::NoCapability("the grant is closed".into()));
+        }
+        Ok(event)
     }
 }
 
@@ -7295,6 +7352,19 @@ mod tests {
                 bytes.iter().any(|&byte| byte != 0),
                 "zero-filled placeholder"
             );
+        }
+    }
+
+    /// A picked file is asked for by its own name, whatever is in it: a Mac
+    /// writes a special space into the name of a screenshot.
+    #[test]
+    fn a_grant_line_names_the_picked_file_as_it_is() {
+        let name = "localhost://Users/me/Shot at 9.41\u{202f}AM \"a\" \u{3000}.png";
+        for spend in [false, true] {
+            let line: serde_json::Value =
+                serde_json::from_str(&grant_line("grant", name, spend)).unwrap();
+            assert_eq!(line["request"]["uri"], name);
+            assert_eq!(line["request"]["body"]["path"], name);
         }
     }
 
@@ -8117,19 +8187,24 @@ mod tests {
         }
     }
 
-    /// Messaging links only under its own pin.
+    /// Messaging links only under its own pin, and so do the app's parts.
     #[tokio::test]
-    async fn messaging_needs_its_pin() {
+    async fn messaging_and_parts_need_their_pin() {
         let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
-        let messaging = r#"(component (import "elastos:messaging/inbox@0.1.0" (instance))"#;
-        let bytes = pinned_names(&guest.replacen("(component", messaging, 1));
-        let provider = ComponentProvider::new();
-        let core = modular_manifest(&["elastos:core@0.1"]);
-        let refused = provider.load_checked(bytes.clone(), core, false).await;
-        let expected = "component import elastos:messaging/inbox@0.1.0 is not pinned";
-        assert!(matches!(refused, Err(ElastosError::InvalidManifest(why)) if why == expected));
-        let both = modular_manifest(&["elastos:core@0.1", "elastos:messaging@0.1"]);
-        provider.load_checked(bytes, both, false).await.unwrap();
+        for (pin, interface) in [
+            ("elastos:messaging@0.1", "elastos:messaging/inbox@0.1.0"),
+            ("elastos:modules@0.1", "elastos:modules/modules@0.1.0"),
+        ] {
+            let import = format!(r#"(component (import "{interface}" (instance))"#);
+            let bytes = pinned_names(&guest.replacen("(component", &import, 1));
+            let provider = ComponentProvider::new();
+            let core = modular_manifest(&["elastos:core@0.1"]);
+            let refused = provider.load_checked(bytes.clone(), core, false).await;
+            let expected = format!("component import {interface} is not pinned");
+            assert!(matches!(refused, Err(ElastosError::InvalidManifest(why)) if why == expected));
+            let both = modular_manifest(&["elastos:core@0.1", pin]);
+            provider.load_checked(bytes, both, false).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -11992,6 +12067,14 @@ mod tests {
         );
         assert!(V2_PLAN_HOST_DEADLINE > Duration::from_secs(V2_PLAN_PARK_SECS));
         assert_eq!(provider_host_deadline(plan, "write"), V2_HOST_DEADLINE);
+        for (name, operation, deadline) in [
+            ("localhost://services/offers", "list", V2_APPROVAL_DEADLINE),
+            ("elastos://services/offers", "change", V2_APPROVAL_DEADLINE),
+            ("localhost://services/offers", "other", V2_HOST_DEADLINE),
+            ("localhost://services/offers/x", "list", V2_HOST_DEADLINE),
+        ] {
+            assert_eq!(provider_host_deadline(name, operation), deadline, "{name}");
+        }
         assert_eq!(
             provider_host_deadline("elastos://object/stat", "submit_agent_plan"),
             V2_HOST_DEADLINE
@@ -12009,6 +12092,14 @@ mod tests {
                 "runs_get",
                 V2_APPROVAL_DEADLINE,
             ),
+            (
+                "localhost://people/app/summary",
+                "summary",
+                V2_APPROVAL_DEADLINE,
+            ),
+            ("elastos://people/app/add", "add", V2_APPROVAL_DEADLINE),
+            ("localhost://people/apps", "add", V2_HOST_DEADLINE),
+            ("localhost://people/self/identity", "read", V2_HOST_DEADLINE),
         ] {
             assert_eq!(provider_host_deadline(name, operation), deadline);
         }
@@ -12016,6 +12107,32 @@ mod tests {
             provider_host_deadline("elastos://model/other", "runs_get"),
             V2_HOST_DEADLINE
         );
+    }
+
+    /// Home reads a whole archive for each question about it.
+    #[test]
+    fn a_question_about_an_archive_may_take_as_long_as_home_works_on_it() {
+        for operation in [
+            "archive_entries",
+            "archive_preview_entry",
+            "archive_extract_entries",
+        ] {
+            for scheme in ["elastos", "localhost"] {
+                let name = format!("{scheme}://object/{operation}");
+                assert_eq!(
+                    provider_host_deadline(&name, operation),
+                    V2_APPROVAL_DEADLINE
+                );
+                assert_eq!(provider_host_deadline(&name, "stat"), V2_HOST_DEADLINE);
+            }
+        }
+        for (name, operation) in [
+            ("elastos://object/*", "archive_entries"),
+            ("elastos://object/archive_entries/more", "archive_entries"),
+            ("elastos://model/archive_entries", "archive_entries"),
+        ] {
+            assert_eq!(provider_host_deadline(name, operation), V2_HOST_DEADLINE);
+        }
     }
 
     fn req(resource: &str, grant: Option<&str>) -> v2::elastos::bus::types::InvokeRequest {

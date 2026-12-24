@@ -1,7 +1,7 @@
 import { navigateBrowserAddress } from "./browser-address-navigation.js?v=browser-20261113a";
 import { startBrowser } from "./browser-startup.js?v=browser-20261110c";
 import { observeBrowserStage, createBrowserFrameFence } from "./browser-resize.js?v=browser-20261031d";
-import { createBrowserLocationController } from "./browser-location.js?v=browser-20260523b";
+import { createBrowserLocationController } from "./browser-location.js?v=browser-20261224a";
 import {
   DEFAULT_URL,
   createRuntimeApi,

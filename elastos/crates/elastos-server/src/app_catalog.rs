@@ -5,6 +5,7 @@
 use crate::auth_state_files as custody;
 use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
 use crate::bundle_revocation::{sign_revocation, verify_revocation_envelope, RevocationPayload};
+use crate::marketplace_capsule_discovery::CapsuleAnnouncementV1;
 use crate::publisher_key::{open_publisher_key, sign_bundle, PublisherKey};
 use crate::signature_envelope::{sign_envelope, verify_envelope, EnvelopeV1, SignaturePolicy};
 use anyhow::{ensure, Context, Result};
@@ -13,7 +14,7 @@ use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
 };
@@ -396,6 +397,62 @@ pub fn publish_catalog_revocation(
         }
     }
     Ok(withdrawn)
+}
+
+/// The apps this Home offers now, in its catalog and in Marketplace: the ID
+/// that publishing gave each of them, with its name and version.
+fn offered_apps(data: &Path) -> Result<BTreeMap<String, String>> {
+    let mut apps = BTreeMap::new();
+    if let Some(catalog) = catalog_bytes(data)? {
+        for app in verify_catalog_envelope(&catalog)?.entries {
+            apps.insert(app.bundle_cid, format!("{} {}", app.name, app.version));
+        }
+    }
+    for cid in crate::carrier::offered(data) {
+        // Home announces no notice that it cannot read, and it stops no withdrawal.
+        let notice = fs::read(data.join(format!("marketplace-published/{cid}.notice")));
+        let notice = notice.map(|bytes| serde_json::from_slice::<CapsuleAnnouncementV1>(&bytes));
+        if let Ok(Ok(CapsuleAnnouncementV1 { payload: app, .. })) = notice {
+            apps.insert(cid, format!("{} {}", app.name, app.version));
+        }
+    }
+    Ok(apps)
+}
+
+fn offer_list(apps: &BTreeMap<String, String>) -> String {
+    if apps.is_empty() {
+        return "You offer no app now.".into();
+    }
+    let lines = apps.iter().map(|(cid, app)| format!("\n  {app}  {cid}"));
+    format!("You offer now:{}", lines.collect::<String>())
+}
+
+/// Withdraw an app for the person who published it, and tell them what they
+/// still offer. Home refuses an ID that it does not offer, unless the person
+/// says that the app is `unlisted`: most often it is the one that the build
+/// printed, and then the published app would stay offered.
+pub fn withdraw_app(
+    data: &Path,
+    cid: &str,
+    reason: &str,
+    unlisted: bool,
+) -> Result<(AppCatalogPayload, String)> {
+    let offered = offered_apps(data)?;
+    let withdrawn = match catalog_bytes(data)? {
+        Some(catalog) => verify_catalog(&catalog)?.withdrawals.contains_key(cid),
+        None => false,
+    };
+    ensure!(
+        unlisted || withdrawn || offered.contains_key(cid),
+        "Nothing was withdrawn. You offer no app with this ID now.\n\
+         Publishing can give an app another ID than its build had.\n{}\n\
+         To withdraw an app that is not listed, such as an earlier version, add --unlisted.",
+        offer_list(&offered)
+    );
+    let catalog = publish_catalog_revocation(data, cid, reason)?;
+    let app = offered.get(cid).map_or(cid, String::as_str);
+    let told = format!("Withdrawn: {app}\n{}", offer_list(&offered_apps(data)?));
+    Ok((catalog, told))
 }
 
 #[cfg(all(test, unix))]

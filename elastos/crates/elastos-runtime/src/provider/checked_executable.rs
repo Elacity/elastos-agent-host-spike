@@ -31,7 +31,128 @@ pub struct PreparedExecutable {
     _private_dir: Option<tempfile::TempDir>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _liveness_lock: Option<std::fs::File>,
+    /// The copy this start shares with others, and what it was at its check.
+    #[cfg(target_os = "macos")]
+    shared: Option<(std::sync::Arc<HeldCopy>, CopyState)>,
     exec_path: PathBuf,
+}
+
+/// One private copy that every start of the same program uses, because macOS
+/// examines each new file for a long time and the same file only once. Its
+/// bytes are checked again before every start. It goes with its last owner:
+/// this value, or a program still running from it.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct CheckedCopy(std::sync::Mutex<Option<std::sync::Arc<HeldCopy>>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct HeldCopy {
+    made: PreparedExecutable,
+    digest: [u8; 32],
+    file: std::fs::File,
+    /// Set when it changed while a program started. No start uses it again.
+    refused: std::sync::atomic::AtomicBool,
+}
+
+/// The size and last change of the copy. A write, a link or a new permission
+/// changes the second. A program of this same user that mapped the file for
+/// writing before is the exception; macOS checks the signed pages it runs.
+#[cfg(target_os = "macos")]
+type CopyState = (u64, i64, i64);
+
+#[cfg(target_os = "macos")]
+impl HeldCopy {
+    fn state(&self) -> Result<CopyState, String> {
+        let m = self
+            .file
+            .metadata()
+            .map_err(|e| format!("it cannot be inspected: {e}"))?;
+        Ok((m.size(), m.ctime(), m.ctime_nsec()))
+    }
+
+    /// The state is read before the bytes, so that a change during the check,
+    /// or between the check and the start, shows when it is compared.
+    fn check(&self) -> Result<CopyState, String> {
+        if self.refused.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("it changed while a program started".into());
+        }
+        let state = self.state()?;
+        let named = std::fs::symlink_metadata(self.made.exec_path())
+            .map_err(|e| format!("it cannot be inspected: {e}"))?;
+        let held = self.file.metadata().map_err(|e| e.to_string())?;
+        if (named.dev(), named.ino()) != (held.dev(), held.ino())
+            || held.nlink() != 1
+            || held.uid() != unsafe { libc::geteuid() }
+            || held.mode() & 0o7777 != 0o500
+        {
+            return Err(
+                "another file is in its place, or it has another name or permission".into(),
+            );
+        }
+        for folder in self.made.exec_path().ancestors().skip(1).take(2) {
+            let m = std::fs::symlink_metadata(folder).map_err(|e| e.to_string())?;
+            if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
+                return Err("its folder is a link or open to others".into());
+            }
+        }
+        let mut file = &self.file;
+        let mut hash = Sha256::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| std::io::copy(&mut file, &mut hash))
+            .map_err(|e| format!("it cannot be read: {e}"))?;
+        if hash.finalize()[..] != self.digest[..] {
+            return Err("its bytes changed".into());
+        }
+        Ok(state)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CheckedCopy {
+    /// Home ends. The copy goes now, or with the last program that runs from it.
+    pub fn end(&self) {
+        self.0.lock().unwrap_or_else(|err| err.into_inner()).take();
+    }
+
+    /// The kept copy when it is still the checked program, else a new one made
+    /// from the installed program, which is checked for it as for every copy.
+    fn at_start(&self, program: &CheckedExecutable) -> Result<PreparedExecutable, String> {
+        if !program.companions.is_empty() {
+            return Err("a program with companions has no shared copy".into());
+        }
+        // Two starts at once: the second waits, then checks what the first made.
+        let mut kept = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(held) = kept.as_ref().filter(|held| held.digest == program.digest) {
+            match held.check() {
+                Ok(state) => return Ok(PreparedExecutable::sharing(held, state)),
+                Err(why) => tracing::warn!(
+                    "Home's private copy of {} was refused: {why}. A new copy is made from the installed program",
+                    program.path.display()
+                ),
+            }
+        }
+        *kept = None;
+        let mut alone = program.duplicate();
+        alone.one_copy = None;
+        let made = alone.verify_at_spawn()?;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(made.exec_path())
+            .map_err(|e| format!("provider executable copy cannot be opened: {e}"))?;
+        let held = std::sync::Arc::new(HeldCopy {
+            file,
+            made,
+            digest: program.digest,
+            refused: Default::default(),
+        });
+        let state = held
+            .check()
+            .map_err(|why| format!("Home's new private copy of the program was refused: {why}"))?;
+        *kept = Some(held.clone());
+        Ok(PreparedExecutable::sharing(&held, state))
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -191,11 +312,72 @@ fn remove_copy_contents(
     Ok(())
 }
 
+/// Empty a folder that a boxed engine wrote in: folders without mode bits, as deep as it
+/// likes. A folder inside a folder is first moved to the top, so two handles are enough
+/// for any depth and the work grows only with the number of entries. Every step goes
+/// through a handle and never through a link: what a link names is not the engine's.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn empty_folder(path: &Path) {
+    use super::bridge::{list_entries, lstat_at, open_directory, open_directory_at};
+    use std::{ffi::CStr, os::fd::OwnedFd, os::unix::ffi::OsStrExt as _};
+    // A real folder, opened for its owner. `None` is anything else, a link among it.
+    let open = |above: &OwnedFd, name: &CStr| {
+        let seen = lstat_at(above, name).ok()?;
+        (seen.st_mode & libc::S_IFMT == libc::S_IFDIR).then_some(())?;
+        let (fd, no_link) = (above.as_raw_fd(), libc::AT_SYMLINK_NOFOLLOW);
+        // SAFETY: the handle and the name outlive the call.
+        unsafe { libc::fchmodat(fd, name.as_ptr(), 0o700, no_link) };
+        open_directory_at(above, name).ok()
+    };
+    // SAFETY: the handle and the name outlive the call.
+    let remove = |above: &OwnedFd, name: &CStr, kind| unsafe {
+        libc::unlinkat(above.as_raw_fd(), name.as_ptr(), kind)
+    };
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let name = std::ffi::CString::new(name.as_bytes());
+    let (Ok(above), Ok(name)) = (open_directory(above), name) else {
+        return;
+    };
+    let Some(top) = open(&above, &name) else {
+        return;
+    };
+    let (mut waiting, mut room) = (list_entries(&top).unwrap_or_default(), 100_000_u32);
+    let moved = uuid::Uuid::new_v4();
+    while let Some(name) = waiting.pop() {
+        let Some(folder) = open(&top, &name) else {
+            remove(&top, &name, 0);
+            continue;
+        };
+        for inner in list_entries(&folder).unwrap_or_default() {
+            room -= 1;
+            if room == 0 {
+                return;
+            }
+            if open(&folder, &inner).is_none() {
+                remove(&folder, &inner, 0);
+                continue;
+            }
+            let up = std::ffi::CString::new(format!("{moved}-{room}")).unwrap_or_default();
+            let (from, to) = (folder.as_raw_fd(), top.as_raw_fd());
+            // SAFETY: both handles and both names outlive the call.
+            if unsafe { libc::renameat(from, inner.as_ptr(), to, up.as_ptr()) } == 0 {
+                waiting.push(up);
+            }
+        }
+        remove(&top, &name, libc::AT_REMOVEDIR);
+    }
+}
+
 /// Sweep both shared roots even for a new Home or an unavailable copy root.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
     recover_ipc(Path::new("/tmp"), "engine-bind-");
     recover_ipc(&std::env::temp_dir(), "em-");
+    if let Some(mac) = elastos_common::local_engine::graphics::this_mac() {
+        recover_ipc(&mac.cache, super::engine_graphics::PREFIX);
+    }
     if let Some(root) = private_copy_root(data_dir, false)? {
         recover_directories(&root, COPY_PREFIX)
             .map_err(|e| format!("provider copy directory cannot be listed: {e}"))?;
@@ -325,6 +507,7 @@ fn remove_if_unchanged(
     {
         return Ok(());
     }
+    empty_folder(&path.join(super::engine_plan::Graphics::FOLDER));
     remove_copy_contents(std::fs::read_dir(path)?)?;
     std::fs::remove_file(lock_path)?;
     std::fs::remove_dir(path)
@@ -335,7 +518,50 @@ impl PreparedExecutable {
     /// exec: its own copy on macOS, and its companions on either system.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn has_private_dir(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.shared.is_some() {
+            return true;
+        }
         self._private_dir.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sharing(held: &std::sync::Arc<HeldCopy>, state: CopyState) -> Self {
+        Self {
+            _private_dir: None,
+            _liveness_lock: None,
+            exec_path: held.made.exec_path.clone(),
+            shared: Some((held.clone(), state)),
+        }
+    }
+
+    /// A shared copy starts by its file number, `/.vol/<device>/<file>`. No
+    /// rename of the copy or of a folder above it puts another program there.
+    /// The sandbox still names it by `exec_path`, and so allows no start while
+    /// another folder is in the place of one above it.
+    #[cfg(all(target_os = "macos", any(test, not(elastos_unsupported_os_check))))]
+    pub(super) fn start_path(&self) -> Result<PathBuf, String> {
+        let Some((held, _)) = &self.shared else {
+            return std::fs::canonicalize(&self.exec_path).map_err(|e| e.to_string());
+        };
+        let file = held.file.metadata().map_err(|e| e.to_string())?;
+        Ok(format!("/.vol/{}/{}", file.dev(), file.ino()).into())
+    }
+
+    /// The bytes of a shared copy could change after its check and before the
+    /// start. Ask this once the program runs and before it is given anything:
+    /// an unchanged file is what started.
+    #[cfg(target_os = "macos")]
+    pub(super) fn confirm_started(&self) -> Result<(), String> {
+        let Some((held, checked)) = &self.shared else {
+            return Ok(());
+        };
+        if held.state().as_ref() == Ok(checked) {
+            return Ok(());
+        }
+        held.refused
+            .store(true, std::sync::atomic::Ordering::Release);
+        Err("Home's private copy of the program changed while it started. Try again".into())
     }
 
     /// Keep the verified file (and private copy) alive with the command through exec.
@@ -436,6 +662,8 @@ pub struct CheckedExecutable {
     /// when the staged file is executable.
     /// Every other provider leaves it unset and keeps the verified inode.
     private_copy_required: bool,
+    #[cfg(target_os = "macos")]
+    one_copy: Option<std::sync::Arc<CheckedCopy>>,
 }
 
 impl CheckedExecutable {
@@ -454,6 +682,8 @@ impl CheckedExecutable {
             home_data_dir: None,
             chain_restart_check: None,
             private_copy_required: false,
+            #[cfg(target_os = "macos")]
+            one_copy: None,
         })
     }
 
@@ -466,6 +696,8 @@ impl CheckedExecutable {
             home_data_dir: None,
             chain_restart_check: None,
             private_copy_required: false,
+            #[cfg(target_os = "macos")]
+            one_copy: None,
         }
     }
 
@@ -539,6 +771,13 @@ impl CheckedExecutable {
         self
     }
 
+    /// Start from the one copy that `copy` keeps, not from a new one each time.
+    #[cfg(target_os = "macos")]
+    pub fn with_checked_copy(mut self, copy: &std::sync::Arc<CheckedCopy>) -> Self {
+        self.one_copy = Some(copy.clone());
+        self
+    }
+
     /// Names a program the provider starts itself, by the name it looks for
     /// beside its own executable. Runtime checks the program against its own
     /// release pin at each provider start and copies the checked bytes beside
@@ -570,6 +809,8 @@ impl CheckedExecutable {
             home_data_dir: self.home_data_dir.clone(),
             chain_restart_check: self.chain_restart_check,
             private_copy_required: self.private_copy_required,
+            #[cfg(target_os = "macos")]
+            one_copy: self.one_copy.clone(),
         }
     }
 
@@ -689,6 +930,10 @@ impl CheckedExecutable {
         if !self.private_copy_required {
             return Self::linux_prepared(file, None, None);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(one) = &self.one_copy {
+            return one.at_start(self);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let data_dir = self
@@ -729,6 +974,7 @@ impl CheckedExecutable {
                 Ok(PreparedExecutable {
                     _private_dir: Some(private_dir),
                     _liveness_lock: Some(liveness_lock),
+                    shared: None,
                     exec_path,
                 })
             }
@@ -961,6 +1207,7 @@ int main(void) {
             _private_dir,
             _liveness_lock,
             exec_path,
+            ..
         } = prepared;
         // A killed owner leaves a stale directory for the next recovery.
         std::mem::forget(_private_dir);
@@ -1229,6 +1476,8 @@ impl CheckedExecutable {
             home_data_dir: path.parent().map(Path::to_path_buf),
             chain_restart_check: None,
             private_copy_required: false,
+            #[cfg(target_os = "macos")]
+            one_copy: None,
         }
     }
 }
@@ -1591,5 +1840,284 @@ mod executor_tests {
         )
         .await
         .is_err());
+    }
+}
+
+/// One private copy for every start: what each start checks, and what follows.
+#[cfg(all(test, target_os = "macos"))]
+mod one_copy_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Home {
+        dir: tempfile::TempDir,
+        copy: Arc<CheckedCopy>,
+        checked: CheckedExecutable,
+    }
+
+    /// A Home with one installed program, which answers with this exit code.
+    fn home(code: u8) -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("worker");
+        compile(&program, code);
+        let copy = Arc::<CheckedCopy>::default();
+        let checked = CheckedExecutable::for_test(&program).with_checked_copy(&copy);
+        Home { dir, copy, checked }
+    }
+
+    fn compile(program: &Path, code: u8) {
+        let source = program.with_extension("c");
+        std::fs::write(&source, format!("int main(void) {{ return {code}; }}")).unwrap();
+        let built = std::process::Command::new("cc")
+            .arg("-o")
+            .args([program, &source])
+            .status();
+        assert!(built.unwrap().success());
+    }
+
+    impl Home {
+        fn start(&self) -> PreparedExecutable {
+            self.checked.verify_at_spawn().unwrap()
+        }
+
+        fn copies(&self) -> usize {
+            std::fs::read_dir(copy_root(self.dir.path()))
+                .unwrap()
+                .count()
+        }
+
+        /// The next start left the refused copy alone and made a good one.
+        fn starts_anew_after(&self, spoiled: PathBuf, what: &str) {
+            let next = self.start();
+            assert_ne!(next.exec_path(), spoiled, "{what}: the copy was used again");
+            assert_eq!(run(&next), 7, "{what}");
+            next.confirm_started().unwrap();
+            assert_eq!(self.copies(), 1, "{what}: the refused copy is still there");
+            assert_eq!(self.start().exec_path(), next.exec_path(), "{what}");
+        }
+    }
+
+    fn run(prepared: &PreparedExecutable) -> i32 {
+        let ended = std::process::Command::new(prepared.start_path().unwrap()).status();
+        ended.unwrap().code().unwrap_or(-1)
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn every_start_uses_the_one_copy_and_it_ends_with_its_last_user() {
+        let home = home(7);
+        let first = home.start();
+        assert_eq!(run(&first), 7);
+        first.confirm_started().unwrap();
+        let second = home.start();
+        assert_eq!(run(&second), 7);
+        first.confirm_started().unwrap();
+        second.confirm_started().unwrap();
+        assert_eq!(first.exec_path(), second.exec_path());
+        assert_eq!(home.copies(), 1);
+        // No recovery takes it while this Home lives.
+        recover_verified_copies(home.dir.path()).unwrap();
+        assert!(first.has_private_dir() && first.exec_path().exists());
+        // The Home ends, though something still holds its record of the copy.
+        home.copy.end();
+        drop(first);
+        assert!(second.exec_path().exists(), "a program still runs from it");
+        let path = second.exec_path().to_path_buf();
+        drop(second);
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn a_copy_that_changed_between_two_starts_is_made_anew() {
+        type Spoil = fn(&Path, &Path);
+        let spoils: [(&str, Spoil); 9] = [
+            ("other bytes", |copy, _| {
+                let mut bytes = std::fs::read(copy).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                mode(copy, 0o700);
+                std::fs::write(copy, bytes).unwrap();
+                mode(copy, 0o500);
+            }),
+            ("another file with the same bytes", |copy, home| {
+                let other = home.join("other");
+                std::fs::copy(copy, &other).unwrap();
+                std::fs::rename(other, copy).unwrap();
+            }),
+            ("a link to the installed program", |copy, home| {
+                std::fs::remove_file(copy).unwrap();
+                std::os::unix::fs::symlink(home.join("worker"), copy).unwrap();
+            }),
+            ("a link to the copy itself, moved away", |copy, home| {
+                std::fs::rename(copy, home.join("moved")).unwrap();
+                std::os::unix::fs::symlink(home.join("moved"), copy).unwrap();
+            }),
+            ("a second name", |copy, home| {
+                std::fs::hard_link(copy, home.join("second")).unwrap();
+            }),
+            ("open to writing", |copy, _| mode(copy, 0o700)),
+            ("its folder is a link", |copy, home| {
+                let folder = copy.parent().unwrap();
+                std::fs::rename(folder, home.join("moved")).unwrap();
+                std::os::unix::fs::symlink(home.join("moved"), folder).unwrap();
+            }),
+            ("its folder is open to others", |copy, _| {
+                mode(copy.parent().unwrap(), 0o755)
+            }),
+            ("deleted", |copy, _| std::fs::remove_file(copy).unwrap()),
+        ];
+        for (what, spoil) in spoils {
+            let home = home(7);
+            let copy = home.start().exec_path().to_path_buf();
+            spoil(&copy, home.dir.path());
+            home.starts_anew_after(copy, what);
+        }
+    }
+
+    /// The program was checked, then the copy changed, then macOS started it by
+    /// its path. Bytes that are back in place do not hide that.
+    #[test]
+    fn a_change_between_the_check_and_the_start_is_noticed() {
+        type Spoil = fn(&Path, &Path);
+        let spoils: [(&str, Spoil); 3] = [
+            ("written", |copy, _| {
+                let bytes = std::fs::read(copy).unwrap();
+                mode(copy, 0o700);
+                std::fs::write(copy, bytes).unwrap();
+                mode(copy, 0o500);
+            }),
+            ("swapped and back", |copy, home| {
+                std::fs::rename(copy, home.join("kept")).unwrap();
+                std::fs::copy(home.join("worker"), copy).unwrap();
+                std::fs::rename(home.join("kept"), copy).unwrap();
+            }),
+            ("deleted", |copy, _| std::fs::remove_file(copy).unwrap()),
+        ];
+        for (what, spoil) in spoils {
+            let home = home(7);
+            let prepared = home.start();
+            spoil(prepared.exec_path(), home.dir.path());
+            let refused = prepared.confirm_started().unwrap_err();
+            assert!(refused.contains("changed while it started"), "{refused}");
+            let copy = prepared.exec_path().to_path_buf();
+            drop(prepared);
+            home.starts_anew_after(copy, what);
+        }
+    }
+
+    /// Whatever takes the place of the copy or of a folder above it, at any
+    /// moment of a start: the checked file starts, or nothing does.
+    #[test]
+    fn a_program_put_in_the_place_of_the_copy_never_starts() {
+        let home = home(7);
+        let other = home.dir.path().join("other");
+        compile(&other, 9);
+        let prepared = home.start();
+        let copy = prepared.exec_path().to_path_buf();
+        let folder = copy.parent().unwrap();
+        for place in [&*copy, folder, folder.parent().unwrap()] {
+            let away = home.dir.path().join("away");
+            std::fs::rename(place, &away).unwrap();
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::copy(&other, &copy).unwrap();
+            let named = std::process::Command::new(&copy).status().unwrap();
+            assert_eq!(named.code(), Some(9), "the other program is in place");
+            assert_eq!(run(&prepared), 7, "{}", place.display());
+            if place.is_dir() {
+                std::fs::remove_dir_all(place).unwrap();
+            } else {
+                std::fs::remove_file(place).unwrap();
+            }
+            std::fs::rename(&away, place).unwrap();
+        }
+    }
+
+    /// No new copy is made there either, so nothing starts until it is put right.
+    #[test]
+    fn nothing_starts_while_the_folder_of_all_copies_is_not_private() {
+        let home = home(7);
+        let copy = home.start().exec_path().to_path_buf();
+        let all = copy_root(home.dir.path());
+        let all = all.canonicalize().unwrap();
+        mode(&all, 0o755);
+        home.checked.verify_at_spawn().unwrap_err();
+        mode(&all, 0o700);
+        let next = home.start().exec_path().to_path_buf();
+        assert_ne!(next, copy);
+        let moved = home.dir.path().join("moved");
+        std::fs::rename(&all, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &all).unwrap();
+        home.checked.verify_at_spawn().unwrap_err();
+    }
+
+    /// A shared copy is checked alone, so a program that brings others is refused.
+    #[test]
+    fn a_program_with_companions_has_no_shared_copy() {
+        let home = home(7);
+        let program = home.dir.path().join("worker");
+        let beside = CheckedExecutable::for_test(&program);
+        let both = home.checked.duplicate().with_companion("beside", beside);
+        let refused = both.verify_at_spawn().unwrap_err();
+        assert_eq!(refused, "a program with companions has no shared copy");
+        assert!(!copy_root(home.dir.path()).exists());
+    }
+
+    #[test]
+    fn two_starts_at_once_share_one_copy() {
+        let home = home(7);
+        let together = std::sync::Barrier::new(8);
+        let started = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        together.wait();
+                        home.start()
+                    })
+                })
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(home.copies(), 1);
+        for prepared in &started {
+            assert_eq!(prepared.exec_path(), started[0].exec_path());
+            prepared.confirm_started().unwrap();
+        }
+    }
+
+    /// The copy is no way round the installed program: both are checked.
+    #[test]
+    fn a_good_copy_does_not_start_when_the_installed_program_changed() {
+        let home = home(7);
+        assert_eq!(run(&home.start()), 7);
+        let program = home.dir.path().join("worker");
+        compile(&program, 9);
+        let refused = home.checked.verify_at_spawn().unwrap_err();
+        assert!(refused.contains("differs from verified release checksum"));
+        // The next release signs the new program. The old copy is not used.
+        let next = CheckedExecutable::for_test(&program).with_checked_copy(&home.copy);
+        assert_eq!(run(&next.verify_at_spawn().unwrap()), 9);
+        assert_eq!(home.copies(), 1);
+    }
+
+    #[test]
+    fn the_copy_a_crashed_home_left_is_removed_and_nothing_else() {
+        let home = home(7);
+        let path = home.start().exec_path().to_path_buf();
+        let left = path.parent().unwrap();
+        // A crash ends the lock and runs no cleanup.
+        {
+            let kept = home.copy.0.lock().unwrap();
+            let lock = kept.as_ref().unwrap().made._liveness_lock.as_ref().unwrap();
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        }
+        let other = copy_root(home.dir.path()).join("elastos-provider-notes");
+        std::fs::create_dir(&other).unwrap();
+        recover_verified_copies(home.dir.path()).unwrap();
+        assert!(!left.exists() && other.exists());
     }
 }

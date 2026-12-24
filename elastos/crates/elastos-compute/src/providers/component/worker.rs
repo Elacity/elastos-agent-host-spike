@@ -58,6 +58,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:core/clock@0.1.0",
     "elastos:core/random@0.1.0",
     "elastos:ui/ui@0.2.0",
+    "elastos:modules/modules@0.1.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
 ];
@@ -793,6 +794,7 @@ mod tests {
         let pins = [
             "elastos:core@0.1",
             "elastos:ui@0.2",
+            "elastos:modules@0.1",
             "elastos:messaging@0.1",
         ];
         for (interface, function) in [
@@ -803,6 +805,8 @@ mod tests {
             ("core/clock@0.1.0", "now-ms"),
             ("core/random@0.1.0", "fill"),
             ("ui/ui@0.2.0", "present"),
+            ("modules/modules@0.1.0", "inputs"),
+            ("modules/modules@0.1.0", "instantiate"),
             ("messaging/inbox@0.1.0", "send"),
             ("messaging/inbox@0.1.0", "next-event"),
         ] {

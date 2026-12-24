@@ -1493,30 +1493,15 @@ fn print_cli_terminal_contract(snapshot: &HomeSnapshot) {
             .unwrap_or("snapshot dashboard with shared high-level command vocabulary")
     );
     println!(
-        "  transport {} ({})",
-        terminal.transport.as_deref().unwrap_or("runtime snapshot"),
-        terminal
-            .transport_scope
-            .as_deref()
-            .unwrap_or("local_runtime_adapter")
+        "  transport {}",
+        terminal.transport.as_deref().unwrap_or("home_snapshot")
     );
     println!(
         "  input     {}",
         terminal
             .input
             .as_deref()
-            .unwrap_or("keyboard, paste, mouse, and resize events -> Runtime-owned PTY stream")
-    );
-    println!(
-        "  PTY       {}",
-        terminal.pty.as_deref().unwrap_or("not attached")
-    );
-    println!(
-        "  xterm     {}",
-        terminal
-            .xterm
-            .as_deref()
-            .unwrap_or("capsule-local xterm.js renderer over Runtime PTY stream")
+            .unwrap_or("keyboard, paste, mouse, and resize events")
     );
     if !contract.controls.is_empty() {
         println!();

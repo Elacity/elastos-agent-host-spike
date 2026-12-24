@@ -83,9 +83,9 @@ env:
 
 jobs:
   # Fast, compile-free gate: formatting and script-based source proofs.
-  # Compile jobs start beside it rather than after it; a failure here still
+  # Every long job starts beside it rather than after it; a failure here still
   # fails the run, cancel-on-failure stops a same-repository pull request run at
-  # once, and a fork pull request's compile jobs wait for it through fork-gate.
+  # once, and a fork pull request's long jobs wait for it through fork-gate.
   source-gate:
     name: source-gate
     runs-on: ubuntu-24.04
@@ -163,9 +163,9 @@ jobs:
           ./scripts/test-source-gate.sh callers
 
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
-  # there the compile jobs wait here for the verdicts of source-gate, release-proofs
+  # there the long jobs wait here for the verdicts of source-gate, release-proofs
   # and production-callers and are skipped when one fails. Every other run passes this
-  # job at once and compiles beside the gate.
+  # job at once and works beside the gate.
   fork-gate:
     name: fork-gate
     runs-on: ubuntu-24.04
@@ -219,7 +219,7 @@ jobs:
     name: test-behaviour
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    needs: [source-gate, release-proofs, production-callers]
+    needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -481,9 +481,8 @@ jobs:
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -738,9 +737,8 @@ jobs:
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -1100,10 +1098,14 @@ jobs:
         with:
           workspaces: elastos
           prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          # One entry for test-elastos and test-elastos-agents, which compile the same crates;
+          # test-elastos compiles all of them, so it writes. All entries of all branches share
+          # 10 GB, and the least used ones are dropped.
+          shared-key: test-elastos
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
-          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
+          save-if: ${{ ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && github.job == 'test-elastos' }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
       # The elastos-server lib-test compile below, and again in test-elastos-agents,
@@ -1121,9 +1123,8 @@ jobs:
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -1194,6 +1195,8 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # In the merge queue scripts/repeat-failed-test.py runs a failed test once more, alone, and
       # names it in the job summary. For every other event it only starts the command.
+      # The skipped names are the half of the elastos-server suite that test-elastos-agents runs
+      # beside this job, from the same list; the step that lists the tests compares the two.
       - name: cargo test
         working-directory: elastos
         env:
@@ -1202,7 +1205,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          python3 -I ../scripts/repeat-failed-test.py cargo test --workspace --no-fail-fast
+          python3 -I ../scripts/repeat-failed-test.py cargo test --workspace --no-fail-fast -- $(bash ../scripts/server-suite-halves.sh skips)
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # B4-R slice 4: the same named rows run here and in source-home-macos.
@@ -1225,9 +1228,8 @@ jobs:
         working-directory: elastos
         run: |
           set -euo pipefail
-          cargo test --workspace -- --list | tee "${RUNNER_TEMP}/elastos-test-list.txt"
-          total=$(awk '/: test$/ {n++} END {print n+0}' "${RUNNER_TEMP}/elastos-test-list.txt")
-          echo "Workspace listed tests: ${total}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          # Fails unless this job and test-elastos-agents together run every test, each once.
+          bash ../scripts/server-suite-halves.sh check | tee -a "${GITHUB_STEP_SUMMARY}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
@@ -1311,10 +1313,12 @@ jobs:
           path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
           if-no-files-found: ignore
 
-  # The elastos-server suites that are built with other features than the workspace run in
-  # test-elastos. Each needs its own build of the same large lib-test, so they gain nothing
-  # from that job and took half of its time. Same runner, conditions and memory cap;
-  # scripts/ci-release-policy-test.py holds the shared steps equal.
+  # The larger half of the elastos-server suite, and the suites that are built with other
+  # features. Agents belong to the default features since 22 Dec 2026, so test-elastos builds
+  # the same test program as this job. Both ran all of it, 28 minutes each; now
+  # scripts/server-suite-halves.sh gives every test to one of them. Same runner, conditions
+  # and memory cap; scripts/ci-release-policy-test.py holds the shared steps equal, and the
+  # features too.
   test-elastos-agents:
     name: test-elastos-agents
     runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","linux","arm64","elastos-mq"]') || 'ubuntu-24.04' }}
@@ -1338,19 +1342,22 @@ jobs:
         with:
           workspaces: elastos
           prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          # One entry for test-elastos and test-elastos-agents, which compile the same crates;
+          # test-elastos compiles all of them, so it writes. All entries of all branches share
+          # 10 GB, and the least used ones are dropped.
+          shared-key: test-elastos
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
-          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
+          save-if: ${{ ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && github.job == 'test-elastos' }}
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
       - name: cap Rust compile memory below the runner's
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -1388,16 +1395,9 @@ jobs:
       - name: allow confined engine tests
         if: runner.environment == 'github-hosted'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # The live two-Home message test starts these programs, and --lib builds none.
-      - name: build the programs of the two-Home test
-        working-directory: elastos
-        run: |
-          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker
-      # The workspace run in test-elastos uses default features, so no test behind
-      # `prototype-agents` runs there. Run the same provider-backed lib suite
-      # with the feature on. The provider binaries built above let every test
-      # run, so none is skipped by name.
+      # The names are this job's half; the other half runs in test-elastos, with the live
+      # two-Home message test, whose programs the workspace build makes there anyway. The
+      # provider binaries built above let every test of both halves run.
       - name: cargo test with prototype-agents
         working-directory: elastos
         env:
@@ -1406,12 +1406,16 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --features prototype-agents
+          python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --features prototype-agents -- $(bash ../scripts/server-suite-halves.sh names)
+      # Tests that exist only while a feature is off, by name. Agents, the product bundle and
+      # passphrases are default features, so no other build has these tests; the comparison at
+      # the end fails when one of them is not named here.
       - name: cargo test custody without product-bundle
         working-directory: elastos
         run: |
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          lists="$(mktemp -d "${RUNNER_TEMP}/feature-off.XXXXXX")"
           for name in \
             auth::reads::locked_startup_requires_passphrase_support \
             auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
@@ -1423,13 +1427,44 @@ jobs:
             custody_consent::tests::feature_off_offer_on_empty_home \
             custody_consent::tests::feature_off_offer_failure_preserves_file \
             custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
-            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
+            custody_pool_setup::tests::feature_off_removal_preserves_tombstone \
+            agents::tests::a_writer_pause_is_armed_until_its_guard_drops \
+            agents::tests::sign_agent_envelope_refuses_without_the_feature \
+            agents::tests::with_the_feature_off_every_operation_refuses_by_name \
+            agents::tests::model_spend_on_a_home_without_the_feature_is_refused \
+            agents::tests::with_the_feature_off_the_launch_lookup_refuses_by_name \
+            agents::tests::with_the_feature_off_an_agent_launch_is_refused \
+            agents::tests::with_the_feature_off_the_owner_load_carries_no_agent_record \
+            api::gateway::gateway_tests::agent_routes::off::a_default_build_starts_no_agent_listener_secret_or_coordinates \
+            api::gateway::gateway_tests::agent_routes::off::feature_off_has_no_agent_surface \
+            api::gateway::gateway_tests::agent_routes::off::root_key_change_refuses_when_the_file_holds_an_opening_agent \
+            api::gateway::gateway_tests::agent_routes::off::root_key_change_with_no_agents_file_stores_the_kit \
+            api::gateway::gateway_tests::agent_routes::off::root_key_change_names_an_agents_file_this_build_cannot_read \
+            api::gateway::gateway_tests::agent_routes::off::root_key_change_reads_a_0600_fixture_without_a_key \
+            api::gateway::gateway_tests::agent_routes::off::root_key_change_counts_unretired_records_and_creates_no_key_file \
+            api::gateway::gateway_tests::agent_routes::off::reassignment_refuses_when_a_record_names_this_owner \
+            api::gateway::gateway_tests::agent_routes::off::reassignment_refuses_when_only_a_retired_record_names_this_owner \
+            api::gateway::gateway_tests::agent_routes::off::create_recovery_kit_refuses_when_an_unarchived_key_would_seal_an_agent \
+            api::gateway::gateway_tests::agent_routes::off::full_export_with_no_agents_file_still_saves_the_kit \
+            api::gateway::gateway_tests::agent_routes::off::full_export_with_only_a_retired_record_still_saves_the_kit \
+            api::gateway::gateway_tests::agent_routes::off::full_export_of_a_damaged_agents_file_names_the_refusal_and_leaves_the_step_up \
+            api::gateway::gateway_tests::agent_routes::off::admin_loss_in_a_default_build_answers_success_and_signs_no_stop \
+            api::gateway::gateway_tests::disabled_home_unlock_reports_the_missing_feature
           do
             log="${RUNNER_TEMP}/custody-feature-off.log"
             python3 -I ../scripts/repeat-failed-test.py cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
+            echo "${name}: test" >> "$lists/named"
           done
+          # Both programs are built by now. An ignored test only says why it has nothing to run.
+          list() { cargo test --locked -p elastos-server --lib "$@" | sed -n '/: test$/p' | LC_ALL=C sort; }
+          list --features prototype-agents -- --list > "$lists/on"
+          list --no-default-features -- --list > "$lists/off"
+          list --no-default-features -- --list --ignored > "$lists/ignored"
+          LC_ALL=C sort -u "$lists/on" "$lists/ignored" | LC_ALL=C comm -13 - "$lists/off" > "$lists/only"
+          LC_ALL=C sort "$lists/named" | diff - "$lists/only" \
+            || { echo "::error::the names above are not the tests that only this build has (> is missing above)"; exit 1; }
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
@@ -1514,7 +1549,7 @@ jobs:
           save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: free hosted runner disk
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          bash scripts/ci-free-disk.sh 60
           df -Pk .
       # The elastos workspace suite never builds or tests own-workspace
       # capsules; this mirrors `just test-capsules`.
@@ -2028,17 +2063,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
-      - name: free hosted runner disk
-        # ARM64 shares these steps; only the Ubuntu x86-64 job needs this cleanup.
-        if: github.job == 'source-home-linux'
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -Pk .
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          sccache-cache-size: 4G
+          sccache-cache-size: 5G
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -2054,18 +2083,14 @@ jobs:
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
-          # The nightly runs the core and two-home shards; both may offer
-          # this one key. The first save wins and the other is told the
-          # entry exists, a warning that fails nothing. Each shard compiles
-          # the same shared setup build, which is what later runs reuse.
-          save-if: ${{ (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') && github.job == 'source-home-linux' }}
+          # Restore only. One job writes this one key, update-hop-linux: the
+          # first save of a key wins, and only that job also compiles the
+          # released Runtime, which the mixed-version shard builds below.
+          save-if: ${{ (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') && github.job == 'update-hop-linux' }}
       - name: free runner disk
         if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
+          bash scripts/ci-free-disk.sh 60
           df -h /
       - name: require 16 GiB free disk
         run: |
@@ -2313,18 +2338,9 @@ jobs:
       - name: check out the released tag beside the candidate
         id: released-tag
         if: matrix.os == 'ubuntu-24.04' && matrix.shard == 'mixed-version' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
-        run: |
-          set -euo pipefail
-          # Fork adaptation: this fork never carries v* tags (a v* push would
-          # start the release jobs), so the released tag is fetched read-only
-          # from the upstream repository instead of origin. The empty
-          # extraheader drops the checkout's token for this one fetch, so the
-          # public read sends no credentials; nothing is pushed.
-          python3 -I scripts/repeat-download.py git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
-            https://github.com/elastos/elastos-runtime.git \
-            "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
-          git worktree add --detach "$RUNNER_TEMP/released-tree" "refs/tags/$CI_MIXED_VERSION_TAG"
-          git -C "$RUNNER_TEMP/released-tree" rev-parse HEAD
+        run: bash scripts/ci-released-tree.sh "$RUNNER_TEMP/released-tree"
+      # Its source never changes, so its crates come from the compile cache once a nightly
+      # has compiled them (update-hop-linux); without that entry they are compiled here.
       - name: install the released Runtime beside the candidate
         if: steps.released-tag.outcome == 'success'
         timeout-minutes: 45
@@ -2908,7 +2924,8 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
         with:
-          sccache-cache-size: 4G
+          # The candidate's objects and the released Runtime's: 4 GiB held just both.
+          sccache-cache-size: 5G
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -2921,12 +2938,14 @@ jobs:
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
+          # The one writer of this key. A failed journey makes no compiled crate wrong.
           save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host' }}
-      # Two Runtime builds, both releases' support and eight installed Homes need
-      # more than the runner image leaves free; these preinstalled SDKs are unused.
+          cache-on-failure: true
+      # Two Runtime builds, both releases' support and eight installed Homes. The
+      # script deletes the image's unused SDKs only when 60 GiB are not free already.
       - name: free hosted runner disk
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          bash scripts/ci-free-disk.sh 60
           df -Pk .
       - name: require fresh Linux build artifacts
         run: |
@@ -2995,10 +3014,23 @@ jobs:
             install -m 700 "$(command -v "${tool}")" "${MEDIA_TOOLS_DIR}/${tool}"
           done
           export SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR="${MEDIA_TOOLS_DIR}"
-          # The hop signs this build as the installed release: X.Y.Z or X.Y.Z-{alpha|beta|rc}.N.
-          export ELASTOS_RELEASE_VERSION="$(cargo metadata --no-deps --format-version 1 --manifest-path elastos/Cargo.toml \
-            | python3 -I -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "elastos-server"))')"
+          # The installed release of the hop is the published one. This build is the release after
+          # it, so it carries that version: build-ci-hop then finds its first Runtime built.
+          export ELASTOS_RELEASE_VERSION="$ELASTOS_UPDATE_HOP_TARGET_VERSION"
           scripts/setup-source-home.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/setup-source-home.log"
+      # The merge line builds the last released Runtime beside the candidate (source-home-linux,
+      # mixed-version). That took 30 of its 83 minutes on 24 Dec 2026, every time for the same
+      # source. This job writes the compile cache which that shard reads, so once a night it
+      # compiles that source as well, with the same script, folders and profile.
+      - name: compile the released Runtime for the merge line
+        if: github.event_name == 'schedule'
+        timeout-minutes: 45
+        env:
+          ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+        run: |
+          set -euo pipefail
+          bash scripts/ci-released-tree.sh "$RUNNER_TEMP/released-tree"
+          bash scripts/ci-mixed-version-source-home.sh "$RUNNER_TEMP/released-tree" "$RUNNER_TEMP/elastos-released-home"
       - name: install Playwright system libraries
         if: runner.environment == 'github-hosted'
         env:
@@ -3176,7 +3208,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64 || { echo "The Linux ARM64 hop requires aarch64." >&2; exit 1; }
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          bash scripts/ci-free-disk.sh 60
           df -Pk . "$RUNNER_TEMP" "$HOME"
       - name: require fresh Linux build artifacts
         run: |
@@ -3245,8 +3277,9 @@ jobs:
             install -m 700 "$(command -v "${tool}")" "${MEDIA_TOOLS_DIR}/${tool}"
           done
           export SETUP_SOURCE_HOME_MEDIA_TOOLS_DIR="${MEDIA_TOOLS_DIR}"
-          export ELASTOS_RELEASE_VERSION="$(cargo metadata --no-deps --format-version 1 --manifest-path elastos/Cargo.toml \
-            | python3 -I -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "elastos-server"))')"
+          # The installed release of the hop is the published one. This build is the release after
+          # it, so it carries that version: build-ci-hop then finds its first Runtime built.
+          export ELASTOS_RELEASE_VERSION="$ELASTOS_UPDATE_HOP_TARGET_VERSION"
           scripts/setup-source-home.sh 2>&1 | tee "${RUNNER_TEMP}/source-home-logs/setup-source-home.log"
       - name: install Playwright system libraries
         if: runner.environment == 'github-hosted'
@@ -3470,9 +3503,8 @@ jobs:
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -3580,9 +3612,8 @@ jobs:
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
         run: |
-          # Make room on / first (the same folders the free-runner-disk steps remove),
-          # so the swap file does not take disk the later steps need.
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
           if test -e /ci-swapfile || test -L /ci-swapfile; then
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
@@ -3671,7 +3702,7 @@ jobs:
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
   # here. A required job that is skipped otherwise, such as test-behaviour after a
-  # failed source-gate or one of its two parts, would count as passed.
+  # failed fork-gate, would count as passed.
   # cancel-on-failure is not needed: it controls the run, and it waits for this job.
   required:
     name: required

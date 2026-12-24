@@ -44,6 +44,10 @@ pub(crate) fn process_start(_pid: u32) -> Option<String> {
     None
 }
 
+pub(crate) fn boot_identity() -> Option<String> {
+    None
+}
+
 pub(crate) fn generation_gone(_pid: u32, _start: &str) -> Result<bool> {
     Err(unsupported().into())
 }

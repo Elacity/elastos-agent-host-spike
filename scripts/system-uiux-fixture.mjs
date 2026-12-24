@@ -143,6 +143,13 @@ export function inertSystemApiResponse(pathname) {
     return { schema: "elastos.community-presence/v1", configured: false, joined: false, community_presence: null };
   }
   if (pathname === "/api/apps/system/agents") return { agents: [] };
+  if (pathname === "/api/apps/system/connection") {
+    return {
+      supported: true, in_use: null, chosen: "bafy-module", restart_needed: false,
+      problem: "Home did not accept the files or the approval of this module.",
+      modules: [{ bundle_cid: "bafy-module", name: "same-computer", publisher_did: `did:key:z6Mk${"x".repeat(44)}` }],
+    };
+  }
   if (pathname === "/api/apps/system/agents/apps") return { apps: [] };
   if (pathname === "/api/apps/system/ai-provider") {
     return {

@@ -71,6 +71,7 @@ function dispatchWindowKey(windowListener, key, target, extras = {}) {
 function createHarness() {
   const selected = [{ uri: "localhost://Users/test/Documents/fixture.md", name: "fixture.md" }];
   const openCalls = [];
+  const uploadCalls = [];
   let renameCount = 0;
   let deleteCount = 0;
   let trashCount = 0;
@@ -164,7 +165,9 @@ function createHarness() {
     trashSelectedObjects: async () => {
       trashCount += 1;
     },
-    uploadFiles: async () => {},
+    uploadFiles: async (...args) => {
+      uploadCalls.push(args);
+    },
   });
 
   return {
@@ -177,7 +180,9 @@ function createHarness() {
     openCalls,
     renameCount: () => renameCount,
     selectAllCount: () => selectAllCount,
+    selected,
     trashCount: () => trashCount,
+    uploadCalls,
     windowKeydown() {
       return windowListeners.get("keydown");
     },
@@ -262,6 +267,23 @@ test("Library file shortcuts pause while the context menu is open", () => {
     assert.equal(harness.renameCount(), 0);
     assert.equal(harness.trashCount(), 0);
     assert.deepEqual(harness.openCalls, []);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Files dropped on a folder are for that folder, and others for the open one", () => {
+  const harness = createHarness();
+  try {
+    const album = "localhost://Users/test/Documents/Album";
+    harness.selected.push({ uri: album, name: "Album", kind: "directory" });
+    const [drop] = harness.elements.content.listeners.get("drop");
+    const files = [{ name: "sea.jpg" }];
+    for (const uri of [album, harness.selected[0].uri, ""]) {
+      const target = { closest: () => (uri ? { dataset: { uri } } : null) };
+      drop({ preventDefault() {}, dataTransfer: { files }, target });
+    }
+    assert.deepEqual(harness.uploadCalls.map(([sent, folder]) => [sent, folder || ""]), [[files, album], [files, ""], [files, ""]]);
   } finally {
     harness.cleanup();
   }

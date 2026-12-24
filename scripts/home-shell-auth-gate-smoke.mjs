@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const moduleVersion = "home-sync202-2";
+const moduleVersion = "home-sixth-1";
 const requests = [];
 const windowListeners = new Map();
 const documentListeners = new Map();
@@ -368,7 +368,7 @@ globalThis.fetch = async (url, init = {}) => {
           : [],
       },
       runtime: { version: runtimeVersion },
-      targets: reconnectSummary ? [{ target: "system" }] : [],
+      targets: reconnectSummary ? [{ target: "system", attach_kind: "iframe" }] : [],
     });
   }
   if (url === "/api/auth/passkey/status") {
@@ -386,6 +386,12 @@ globalThis.fetch = async (url, init = {}) => {
           userVerification: "preferred",
         },
       },
+    });
+  }
+  if (url === "/api/auth/passkey/authenticate/complete") {
+    return jsonResponse({
+      home_token: "trusted-home-host-token",
+      profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" },
     });
   }
   if (url === "/api/auth/sessions/refresh") {
@@ -584,6 +590,41 @@ assert(
   ![...intervals.values()].some(({ delay }) => delay === 15_000),
   "Home shell started a presence timer",
   [...intervals.values()],
+);
+
+window.EventSource = globalThis.EventSource = FakeEventSource;
+reconnectSummary = true;
+signedSummary = true;
+navigator.credentials.get = async (request) => {
+  credentialRequests.push(request);
+  credentialGetCount += 1;
+  return {
+    id: "cred",
+    rawId: new Uint8Array([1]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: new Uint8Array([1]).buffer,
+      authenticatorData: new Uint8Array([1]).buffer,
+      signature: new Uint8Array([1]).buffer,
+      userHandle: null,
+    },
+  };
+};
+elementForSelector("#home-unlock-person").click();
+for (
+  let attempt = 0;
+  attempt < 40 && (
+    !requests.some((request) => request.url === "/api/apps/home/runtime/ensure")
+    || document.body.dataset.homeAuthority !== "signed"
+  );
+  attempt += 1
+) {
+  await pause();
+}
+assert(
+  document.body.dataset.homeAuthority === "signed",
+  "passkey unlock did not restore signed Home authority",
+  document.body.dataset,
 );
 
 const { profileReadinessActionTarget } = await import(

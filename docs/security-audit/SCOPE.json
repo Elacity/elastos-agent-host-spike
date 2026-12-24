@@ -16,6 +16,9 @@
     "elastos/crates/elastos-server/src/app_install.rs",
     "elastos/crates/elastos-server/src/api/gateway_marketplace_capsules.rs",
     "elastos/crates/elastos-server/src/carrier_bundle_transfer.rs",
+    "elastos/crates/elastos-server/src/connection_module.rs",
+    "elastos/crates/elastos-server/src/carrier_module.rs",
+    "elastos/crates/elastos-server/src/api/gateway_home_connection.rs",
     "elastos/crates/elastos-server/src/marketplace_capsule_discovery.rs",
     "elastos/crates/elastos-server/src/marketplace_capsule_publish.rs",
     "elastos/crates/elastos-server/src/third_party_install.rs"
@@ -142,7 +145,7 @@
       "elastos/crates/elastos-server/src/chain_web_access.rs"
     ],
     "Inbox, System and settings": [
-      "elastos/crates/elastos-server/src/api/gateway_home_external_link.rs", "elastos/crates/elastos-server/src/api/gateway_home_terminal.rs",
+      "elastos/crates/elastos-server/src/api/gateway_home_external_link.rs",
       "elastos/crates/elastos-server/src/api/gateway_inbox.rs", "elastos/crates/elastos-server/src/api/gateway_inspect_actions.rs",
       "elastos/crates/elastos-server/src/api/gateway_inspect_actions/agent_plan.rs", "elastos/crates/elastos-server/src/api/gateway_inspect_actions/store.rs",
       "elastos/crates/elastos-server/src/config_file.rs",
@@ -152,7 +155,8 @@
       "elastos/crates/elastos-server/src/api/gateway_home_wallet_connector.rs", "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
       "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs", "elastos/crates/elastos-server/src/api/gateway_provider_proxy/custody_buy.rs",
       "elastos/crates/elastos-server/src/api/gateway_provider_proxy/library_transfer.rs", "elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs",
-      "elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs", "elastos/crates/elastos-server/src/api/gateway_wallet_prices.rs"
+      "elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs", "elastos/crates/elastos-server/src/api/gateway_wallet_prices.rs",
+      "elastos/crates/elastos-server/src/api/gateway_wallet_review.rs"
     ],
     "agents, which the default build leaves out": [
       "elastos/crates/elastos-server/src/agent_record_audit.rs", "elastos/crates/elastos-server/src/agent_signing_key.rs",
@@ -184,7 +188,8 @@
       "elastos/crates/elastos-server/src/api/gateway_browser_internet.rs", "elastos/crates/elastos-server/src/api/gateway_browser_operator.rs",
       "elastos/crates/elastos-server/src/api/gateway_browser_operator_client.rs", "elastos/crates/elastos-server/src/api/gateway_browser_remote.rs",
       "elastos/crates/elastos-server/src/api/gateway_browser_stream.rs", "elastos/crates/elastos-server/src/api/gateway_browser_transport.rs",
-      "elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs", "elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs"
+      "elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs", "elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs",
+      "elastos/crates/elastos-server/src/api/gateway_browser_own_computer.rs"
     ],
     "what an app is and may do while it runs": [
       "elastos/crates/elastos-common/src/cid_form.rs", "elastos/crates/elastos-common/src/elf_needed.rs",

@@ -499,17 +499,31 @@ pub(super) async fn gateway_provider_proxy_inner(
         )
         .unwrap_or_default();
         if op != "offers_list" {
-            match super::gateway_model_remote::route_run_operation(
-                Arc::clone(&registry),
-                &state.data_dir,
-                &remote_model_grants,
-                &context,
-                &launch_capsule_id,
-                (&op, &request),
-                crate::auth::now_ts(),
-            )
-            .await
-            {
+            let route = super::gateway_model_remote::RunRoute {
+                registry: Arc::clone(&registry),
+                data_dir: state.data_dir.clone(),
+                grants: remote_model_grants.clone(),
+                context: context.clone(),
+                capsule_id: launch_capsule_id.clone(),
+            };
+            let routed = if op == "runs_create" {
+                let runs = crate::model_runs::of_pages(&state.data_dir);
+                let (ask, cancel) = (route.clone(), route.canceller());
+                let body = request.clone();
+                let answer = async move { ask.send("runs_create", &body).await };
+                let read = |answer: &Result<Option<serde_json::Value>, _>| {
+                    answer.as_ref().ok().cloned().flatten()
+                };
+                match runs.track(&request, cancel, answer, read).await {
+                    Ok(routed) => routed,
+                    Err(why) => {
+                        return gateway_provider_error_response(&scheme, anyhow::anyhow!(why))
+                    }
+                }
+            } else {
+                route.send(&op, &request).await
+            };
+            match routed {
                 Ok(Some(mut remote_response)) => {
                     if let Err(err) = project_model_provider_response(&op, &mut remote_response) {
                         return gateway_provider_error_response(
@@ -519,6 +533,7 @@ pub(super) async fn gateway_provider_proxy_inner(
                             ),
                         );
                     }
+                    explain_model_answer(&state.data_dir, &request, &mut remote_response);
                     return (StatusCode::OK, Json(remote_response)).into_response();
                 }
                 Ok(None) => {}
@@ -798,7 +813,13 @@ pub(super) async fn gateway_provider_proxy_inner(
         )
         .await
     } else {
-        match registry.send_raw(&scheme, &request).await {
+        let answered = if scheme == "model" && op == "runs_create" {
+            let runs = crate::model_runs::of_pages(&state.data_dir);
+            runs.create(Arc::clone(&registry), request.clone()).await
+        } else {
+            registry.send_raw(&scheme, &request).await
+        };
+        match answered {
             Ok(value)
                 if scheme == "net"
                     && value.get("status").and_then(|v| v.as_str()) == Some("error") =>
@@ -864,6 +885,7 @@ pub(super) async fn gateway_provider_proxy_inner(
                 anyhow::anyhow!("model provider returned an invalid typed response: {err}"),
             );
         }
+        explain_model_answer(&state.data_dir, &request, &mut response);
     }
 
     if let Some(audit) = &chain_lifecycle_audit {
@@ -990,6 +1012,17 @@ pub(super) async fn gateway_provider_proxy_inner(
         http_response.extensions_mut().insert(outcome);
     }
     http_response
+}
+
+/// An answer about a run that is there already. A lock may have ended it.
+fn explain_model_answer(
+    home: &std::path::Path,
+    request: &serde_json::Value,
+    answer: &mut serde_json::Value,
+) {
+    if let Some(run_id) = request["run_id"].as_str() {
+        crate::model_runs::explain_to_page(home, run_id, answer);
+    }
 }
 
 async fn resolve_runtime_custody_creator_account(
@@ -2720,6 +2753,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         RuntimeTransactionEffectProgress::AwaitingApproval
         | RuntimeTransactionEffectProgress::HandoffExpired
         | RuntimeTransactionEffectProgress::Signed
+        | RuntimeTransactionEffectProgress::NumberUsed
         | RuntimeTransactionEffectProgress::Mined => false,
     };
     if reissue {
@@ -2820,6 +2854,17 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             return Err(
                 anyhow::Error::new(closed).context(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE)
             );
+        }
+        // Signed, and it can never be mined. Start over sets the attempt aside.
+        Err((_, message))
+            if message == super::gateway_transaction_effects::TRANSACTION_NUMBER_USED =>
+        {
+            return Err(anyhow::Error::new(
+                crate::protected_content_runtime::RuntimeCustodyApprovalClosed::new(
+                    crate::protected_content_runtime::RuntimeCustodyApprovalClosedReason::PaymentNumberUsed,
+                ),
+            )
+            .context(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE));
         }
         // Signed and sent, and the Chain's sources have not seen it yet. Asking
         // again reconciles the same transaction; nothing is signed or sent.

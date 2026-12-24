@@ -333,6 +333,65 @@ fn drop_grant(data_dir: &std::path::Path, principal_id: &str, token_id: &str) {
     }
 }
 
+/// A valid answer whose token still has the earlier form.
+async fn is_earlier_grant(
+    authority: &PresenceAuthority,
+    principal_id: &str,
+    grant: &PresenceGrant,
+    token: &CapabilityToken,
+) -> bool {
+    crate::saved_permission::is_valid_version_one(
+        &authority.manager,
+        token,
+        principal_id,
+        Action::Message,
+        &presence_resource(&grant.scope, grant.mode),
+    )
+    .await
+}
+
+/// The grant and token to check: the ones on file, or a current token for a
+/// valid answer in the earlier form, saved in its place. `None`: the answer
+/// stays as it is and nothing is announced now.
+async fn renewed_grant(
+    authority: &PresenceAuthority,
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    grant: PresenceGrant,
+    token: CapabilityToken,
+) -> Option<(PresenceGrant, CapabilityToken)> {
+    let Some(renewed) = crate::saved_permission::renew(
+        data_dir,
+        &authority.manager,
+        &token,
+        principal_id,
+        Action::Message,
+        &presence_resource(&grant.scope, grant.mode),
+    )
+    .await
+    .ok()?
+    else {
+        return Some((grant, token));
+    };
+    let mut file = load_file(data_dir, principal_id).ok()?;
+    let saved = file.grants.iter_mut().find(|saved| **saved == grant)?;
+    saved.token = renewed.to_base64().ok()?;
+    saved.token_id = renewed.id().to_string();
+    let grant = saved.clone();
+    save_file(data_dir, principal_id, &file)
+        .inspect_err(|error| {
+            tracing::warn!("could not renew a Community presence grant: {error:#}")
+        })
+        .ok()?;
+    // A new answer revokes the token it read before it saves. If that was the
+    // earlier token, the new answer decides.
+    if !is_earlier_grant(authority, principal_id, &grant, &token).await {
+        drop_grant(data_dir, principal_id, &grant.token_id);
+        return None;
+    }
+    Some((grant, renewed))
+}
+
 /// Product state for Chat and System: `requested`, `deferred`, `refused`,
 /// `hidden`, `always`, `while_open`, or `None` (not asked yet, or a grant
 /// that stopped validating and was removed, so Chat asks again).
@@ -452,6 +511,7 @@ pub(crate) async fn presence_grant(
         drop_grant(data_dir, principal_id, &grant.token_id);
         return None;
     }
+    let (grant, token) = renewed_grant(authority, data_dir, principal_id, grant, token).await?;
     if validate_presence_grant(authority, principal_id, scope, &grant, &token, now).await {
         Some(GrantedPresence::from_grant(&grant))
     } else {
@@ -574,6 +634,10 @@ pub(crate) async fn own_presence_operation_authorized(
                 );
         }
         false
+    } else if is_earlier_grant(authority, principal_id, &grant, &token).await {
+        // This work was prepared under the earlier token, so it is not sent.
+        // The answer stays, and the next announcement renews its token.
+        return false;
     } else {
         validate_presence_grant(authority, principal_id, scope, &grant, &token, now).await
     };
@@ -1434,5 +1498,148 @@ mod tests {
             .unwrap();
         assert!(reloaded.is_token_revoked(token.id()).await);
         assert_eq!(reloaded.current_epoch(), 0);
+    }
+
+    /// The answer a person gave before the update, as 2.0.2 saved it.
+    #[cfg(unix)]
+    fn save_earlier_answer(
+        data: &std::path::Path,
+        principal: &str,
+        mode: PresenceMode,
+        name: &str,
+    ) -> PresenceGrantFile {
+        use crate::saved_permission::fixture;
+        let mut file = empty_file(data, principal).unwrap();
+        file.grants.push(PresenceGrant {
+            scope: scope(),
+            mode,
+            token: fixture::saved(name),
+            token_id: fixture::token(name).id().to_string(),
+            profile_did: ME.to_string(),
+            issued_at: 1_700_000_000,
+        });
+        save_file(data, principal, &file).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_given_before_the_update_goes_on() {
+        for (mode, publisher, name, shown) in [
+            (
+                PresenceMode::Always,
+                PresencePublisher::Runtime,
+                "presence_always",
+                "always",
+            ),
+            (
+                PresenceMode::WhileOpen,
+                PresencePublisher::CommunityOpen,
+                "presence_while_open",
+                "while_open",
+            ),
+        ] {
+            let (temp, principal) = home();
+            let data = temp.path();
+            let authority = PresenceAuthority::new(crate::saved_permission::fixture::manager(data));
+            let before = save_earlier_answer(data, &principal, mode, name);
+            // Work that was prepared before the update comes first. It is not
+            // sent, and the answer stays.
+            let prepared = GrantedPresence::from_grant(&before.grants[0]).bind_request_id("old");
+            let operation = crate::esp_binding::esp_request_binding(
+                &prepared,
+                &principal,
+                "chat",
+                None,
+                "message",
+                [],
+                &serde_json::json!({}),
+            );
+            assert!(
+                !own_presence_operation_authorized(
+                    &authority,
+                    data,
+                    &operation,
+                    ME,
+                    &scope(),
+                    2,
+                    true
+                )
+                .await
+            );
+            assert_eq!(state(data, &principal, &scope()).unwrap(), Some(shown));
+            assert_eq!(
+                gate(&authority, data, &principal, ME, publisher, 3).await,
+                Some(mode)
+            );
+            assert_eq!(state(data, &principal, &scope()).unwrap(), Some(shown));
+
+            let after = load_file(data, &principal).unwrap();
+            let token = held_token(data, &principal);
+            assert_eq!(token.version(), CapabilityToken::CURRENT_VERSION);
+            assert_eq!(token.id().to_string(), after.grants[0].token_id);
+            let mut same = after.clone();
+            same.grants[0].token = before.grants[0].token.clone();
+            same.grants[0].token_id = before.grants[0].token_id.clone();
+            assert_eq!(same, before, "only the token changes");
+            assert!(gate(&authority, data, &principal, ME, publisher, 4)
+                .await
+                .is_some());
+            assert_eq!(load_file(data, &principal).unwrap(), after, "saved once");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_answer_waits_while_an_update_can_go_back() {
+        let (temp, principal) = home();
+        let data = temp.path();
+        let authority = PresenceAuthority::new(crate::saved_permission::fixture::manager(data));
+        let before = save_earlier_answer(data, &principal, PresenceMode::Always, "presence_always");
+        let update = crate::saved_permission::fixture::update_in_progress(data);
+        let runtime = PresencePublisher::Runtime;
+        assert_eq!(
+            gate(&authority, data, &principal, ME, runtime, 2).await,
+            None
+        );
+        assert_eq!(load_file(data, &principal).unwrap(), before);
+        drop(update);
+        assert!(gate(&authority, data, &principal, ME, runtime, 3)
+            .await
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_answer_that_fails_a_check_is_not_renewed() {
+        use crate::saved_permission::fixture;
+        for case in ["revoked", "epoch", "mode", "person", "profile"] {
+            let (temp, principal) = home();
+            let data = temp.path();
+            let authority = PresenceAuthority::new(fixture::manager(data));
+            let person = if case == "person" { SECOND } else { &principal };
+            let name = match case {
+                "mode" => "presence_while_open",
+                _ => "presence_always",
+            };
+            save_earlier_answer(data, person, PresenceMode::Always, name);
+            match case {
+                "revoked" => authority
+                    .manager()
+                    .revoke(*fixture::token(name).id(), "test")
+                    .await
+                    .unwrap(),
+                "epoch" => drop(authority.manager().revoke_all("test").unwrap()),
+                _ => {}
+            }
+            let profile = if case == "profile" { "other" } else { ME };
+            let runtime = PresencePublisher::Runtime;
+            assert_eq!(
+                gate(&authority, data, person, profile, runtime, 2).await,
+                None,
+                "{case}"
+            );
+            assert!(load_file(data, person).unwrap().grants.is_empty(), "{case}");
+        }
     }
 }

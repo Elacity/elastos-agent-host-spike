@@ -1,5 +1,7 @@
     const WALLET_REQUEST_UNAVAILABLE = "This request is unavailable. Go back to the app and start a new request.";
     const INBOX_SAFETY_REFRESH_MS = 5 * 60 * 1000;
+    // As long as Home's link question waits before it takes a press.
+    const MOVED_CARD_WAIT_MS = 500;
     const launchParams = new URLSearchParams(window.location.search);
     const homeParentOrigin = launchParams.get("home_origin") || "";
     const requestedNotificationId = launchParams.get("notification_id") || "";
@@ -136,6 +138,141 @@
       return entry.kind === "provider_install_request" || entry.kind === "app_update_request";
     }
 
+    // Home's own words come after the name, so the last match ends the name.
+    // A name that holds the same words must not end it early.
+    function inboxOutsideName(entry) {
+      if (isCustodyRequest(entry)) {
+        return custodyStepUpRequest(entry)?.owner_name || "";
+      }
+      if (entry && entry.kind === "contact_request") {
+        const title = String(entry.title || "");
+        const cut = title.lastIndexOf(" wants to add you");
+        if (cut > 0) {
+          return title.slice(0, cut);
+        }
+      }
+      if (entry && entry.kind === "provider_install_request") {
+        const title = String(entry.title || "");
+        if (title.startsWith("Install ")) {
+          return title.slice(8);
+        }
+        if (title.startsWith("Update ")) {
+          return title.slice(7);
+        }
+      }
+      if (entry && entry.kind === "app_update_request") {
+        const title = String(entry.title || "");
+        const cut = title.lastIndexOf(" to ");
+        if (title.startsWith("Update ") && cut > 7) {
+          return title.slice(7, cut);
+        }
+      }
+      if (entry && entry.kind === "room_access_request") {
+        const title = String(entry.title || "");
+        const cut = title.lastIndexOf(" wants to join Chat");
+        if (cut > 0) {
+          return title.slice(0, cut);
+        }
+      }
+      if (entry && (entry.kind === "service_access_request" || entry.kind === "service_access_grant")) {
+        const title = String(entry.title || "");
+        const requestCut = title.lastIndexOf(" requests your ");
+        if (requestCut > 0) {
+          return title.slice(0, requestCut);
+        }
+        const grantCut = title.lastIndexOf(" may use your ");
+        if (grantCut > 0) {
+          return title.slice(0, grantCut);
+        }
+      }
+      if (entry && entry.kind === "wallet_approval_request") {
+        const body = String(entry.body || "");
+        const cut = body.lastIndexOf(" requests wallet approval");
+        if (cut > 0) {
+          return body.slice(0, cut);
+        }
+      }
+      if (entry && entry.kind === "capability_request") {
+        const body = String(entry.body || "");
+        for (const marker of [" asks to ", " wants to ", " requests "]) {
+          const cut = body.lastIndexOf(marker);
+          if (cut > 0) {
+            return body.slice(0, cut);
+          }
+        }
+      }
+      if (entry && entry.kind === "hosted_route_decision") {
+        const title = String(entry.title || "");
+        const suffix = " access request";
+        if (title.endsWith(suffix) && title.length > suffix.length) {
+          return title.slice(0, title.length - suffix.length);
+        }
+      }
+      return "";
+    }
+
+    function inboxOutsidePlaces(entry) {
+      if (!entry || entry.kind !== "capability_request") {
+        return [];
+      }
+      const body = String(entry.body || "");
+      const asked = / asks to (?:read|write|use) (.+)\.$/.exec(body);
+      if (asked && asked[1]) {
+        return [asked[1]];
+      }
+      const access = / requests \S+ access to (.+)\.$/.exec(body);
+      if (access && access[1]) {
+        return [access[1]];
+      }
+      return [];
+    }
+
+    function inboxOutsideNames(entry) {
+      const names = [];
+      const primary = inboxOutsideName(entry);
+      if (primary) {
+        names.push(primary);
+      }
+      for (const place of inboxOutsidePlaces(entry)) {
+        if (place && !names.includes(place)) {
+          names.push(place);
+        }
+      }
+      return names;
+    }
+
+    function showOutsideText(node, text, name) {
+      const names = (Array.isArray(name) ? name : [name]).filter(Boolean);
+      const parts = [];
+      let cursor = 0;
+      if (names.length) {
+        const marks = [];
+        for (const item of names) {
+          let from = 0;
+          while (from < text.length) {
+            const index = text.indexOf(item, from);
+            if (index < 0) {
+              break;
+            }
+            marks.push([index, index + item.length, item]);
+            from = index + item.length;
+          }
+        }
+        marks.sort((left, right) => left[0] - right[0] || right[1] - left[1]);
+        for (const [start, stop, item] of marks) {
+          if (start < cursor) continue;
+          parts.push(text.slice(cursor, start), { name: item });
+          cursor = stop;
+        }
+      }
+      if (parts.length) elastosSheet.fill(node, [...parts, text.slice(cursor)]);
+      else node.textContent = elastosSheet.clean(text);
+    }
+
+    function showOutsideTitle(node, entry, fallback) {
+      showOutsideText(node, inboxEntryText(entry, "title", fallback), inboxOutsideNames(entry));
+    }
+
     function inboxEntryText(entry, field, fallback) {
       if (isCustodyRequest(entry)) {
         const request = custodyStepUpRequest(entry);
@@ -159,6 +296,8 @@
       // Names and requested permissions can include technical words. Keep
       // the original wording and render it as text.
       const namedRequest = isInstallOrUpdate(entry) || entry.kind === "contact_request"
+        || entry.kind === "room_access_request"
+        || entry.kind === "wallet_approval_request"
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
@@ -446,7 +585,7 @@
         name.textContent = label;
         const text = document.createElement("span");
         text.className = "entry-fact-value";
-        text.textContent = value;
+        showOutsideText(text, String(value ?? ""), String(value ?? ""));
         row.append(name, text);
         return row;
       };
@@ -641,6 +780,7 @@
         button.setAttribute("aria-pressed", active ? "true" : "false");
       }
       elements.listTitle.textContent = state.filter === "review" ? "Needs Review" : "All";
+      if (!filteredEntries().some((entry) => entryId(entry) === state.selectedId)) state.selectedId = "";
       renderInbox();
     }
 
@@ -648,7 +788,29 @@
       return state.entries.filter((entry) => entry && entry.kind !== "carrier_www_refusal" && entry.kind !== "home_update_available" && entry.kind !== "walletconnect_internet_decision" && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
     }
 
+    function requestCards() {
+      return new Map([...document.querySelectorAll(".entry-actions[data-entry-id]")].map((actions) =>
+        [actions.dataset.entryId, { actions, top: actions.getBoundingClientRect().top, waitsUntil: Number(actions.dataset.waitsUntil) || 0 }]));
+    }
+
+    // A press belongs to the request that the person read. Cards move when a
+    // request arrives or ends, so the buttons of a card that appears or moves
+    // take no mouse or touch for a moment. A card drawn again in its place
+    // does. The keyboard needs no wait: its focus never goes to a new card.
+    function holdMovedCards(before) {
+      for (const [id, { actions, top }] of requestCards()) {
+        const now = performance.now();
+        const earlier = before.get(id);
+        const waitsUntil = earlier?.top === top ? earlier.waitsUntil : now + MOVED_CARD_WAIT_MS;
+        if (waitsUntil <= now) continue;
+        actions.dataset.waitsUntil = String(waitsUntil);
+        actions.style.pointerEvents = "none";
+        window.setTimeout(() => { actions.style.pointerEvents = ""; }, waitsUntil - now);
+      }
+    }
+
     function renderInbox() {
+      const before = requestCards();
       const entries = filteredEntries();
       for (const id of state.refusals.keys()) {
         if (!state.entries.some((entry) => entryId(entry) === id)) state.refusals.delete(id);
@@ -669,7 +831,9 @@
           ? state.requestedSelectionId
           : requestedSelectionMissing
           ? ""
-          : state.walletAcknowledgement ? "" : entries.length ? entryId(entries[0]) : "";
+          : state.walletAcknowledgement ? ""
+          // When the open request ends, the person chooses the next one.
+          : state.selectedId || (entries.length ? entryId(entries[0]) : "");
       }
       elements.entryRows.replaceChildren();
       if (presentation === "rail") {
@@ -699,6 +863,7 @@
           : "No requests";
       setStatus(requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
         ? WALLET_REQUEST_UNAVAILABLE : pendingCount === 0 ? "" : `${pendingCount} pending.`);
+      holdMovedCards(before);
       notifyRailChrome();
     }
 
@@ -719,7 +884,7 @@
       top.className = "entry-row-top";
       const title = document.createElement("span");
       title.className = "entry-row-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideTitle(title, entry, "Request");
       const time = document.createElement("span");
       time.className = "entry-row-time";
       time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
@@ -727,7 +892,11 @@
 
       const snippet = document.createElement("span");
       snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      showOutsideText(
+        snippet,
+        inboxEntryText(entry, "body", "This request needs your review."),
+        inboxOutsideNames(entry),
+      );
 
       row.append(top, snippet);
       row.addEventListener("click", () => {
@@ -751,15 +920,17 @@
       top.className = "entry-row-top";
       const title = document.createElement("span");
       title.className = "entry-row-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideTitle(title, entry, "Request");
       const time = document.createElement("span");
       time.className = "entry-row-time";
       time.textContent = entry.created_at ? formatInboxTime(entry.created_at, entry.kind) : "";
       top.append(title, time);
 
-      const snippet = document.createElement("span");
-      snippet.className = "entry-row-snippet";
-      snippet.textContent = inboxEntryText(entry, "body", "This request needs your review.");
+      const text = inboxEntryText(entry, "body", "This request needs your review.");
+      const plan = entry.kind === "agent_plan";
+      const snippet = plan ? createPlanFacts(text) : document.createElement("span");
+      snippet.classList.add("entry-row-snippet");
+      if (!plan) showOutsideText(snippet, text, inboxOutsideNames(entry));
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
@@ -836,12 +1007,18 @@
       }
     }
 
-    function confirmPublicMetadataStop() {
-      const dialog = document.querySelector("#public-metadata-confirm");
+    function confirmInboxSheet(dialog, yesValue) {
+      if (dialog.open) return Promise.resolve(false);
       return new Promise(resolve => {
-        dialog.addEventListener("close", () => resolve(dialog.returnValue === "stop"), {once:true});
+        dialog.returnValue = "cancel";
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === yesValue), {once:true});
         dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
       });
+    }
+
+    function confirmPublicMetadataStop() {
+      const dialog = document.querySelector("#public-metadata-confirm");
+      return confirmInboxSheet(dialog, "stop");
     }
 
     function fillPublicMetadataActions(actions, entry) {
@@ -902,11 +1079,7 @@
           : question.dataset.original;
         confirm.textContent = sharedExit ? sharedExitOffLabel : confirm.dataset.original;
       }
-      return new Promise(resolve => {
-        dialog.returnValue = "cancel";
-        dialog.addEventListener("close", () => resolve(dialog.returnValue === "off"), {once:true});
-        dialog.showModal();dialog.querySelector('[value="cancel"]').focus();
-      });
+      return confirmInboxSheet(dialog, "off");
     }
 
     async function allowInternet(actionId, service = "browser") {
@@ -1062,13 +1235,8 @@
         actions.appendChild(createActionButton("Revoke access", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("wallet-approve-request:")) {
         const requestId = actionId.slice("wallet-approve-request:".length);
-        // Inbox signs only with a built-in wallet, after a passkey. Any other
-        // account, such as an external wallet, is approved in Wallet.
-        const passkeyApproval = entry.passkey_approval === true;
-        if (passkeyApproval) {
-          actions.appendChild(createButton("Approve", (button) => approveWalletRequest(button, requestId), "primary"));
-        }
-        actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId }), passkeyApproval ? undefined : "primary"));
+        // Only Wallet shows what a request signs, so only Wallet approves it.
+        actions.appendChild(createButton("Review in Wallet", () => openSource("wallet", { wallet_request: requestId }), "primary"));
         actions.appendChild(createActionButton("Reject", "wallet-reject-request:" + actionId.slice("wallet-approve-request:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("wallet-review-request:")) {
         const requestId = actionId.slice("wallet-review-request:".length);
@@ -1152,7 +1320,7 @@
       titleRow.className = "entry-title-row";
       const title = document.createElement("div");
       title.className = "entry-title";
-      title.textContent = inboxEntryText(entry, "title", "Request");
+      showOutsideTitle(title, entry, "Request");
       titleRow.appendChild(title);
       if (entry.severity === "attention") {
         const badge = document.createElement("span");
@@ -1178,10 +1346,11 @@
       const custodyRequest = isCustodyRequest(entry) ? custodyStepUpRequest(entry) : null;
       const body = custodyRequest
         ? createCustodyFacts(custodyRequest, !custodyApprovalBegan(entry), !custodyDeclineOnly(entry))
-        : isInstallOrUpdate(entry) || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
+        : entry.kind === "agent_plan" ? createPlanFacts(bodyText)
+        : isInstallOrUpdate(entry) || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
-      if (body.tagName === "P") body.textContent = bodyText;
+      if (body.tagName === "P") showOutsideText(body, bodyText, inboxOutsideNames(entry));
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
@@ -1220,6 +1389,23 @@
       return row;
     }
 
+    // An agent's plan in plain words, and below it the exact step that a yes
+    // allows. Without plain words the exact step is all there is, and it is open.
+    const EXACT_PLAN = /^(Step \d+|Gate preview|Binding sha256): /;
+    function createPlanFacts(text) {
+      const lines = text.split("\n");
+      const plain = lines.filter((line) => !EXACT_PLAN.test(line));
+      if (!plain.length) return createFactList(text);
+      const list = createFactList(plain.join("\n"));
+      const exact = document.createElement("details");
+      exact.className = "entry-fact-details";
+      const summary = document.createElement("summary");
+      summary.textContent = "Exact step";
+      exact.append(summary, createFactList(lines.filter((line) => EXACT_PLAN.test(line)).join("\n")));
+      list.append(exact);
+      return list;
+    }
+
     function createFactList(text) {
       const list = document.createElement("div");
       list.className = "entry-facts";
@@ -1228,7 +1414,7 @@
         if (!fact) {
           const note = document.createElement("p");
           note.className = "entry-fact-note";
-          note.textContent = line;
+          showOutsideText(note, line, line);
           list.append(note);
           continue;
         }
@@ -1239,7 +1425,7 @@
         label.textContent = `${fact[1]}: `;
         const value = document.createElement("span");
         value.className = "entry-fact-value";
-        value.textContent = fact[2];
+        showOutsideText(value, fact[2], fact[2]);
         row.append(label, value);
         list.append(row);
       }
@@ -1321,29 +1507,6 @@
           }
         }
         throw error;
-      } finally {
-        setButtonsDisabled(false);
-      }
-    }
-
-    async function approveWalletRequest(button, requestId) {
-      if (!requestId) {
-        return;
-      }
-      setButtonsDisabled(true);
-      button.disabled = true;
-      setStatus("Confirm with your passkey to sign.");
-      try {
-        const stepUpToken = await requestPasskeyStepUp("wallet.approve", {
-          request_id: requestId,
-          reason: "Approved in Inbox",
-        });
-        await inboxAction("wallet-approve-request:" + requestId, {
-          step_up_token: stepUpToken,
-        });
-        setStatus("Request signed.");
-        await loadInbox();
-        notifyHome();
       } finally {
         setButtonsDisabled(false);
       }

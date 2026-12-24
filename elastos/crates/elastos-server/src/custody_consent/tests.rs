@@ -2313,7 +2313,9 @@ async fn a_pool_notice_from_the_served_owner_is_kept_and_shown_once() {
     assert_eq!(node.served_pool_bytes(), stored);
     assert_eq!(node.pool_entries(&admin).len(), 1);
     // Dismissed, it stays gone for this pool.
-    assert!(crate::notifications::dismiss(&node.data_dir, Some(&admin), &entries[0].id).unwrap());
+    assert!(
+        crate::notifications::dismiss(&node.data_dir, Some(&admin), true, &entries[0].id).unwrap()
+    );
     assert_eq!(node.tell(&olivia, &notice, now + 10), Ok(()));
     assert!(node.pool_entries(&admin).is_empty());
 }
@@ -2722,9 +2724,13 @@ fn each_admin_told_about_a_pool_gets_its_own_inbox_entry() {
         assert_eq!(summary.entries.len(), 1, "{admin}");
         assert!(summary.entries[0].id.contains(admin), "{admin}");
         // Dismissing one admin's entry leaves the other's.
-        assert!(
-            crate::notifications::dismiss(&data_dir, Some(admin), &summary.entries[0].id).unwrap()
-        );
+        assert!(crate::notifications::dismiss(
+            &data_dir,
+            Some(admin),
+            true,
+            &summary.entries[0].id
+        )
+        .unwrap());
     }
 }
 

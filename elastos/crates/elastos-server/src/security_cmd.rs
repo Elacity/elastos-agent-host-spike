@@ -142,16 +142,23 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
 fn run_verify_home_audit() -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     let record = elastos_server::home_audit::check_home_audit(&dir)
-        .map_err(|error| anyhow::anyhow!("This Home's audit record is not intact. {error}"))?;
+        .map_err(|error| anyhow::anyhow!(elastos_server::home_audit::not_intact(&error)))?;
     println!(
         "This Home's audit record is intact: no kept record was changed, removed or reordered.\n\
          \x20 Records:      {} to {}\n\
+         \x20 Owner's own:  {}\n\
          \x20 Last record:  {}, {}\n\
          \x20 Check value:  {}\n\
          \x20 Signing key:  {}\n\
-         Write down the last record number and the check value. If a later check shows a lower number, older files were put back.",
+         Write down the last record number, the check value and the numbers of the owner's own records. If a later check shows a lower number, older files were put back.",
         record.first,
         record.last,
+        match record.owners {
+            Some((count, first, last)) => format!("{count} from before, {first} to {last}"),
+            None => "none from before".to_string(),
+        } + &record.owners_lost_at.map_or_else(String::new, |at| {
+            format!(". On {at} Home noted that the list was missing, or older than it was")
+        }),
         record.last_type,
         record.last_at,
         record.check_value,
@@ -406,7 +413,7 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
                 without_recovery_kit: bool,
                 recovery_kit_saved: bool,
             }
-            let line = read_passphrase().await?;
+            let line = read_passphrase(&cmd).await?;
             let phrase = elastos_server::HomePassphrase::from_stdin_line(&line)?;
             request.json(&Input {
                 passphrase: phrase.as_str(),
@@ -482,8 +489,8 @@ async fn run_local_security(
     let (action, body) = match cmd {
         HomeLockCommand::Status => ("status", Vec::new()),
         HomeLockCommand::Lock => ("lock", Vec::new()),
-        HomeLockCommand::Unlock => ("unlock", exact_passphrase().await?),
-        HomeLockCommand::WrapKeys { .. } => ("wrap-keys", exact_passphrase().await?),
+        HomeLockCommand::Unlock => ("unlock", exact_passphrase(&cmd).await?),
+        HomeLockCommand::WrapKeys { .. } => ("wrap-keys", exact_passphrase(&cmd).await?),
     };
     let tokens = elastos_server::runtime_control::attach_to_runtime(coords).await?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
@@ -503,16 +510,19 @@ async fn run_local_security(
     let home = response.json::<serde_json::Value>().await?;
     let mut shown = serde_json::json!({ "locked": home["open"] != true });
     // The files are open, and only the wallet is not. This says why.
-    if let Some(reason) = home.get("wallet_closed") {
-        shown["wallet_closed"] = reason.clone();
+    // So does a lock that waits for an app or the wallet to stop.
+    for why in ["wallet_closed", "lock_unfinished"] {
+        if let Some(reason) = home.get(why) {
+            shown[why] = reason.clone();
+        }
     }
     println!("{shown}");
     Ok(())
 }
 
 #[cfg(unix)]
-async fn exact_passphrase() -> anyhow::Result<Vec<u8>> {
-    let line = read_passphrase().await?;
+async fn exact_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<Vec<u8>> {
+    let line = read_passphrase(cmd).await?;
     let phrase = elastos_server::HomePassphrase::from_stdin_line(&line)?;
     Ok(phrase.as_str().as_bytes().to_vec())
 }
@@ -588,7 +598,14 @@ async fn partial_terminal_passphrase_remains_interruptible() {
     use std::time::{Duration, Instant};
 
     if let Ok(mode) = std::env::var("HOME_PASSPHRASE_PTY_CHILD") {
-        let result = read_passphrase().await;
+        let cmd = match mode.as_str() {
+            "terminate" => HomeLockCommand::WrapKeys {
+                without_recovery_kit: false,
+                recovery_kit_saved: false,
+            },
+            _ => HomeLockCommand::Unlock,
+        };
+        let result = read_passphrase(&cmd).await;
         if mode == "complete" {
             assert!(matches!(result, Ok(line) if *line == "partial input\n"));
         } else {
@@ -625,6 +642,8 @@ async fn partial_terminal_passphrase_remains_interruptible() {
         )
     };
     let initial = settings();
+    let refused = format!("Home unlock failed. {LOST_PASSPHRASE}");
+    assert!(elastos_server::api::home_lock_gateway::is_displayable_home_lock_error(&refused));
     assert_ne!(initial.0 & libc::ECHO, 0);
     for mode in ["interrupt", "terminate", "complete"] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -665,17 +684,26 @@ async fn partial_terminal_passphrase_remains_interruptible() {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        // Kept from the job's own output, where it stood before another test's result.
         let output = child.wait_with_output().unwrap();
         let shown = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{shown}");
-        assert!(shown.contains("Home passphrase: "), "{shown}");
         assert_eq!(settings(), initial);
+        // Only the unlock question names the way back, before it asks.
+        assert!(shown.contains("Home passphrase: "), "{shown}");
+        assert_eq!(
+            shown.contains(&format!("{LOST_PASSPHRASE}\nHome passphrase: ")),
+            mode != "terminate",
+            "{shown}"
+        );
     }
 }
 
+/// The unlock question on the page and a refused unlock say the same.
 #[cfg(unix)]
-async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+const LOST_PASSPHRASE: &str = "If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit.";
+
+#[cfg(unix)]
+async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use std::io::{BufRead, IsTerminal, Read, Write};
     struct TerminalSettings(libc::termios, OFlag);
@@ -712,6 +740,9 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
         let _guard = TerminalSettings(saved, flags);
         fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
         let terminal = tokio::io::unix::AsyncFd::new(stdin)?;
+        if matches!(cmd, HomeLockCommand::Unlock) {
+            eprintln!("{LOST_PASSPHRASE}");
+        }
         eprint!("Home passphrase: ");
         std::io::stderr().flush()?;
         // Ctrl-D can deliver part of a line. Keep both signals live until

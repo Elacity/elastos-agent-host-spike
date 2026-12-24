@@ -3,7 +3,7 @@
 export const SYSTEM_MODULE_SPECIFIERS = Object.freeze([
   "./system-tabs.js?v=download-progress-20261112",
   "./model-management.js?v=download-progress-20261112",
-  "./system.js?v=wallet-signin-2",
+  "./system.js?v=home-sixth-1",
 ]);
 
 export const MODULE_ATTEMPTS = 4;

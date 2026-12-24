@@ -22,6 +22,7 @@ if (previousWindow === undefined) delete globalThis.window;
 else globalThis.window = previousWindow;
 
 const source = readFileSync(new URL("../capsules/home/browser/shell-auth.js", import.meta.url), "utf8")
+  .replace(/^import "\.\/yes-no-sheet\.js[^"]*";\n/m, "")
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"[^"]+";\n/gm, "")
   .replace(/export /g, "");
 const key = "elastos.home.pending-registration/v1";
@@ -75,7 +76,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
     };
     let opened = null;
     const context = vm.createContext({
-      ownerRecoveryCommand, createPublisherTrustPrompt, publisherTrustPost, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
+      ownerRecoveryCommand, createPublisherTrustPrompt, elastosSheet, publisherTrustPost, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
       document: { querySelector: element, querySelectorAll: () => [], getElementById: id => element("#" + id), body: element("body") },
       window: { PublicKeyCredential: {}, location: { protocol: "https:" }, sessionStorage: storage, atob, btoa,
         addEventListener() {}, clearTimeout() {}, setTimeout() {}, setInterval() { return 1; }, clearInterval() {} },
@@ -562,6 +563,31 @@ for (const outcome of ["accepted", "rejected"]) {
   assert.ok(home.opened());
 }
 
+// A Home that still has a Profile the kit is not newer than keeps it, and the
+// person reads that before Home opens.
+{
+  const f = fixture({ purpose: "recover", ownerRecovery: true }), home = f.reload();
+  await home.show();
+  home.element("#home-recover-owner").emit("click");
+  home.element("#home-owner-recovery-code").value = "terminal-code";
+  await home.selectKit();
+  f.importResponse(() => ({ schema: "elastos.full-recovery-bundle.import.response/v2", home_token: grant.home_token,
+    people_identity_restore: { status: "restored", profile_did: "original-profile", profile_kept: true, contact_store_kept: true },
+    wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } }));
+  const recovery = home.api.runOwnerRecovery();
+  for (let i = 0; i < 20; i += 1) await tick();
+  const status = home.element("#home-unlock-status").textContent, button = home.element("#home-unlock-primary");
+  assert.match(status, /Home kept the Profile and contacts already on it\./);
+  assert.equal(button.textContent, "Open Home");
+  assert.equal(button.disabled, false);
+  assert.equal(home.opened(), null, "Home opened before the person could read what was kept");
+  button.emit("click");
+  assert.equal(f.creates(), 1, "Open Home started another passkey");
+  button.onclick();
+  await recovery;
+  assert.ok(home.opened());
+}
+
 // Execute the host's actual boot and unlock callback with effects recorded.
 const hostSource = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
 const section = (text, start, end) => {
@@ -584,6 +610,8 @@ const section = (text, start, end) => {
     async fetchJson(path) { assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure"); },
     hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {}, startHomeCliMintWatch() {},
     async offerHomeKeys() {},
+    homeHostLocked: false, homeShellRootMounted: () => true, showShellHostRecovery() {},
+    renewHomeLockAbort() {}, homeLockSignal: () => undefined,
     enterHostAuthGate() {}, currentSignedProfileDisplayName: () => "", hideHostBootMask() {},
     showHomeUnlock(callback) { unlock = callback; calls.push("unlock"); },
     profileReadinessActionTarget() { calls.push("readiness"); return "people"; },
@@ -599,6 +627,8 @@ const section = (text, start, end) => {
   assert.equal(f.creates(), 1);
   assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 1);
   await context.showHostAuthGate();
+  // Home takes its lock screen away beside this, whenever the desktop is there.
+  const lastOpened = () => JSON.parse(JSON.stringify(calls.filter(call => call !== "hide").at(-1)));
   calls.length = 0;
   await unlock(grant, { enrollmentPurpose: "recover" });
   assert.equal(calls.at(-1), "hide");
@@ -609,12 +639,12 @@ const section = (text, start, end) => {
   context.profileReadinessActionTarget = () => { calls.push("readiness"); return "system"; };
   await unlock(pendingProfile, { enrollmentPurpose: "create" });
   assert.ok(calls.includes("readiness"));
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),
+  assert.deepEqual(lastOpened(),
     { target: "system", options: { query: { settings: "security" } } },
     "interrupted Create must keep its setup/export path");
   calls.length = 0;
   await unlock(pendingProfile);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),
+  assert.deepEqual(lastOpened(),
     { target: "system", options: { query: { settings: "security", recovery: "import" } } });
 }
 {
@@ -675,6 +705,10 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
         assert.equal(route.request().method(), "GET");
         statusRequests.push(url.pathname);
         return route.fulfill({ json: { registered, guest_registration_enabled: false } });
+      }
+      if (url.pathname === "/api/auth/home/lock-status") {
+        assert.equal(route.request().method(), "GET");
+        return route.fulfill({ json: { locked: false, kek_backend: "none" } });
       }
       const name = url.pathname.slice("/apps/home/".length);
       assert(url.pathname.startsWith("/apps/home/"));

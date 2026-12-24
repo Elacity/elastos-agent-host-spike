@@ -1,3 +1,6 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
+import { isTopQuestion } from "./home-top-question.js";
+
 const BASE = "/api/home/publisher-trust";
 const OPERATION = "home.publisher-trust.approve";
 
@@ -12,14 +15,19 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   const manage = document.querySelector("#home-publisher-trust-manage");
   const instructions = document.querySelector("#home-publisher-trust-instructions");
   let timer = null;
-  let busy = false;
+  // Ends on Escape, Close, a person switch and a lock.
+  const work = elastosSheet.run(() => stop());
   let generation = 0;
+  let stops = 0;
   let shown = "";
   let dismissed = "";
   let previousFocus = null;
+  let pendingIds = [];
+  // What Home did with the last answer. A failed list read is added to it.
+  let saved = "";
   const message = (text) => { status.textContent = text; status.hidden = !text; };
   const hide = () => {
-    message("");
+    message(saved = "");
     panel.hidden = true;
     panel.setAttribute("aria-hidden", "true");
     if (previousFocus?.isConnected) previousFocus.focus();
@@ -34,34 +42,40 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     parent.appendChild(node);
   }
   async function run(action) {
-    if (busy) return;
-    busy = true;
-    const current = generation;
-    const controls = [...panel.querySelectorAll("button")];
+    if (work.busy) return;
+    const current = work.begin();
+    const controls = [...panel.querySelectorAll("button")].filter((node) => node !== dismiss);
     controls.forEach((node) => { node.disabled = true; });
+    saved = "";
     message("Waiting for your answer…");
     try {
-      const result = await action(() => current === generation);
-      if (current === generation) {
-        message(result);
+      const result = await action(current);
+      if (current.live()) {
+        message(saved = result);
         shown = "";
       }
     } catch (error) {
-      if (current === generation) {
+      if (current.live()) {
         const detail = error.message || "Home could not save your answer.";
         message(/publisher request (is not waiting|unavailable)/.test(detail)
           ? "This publisher request ended. Start it again in your terminal."
           : `${detail} Try again or cancel.`);
       }
     } finally {
-      busy = false;
       controls.forEach((node) => { node.disabled = false; });
-      if (current === generation) await refresh();
+      if (current.live()) {
+        current.done();
+        await refresh();
+      }
     }
   }
   function identity(parent, row) {
     const name = document.createElement("p");
-    name.textContent = row.app_name || "Approved publisher";
+    if (row.app_name) {
+      name.appendChild(elastosSheet.nameNode(row.app_name, document));
+    } else {
+      name.textContent = "Approved publisher";
+    }
     parent.appendChild(name);
     const fingerprint = document.createElement("p");
     fingerprint.className = "home-publisher-fingerprint";
@@ -78,13 +92,14 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     }
   }
   async function refresh(open = false) {
-    if (!panel || busy) return;
+    if (!panel || work.busy) return;
     const current = generation;
     try {
       const data = await post("waiting", {});
-      if (current !== generation || busy) return;
-      if (shown.startsWith("error:")) message("");
+      if (current !== generation || work.busy) return;
+      if (shown.startsWith("error:")) message(saved);
       const requests = data.requests || [];
+      pendingIds = requests.map((row) => row.request_id).filter(Boolean);
       const trusted = data.trusted_publishers || [];
       const key = JSON.stringify([requests, trusted]);
       if (manage) manage.hidden = !(requests.length || trusted.length);
@@ -102,12 +117,21 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       for (const row of requests) {
         const item = document.createElement("section");
         identity(item, row);
-        button(item, "Trust publisher", async (active) => {
+        button(item, "Trust publisher", async (current) => {
           const intent = { request_id: row.request_id, did: row.did, fingerprint: row.fingerprint };
-          const token = await stepUp(OPERATION, intent);
-          if (!active()) return "";
+          const began = stops;
+          const token = await stepUp(OPERATION, intent, { signal: current.signal });
+          if (!current.live()) return "";
           await post("approve", { request_id: row.request_id, step_up_token: token });
-          return "Publisher approved. Use Undo approval to remove this trust.";
+          pendingIds = pendingIds.filter((id) => id !== row.request_id);
+          const done = "Publisher approved. Use Undo approval to remove this trust.";
+          // Closed too late: Home did save it, so the same person is told so.
+          // Nothing is written after the refresh, when the person may be another.
+          if (!current.live() && began === stops && !work.busy) {
+            message(saved = done);
+            await refresh(true);
+          }
+          return done;
         });
         button(item, "Cancel", async () => {
           await post("cancel", { request_id: row.request_id });
@@ -130,19 +154,23 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
           previousFocus = document.activeElement;
           panel.hidden = false;
           panel.setAttribute("aria-hidden", "false");
-          (rows.querySelector("button") || dismiss).focus();
-        } else if (restoreRowFocus) (rows.querySelector("button") || dismiss).focus();
+          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === "Cancel");
+          (cancel || dismiss).focus();
+        } else if (restoreRowFocus) {
+          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === "Cancel");
+          (cancel || dismiss).focus();
+        }
       } else hide();
     } catch (error) {
       if (current === generation && (error.status === 401 || error.status === 403)) { stop(); return; }
-      if (current === generation) {
+      if (current === generation && !work.busy) {
         const detail = `${error.message || "Home is unavailable."} Home will try again.`;
         const key = `error:${detail}`;
         if (manage) manage.hidden = false;
         if (!open && panel.hidden) return;
         if (!open && dismissed === key) return;
         shown = key;
-        message(detail);
+        message(`${saved} ${detail}`.trim());
         if (panel.hidden) {
           previousFocus = document.activeElement;
           panel.hidden = false;
@@ -152,19 +180,40 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       }
     }
   }
-  manage?.addEventListener("click", () => { if (!busy) refresh(true); });
-  dismiss?.addEventListener("click", () => { if (!busy) { dismissed = shown; hide(); } });
-  panel?.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !busy) { dismissed = shown; hide(); }
+  manage?.addEventListener("click", () => { if (!work.busy) refresh(true); });
+  const refuse = () => {
+    generation += 1;
+    work.end();
+    const ids = pendingIds.slice();
+    pendingIds = [];
+    dismissed = shown;
+    hide();
+    for (const request_id of ids) post("cancel", { request_id }).catch(() => {});
+  };
+  dismiss?.addEventListener("click", () => { refuse(); });
+  const onPanelKey = (event) => {
+    if (event.key === "Escape") {
+      event.stopImmediatePropagation?.();
+      refuse();
+    }
     if (event.key !== "Tab") return;
     const controls = [...panel.querySelectorAll("button")].filter((node) => !node.disabled);
     const first = controls[0];
     const last = controls.at(-1);
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+  };
+  const hostWindow = document.defaultView;
+  hostWindow?.addEventListener("keydown", (event) => {
+    if (!panel || panel.hidden || !isTopQuestion(panel, document)) return;
+    onPanelKey(event);
   });
+  // Nothing is sent here: the next person must not answer for this one.
   function stop() {
     generation += 1;
+    stops += 1;
+    work.end();
+    pendingIds = [];
     if (timer !== null) unschedule(timer);
     timer = null;
     shown = dismissed = "";

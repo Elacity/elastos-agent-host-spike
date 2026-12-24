@@ -497,10 +497,13 @@ newer good one.
 
 1. **Announce.** Post one comment on the release issue (#93) naming the bad
    version, its head CID, what goes wrong, and the last good version with its
-   head CID. Tell affected users to stay on or return to the last good version
-   until the replacement arrives.
-2. **Publish N+2 from the last good source.** If version N is bad, its paired
-   N+1 was built in the same run from the same source, so it is bad too. Run the
+   head CID. Tell people who have not installed the bad version to stay on the
+   last good one. Name a return to it only where step 4 allows one.
+2. **Publish N+2 from the last good source with signed app records.** A Home on
+   3.0 or later refuses a release without them, also as a normal update. If N is
+   3.0.0, follow [the plan for it](#if-300-is-the-bad-release). If version N is
+   bad, its paired N+1 was built in the same run from the same source, so it is
+   bad too. Run the
    [publishing steps](#publishing-a-release) with N+2 as the install version and
    the last good source commit, or a `develop` commit that reverts the bad change,
    as the source. Its changelog says it replaces N and why. In step 5, pin N+2.
@@ -511,14 +514,37 @@ newer good one.
    already restored its previous release. A Home that runs N but works badly can
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
-   [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Undo can restore a release that predates v2 capsule records. The current
-   Runtime verifies the signed head and release, the target platform and
+   [Undo an update](INSTALL.md#undo-an-update)), when that release has signed app
+   records. It then updates to N+2 normally. 3.0.0 is the first release with
+   them: from 3.0 or later, Undo to 2.0.2 or older is refused and changes
+   nothing. The current Runtime
+   verifies the signed head and release, the target platform and
    version, and the artifact digests before it commits the rollback. When you
    start the restored Runtime, it applies its own capsule admission rules.
    The current Runtime still requires v2 pins for a capsule launch or a
    restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
+
+### If 3.0.0 is the bad release
+
+There is no earlier release that a Home on 3.0.0 can go back to, so the way out
+is forward:
+
+1. **Homes on 2.0.2 or older** stay there. Publishing the repair moves the head,
+   and they then go straight to the repair.
+2. **Homes where 3.0.0 did not start** have 2.0.2 back already.
+3. **Homes on 3.0.0** keep their data where it is and wait for the repair. Do not
+   tell anyone to use Undo. A person who
+   [copied the data before the update](INSTALL.md#before-you-update-to-30) can
+   put that copy back; what they did since then is not in it.
+4. **The repair** is a higher 3.0 version. Build it from the 3.0.0 source with the
+   bad change repaired or reverted, never from 2.x source: it must read the data
+   that 3.0.0 wrote and carry signed app records. Its number is also above the
+   paired N+1, which has the same fault.
+5. **Before the head moves,** update one Home from 3.0.0 to the repair and one
+   from 2.0.2 to the repair, each with data from before the update. If System
+   does not open on 3.0.0, `elastos update` in a terminal installs the repair;
+   test that way too, and name it in the announcement.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.
 Only the head moves, so no Home is offered N again. N stays fetchable by its

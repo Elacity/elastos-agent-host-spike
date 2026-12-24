@@ -92,11 +92,16 @@ pub type HostMemoryReader = fn() -> Result<HostMemory, LocalLlamaFault>;
 pub struct EngineHost {
     pub memory: HostMemoryReader,
     pub virtual_mac: fn() -> bool,
+    /// Where a Mac engine's compiled graphics code can be kept, `None` elsewhere.
+    #[cfg(unix)]
+    pub graphics: fn() -> Option<graphics::GraphicsHost>,
 }
 impl EngineHost {
     pub const THIS_MACHINE: Self = Self {
         memory: host_memory,
         virtual_mac: in_virtual_mac,
+        #[cfg(unix)]
+        graphics: graphics::this_mac,
     };
 }
 
@@ -577,6 +582,11 @@ mod tests {
             host.virtual_mac,
             in_virtual_mac as fn() -> bool
         ));
+        #[cfg(unix)]
+        assert!(std::ptr::fn_addr_eq(
+            host.graphics,
+            graphics::this_mac as fn() -> Option<graphics::GraphicsHost>
+        ));
     }
 
     #[test]
@@ -872,6 +882,8 @@ impl Settings {
 
 #[cfg(unix)]
 mod admission;
+#[cfg(unix)]
+pub mod graphics;
 #[cfg(all(unix, feature = "test-hooks"))]
 pub use admission::test_hooks::{install_admission_hash_chunk_hook, AdmissionHashChunkHook};
 #[cfg(unix)]

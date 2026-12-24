@@ -204,7 +204,6 @@ test("visible Home action gates exact Browser write and read", async () => {
 
 test("closed target and purpose policy accepts only approved writes", async () => {
   const cases = [
-    ["people", "profile.id", "did:key:zProfile"],
     ["chat-room", "profile.id", "did:key:zProfile"],
     ["wallet", "wallet.address", "0x1234"],
     ["wallet", "wallet.recovery-key", '{\n  "schema": "elastos.wallet.recovery-key/v1"\n}'],
@@ -399,6 +398,16 @@ test("Library identifier prompt is explicit and does not receive its value", asy
   assert.equal(`${title.textContent}${copy.textContent}`.includes(identifier), false);
   allowButton.click();
   assert.equal(await decision, true);
+});
+
+test("Home's question about this device's ID uses the words of System", () => {
+  const texts = () => ({ hidden: true, textContent: "", addEventListener() {}, setAttribute() {}, focus() {} });
+  const [title, copy, allowButton] = [texts(), texts(), texts()];
+  const prompt = createHomeClipboardPrompt({ root: texts(), title, copy, allowButton, cancelButton: texts() });
+  void prompt.request({ requestId: "id:1", targetId: "system", operation: "write", purpose: "identity.did" });
+  const words = [title.textContent, copy.textContent, allowButton.textContent].join(" ");
+  assert.match(title.textContent, /^Copy this device's ID\?$/);
+  assert.doesNotMatch(words, /\b(?:DID|Carrier|Internet|network)\b/i, words);
 });
 
 test("malformed, substituted, oversized, and unsupported requests fail closed", () => {
@@ -668,6 +677,73 @@ test("pool_address_purpose_accepts_up_to_its_cap_and_has_its_own_prompt", async 
   assert.equal(await decision, true);
 });
 
+
+test("Escape cancels the clipboard prompt and Cancel holds focus", async () => {
+  function node() {
+    const listeners = new Map();
+    return {
+      hidden: true,
+      textContent: "",
+      focused: false,
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      },
+      click() {
+        listeners.get("click")?.();
+      },
+      setAttribute() {},
+      focus() {
+        this.focused = true;
+      },
+    };
+  }
+  const windowListeners = [];
+  const previousDocument = globalThis.document;
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(type, listener) {
+      windowListeners.push({ type, listener });
+    },
+  };
+  try {
+    const root = node();
+    const allowButton = node();
+    const cancelButton = node();
+    const prompt = createHomeClipboardPrompt({
+      root,
+      title: node(),
+      copy: node(),
+      allowButton,
+      cancelButton,
+    });
+    const decision = prompt.request({
+      requestId: "secret:escape",
+      targetId: "wallet",
+      operation: "write",
+      purpose: "wallet.recovery-key",
+      text: "private_key_hex:do-not-render",
+    });
+    assert.equal(cancelButton.focused, true, "Cancel holds focus");
+    assert.equal(allowButton.focused, false);
+    const escape = windowListeners.find((entry) => entry.type === "keydown");
+    assert.ok(escape, "the clipboard prompt listens for Escape");
+    // A question that lies over it gets the press.
+    globalThis.document = { querySelectorAll: (selector) => selector.startsWith("dialog") ? [{}] : [root] };
+    escape.listener({ key: "Escape", preventDefault() { throw new Error("the press of another question"); } });
+    assert.equal(root.hidden, false);
+    globalThis.document = { querySelectorAll: (selector) => selector.startsWith("dialog") ? [] : [root] };
+    let kept = 0;
+    escape.listener({ key: "Escape", preventDefault() {}, stopImmediatePropagation() { kept += 1; } });
+    assert.equal(kept, 1, "the press answers no second question");
+    assert.equal(await decision, false, "Escape means no");
+    assert.equal(root.hidden, true);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
 
 test("Home sign-in copies only bounded connection links from the top-level page", async () => {
   const top = {}; top.top = top;

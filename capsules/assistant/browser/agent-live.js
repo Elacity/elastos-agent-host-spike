@@ -61,6 +61,9 @@ export const DEFAULT_LIVE_SYSTEM_PROMPT =
   "that you need a tool or permission for it (you may still offer to draft " +
   "the text); otherwise just do the task.";
 
+/** True of a model on this Home only. For any other these words are left out. */
+const RUNS_HERE = /,? running privately on this machine/g;
+
 export const DEFAULT_LIVE_MAX_TOKENS = 8192;
 export const MAX_LIVE_SYSTEM_PROMPT_CHARS = 8_000;
 export const MAX_AGENT_NOTES_CHARS = 4_000;
@@ -136,7 +139,8 @@ function scheduleLiveRefresh() {
   }, LIVE_REFRESH_MS);
 }
 
-/** Every probe result is published: the chip and an open menu follow it. */
+/** Every probe result is published: the chip, an open menu and a new chat's
+   line follow it, as they follow every choice (`selectLiveOffer`). */
 function publishLiveState(next) {
   liveState = next;
   scheduleLiveRefresh();
@@ -215,6 +219,7 @@ export function selectLiveOffer(offerId, modelCid = null) {
   if (!liveState.checking) {
     liveState.live = Boolean(currentChoice(liveState.models, liveState.catalogModels));
   }
+  window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
 // Explicit user selection retains verified local content. Workspace restore and
@@ -402,7 +407,9 @@ export function compileLiveContext({
   if (degradedFallback) {
     history = history.slice(-EMERGENCY_HISTORY_MESSAGE_LIMIT);
   }
-  const system = normalizeLiveSystemPrompt(systemPrompt);
+  const onThisHome = offer?.routeKind === "local";
+  const instruction = normalizeLiveSystemPrompt(systemPrompt);
+  const system = onThisHome ? instruction : instruction.replace(RUNS_HERE, "");
   const constraints = [
     {
       id: "system",
@@ -415,7 +422,8 @@ export function compileLiveContext({
       reason: "mandatory",
     },
   ];
-  const noteText = normalizeAgentNotes(notes);
+  // The notes are for models on this Home. No other model gets them.
+  const noteText = onThisHome ? normalizeAgentNotes(notes) : "";
   if (noteText) {
     constraints.push({
       id: "runtime-notes",
@@ -690,7 +698,7 @@ export async function streamChatViaContract(
       return finish();
     }
     if (terminal.status === "cancelled") {
-      return finish({ aborted: true });
+      return finish({ aborted: true, homeLocked: terminal.error?.code === "home_locked" });
     }
     if (terminal.status === "settlement_unknown") {
       return finish({ settlementUnknown: true });

@@ -83,3 +83,47 @@ test('System off decision keeps the Inbox waiting instruction',async t=>{
  await flow.start({action:'add'});await flow.choose('walletconnect');
  assert.equal(flow.state.stage,'internet-off');assert.equal(flow.state.message,'Allow WalletConnect internet access in Inbox to continue.');
 });
+
+const continues='WalletConnect continues when the update finishes.',waits='walletconnect_update_finishing';
+for(const [action,message]of [['signin',`${continues} Choose another way to sign in.`],['add',continues]])test(`${action} says that WalletConnect continues when the update finishes`,async t=>{
+ const calls=[];const flow=createWalletSigninFlow({api:async path=>{calls.push(path);if(path.endsWith('/status'))return {walletconnect_signin_available:true};throw Object.assign(new Error('waits'),{status:403,code:waits});},select(){throw new Error('pairing during the update');},approve(){},render(){}});t.after(()=>flow.cancel());
+ await flow.start({action});await flow.choose('walletconnect');
+ assert.equal(flow.state.stage,'error');assert.equal(flow.state.message,message);assert.equal(flow.state.walletconnectOff,true);
+ assert(!calls.includes(internet),'the person already answered in Inbox');
+});
+test('an app connection says that WalletConnect continues when the update finishes',async()=>{
+ const {handleWalletAppUse}=await import('../capsules/home/browser/wallet-app-use-host.mjs');
+ const replies=[],source={postMessage:message=>replies.push(message)};
+ handleWalletAppUse({source,data:{type:'home:wallet-app-connect',requestId:'one',homeToken:'wallet',inventoryId:'entry'}},{kind:'app-frame',targetId:'wallet',source,homeToken:'wallet',walletEffectState:{}},{inventory:async()=>({entries:[{inventory_id:'entry',sign_in:{connector:'wallet-walletconnect'},accounts:[]}]}),connect:async()=>{throw Object.assign(new Error('Wallet could not sign'),{code:waits});},current:()=>true,changed(){},focus(){}});
+ await new Promise(r=>setImmediate(r));assert.equal(replies[0].result.message,continues);
+});
+test('the window waits for the update, keeps the saved connection and then opens it',async()=>{
+ const {createWalletConnectClient}=await import('../capsules/wallet-walletconnect/browser/walletconnect-client.mjs');
+ const {walletConnectView}=await import('../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs');
+ let update_finishing=true;const calls=[];
+ const client=createWalletConnectClient({origin:'http://localhost',api:async(path,init)=>{calls.push([init?.method||'GET',path]);return path==='internet'?{status:'granted',update_finishing}:path==='wallet/config'?{walletconnect:{project_id:'fixture',storage_revision:'"0"'}}:{};},loadAdapter:async()=>{throw new Error('pairing during the update');}});
+ assert.equal((await client.effect({kind:'status'})).permission.update_finishing,true);
+ assert.deepEqual(calls,[['GET','internet']],'the saved connection is not opened yet');
+ await assert.rejects(client.effect({kind:'signin-select'}),{code:waits,message:continues});
+ assert(calls.every(([method])=>method==='GET'),'nothing is cleared');
+ const facts={permission:'granted',accounts:[],requests:[]},now=Date.now()/1000;
+ const {input,...rest}=windowPresentation({...facts,updateFinishing:true},now),view=walletConnectView({input,...rest});
+ assert.equal(input.stage,'update-finishing');assert.equal(view.status.map(part=>part.text).join(''),continues);
+ assert.deepEqual(view.actions.map(action=>action.id),['close-window']);
+ update_finishing=false;await client.effect({kind:'status'});
+ assert(calls.some(([,path])=>path==='storage'));
+ assert.equal(windowPresentation({...facts,updateFinishing:false},now).input.stage,'internet-ready');
+});
+test('a refusal during the update does not end the wallet window',async()=>{
+ const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm');
+ const {walletConnectMessages}=await import('../capsules/wallet-walletconnect/browser/walletconnect-client.mjs');
+ const source=await readFile(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js',import.meta.url),'utf8');
+ const start=source.indexOf('async function fetchJson('),end=source.indexOf('function shellHeaders(',start);assert(start>=0&&end>start);
+ for(const [error,message,expired]of [[waits,continues,false],['walletconnect_internet_off','This wallet window expired. Close it and open WalletConnect again.',true]]) {
+  const context={launchExpired:false,walletConnectMessages,draw(){},watchConnection(){},fetch:async()=>new Response(JSON.stringify({error}),{status:403})};
+  const fetchJson=runInNewContext(`${source.slice(start,end)}fetchJson`,context);
+  await assert.rejects(fetchJson('storage'),refusal=>refusal.message===message);
+  assert.equal(context.launchExpired,expired);
+ }
+ assert.match(source,/updateFinishing:connectionState\?\.permission\?\.update_finishing===true/);
+});

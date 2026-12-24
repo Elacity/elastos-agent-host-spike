@@ -145,7 +145,7 @@ export function inspectMetadata(metadata, graphName) {
   requireReachable(
     metadata,
     graphName,
-    { name: "elastos-identity", version: "2.0.2" },
+    { name: "elastos-identity", version: "3.0.0" },
     { name: "ed25519-dalek", version: "3.0.0" },
   );
   requireReachable(
@@ -210,7 +210,9 @@ function main() {
     fail("the server manifest must exclude distributed-topic-tracker");
   }
   for (const declaration of [
-    /^iroh = \{ version = "=1\.4\.1", default-features = false, features = \["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"\] \}$/m,
+    /^iroh = \{ version = "=1\.4\.1", default-features = false, features = \["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs", "unstable-custom-transports"\] \}$/m,
+    /^iroh-base = "=1\.4\.1"$/m,
+    /^dlopen2 = \{ version = "=0\.8\.2", default-features = false \}$/m,
     /^iroh-gossip = "=0\.102\.0"$/m,
     /^iroh-mdns-address-lookup = "=0\.4\.0"$/m,
   ]) {

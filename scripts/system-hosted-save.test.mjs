@@ -16,12 +16,16 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
   const nodes = new Map();
   const element = () => ({
     value: "", hidden: false, disabled: false, dataset: {}, selectedOptions: [], children: [], handlers: {},
+    returnValue: "", open: false,
     focus() {}, contains() { return false; },
     addEventListener(event, callback) { this.handlers[event] = callback; },
     append(...items) { this.children.push(...items); },
     after() {},
     replaceChildren(...items) { this.children = items; },
+    querySelector() { return element(); },
     querySelectorAll() { return []; },
+    showModal() { this.open = true; },
+    close() { this.open = false; this.handlers.close?.(); },
   });
   const node = selector => {
     if (!nodes.has(selector)) nodes.set(selector, element());
@@ -74,6 +78,10 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
       }
       const body = JSON.parse(init.body);
       attempts.push(body);
+      if (_url.endsWith("/share")) {
+        status.shared_models = [];
+        return { connections };
+      }
       if (rejectKey && _url.endsWith("/validate")) {
         // Runtime stages the checked key (typed, earlier staged, or saved) before the provider answers.
         if (!stagedConnections.some(entry => entry.id === body.id)) {
@@ -93,7 +101,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
       return { connections: [] };
     },
   });
-  node("#www-open").hidden = true;
+  node("#www-open").hidden = node("#shared-models-section").hidden = true; // as in index.html
   Object.assign(node("#www"), { hidden: true, querySelector: node, scrollIntoView() {} });
   context.loadWebAccess = bindWebAccess(document, context.fetchJson, context.shellHeaders);
   vm.runInContext(`${keyCheckOutcomes}\n${homeRuntimeEvents}\n${controller}\nconfigureAiProvider();`, context);
@@ -202,15 +210,100 @@ test("saved hosted card labels only states that need attention", async () => {
     card("a", { egress_approval_state: "ended", egress_state: "consent_required" }),
     card("b", { egress_state: "paused" }),
     card("c", { egress_state: "ready", approval_state: "approved", share_enabled: true }),
+    card("d", { egress_state: "web_access_required", egress_approval_state: "approved" }),
   ]);
   await new Promise(setImmediate);
   const labels = f.node("#ai-provider-instances").children
     .map(node => node.children[0].children.map(child => child.textContent));
-  assert.deepEqual(labels, [["Hosted approval ended"], ["External HTTPS paused"], []]);
+  assert.deepEqual(labels, [["Hosted approval ended"], ["External HTTPS paused"], [], ["Needs web access"]]);
   // Services is hidden, so a card shared by an earlier version offers no way into it.
   const shared = f.node("#ai-provider-instances").children[2];
   assert.deepEqual([...shared.children[2].children, ...shared.children[3].children[1].children].map(node => node.textContent),
     ["Use in Assistant", "Edit", "End hosted approval", "Disconnect"]);
+});
+
+test("a share from before the update is listed in Models and Stop sharing ends it", async () => {
+  const status = {
+    can_change: true,
+    shared_models: [{ id: "local:provider:model", name: "AI model", people: 1, can_stop: true }],
+  };
+  const f = fixture([], false, [], status);
+  await new Promise(setImmediate);
+  assert.equal(f.node("#shared-models-section").hidden, false);
+  const [line] = f.node("#shared-models").children;
+  assert.equal(line.children[0].textContent, "AI model is shared with 1 person.");
+  assert.equal(line.children[1].children[0].textContent, "Stop sharing");
+  const dialog = f.node("#stop-sharing-dialog");
+  const stop = line.children[1].children[0];
+  const pending = stop.handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(dialog.open, true);
+  dialog.close();
+  await pending;
+  assert.equal(f.attempts.length, 0);
+  const confirmed = stop.handlers.click();
+  await new Promise(setImmediate);
+  dialog.returnValue = "stop";
+  dialog.close();
+  await confirmed;
+  assert.deepEqual(f.attempts, [{ id: "local:provider:model", enabled: false }]);
+  assert.equal(f.node("#shared-models-section").hidden, true);
+});
+
+test("a person without the right sees no shared model and cannot stop one", async () => {
+  const f = fixture([], true, [], {
+    shared_models: [{ id: "local:provider:model", name: "AI model", people: 1, can_stop: true }],
+  });
+  await new Promise(setImmediate);
+  assert.equal(f.node("#shared-models-section").hidden, true);
+  assert.equal(f.node("#shared-models").children.length, 0);
+  assert.equal(f.attempts.length, 0);
+});
+
+test("unreadable shared models are said and not shown as an empty list", async () => {
+  const f = fixture([], false, [], {
+    can_change: true,
+    shared_models_error: "Home cannot read which models are shared.",
+  });
+  await new Promise(setImmediate);
+  assert.equal(f.node("#shared-models-section").hidden, false);
+  const [line] = f.node("#shared-models").children;
+  assert.equal(line.children[0].textContent, "Home cannot read which models are shared.");
+  assert.equal(line.children.length, 1);
+  assert.equal(f.attempts.length, 0);
+  assert.equal(String(line.children[0].textContent).includes("0 people"), false);
+});
+
+test("a model list Home cannot read is said and not hidden", async () => {
+  for (const fault of ["request failed: 500 system request failed", "request failed: 400 missing field `provider`", "Failed to fetch"]) {
+    const f = fixture([], false, [], {
+      get shared_models() { throw new Error(fault); },
+    });
+    await new Promise(setImmediate);
+    assert.equal(f.node("#shared-models-section").hidden, false, fault);
+    const [line] = f.node("#shared-models").children;
+    assert.equal(line.children[0].textContent, "Home cannot read which models are shared.");
+    assert.equal(line.children.length, 1);
+  }
+  for (const refusal of ["request failed: 401 home launch token required", "request failed: 403 home launch token expired"]) {
+    const f = fixture([], false, [], {
+      get shared_models() { throw new Error(refusal); },
+    });
+    await new Promise(setImmediate);
+    assert.equal(f.node("#shared-models-section").hidden, true, refusal);
+  }
+});
+
+test("wallet admin sees a shared model and cannot stop it", async () => {
+  const f = fixture([], false, [], {
+    can_change: false,
+    shared_models: [{ id: "local:provider:model", name: "AI model", people: 2, can_stop: false }],
+  });
+  await new Promise(setImmediate);
+  const [line] = f.node("#shared-models").children;
+  assert.equal(line.children[0].textContent, "AI model is shared with 2 people.");
+  assert.equal(line.children.length, 1);
+  assert.equal(f.attempts.length, 0);
 });
 
 test("a decision model saved by an earlier release is listed so it can be disconnected", async () => {

@@ -132,6 +132,14 @@ export function isEvmChainNamespace(namespace) {
   return value === "eip155" || value.startsWith("eip155:");
 }
 
+/**
+ * Whether the address is also this person's on the other EVM chains. A key is;
+ * a contract wallet exists only on the chain it was linked on.
+ */
+export function servesAllEvmChains(account) {
+  return isEvmChainNamespace(account.chain_namespace) && ["managed_evm", "siwe"].includes(account.proof_type);
+}
+
 export function accountDisplayBalance(account, prices, displayCurrency) {
   if (!account.balanceAvailable) {
     return "—";
@@ -226,12 +234,12 @@ export function cardNetworkLabel(account) {
         : METHOD_LABELS[method] || "Wallet";
   const namespace = readText(account?.chain_namespace);
   let chain = "";
-  if (namespace.startsWith("eip155:")) {
+  if (servesAllEvmChains(account || {})) {
     chain = "EVM";
   } else if (namespace.startsWith("bip122:")) {
     chain = "BTC";
   } else if (namespace) {
-    chain = chainLabel(namespace);
+    chain = account.network || chainLabel(namespace);
   }
   return chain ? `${connector} · ${chain}` : connector;
 }
@@ -282,6 +290,7 @@ export function requestTitle(request) {
     browser_personal_sign: "Sign a message",
     browser_typed_data_sign: "Sign typed data",
     bitcoin_bip322_proof: "Confirm this Bitcoin account is yours",
+    protected_content_rights_signature: "Open paid content",
     revocation: "Review request",
   })[request.intent] || "Review request";
 }
@@ -410,5 +419,6 @@ export function requestOutcomeName(request) {
     browser_personal_sign: "message signing request",
     browser_typed_data_sign: "typed data signing request",
     bitcoin_bip322_proof: "Bitcoin account confirmation",
+    protected_content_rights_signature: "paid content request",
   })[request.intent] || "request";
 }

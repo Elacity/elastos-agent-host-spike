@@ -45,6 +45,7 @@ struct RuntimeHost {
     runtime: Arc<crate::runtime::Runtime>,
     audit: Arc<elastos_runtime::primitives::audit::AuditLog>,
     pending: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
+    _providers: Arc<elastos_runtime::provider::ProviderRegistry>,
 }
 
 impl Drop for RuntimeHost {
@@ -489,9 +490,10 @@ async fn serve_runtime(
     let pending = Arc::new(PendingRequestStore::new(audit.clone()));
     // The probe's first bridge call waits on a capability request. Without
     // this, the guest ends before an owner's Stop can see a live row.
+    let providers = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
     runtime
         .set_provider_registry(
-            Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+            providers.clone(),
             manager.clone(),
             pending.clone(),
             data.to_path_buf(),
@@ -579,6 +581,7 @@ async fn serve_runtime(
         runtime,
         audit: kept_audit,
         pending,
+        _providers: providers,
     }
 }
 

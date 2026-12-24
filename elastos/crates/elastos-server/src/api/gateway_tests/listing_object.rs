@@ -121,6 +121,10 @@ pub(super) struct ListingChainFixture {
     pub(super) broadcast_error: Option<String>,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
+    /// The chain refuses every payment and knows none of them.
+    pub(super) refuses_payments: bool,
+    /// How many payments the buyer's address had made, long before the head.
+    pub(super) used_numbers: Option<&'static str>,
     /// Run once, the next time the named op is asked -- to act as another
     /// driver of the same purchase between two steps of this one.
     pub(super) hooks: HashMap<&'static str, Box<dyn FnOnce() + Send>>,
@@ -369,6 +373,21 @@ impl ListingChainStub {
                     }
                 }
             }),
+            Some("broadcast_transaction") if fixture.refuses_payments => {
+                listing_stub_error("upstream_rpc_error")
+            }
+            Some(op @ ("receipt" | "transaction")) if fixture.refuses_payments => json!({
+                "status": "ok",
+                "data": { "network": text("network"), "hash": text("hash"), op: null }
+            }),
+            Some("block_number") if fixture.used_numbers.is_some() => json!({
+                "status": "ok",
+                "data": { "network": text("network"), "block_number": 1000 }
+            }),
+            Some("transaction_count") if fixture.used_numbers.is_some() => {
+                assert_eq!(text("block"), "0x3a8", "asked well behind the head");
+                json!({ "status": "ok", "data": { "nonce": fixture.used_numbers } })
+            }
             Some("broadcast_transaction") if fixture.broadcast_error.is_some() => json!({
                 "status": "error",
                 "code": "upstream_rpc_error",
@@ -611,7 +630,7 @@ impl Provider for ListingContentStub {
 }
 
 pub(super) struct ListingEnv {
-    state: GatewayState,
+    pub(super) state: GatewayState,
     pub(super) _dir: tempfile::TempDir,
     pub(super) app: axum::Router,
     pub(super) token: String,

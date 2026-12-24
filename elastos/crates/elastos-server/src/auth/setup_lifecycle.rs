@@ -1,11 +1,13 @@
 use std::path::Path;
 
-use elastos_runtime::auth::RuntimeAuditEventV1;
+use elastos_runtime::auth::{AuthSessionGrantV1, RuntimeAuditEventV1};
 use zeroize::Zeroize;
 
 use super::{
-    now_ts, push_audit_event, random_secret_hex, save_auth_state, sign_audit_event, AuthState,
-    OwnerEnrollmentPhase, PrincipalKind, RuntimePrincipalRole,
+    append_audit_event, grant_passkey_session_in_state, mutate_auth_state, now_ts,
+    push_audit_event, random_secret_hex, revoke_session_grant, save_auth_state, sign_audit_event,
+    wallet_signin, AuthState, OwnerEnrollmentPhase, PasskeySessionRequest, PrincipalKind,
+    RuntimePrincipalRole,
 };
 
 pub(crate) fn setup_closed(state: &AuthState) -> bool {
@@ -467,4 +469,69 @@ mod tests {
         assert!(saved.owner_enrollment.is_none());
         assert!(saved.principals.is_empty());
     }
+}
+
+/// A sign-out: the session ends, and one row says that the person did that.
+/// Apps tell it from a removed sign-in by the row, so both are one write.
+pub(crate) fn sign_out(
+    data_dir: &Path,
+    session_id: &str,
+    now: u64,
+    row: RuntimeAuditEventV1,
+) -> anyhow::Result<()> {
+    if session_id.starts_with("auth:wallet:") {
+        // These sessions have a file of their own. Without the row the
+        // session has ended all the same.
+        revoke_session_grant(data_dir, session_id, now)?;
+        if let Err(error) = append_audit_event(data_dir, row) {
+            tracing::warn!(%error, "a sign-out has no row in the audit record");
+        }
+        return Ok(());
+    }
+    mutate_auth_state(data_dir, |state| {
+        end_in_state(data_dir, state, Some((session_id, row)), now)
+    })
+}
+
+/// A passkey sign-in. `before` is the session this browser had until now, with
+/// the row of its sign-out: it ends in the write that begins the new one.
+pub(crate) fn sign_in(
+    data_dir: &Path,
+    request: PasskeySessionRequest<'_>,
+    before: Option<(&str, RuntimeAuditEventV1)>,
+) -> anyhow::Result<AuthSessionGrantV1> {
+    mutate_auth_state(data_dir, |state| {
+        let now = now_ts();
+        let grant = grant_passkey_session_in_state(data_dir, state, request, now)?;
+        end_in_state(data_dir, state, before, now)?;
+        Ok(grant)
+    })
+}
+
+/// Ends the session a browser had, with the row of its sign-out. One that has
+/// ended in the meantime is over already. A wallet session ends in its own file
+/// just before the write of `state`, so a stop between the two leaves neither.
+pub(super) fn end_in_state(
+    data_dir: &Path,
+    state: &mut AuthState,
+    before: Option<(&str, RuntimeAuditEventV1)>,
+    now: u64,
+) -> anyhow::Result<()> {
+    let Some((session_id, row)) = before else {
+        return Ok(());
+    };
+    if session_id.starts_with("auth:wallet:") {
+        if !wallet_signin::end_session(data_dir, session_id, now)? {
+            return Ok(());
+        }
+    } else {
+        let mut sessions = state.sessions.iter_mut();
+        let Some(live) = sessions
+            .find(|stored| stored.grant.session_id == session_id && stored.revoked_at.is_none())
+        else {
+            return Ok(());
+        };
+        live.revoked_at = Some(now);
+    }
+    push_audit_event(data_dir, state, sign_audit_event(data_dir, row)?)
 }

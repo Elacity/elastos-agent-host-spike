@@ -127,9 +127,9 @@ jobs:
           test -z "$(git status --porcelain)"
 
   # CC-1: Linux releases ship a static musl `elastos`. This builds that program
-  # and lets it create, build, sign and preview a new app with only its app
-  # worker and Rust beside it: an empty HOME, an empty crate cache and no
-  # checkout in reach.
+  # and lets it create, build, sign and preview a new app with only an installed
+  # release and Rust: an empty HOME and an empty crate cache. bundle-cid signs
+  # that release for the test.
   app-journey-musl:
     name: app-journey-musl
     runs-on: ubuntu-24.04
@@ -155,7 +155,8 @@ jobs:
           cd elastos
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release \
             --target x86_64-unknown-linux-musl -p elastos-server --bin elastos \
-            -p elastos-component-worker --bin elastos-component-worker
+            -p elastos-component-worker --bin elastos-component-worker \
+            -p elastos-bundle-identity --bin bundle-cid
       - name: create, build, sign and preview new apps with it
         timeout-minutes: 15
         shell: bash

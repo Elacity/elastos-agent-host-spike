@@ -383,7 +383,9 @@ async function settle() {
 
 function extractInboxScript(html) {
   assert.match(html, /<script src="\.\/inbox\.js(?:\?[^"\s]*)?"><\/script>/, "Inbox script reference not found");
-  return fs.readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8");
+  assert.match(html, /<script src="\.\/yes-no-sheet\.js(?:\?[^"\s]*)?"><\/script>/, "Inbox loads the shared sheet helper");
+  return ["yes-no-sheet.js", "inbox.js"]
+    .map((name) => fs.readFileSync(new URL(`../capsules/inbox/browser/${name}`, import.meta.url), "utf8")).join("\n");
 }
 
 async function runInboxHomeChromeSmoke() {
@@ -480,6 +482,7 @@ async function runInboxHomeChromeSmoke() {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,
@@ -626,6 +629,24 @@ async function runInboxHomeChromeSmoke() {
     assert.deepEqual(buttons.map(button => button.textContent), ["Approve", "Deny"], "Agent plan card offers approve and deny");
     assert.equal(buttons[0].dataset.actionId, entry.action_ref.action_id);
     assert(!buttons.some(button => String(button.dataset.actionId || "").startsWith("notification-dismiss:")));
+    assert(!descendants(detail).some(node => node.tagName === "DETAILS"), "A plan without plain words hides its exact step");
+
+    // With plain words, those come first and the exact step is one click away, whole.
+    const plain = ['Writes: "Documents/summary.md" in the agent\'s own folder. A file with this name is replaced.', 'Text: "Sold: 7"'];
+    const told = { ...entry, title: "Research helper asks to write a file", body: [...plain, entry.body].join("\n") };
+    context.renderDetail(told);
+    // Inbox itself, and its panel behind the bell.
+    for (const card of [nodes.get("entry-detail"), context.createRailCard(told)]) {
+      const exact = descendants(card).find(node => node.tagName === "DETAILS");
+      assert(Boolean(exact), "Agent plan card lost its exact step");
+      assert.equal(Boolean(exact.open), false);
+      const inside = descendants(exact);
+      const outside = descendants(card).filter(node => !inside.includes(node)).map(node => node.textContent).join("");
+      const kept = inside.map(node => node.textContent).join("");
+      for (const line of plain) assert(outside.includes(line) && !kept.includes(line), `Agent plan card hides: ${line}`);
+      for (const line of entry.body.split("\n")) assert(kept.includes(line) && !outside.includes(line), `Agent plan card misplaced: ${line}`);
+      assert.deepEqual(descendants(card).filter(node => node.tagName === "BUTTON").map(button => button.textContent), ["Approve", "Deny"]);
+    }
   }
   // Provider install facts retain their exact server binding and use the existing passkey flow.
   {
@@ -848,12 +869,11 @@ async function runInboxHomeChromeSmoke() {
   }
   assert.deepEqual(serviceActions, ["service-approve-request:service-1", "service-deny-request:service-1"]);
 
-  // Inbox can only sign with a built-in wallet after a passkey, so Approve
-  // appears only on a request the server marks as passkey-approvable. An
-  // external wallet (MetaMask) request goes to Wallet instead.
+  // Only Wallet shows what a request signs, so Inbox offers no Approve for any
+  // wallet request, whatever the entry says.
   for (const [passkeyApproval, expected] of [
     [undefined, ["Review in Wallet", "Reject"]],
-    [true, ["Approve", "Review in Wallet", "Reject"]],
+    [true, ["Review in Wallet", "Reject"]],
   ]) {
     context.fetch = async () => jsonResponse({ notifications: { entries: [{
       id: "entry-wallet-approval", kind: "wallet_approval_request", title: "Wallet approval request",
@@ -1132,6 +1152,7 @@ async function runInboxLaunchSelectionSmoke() {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,
@@ -1216,6 +1237,7 @@ async function runInboxMissingLaunchSelectionSmoke() {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,
@@ -1307,6 +1329,7 @@ async function runInboxRemovedLaunchSelectionSmoke() {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,
@@ -1408,6 +1431,7 @@ async function runInboxRequestedSelectionAppearsLaterSmoke() {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,
@@ -1520,6 +1544,7 @@ function inboxWindowContext(fetchImpl) {
       clearTimeout() {},
     },
     URLSearchParams,
+    AbortController,
     Intl,
     Date,
     Promise,

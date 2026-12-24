@@ -840,8 +840,10 @@ int main(int argc, char **argv) {
             columns.len() >= 6,
             "unexpected Max core file size row: {core}"
         );
-        assert_eq!(columns[4], "0", "soft RLIMIT_CORE must be 0: {core}");
-        assert_eq!(columns[5], "0", "hard RLIMIT_CORE must be 0: {core}");
+        // At 0 Linux would still hand a crash to a crash program, at 1 it does not.
+        let none = previous_core.rlim_max.min(1).to_string();
+        assert_eq!(columns[4], none, "soft RLIMIT_CORE must be {none}: {core}");
+        assert_eq!(columns[5], none, "hard RLIMIT_CORE must be {none}: {core}");
         child.request_stop();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),

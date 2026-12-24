@@ -1,13 +1,14 @@
-import {renderWalletSigninManagement} from './wallet-signin-management.mjs?v=wallet-signin-2';
-import {createWalletSigninFlow,connectorName,walletNetwork,shortWalletAddress,walletSigninOriginAllowed} from './wallet-signin-flow.mjs?v=wallet-signin-2';
-import {copyHomeWalletConnectionLink} from './home-clipboard-host.js?v=home-20261111a';
+import './yes-no-sheet.js?v=yes-no-sheet-1';
+import {renderWalletSigninManagement} from './wallet-signin-management.mjs?v=wallet-signin-4';
+import {createWalletSigninFlow,connectorName,walletNetwork,shortWalletAddress,walletSigninOriginAllowed} from './wallet-signin-flow.mjs?v=wallet-signin-4';
+import {copyHomeWalletConnectionLink} from './home-clipboard-host.js?v=home-person-switch-3';
 import {signinBrowserWallets} from './home-wallet-connector-host.js?v=home-sync202-1';
-import {selectSigninWallet,currentConnectedSigninMethods} from './wallet-signin-signers.mjs?v=wallet-signin-2';
-import {readSigninChoice,saveSigninChoice,signinChoiceId,optionId,availableSigninOptions} from './wallet-signin-options.mjs?v=wallet-signin-2';
-import {walletSigninRequestTimeoutMs} from './wallet-signin-methods.mjs?v=wallet-signin-2';
+import {selectSigninWallet,currentConnectedSigninMethods} from './wallet-signin-signers.mjs?v=wallet-signin-4';
+import {readSigninChoice,saveSigninChoice,signinChoiceId,optionId,availableSigninOptions} from './wallet-signin-options.mjs?v=wallet-signin-4';
+import {walletSigninRequestTimeoutMs} from './wallet-signin-methods.mjs?v=wallet-signin-4';
 import {connectionView,renderConnection} from './wallet-connection-view.mjs';
 const titles={signin:'Sign in',add:'Add wallet',remove:'Remove wallet'};
-function node(tag,text,className) {const el=document.createElement(tag);if(text)el.textContent=text;if(className)el.className=className;return el;}
+function node(tag,text,className) {const el=document.createElement(tag);if(text)el.textContent=elastosSheet.clean(text);if(className)el.className=className;return el;}
 export async function walletSigninApi(path,body,token='',{signal}={}) {
   // Own the controller until the response body settles. WebKit can collect an
   // inline combined AbortSignal while fetch still depends on it.
@@ -49,11 +50,11 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
       else {const done=management.resolve;if(management.kind==='active')management.resolve=null;close();onChanged();done?.({status:'complete'});}
     },
   });
-  function close() {
+  function close(status='cancelled') {
     passkeyController?.abort();passkeyController=null;
     const pending=management;management={kind:'idle'};
     epoch++;clearInterval(watcher);clearTimeout(managementTimer);dialog?.close();dialog?.remove();dialog=null;previousFocus?.focus();
-    pending.resolve?.({status:'cancelled'});
+    pending.resolve?.({status});
   }
   function button(text,action,quiet=false) {
     const el=node('button',text,quiet?'el-button el-button-quiet connection-quiet':'el-button el-button-primary');el.type='button';el.onclick=action;return el;
@@ -92,7 +93,6 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
     }
   }
   function cancel() {
-    if(initial.action==='add'&&['completing','unknown'].includes(currentState?.stage))return;
     if(passkeyController){epoch++;passkeyController.abort();passkeyController=null;options(initial.signinMethods);return;}
     if(initial.action==='signin'&&currentState?.stage==='options'){close();return;}
     epoch++;void flow.cancel();
@@ -133,14 +133,14 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
     }
     if(state.action==='signin'&&['choice','connecting','review','signing','completing','passkey-signin'].includes(state.stage)&&dialog?.querySelector('.connection-options-list')){
       dialog.dataset.state=state.stage;
-      for(const row of dialog.querySelectorAll('.connection-option')){row.disabled=row.dataset.choice===initial.waitingId||row.dataset.choice==='passkey'&&!window.PublicKeyCredential;const label=row.querySelector('.connection-option-label');if(label&&row.dataset.choice===initial.waitingId){label.dataset.waiting='true';label.textContent=`Waiting for ${initial.waitingLabel}…`;}}
+      for(const row of dialog.querySelectorAll('.connection-option')){row.disabled=row.dataset.choice===initial.waitingId||row.dataset.choice==='passkey'&&!window.PublicKeyCredential;const label=row.querySelector('.connection-option-label');if(label&&row.dataset.choice===initial.waitingId){label.dataset.waiting='true';label.textContent=elastosSheet.clean(`Waiting for ${initial.waitingLabel}…`);}}
       return;
     }
     if(!dialog) {
       previousFocus=document.activeElement;dialog=node('dialog',null,'signin-dialog');
       dialog.setAttribute('aria-labelledby','wallet-signin-title');
       dialog.addEventListener('cancel',event=>{event.preventDefault();cancel();});
-      document.body.append(dialog);dialog.showModal();
+      document.body.append(dialog);if(!dialog.open)dialog.showModal();
     }
     const hadFocus=dialog.contains(document.activeElement);
     if(!dialog.open)dialog.showModal();
@@ -152,7 +152,8 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
         const rows=(state.methods||[]).filter(m=>m.connector===choice.connector&&(!choice.providerId||m.providerId===choice.providerId));return {...choice,used:rows.length>0&&rows.every(m=>m.sign_in_enabled)};
       });
       renderWalletSigninManagement(body,footer,state,{account:initial.account||'Your account',methods:choices,choose:chooseAdd,confirm:()=>flow.confirm(),approve:()=>flow.approve(),cancel,retry:retryManagement,showRequest:()=>{dialog?.close();onShowRequest({notification_id:'walletconnect-internet:permission'});}});
-      if(hadFocus)dialog.querySelector('button')?.focus();
+      const addCancel=[...dialog.querySelectorAll('button')].find((node)=>node.textContent==='Cancel');
+      (addCancel||dialog.querySelector('button'))?.focus();
       return;
     }
     if(state.stage==='pairing') {
@@ -174,7 +175,7 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
           catch{control.textContent='Try copying again';}finally{control.disabled=false;}
         }
       });
-      if(state.action==='signin'){body.append(title,destination);signinOptions(body,initial.signinMethods);for(const row of body.querySelectorAll('.connection-option'))if(row.dataset.choice===initial.waitingId){row.disabled=true;row.querySelector('.connection-option-label').textContent=`Waiting for ${initial.waitingLabel}…`;}}
+      if(state.action==='signin'){body.append(title,destination);signinOptions(body,initial.signinMethods);for(const row of body.querySelectorAll('.connection-option'))if(row.dataset.choice===initial.waitingId){row.disabled=true;row.querySelector('.connection-option-label').textContent=elastosSheet.clean(`Waiting for ${initial.waitingLabel}…`);}}
       if(state.action!=='signin'||!initial.availability?.relayNotice)body.append(node('p',"Connects through a relay that can see this computer's internet address.",'connection-note'));body.append(shared);
     } else {
       const title=node('h2',titles[state.action]||'Sign in');title.id='wallet-signin-title';body.append(title);
@@ -195,13 +196,24 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
         if(state.stage!=='unknown'&&state.retryable!==false&&!state.walletconnectOff)actions.append(button('Try again',()=>state.stage==='list-error'?connected():restart()));
         if(state.action==='signin'&&!state.walletconnectOff&&onPasskey&&state.allowPasskey!==false&&initial.availability?.passkey!==false)actions.append(button('Use passkey',()=>chooseSignin(null),true));
       }
-      if(!['completing','unknown'].includes(state.stage)||state.action==='signin')actions.append(button('Cancel',cancel,true));footer.append(actions);
+      actions.append(button('Cancel',cancel,true));footer.append(actions);
     }
     if(state.action==='signin')footer.append(node('p','Continue only if you started this sign-in in this browser.','connection-note signin-presence'));
-    if(hadFocus)dialog.querySelector('button')?.focus();
+    const cancelButton=[...dialog.querySelectorAll('button')].find((node)=>node.textContent==='Cancel');
+    if(cancelButton)cancelButton.focus();
+    else if(hadFocus)dialog.querySelector('button')?.focus();
   }
+  // Unlike Cancel, this never waits for Home and never keeps the sheet open.
+  function retire() {
+    if(initial.sessionCurrent&&!initial.sessionCurrent())void flow.sessionEnded();
+    const sent=['completing','unknown'].includes(flow.state.stage);
+    epoch++;const withdrawn=flow.retire();if(dialog||management.kind==='active')close(sent?'unknown':'cancelled');
+    return withdrawn;
+  }
+  elastosSheet.run(retire);
   return {
     get active(){return Boolean(dialog||management.kind==='active');},
+    get managing(){return management.kind==='active';},
     async start(optionsInput={}) {
       if(management.kind==='active' && ((optionsInput.action||'signin')!==management.action || (optionsInput.method?.proof_binding_id||'')!==management.methodId))return {status:'busy'};
       if(management.kind==='active'){if(management.stage==='unknown'){render(currentState);void flow.retry();}else if(['connecting','review','signing','passkey','completing'].includes(management.stage)&&initial.focusCurrent)initial.focusCurrent();else {dialog?.showModal();dialog?.querySelector('button')?.focus();}return management.result;}
@@ -228,6 +240,7 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
       }else if(initial.method){void flow.start(initial);}
       return result;
     },
-    cancel:()=>{const retiring=flow.cancel();if(initial.action==='signin')close();return retiring;},
+    // For the lock and the lock screen; a person's own Cancel waits for Home.
+    cancel:async()=>retire(),
   };
 }

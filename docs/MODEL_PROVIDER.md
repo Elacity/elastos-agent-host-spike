@@ -119,11 +119,11 @@ The table describes the engine. The script lists what it asks of each program.
 | | Linux x86_64 and aarch64 | macOS on Apple silicon |
 | --- | --- | --- |
 | Started by | Runtime, as its direct child | Runtime's pinned watcher |
-| Can open | Its model file, its own private library copies, system libraries | The same, and the graphics device |
+| Can open | Its model file, its own private library copies, system libraries | The same, the graphics device, and its own copy of the kept graphics code |
 | Refused | Home keys, sign-in record, stored credentials, provider settings, the Home folder, the owner's files, any file beside the model | The same |
 | Sockets | Its own Unix socket, in its own network namespace; it cannot connect out | Its own Unix socket; it cannot connect out |
 | Processes | Cannot run, start, signal or trace another | Cannot run, start or signal another |
-| Environment | Empty, or the path of its private library copies | Empty |
+| Environment | Empty, or the path of its private library copies | Empty, or the name of its own graphics folder |
 | Working folder, core dumps | `/`, none | `/`, none |
 
 macOS does not show another process's core-dump limit, so on macOS a test
@@ -134,11 +134,56 @@ virtual machine: its graphics device was measured at a few tokens a second. The
 box does not limit how much memory or processor time the engine uses once it has
 started.
 
+### Kept graphics code on a Mac
+
+macOS compiles an engine's graphics code at every start: about 7 seconds on an M5
+Ultra and 16 on GitHub's virtual Mac. macOS would keep that code in a folder that
+all of the owner's plain programs share. The box does not open that folder. Instead:
+
+1. Two seconds after an engine was released, Runtime starts the engine once more in
+   its box with `--list-devices`. This start has no model file, no socket and no
+   prompt. A new prompt ends it before its own engine starts.
+2. Runtime keeps the result in `engine-graphics` in Home's data folder: one file,
+   for the owner only. Its name holds the digest of its bytes and a key made of the
+   engine, its receipt, the macOS build and the chip.
+3. Every later start gets a fresh copy in a folder of its own in the owner's macOS
+   cache folder. Runtime removes the folder when the engine has ended, and the next
+   start of Home removes what a crash left. Nothing passes from one start to the next.
+
+Such a start opens three things more:
+
+- One macOS service, `com.apple.system.opendirectoryd.membership`. macOS names the
+  cache folder by the owner's user ID and asks this service for it. The engine can
+  also ask it what macOS answers about users and groups, such as whether a user is an
+  administrator. Tried on macOS 27, it gave no names, no home folders and no list of
+  users. It changes nothing, and the engine cannot connect out.
+- The question whether `/var` and its own folder exist.
+- Making, writing and removing files in one folder inside its own. That folder itself
+  stays: the engine cannot remove it or put a link in its place.
+
+With that service closed, macOS did not name the folder: not with other environment
+entries, not with its user records readable, and not with every file's metadata open.
+A lookup before the box closes does not help, because the engine is a new program after
+that. The macOS service that makes folders stays closed. The environment holds one
+entry, the name of the folder. Without a kept result, after any change to it, or when
+the disk is full, the engine starts without all of this, only more slowly. So does an
+engine that ends or hangs on its copy, and that result is then made again. Nothing is
+made for a model that Home no longer offers, or after Home has released everything. A Mac that is itself a virtual machine gains
+too: the engine compiles this code at every start, though it then works on the
+processor.
+
+The digest finds damage. It is no protection against somebody who can already write
+in Home as its owner.
+
 ### Linux user namespaces
 
 Runtime starts the engine in private user and network namespaces. The network
 namespace keeps abstract Unix sockets separate from host sockets. Runtime
 refuses engine start if namespace creation or ID mapping fails.
+
+The model provider gets such namespaces too. If the host refuses them, it starts
+without, so that it can say why the engine does not start. The namespace does not
+keep it from a socket file that the account of Home may write to.
 
 Ubuntu 23.10 and later, including stock Ubuntu 24.04, can restrict unprivileged
 user namespaces through AppArmor. After a permission failure, Runtime names this
@@ -403,10 +448,11 @@ can also use an owner-scoped
 `providers/model-provider/validate-fixtures.json`. That file, when present,
 may bind validate HTTP only to `http://127.0.0.1` with an explicit port.
 Save stays private and publishes no service offer. Share uses grants, Carrier
-routing, and run journals. In 0.8.0 the Services app, where Share lived, is
-hidden: a hosted model shared by an earlier version stays shared, and each
-person's access ends when its grant expires, 6 hours after approval, or when
-the owner selects Revoke access in Inbox. The key stays on the provider Home. Consumers see the
+routing, and run journals. System > Sharing opens the Sharing app, where the
+owner shares a hosted model after accepting its terms and stops sharing it. A
+model shared by an earlier version is listed there too. Each person's access ends
+when its grant expires, 6 hours after approval, or when the owner selects Revoke
+access in Inbox. The key stays on the provider Home. Consumers see the
 intermediary Home, the selected upstream processor (OpenRouter or Venice), and
 the payer. One
 connection budget covers that provider's private and shared offers, including
@@ -472,9 +518,9 @@ and storage controls. Assistant selects an exact admitted or granted offer and
 keeps its typed run lifecycle. These surfaces share Runtime state.
 
 Marketplace separates verified local content and exact granted shared models.
-In 0.8.0 the Services app is hidden, so Marketplace no longer lists contacts' AI
-services and no new access can be requested. A model approved earlier stays
-listed until its grant expires, 6 hours after approval, and opens in Assistant.
+Marketplace does not list what contacts could share. System > Sharing does, and
+asks a contact for one named model. An approved model stays listed in Marketplace
+until its grant expires, 6 hours after approval, and opens in Assistant.
 Provider Home, processor, prompt destination, payer and reported limits use the
 same facts as Assistant. Discovery gives Marketplace read authority; Runtime
 retains grant and inference authority.
@@ -565,8 +611,7 @@ pass installed lifecycle tests before it can be shared:
    This requires signed offer and grant admission plus bounded Carrier ingress.
    A Jetson deployment is a separate acceptance track.
 5. After each private connection exists, add an explicit owner-funded Share of
-   that exact provider and model. Services is hidden in 0.8.0; sharing returns
-   inside People.
+   that exact provider and model. The owner shares it in System > Sharing.
    Qualify OpenRouter Terms 5.1–5.2 or Venice TOS 7.3, plus the selected model
    terms, before Share. Keep one connection budget across that provider's
    private and shared offers, with per-consumer limits. Commercial billing,

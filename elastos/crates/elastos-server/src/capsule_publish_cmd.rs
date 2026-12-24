@@ -52,20 +52,34 @@ pub enum CatalogCommand {
     Publish { folder: PathBuf },
     /// Withdraw a bundle and publish the signed reason
     Revoke {
+        /// The ID that publishing gave the app
         cid: String,
         #[arg(long)]
         reason: String,
+        /// Also withdraw an app that is not listed, such as an earlier version
+        #[arg(long)]
+        unlisted: bool,
     },
 }
 
 pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
-    use elastos_server::app_catalog::{publish_catalog_app, publish_catalog_revocation};
+    use elastos_server::app_catalog::{publish_catalog_app, withdraw_app};
+    use elastos_server::publisher_key::{keep_publisher_folder, publisher_key_path};
     let data = elastos_server::publisher_key::publisher_key_data_dir()?;
     let catalog = match cmd {
         CatalogCommand::Publish { folder } => publish_catalog_app(&data, &folder)?,
-        CatalogCommand::Revoke { cid, reason } => publish_catalog_revocation(&data, &cid, &reason)?,
+        CatalogCommand::Revoke {
+            cid,
+            reason,
+            unlisted,
+        } => {
+            let (catalog, told) = withdraw_app(&data, &cid, &reason, unlisted)?;
+            eprintln!("{told}");
+            catalog
+        }
     };
     println!("{}", serde_json::to_string(&catalog)?);
+    eprintln!("{}", keep_publisher_folder(&publisher_key_path(&data)));
     Ok(())
 }
 
@@ -87,5 +101,6 @@ pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     eprintln!("  bundle_cid:     {}", notice.bundle_cid());
     eprintln!("  signer_did:     {}", notice.publisher_did());
     eprintln!("Published. Other people see it while this Home is running.");
+    eprintln!("{}", publisher_key::keep_publisher_folder(&key));
     Ok(())
 }

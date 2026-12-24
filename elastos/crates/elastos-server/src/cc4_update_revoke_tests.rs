@@ -3,7 +3,7 @@
 use crate::{
     api::{gateway::*, server::tests::test_server},
     app_catalog::{publish_catalog_app, publish_catalog_revocation, CatalogAppEntry},
-    app_catalog_sync::{refresh_publisher_catalog, RefreshError},
+    app_catalog_sync::{refresh_publisher_catalog, watch_withdrawals, RefreshError},
     app_install::*,
     auth,
     bundle_admission::BundleRefusal,
@@ -28,7 +28,7 @@ use elastos_runtime::{
     session::{SessionId, SessionRegistry, SessionType},
 };
 use serde_json::{json, Value};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, future::Future, path::Path, sync::Arc};
 use tower::ServiceExt;
 
 fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
@@ -158,8 +158,9 @@ async fn server(
         Arc::new(MetricsManager::new()),
     ));
     let pending = Arc::new(PendingRequestStore::new(audit));
+    let providers = Arc::new(ProviderRegistry::new());
     rt.set_provider_registry(
-        Arc::new(ProviderRegistry::new()),
+        providers.clone(),
         caps.clone(),
         pending.clone(),
         data.into(),
@@ -174,6 +175,8 @@ async fn server(
         Some(data.into()),
         secret,
     );
+    // The server keeps the providers, as Home does.
+    let app = app.layer(axum::Extension(providers));
     (app, shell.token, caps, pending)
 }
 
@@ -220,6 +223,10 @@ async fn install(data: &Path, rt: &Runtime, remote: &Path, old: &CatalogAppEntry
     let mut grant = auth::load_auth_state(data)?.sessions.remove(0).grant;
     grant.apps.push("home-gui".into());
     auth::store_session_grant(data, grant)?;
+    write_desktop(data)
+}
+
+fn write_desktop(data: &Path) -> Result<()> {
     fs::create_dir_all(data.join("capsules/home-gui"))?;
     fs::write(
         data.join("capsules/home-gui/capsule.json"),
@@ -701,6 +708,83 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
     Ok(())
 }
 
+/// Nobody types a command here. Home asks the publisher of an installed app at
+/// once when it starts, and again after each wait. It learns only what was
+/// withdrawn: a new version waits for the owner.
+#[tokio::test]
+async fn home_learns_of_a_withdrawal_by_itself() -> Result<()> {
+    use std::time::Duration;
+    async fn asked(file: std::path::PathBuf) {
+        while !file.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    // Marketplace keeps this address with the app that it installs.
+    remember_publisher(data, key.did(), "address".into())?;
+    let user = auth::load_auth_state(data)?.sessions[0]
+        .grant
+        .principal_id
+        .clone();
+    let start = || {
+        let who = Some(BridgePrincipal::for_test(&user));
+        Box::pin(rt.start_resident_by_bundle(data, &old.bundle_cid, who))
+    };
+    let knows = |cid: &str| {
+        let withdrawn = crate::bundle_revocation::load_revocations(data).unwrap();
+        withdrawn.contains_key(&(key.did().into(), cid.into()))
+    };
+    let watch = |every: Duration, until: std::pin::Pin<Box<dyn Future<Output = ()>>>| {
+        let home = CATALOG_LOOPBACK.scope(remote.into(), watch_withdrawals(data.into(), every));
+        async move {
+            tokio::select! {
+                () = home => unreachable!("Home stopped asking"),
+                done = tokio::time::timeout(Duration::from_secs(20), until) => done,
+            }
+        }
+    };
+    // At its start. The wait after it is longer than this test.
+    let other = crate::bundle_admission::tests::CID_A;
+    publish_catalog_revocation(remote, other, "Withdrawn")?;
+    publish(remote, "0.2.0", false)?;
+    let cursor = data.join("ElastOS/System/Auth/publisher-catalog-cursors.json");
+    watch(Duration::from_secs(3600), Box::pin(asked(cursor.clone()))).await?;
+    assert!(knows(other));
+    assert_eq!(list_installed_apps(data)?[0].active_cid, old.bundle_cid);
+    let (running, _) = start().await?;
+    wait_capsule_running(&rt, running.id.as_str()).await;
+    rt.stop_capsule_by_id(running.id.as_str()).await?;
+
+    // While it runs. The first time that it asks, nothing new is withdrawn.
+    fs::remove_file(&cursor)?;
+    let (from, state, cid) = (remote.to_owned(), data.to_owned(), old.bundle_cid.clone());
+    let seen = asked(cursor);
+    let learned = async move {
+        seen.await;
+        publish_catalog_revocation(&from, &cid, "Withdrawn").unwrap();
+        let did = open_publisher_key(&from).unwrap().did().to_owned();
+        let app = (did, cid);
+        while !crate::bundle_revocation::load_revocations(&state)
+            .unwrap()
+            .contains_key(&app)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    watch(Duration::from_millis(50), Box::pin(learned)).await?;
+    // The first turn has ended before the second one learned this.
+    assert_eq!(list_installed_apps(data)?[0].active_cid, old.bundle_cid);
+    let refused = start().await.unwrap_err();
+    assert_eq!(refused.code(), "bundle_revoked", "{refused}");
+    Ok(())
+}
+
 /// A withdrawal that arrives while Home still checks an update wins. The
 /// version that works stays.
 #[tokio::test]
@@ -770,6 +854,7 @@ async fn the_terminal_hears_why_a_taken_name_is_not_installed() -> Result<()> {
     for (name, told, place) in [
         ("notes-app", taken, "same"),
         ("Notes-App", SAME_NAME, "other-letters"),
+        ("Wallet", crate::app_install::HOME_NAME, "homes-own"),
     ] {
         let folder = data.join("offer").join(place);
         fs::create_dir_all(&folder)?;
@@ -1788,6 +1873,76 @@ async fn revoked_slot_refuses_a_signed_folder() -> Result<()> {
     Ok(())
 }
 
+/// An app that has one of Home's own names from before stays installed and
+/// closed, and the launcher says which name it is about.
+#[tokio::test]
+async fn an_app_with_homes_own_name_says_why_it_stays_closed() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let (remote, data) = (publisher.path(), home.path());
+    let (rt, _key, _other, _) = homes(remote, data).await?;
+    let offer = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &offer).await?;
+    let mut app = list_installed_apps(data)?.remove(0);
+    app.app_name = "Wallet".into();
+    list_app_for_test(data, app)?;
+    let catalog = capsule_catalog_snapshot(data);
+    let rows = catalog["capsules"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["name"] == "Wallet").unwrap();
+    assert_eq!(row["launchable"], false, "{row}");
+    let told = row["description"].as_str().unwrap();
+    assert!(
+        told.starts_with("One of Home's own apps has this name"),
+        "{told}"
+    );
+    Ok(())
+}
+
+/// The owner stops trusting a publisher. His apps that run stop at once, their
+/// rights end, and Home does not offer to open them. The other's go on.
+#[tokio::test]
+async fn an_app_stops_when_its_publisher_is_revoked() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let (remote, data) = (publisher.path(), home.path());
+    let (rt, key, other, _) = homes(remote, data).await?;
+    let offer = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &offer).await?;
+    let (app, shell, _, _) = server(&rt, data, None).await;
+    let launch = || Box::pin(APP_RUNTIME.scope((app.clone(), shell.clone()), open(data)));
+    let reply = launch().await?;
+    let id = reply["output"]["capsule_id"].as_str().unwrap().to_owned();
+    wait_capsule_running(&rt, &id).await;
+    crate::api::agent_plane::plant_retiring_runtime(data, rt.clone());
+    let revoke = |did: &str| {
+        let did = json!({"did": did});
+        Box::pin(provider_lifecycle_for_start_test(
+            data,
+            "publisher-trust/revoke",
+            did,
+        ))
+    };
+
+    revoke(other.did()).await;
+    assert!(rt.get_capsule(&id).await.unwrap().ended_at.is_none());
+    revoke(key.did()).await;
+    let ended = rt.get_capsule(&id).await.unwrap();
+    assert!(ended.ended_at.is_some() && ended.authority_settled);
+    assert_eq!(ended.cause.as_deref(), Some("revoked"));
+    assert_eq!(rt.ceiling_of(&id), None);
+    let catalog = capsule_catalog_snapshot(data);
+    let rows = catalog["capsules"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["name"] == "notes-app").unwrap();
+    assert_eq!(row["launchable"], false, "{row}");
+    let told = row["description"].as_str().unwrap();
+    assert!(told.contains("no longer approve"), "{told}");
+    write_desktop(data)?;
+    let reply = launch().await?;
+    assert_eq!(reply["code"], "publisher_not_approved", "{reply}");
+    crate::api::agent_plane::release_idle_retiring(data).await;
+    Ok(())
+}
+
 pub(crate) async fn running_with_stored_withdrawal(data: &Path) -> Result<(Arc<Runtime>, String)> {
     let publisher = tempfile::tempdir()?;
     let remote = publisher.path();
@@ -1835,9 +1990,10 @@ async fn assert_agent_plane_stop(restart: bool) -> Result<()> {
         Arc::new(MetricsManager::new()),
     ));
     let pending = Arc::new(PendingRequestStore::new(audit));
+    let providers = Arc::new(ProviderRegistry::new());
     agent
         .set_provider_registry(
-            Arc::new(ProviderRegistry::new()),
+            providers.clone(),
             caps.clone(),
             pending.clone(),
             data.into(),

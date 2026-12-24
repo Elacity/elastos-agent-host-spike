@@ -2994,6 +2994,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (!app) return;
     renderDetail({
       icon: appIconHtml(FOUND_ICON, "modal-icon-size"), title: app.name, version: app.version, badges: "",
+      isolateTitle: true,
       developer: `Publisher key ${app.fingerprint}`, developerTitle: app.publisher,
       footerNote: app.trusted ? "You approved this publisher" : "New publisher",
       body: `${aboutSection(app.description)}
@@ -3035,7 +3036,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return tips[badge] || "";
   }
 
-  function renderDetail({ icon, title, developer, developerTitle = "", version = "", badges, body, footerNote = "", actions = "" }) {
+  function renderDetail({ icon, title, isolateTitle = false, developer, developerTitle = "", version = "", badges, body, footerNote = "", actions = "" }) {
     detailModels?.destroy();
     detailModels = null;
     detailPreviousFocus = document.activeElement;
@@ -3043,7 +3044,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       <header class="modal-header">
         ${icon}
         <div class="modal-title-section">
-          <div class="modal-title">${escapeHtml(title)}</div>
+          <div class="modal-title">${isolateTitle ? outsideNameHtml(title) : escapeHtml(title)}</div>
           ${developer ? `<div class="modal-developer"${developerTitle ? ` title="${escapeAttr(developerTitle)}"` : ""}>${escapeHtml(developer)}</div>` : ""}
           ${version ? `<div class="modal-version">Version ${escapeHtml(version)}</div>` : ""}
           <div class="modal-badges">${badges}</div>
@@ -3079,7 +3080,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     shownInstallation = app.removable;
     renderDetail({
-      icon: appIconHtml(app, "modal-icon-size"), title: app.name, developer: detailPublisher(app),
+      icon: appIconHtml(app, "modal-icon-size"), title: app.name, isolateTitle: Boolean(app.removable),
+      developer: detailPublisher(app),
       developerTitle: app.developer, version: app.version,
       badges: badgesHtml(app), footerNote: packageLabel(app),
       body: `${aboutSection(app.description)}
@@ -3169,11 +3171,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return;
     }
     detailPreviousFocus = document.activeElement;
+    const { displayName } = listing;
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
-          <div class="modal-title">${escapeHtml(listing.displayName)}</div>
-          <div class="modal-developer">${escapeHtml(mediaSubtitle(listing))}</div>
+          <div class="modal-title">${outsideNameHtml(displayName)}</div>
+          <div class="modal-developer">${outsideNameHtml(mediaSubtitle(listing))}</div>
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
@@ -3492,7 +3495,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       <header class="modal-header">
         ${offerSheetIcon(listing)}
         <div class="modal-title-section">
-          <div class="modal-title">${escapeHtml(listing.asset.title || "Protected item")}</div>
+          <div class="modal-title">${outsideNameHtml(listing.asset.title || "Protected item")}</div>
           ${readabilityCopy ? `<div class="modal-developer">${escapeHtml(readabilityCopy)}</div>` : ""}
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
@@ -4771,6 +4774,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#039;");
+  }
+
+  function outsideNameHtml(value) {
+    return elastosSheet.nameHtml(value);
   }
 
   function escapeAttr(value) {

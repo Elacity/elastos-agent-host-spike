@@ -2,7 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,12 +116,12 @@ test("NS1 ordinary apps leave raw services to Runtime on both schemes", () => {
       "NET?x", "IpFs#x", "/./ExIt/stream", "exit:1/open_stream", "net//../x"]) {
       const uri = `${scheme}://${path}`;
       for (const field of [{ capabilities: [uri] }, { permissions: { storage: [uri] } }]) {
-        assert.throws(() => validateCapsule({ ...manifests["archive-manager"], ...field }),
-          { message: `archive-manager: Runtime owns backend resource ${uri}` });
+        assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], ...field }),
+          { message: `gba-emulator: Runtime owns backend resource ${uri}` });
       }
     }
   }
-  const valid = { ...manifests["archive-manager"], capabilities: [
+  const valid = { ...manifests["gba-emulator"], capabilities: [
     "localhost://nets/*", "localhost://netApp/read", "localhost://Public/🦀:notes", "elastos://content/asset",
   ] };
   const original = clone(valid);
@@ -132,12 +132,12 @@ test("NS1 ordinary apps leave raw services to Runtime on both schemes", () => {
 test("NS1 ordinary apps require a service or root name", () => {
   for (const path of ["/", ".", "../net", "[::1]/net", "?net", "#exit"]) {
     const uri = `localhost://${path}`;
-    assert.throws(() => validateCapsule({ ...manifests["archive-manager"], capabilities: [uri] }),
-      { message: `archive-manager: invalid resource name ${uri}` });
+    assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], capabilities: [uri] }),
+      { message: `gba-emulator: invalid resource name ${uri}` });
   }
   const key = { "localhost://net/*": "read" };
-  assert.throws(() => validateCapsule({ ...manifests["archive-manager"], capabilities: [key] }),
-    { message: "archive-manager: invalid capability resource [object Object]" });
+  assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], capabilities: [key] }),
+    { message: "gba-emulator: invalid capability resource [object Object]" });
 });
 
 test("NS1 shipped providers use local names", () => {
@@ -194,7 +194,7 @@ const publish = parsePublishData(shellPublish, rustPublish);
 for (const [name, mutate, message] of [
   ["missing shell default capsule", (_components, lists) => lists.shellDefault = lists.shellDefault.filter((name) => name !== "home-gui"), /shellDefault: published capsules/],
   ["missing Rust Home capsule", (_components, lists) => lists.rustHome = lists.rustHome.filter((name) => name !== "people"), /rustHome: published capsules/],
-  ["hidden capsule published as a Home capsule", (_components, lists) => lists.rustHome.push("services"), /rustHome: published capsules/],
+  ["hidden capsule published as a Home capsule", (_components, lists) => lists.rustHome.push("creator"), /rustHome: published capsules/],
   ["missing shell required capsule", (_components, lists) => lists.shellRequired = lists.shellRequired.filter((name) => name !== "wallet-provider"), /shellRequired: missing Home capsule wallet-provider/],
   ["demo capsule in default publication", (_components, lists) => lists.shellDefault.push("gba-emulator"), /shellDefault: published capsules/],
   ["Home installation without publication parity", (value) => value.profiles.home.components = value.profiles.home.components.filter((name) => name !== "assistant"), /published capsules/],
@@ -254,20 +254,20 @@ for (const [name, mutate, message] of [
   ["missing method approval", (value) => delete value.interfaces[0].methods[0].approval, /method approval/],
 ]) {
   test(`capsule refuses ${name}`, () => {
-    const value = clone(manifests["archive-manager"]);
+    const value = clone(manifests["gba-emulator"]);
     mutate(value);
     assert.throws(() => validateCapsule(value), message);
   });
 }
 
 for (const [name, field, invalid, message] of [
-  ["archive-manager", "type", "microvm", /projection type/],
-  ["home-cli", "type", "native-provider", /projection type/],
+  ["gba-emulator", "type", "microvm", /projection type/],
+  ["home-cli", "type", "native-provider", /native provider execution/],
   ["home-gui", "type", "microvm", /projection type/],
   ["browser", "execution", "component", /projection execution/],
-  ["archive-manager", "execution", null, /projection execution/],
-  ["archive-manager", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
-  ["archive-manager", "microvm", {}, /projection.*metadata/],
+  ["gba-emulator", "execution", null, /projection execution/],
+  ["gba-emulator", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
+  ["gba-emulator", "microvm", {}, /projection.*metadata/],
   ["chain-provider", "type", "microvm", /native provider type/],
   ["chain-provider", "type", "wasm", /native provider type/],
   ["chain-provider", "execution", "microvm", /native provider execution/],
@@ -296,9 +296,27 @@ test("old and new provider and web projection formats validate during expansion"
   validateCapsule(old);
   validateCapsule({...old, type: "wasm"});
   validateCapsule({...old, type: "native-provider", execution: "native-provider", runtime_abi: "elastos.provider-stdio/v1", entrypoint: old.name});
-  assert.equal(manifests["archive-manager"].type, "wasm");
-  validateCapsule(manifests["archive-manager"]);
-  validateCapsule({...manifests["archive-manager"], type: "web-projection"});
+  assert.equal(manifests["gba-emulator"].type, "wasm");
+  validateCapsule(manifests["gba-emulator"]);
+  validateCapsule({...manifests["gba-emulator"], type: "web-projection"});
+});
+
+test("Archive is a sealed app that may ask only its three questions about an opened archive", () => {
+  const archive = manifests["archive-manager"];
+  assert.equal(archive.execution, "component");
+  assert.equal(archive.runtime_abi, "elastos.component/v1");
+  assert.equal(archive.bus_contract, "elastos:bus@2.0.0");
+  assert.equal(archive.wit_world_sha256, manifests.documents.wit_world_sha256);
+  assert.equal(archive.projections, undefined);
+  assert.equal(archive.capabilities, undefined);
+  assert.equal(archive.permissions, undefined);
+  assert.equal(archive.window_policy, "single");
+  assert.deepEqual(archive.asks, [
+    { resource: "elastos://object/archive_entries", actions: ["read"] },
+    { resource: "elastos://object/archive_preview_entry", actions: ["read"] },
+    { resource: "elastos://object/archive_extract_entries", actions: ["write"] },
+  ]);
+  assert(!existsSync(resolve(root, "capsules/archive-manager/browser")), "the web version is gone");
 });
 
 test("shipped execution enums stay readable by released Runtimes", () => {
@@ -310,7 +328,7 @@ test("shipped execution enums stay readable by released Runtimes", () => {
 });
 
 test("descriptive types require their execution metadata in both directions", () => {
-  for (const [name, message] of [["archive-manager", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
+  for (const [name, message] of [["gba-emulator", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
     const value = clone(manifests[name]);
     value.type = name === "chain-provider" ? "native-provider" : name === "shell" ? "native-host" : "web-projection";
     for (const field of ["execution", "runtime_abi", "bus_contract"]) delete value[field];
@@ -352,6 +370,8 @@ for (const [name, mutate, message] of [
   ["private Wallet operation exposed", (value) => value["wallet-provider"].interfaces[0].methods.push({ id: "sign" }), /read-only status/],
   ["generic DID signing", (value) => value["did-provider"].authority.capabilities[0].operations.push("sign"), /typed signing intents/],
   ["shell authority mismatch", (value) => value["home-cli"].interfaces[0].methods.find((entry) => entry.id === "shell.switch").approval = "runtime_policy", /common authority/],
+  ["a page for Terminal", (value) => Object.assign(value["home-cli"], { execution: "web-projection" }), /Terminal: execution/],
+  ["a right for Terminal", (value) => value["home-cli"].asks = [{ resource: "localhost://home/facts", actions: ["read"] }], /asks would be a right/],
   ["missing viewer launch schema", (value) => delete value.documents.interfaces[0].methods.find((entry) => entry.id === "document.open").input_schema, /input_schema/],
 ]) {
   test(`affordance contracts refuse ${name}`, () => {
@@ -365,7 +385,7 @@ for (const [name, mutate, message] of [
   ["unknown profile component", (value) => value.profiles.home.components.push("missing-provider"), /unknown component/],
   ["missing Wallet dependency", (value) => value.profiles.home.components = value.profiles.home.components.filter((entry) => entry !== "wallet-provider"), /Wallet\/Browser dependency/],
   ["Elacity Player without its protected providers", (value) => value.profiles.home.components.push("elacity-player"), /must occur once/],
-  ...["services", "content-block-graph-provider", "media-tools"].map((name) =>
+  ...["creator", "content-block-graph-provider", "media-tools"].map((name) =>
     [`hidden ${name} in default Home`, (value) => value.profiles.home.components.push(name), /hidden in 0\.8\.0/]),
   ["hidden component no longer published", (value) => delete value.external["content-block-graph-provider"], /stays published for --with/],
   ["default public edge service", (value) => value.profiles.home.components.push("tunnel-provider"), /developer --with component/],

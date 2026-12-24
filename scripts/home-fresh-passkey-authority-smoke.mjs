@@ -70,6 +70,7 @@ const freshOperations = [
   ['capsules/wallet/browser/wallet-preferences.js', [['"wallet.account.delete"','body']]],
   ['capsules/wallet/browser/wallet-requests.js', [['"wallet.approve"','body']]],
   ['capsules/system/browser/www-section.js', [['"system.www.set"','body']]],
+  ['capsules/system/browser/connection-section.js', [['"system.connection.set"','body']]],
   ['capsules/system/browser/system.js', [
     ['"auth.account.guest-registration"','header'],
     ['"community.presence.grant"','header'],
@@ -81,11 +82,10 @@ const freshOperations = [
   ['capsules/inbox/browser/inbox.js', [
     ['"inbox.approve"','fields'],
     ['"creator.public_ipfs.enable"','inbox-action'],
+    ['"browser.internet.revoke"','inbox-action'],
     ['`${service}.internet.grant`','inbox-action'], // walletconnect and browser
     ['"walletconnect.internet.revoke"','inbox-action'],
-    ['"browser.internet.revoke"','inbox-action'],
     ['"provider.install.approve"','inbox-action'],
-    ['"wallet.approve"','inbox-action'],
     ['"custody.node_request.approve"','inbox-action'],
     ['"inspect.approve"','inbox-action'],
     ['"agent_plan.approve"','inbox-action'],

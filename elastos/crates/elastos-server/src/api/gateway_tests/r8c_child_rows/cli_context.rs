@@ -1,6 +1,5 @@
-//! Family 9. The Home terminal hands a Home CLI child process the context as
-//! strings (gateway_home_terminal.rs:843); the child process rebuilds the
-//! context with `home_launch_token_context_from_parts` (gateway.rs:403),
+//! Family 9. A Home CLI process can be handed the context as strings; it
+//! rebuilds the context with `home_launch_token_context_from_parts` (gateway.rs:403),
 //! reached from `gateway_owned_home_cli_launch_context_from_env` (line 341).
 
 use super::*;

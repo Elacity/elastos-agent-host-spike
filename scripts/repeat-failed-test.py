@@ -69,7 +69,8 @@ CARGO_FLAGS = {"--workspace", "--locked", "--offline", "--frozen", "--lib", "--r
 CARGO_VALUES = {"-p", "--package", "--features", "-F", "--test", "--bin", "--manifest-path", "--target-dir",
                 "--target", "--profile", "--color"}
 TEST_FLAGS = {"--ignored", "--include-ignored", "--nocapture", "--no-capture"}
-TEST_VALUES = {"--test-threads", "--color"}
+# --skip: the names that a job leaves to the job beside it. The test that failed is not one of them.
+TEST_VALUES = {"--test-threads", "--color", "--skip"}
 
 COLOR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PROGRAM = re.compile(r"^ +Running (?:unittests )?(\S.*) \((.+)\)$")

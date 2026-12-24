@@ -94,7 +94,7 @@ fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
             .into_response(),
         Err(error) if error.is::<gateway_walletconnect::InternetOff>() => (
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"walletconnect_internet_off"})),
+            Json(json!({"error":error.to_string()})),
         )
             .into_response(),
         Err(error) if error.is::<LockFailure>() => {
@@ -192,21 +192,23 @@ pub(super) async fn method_complete(
         )?;
         // Removing a method revokes the sessions it signed in; their person's
         // cached frame shells go before any later step can fail.
-        if result["status"] == "removed" {
+        let (locked, closed) = if result["status"] == "removed" {
             super::drop_frame_shells_for(&a.principal_id).await;
-        }
-        let locked = if result["status"] == "removed" {
-            super::super::auth_gateway::lock_wallet_when_no_owner_remains(
+            super::end_ended_browser_holds_of_principal(&state, &a.principal_id).await;
+            let closed =
+                gateway_walletconnect::cancel_principal_sockets(&state, &a.principal_id).await;
+            let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(
                 &state,
                 Some(&a.principal_id),
             )
-            .await
+            .await;
+            (locked, closed)
         } else {
-            Ok(())
+            (Ok(()), Ok(()))
         };
         let retired = gateway_walletconnect::retire_inactive_attempts(&state).await;
         locked.map_err(LockFailure::Removed)?;
-        retired?;
+        closed.and(retired)?;
         Ok::<_, anyhow::Error>(result)
     }
     .await;
@@ -247,17 +249,26 @@ pub(super) async fn signin_complete(
     headers: HeaderMap,
     Json(input): Json<Complete>,
 ) -> Response {
+    let before = super::super::auth_gateway::browser_session(&state, &headers);
     let result = async {
-        let value = auth::complete(
-            &home_launch_auth_data_dir(&state.data_dir),
-            &origin(&headers)?,
-            &input,
-            None,
-            |_| Err(auth::Refused.into()),
-        )?;
+        let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+        let origin = origin(&headers)?;
+        let value = {
+            #[cfg(unix)]
+            let _undecided = super::super::auth_gateway::hold_lock(&state, before.as_ref()).await;
+            // The old session ends once nothing refuses the new one, and before
+            // it begins: a stop in between leaves no session that nobody has.
+            if let Some(before) = &before {
+                let ready = auth::try_signin(&auth_dir, &origin, &input)?;
+                if ready["session_id"] != *before.session_id() {
+                    super::super::auth_gateway::end_session_before(&state, before)?;
+                }
+            }
+            let refused = |_: &serde_json::Value| Err(auth::Refused.into());
+            auth::complete(&auth_dir, &origin, &input, None, refused)?
+        };
         let grant: AuthSessionGrantV1 = serde_json::from_value(value)?;
         gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;
-        let auth_dir = home_launch_auth_data_dir(&state.data_dir);
         let grant = crate::principal_did::bind_active(&auth_dir, &grant.session_id)?;
         // Revocation may have won while the relay closed; token issuance checks
         // the live grant once more through the common Home launch path.
@@ -265,6 +276,8 @@ pub(super) async fn signin_complete(
             issue_home_launch_token_for_auth_grant(&state.data_dir, HOME_CAPSULE_ID, &grant)?;
         let system_token =
             issue_home_launch_token_for_auth_grant(&state.data_dir, SYSTEM_CAPSULE_ID, &grant)?;
+        let next = &grant.session_id;
+        super::super::auth_gateway::end_browser_session(&state, before, next).await?;
         Ok::<_, anyhow::Error>((grant, home_token, system_token))
     }
     .await;
@@ -331,16 +344,22 @@ pub(super) async fn cancel(
         )?;
         // Cancelling a committed sign-in revokes its session; that person's
         // cached frame shells go before any later step can fail.
-        let locked = if let Some(principal) = revoked.as_deref() {
+        let (locked, closed) = if let Some(principal) = revoked.as_deref() {
             super::drop_frame_shells_for(principal).await;
-            super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state, Some(principal))
-                .await
+            super::end_ended_browser_holds_of_principal(&state, principal).await;
+            let closed = gateway_walletconnect::cancel_principal_sockets(&state, principal).await;
+            let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(
+                &state,
+                Some(principal),
+            )
+            .await;
+            (locked, closed)
         } else {
-            Ok(())
+            (Ok(()), Ok(()))
         };
         let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
         locked.map_err(LockFailure::Cancelled)?;
-        retired?;
+        closed.and(retired)?;
         Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
     }
     .await;

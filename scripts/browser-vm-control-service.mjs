@@ -1783,7 +1783,11 @@ function launchReconciliationRecordIsSafe(record) {
         typeof effects.vm_acquired === "boolean")) &&
     launchSettlementIsSafe &&
     terminalCleanupReceiptIsSafe &&
-    profileDurabilityIsSafe(record.profile_durability)
+    profileDurabilityIsSafe(record.profile_durability) &&
+    (record.settle_profile === undefined ||
+      (typeof record.settle_profile === "object" && record.settle_profile !== null &&
+        typeof record.settle_profile.disk_path === "string" &&
+        JSON.stringify(record.settle_profile).length <= 4096))
   );
 }
 
@@ -1838,6 +1842,9 @@ function durableLaunchReconciliationRecord(record) {
   }
   if (record.profile_durability !== undefined) {
     durable.profile_durability = record.profile_durability;
+  }
+  if (record.settle_profile !== undefined && record.state === LAUNCH_SETTLEMENT_PENDING) {
+    durable.settle_profile = record.settle_profile;
   }
   return durable;
 }
@@ -1959,6 +1966,7 @@ function launchReconciliationStore(config, controlServiceIdentity) {
     journal_path: journalPath,
     records,
     inherited_keys: new Set(records.keys()),
+    ended_launches: new Map(),
     control_service: controlServiceIdentity,
   };
 }
@@ -2022,6 +2030,9 @@ function recordLaunchReconciliation(
     current?.profile_durability !== undefined
   ) {
     next.profile_durability = current.profile_durability;
+  }
+  if (next.settle_profile === undefined && current?.settle_profile !== undefined) {
+    next.settle_profile = current.settle_profile;
   }
   launchReconciliations.set(key, normalizeTerminalVzLaunchAcquisition(next));
   try {
@@ -2102,7 +2113,11 @@ async function settleDispatchedTransportLaunchWithoutBinding(
       return record;
     }
   }
-  // Keep cleanup_pending until an exact owned native settlement arrives.
+  // Keep cleanup_pending until an exact owned native settlement arrives. The
+  // answer does not wait for it; a later reconciliation reads the result.
+  void launchReconciliationStore.ended_launches.get(
+    launchReconciliationKey(launch.lifecycle_generation, launch.stream_id),
+  )?.();
   return record;
 }
 
@@ -2213,7 +2228,8 @@ async function reconcileLaunch(launchReconciliationStore, activePages, body, shu
   );
   // Project old terminal records for consumers without changing retained
   // journal evidence or the in-memory record loaded from it.
-  const response = normalizeTerminalVzLaunchAcquisition(settled || record);
+  const { settle_profile: _local, ...response } =
+    normalizeTerminalVzLaunchAcquisition(settled || record);
   return {
     ...response,
     responder_control_service: launchReconciliationStore.control_service,
@@ -3510,6 +3526,7 @@ function retainLaunchReconciliationPendingInMemory(
     schema: "elastos.browser.vm-control-service.launch-reconciliation/v1",
     state: "cleanup_pending",
     launch: current?.launch || launchReconciliationIdentity(launch),
+    settle_profile: current?.settle_profile,
     control_service:
       current?.control_service || launchReconciliationStore.control_service,
     updated_at: new Date().toISOString(),
@@ -3550,6 +3567,75 @@ function recordPersistentNativeSettlement(store, launch, child) {
   return store.records.get(launchReconciliationKey(
     launch.lifecycle_generation, launch.stream_id,
   ));
+}
+
+// Asks the launcher program to settle a launch whose launcher ended without a
+// complete receipt. Only its own terminal receipt for exactly this launch
+// counts; without it the launch stays pending.
+async function settleEndedNativeLaunch(config, store, launch, profile) {
+  if (!launch.transport_authority || !profile) return false;
+  const env = { ...process.env };
+  delete env[OPEN_REQUEST_ENV];
+  try {
+    const { stdout } = await runProgram(
+      config.launcher_program,
+      config.launcher_args || [],
+      env,
+      `${JSON.stringify({
+        schema: "elastos.browser.vz-launch-settle/v1",
+        transport_authority: launch.transport_authority,
+        profile,
+      })}\n`,
+      45000,
+    );
+    const receipt = validateVzLaunchSettlementForLaunch(JSON.parse(stdout), launch);
+    if (receipt.state !== LAUNCH_SETTLEMENT_TERMINAL) {
+      throw new Error("Browser VZ launch still has an unproven part");
+    }
+    const durable = recordPersistentNativeSettlement(store, launch, {
+      native_owner_reaped: true, vz_launch_settlement: receipt,
+    });
+    logEvent("ended_launch_settled", { stream_id: launch.stream_id, state: durable?.state });
+    return durable?.state === LAUNCH_SETTLEMENT_TERMINAL ? receipt : false;
+  } catch (error) {
+    logEvent("ended_launch_not_settled", {
+      stream_id: launch.stream_id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+// One question at a time per launch. The next open, a reconciliation and a stop
+// ask again until the launcher program has proven that nothing is left.
+function askToSettle(config, store, launch, profile, onSettled = () => {}) {
+  const key = launchReconciliationKey(launch.lifecycle_generation, launch.stream_id);
+  const asked = store.ended_launches.get(key);
+  if (asked) return asked;
+  let running = null, settled = false;
+  const settle = () => settled ? Promise.resolve() : running ||= (async () => {
+    const receipt = await settleEndedNativeLaunch(config, store, launch, profile);
+    running = null;
+    if (!receipt) return;
+    settled = true;
+    onSettled(receipt);
+    store.ended_launches.delete(key);
+  })();
+  store.ended_launches.set(key, settle);
+  return settle;
+}
+
+// Launches that an earlier service instance left open. The journal names the
+// profile; an older journal does not, and then the same person's next open does.
+function adoptInheritedLaunches(config, store, principalId = null, profile = null) {
+  for (const key of store.inherited_keys) {
+    const record = store.records.get(key);
+    if (record?.state !== LAUNCH_SETTLEMENT_PENDING || record.cleanup_binding ||
+        !record.launch.transport_authority) continue;
+    const known = record.settle_profile ||
+      (profile && record.launch.principal_id === principalId ? profile : null);
+    if (known) askToSettle(config, store, record.launch, known);
+  }
 }
 
 function recordProvenLaunchFailure(
@@ -3728,6 +3814,15 @@ async function openPage(
     throw new Error(
       "Browser VM lifecycle generation or stream identity already exists",
     );
+  }
+  // A launcher that ended without a receipt is settled before the next launch,
+  // also one that an earlier service instance left behind for this person.
+  adoptInheritedLaunches(config, launchReconciliations, launch.principal_id, body.profile);
+  for (const [key, settle] of [...launchReconciliations.ended_launches]) {
+    if (!launchReconciliations.inherited_keys.has(key) ||
+        launchReconciliations.records.get(key)?.launch.principal_id === launch.principal_id) {
+      await settle();
+    }
   }
   // Runtime owns the default profile per principal. An inherited unresolved
   // launch keeps that principal's ownership barrier without acquiring effects
@@ -3977,7 +4072,11 @@ async function openPage(
       launchReconciliations,
       launch,
       "cleanup_pending",
-      { effects: { page_acquired: null, vm_acquired: null } },
+      {
+        effects: { page_acquired: null, vm_acquired: null },
+        ...(launch.transport_authority && body.profile?.disk_path
+          ? { settle_profile: body.profile } : {}),
+      },
     );
     launchMayHaveActed = true;
     launcher = config.persistent_launcher === true
@@ -4148,6 +4247,14 @@ async function openPage(
   } catch (error) {
     let settledError = error;
     if (launchMayHaveActed) {
+      const ended = launchedChildFromFailure(launcher, error);
+      if (pendingLaunches.has(requestId) &&
+          ended?.native_settlement_owner && ended.native_owner_reaped === true) {
+        await askToSettle(config, launchReconciliations, launch, body.profile, (receipt) => {
+          ended.vz_launch_settlement = receipt;
+          pendingLaunches.delete(requestId);
+        })();
+      }
       if (settledError?.vz_launch_settlement) {
         try {
           validateVzLaunchSettlementForLaunch(
@@ -4765,6 +4872,7 @@ function main() {
     config,
     controlServiceIdentity,
   );
+  adoptInheritedLaunches(config, launchReconciliations);
   const server = http.createServer(async (req, res) => {
     let responseStarted = false;
     const sendJson = (status, body) => {
@@ -5026,6 +5134,7 @@ function main() {
             page_id: pageId, runtime_cleanup: binding, force_retire_vm: true,
           }, activePages, activeVms, launchReconciliations, vm || null));
         }
+        for (const settle of launchReconciliations.ended_launches.values()) tasks.push(settle());
         const results = await Promise.allSettled(tasks);
         const boundChildren = new Set([...activePages.values()].map((record) => record.launcher_child));
         results.push(...await Promise.allSettled(

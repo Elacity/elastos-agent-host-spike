@@ -927,6 +927,25 @@ pub(crate) async fn start_ingress(
     Ok(descriptor)
 }
 
+/// Closes this page's picture and sound when the session that opened it ends.
+pub(crate) async fn end_ingress_with_session(
+    root: &Path,
+    page: &str,
+    mut session_ended: watch::Receiver<bool>,
+) {
+    let ingresses = INGRESS.get_or_init(Default::default).lock().await;
+    let Some(ingress) = ingresses.get(&(root.to_owned(), page.into())) else {
+        return;
+    };
+    let (cancel, mut closed) = (ingress.cancel.clone(), ingress.closed.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = session_ended.wait_for(|ended| *ended) => { cancel.send_replace(true); }
+            _ = closed.wait_for(|closed| *closed) => {}
+        }
+    });
+}
+
 pub(crate) async fn close_ingress(root: &Path, page: &str, generation: &str) -> Result<()> {
     let mut ingresses = INGRESS.get_or_init(Default::default).lock().await;
     let key = (root.to_owned(), page.into());

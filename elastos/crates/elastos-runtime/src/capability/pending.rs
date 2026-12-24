@@ -161,16 +161,6 @@ impl PendingCapabilityRequest {
         )
     }
 
-    pub fn new_with_reason(
-        session_id: SessionId,
-        resource: ResourceId,
-        action: Action,
-        reason: String,
-        timeout_secs: u64,
-    ) -> Self {
-        Self::new_with_context(session_id, None, resource, action, reason, timeout_secs)
-    }
-
     pub fn new_with_context(
         session_id: SessionId,
         principal_did: Option<String>,
@@ -447,14 +437,14 @@ impl PendingRequestStore {
             }
         }
         let token = issue();
-        let mut row = PendingCapabilityRequest::new_with_reason(
+        let mut row = PendingCapabilityRequest::new_with_context(
             session.clone(),
+            token.principal_did().map(str::to_string),
             resource,
             action,
             reason,
             self.timeout_secs,
         );
-        row.principal_did = token.principal_did().map(str::to_string);
         row.status = RequestStatus::Granted {
             token: Box::new(token.clone()),
             duration: GrantDuration::Session,
@@ -937,6 +927,38 @@ mod tests {
         );
         assert_eq!(pick().unwrap_err(), "the capability store is full");
         assert_eq!(issued.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_keeps_the_person_of_its_grant() {
+        let store = create_test_store();
+        for person in [None, Some("did:key:alice")] {
+            let resource = ResourceId::new("localhost://file");
+            let (id, _) = store
+                .record_approved_session_grant(
+                    SessionId::from_string("picker"),
+                    resource.clone(),
+                    Action::Read,
+                    "Chosen file".into(),
+                    || {
+                        let mut token = CapabilityToken::new(
+                            "picker".into(),
+                            [0; 32],
+                            resource,
+                            Action::Read,
+                            Default::default(),
+                            SecureTimestamp::now(),
+                            None,
+                        );
+                        token.principal_did = person.map(str::to_string);
+                        token
+                    },
+                )
+                .unwrap();
+            let row = store.get_request(id.as_str()).await.unwrap();
+            assert_eq!(row.principal_did.as_deref(), person);
+            assert_eq!(row.reason, "Chosen file");
+        }
     }
 
     #[tokio::test]

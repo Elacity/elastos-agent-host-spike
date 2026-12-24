@@ -1500,7 +1500,7 @@ checksum = "9e5e8f6c15a24b9a3ee5efec809ccd006d3b30e8b3bb63c39af737c7f87daa1d"
 
 [[package]]
 name = "elastos-auth"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "elastos-bundle-identity-windows-handle",
  "elastos-common",
@@ -1525,14 +1525,14 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity-windows-handle"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "elastos-common"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "errno",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-compute"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "elastos-common",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-crosvm"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "elastos-common",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-frame-rules"
-version = "2.0.2"
+version = "3.0.0"
 
 [[package]]
 name = "elastos-guest"
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-module-record"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-namespace"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-contracts"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-custody"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-provider-contracts"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "elastos-protected-content-contracts",
  "serde",
@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-rights"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "ed25519-dalek",
  "elastos-protected-content-contracts",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-runtime"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-provider-fence"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "libc",
  "tokio",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-runtime"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-server"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1790,6 +1790,7 @@ dependencies = [
  "custody-provider",
  "data-encoding",
  "dirs",
+ "dlopen2",
  "ed25519-dalek",
  "elastos-bundle-identity",
  "elastos-common",
@@ -1817,6 +1818,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "iroh",
+ "iroh-base",
  "iroh-gossip",
  "iroh-mdns-address-lookup",
  "iroh-relay",
@@ -1824,7 +1826,9 @@ dependencies = [
  "libc",
  "localhost-provider",
  "memchr",
+ "n0-watcher",
  "nix 0.31.3",
+ "noq-udp",
  "qrcodegen",
  "rand 0.8.8",
  "reqwest 0.12.28",
@@ -1857,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-storage"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "dirs",
@@ -1877,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-tls"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "axum-server",

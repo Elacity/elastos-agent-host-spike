@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -29,6 +29,21 @@ pub(in crate::api::gateway) const TRANSACTION_APPROVAL_EXPIRED: &str =
 pub(in crate::api::gateway) const TRANSACTION_APPROVAL_HANDOFF_EXPIRED: &str =
     crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE;
 
+/// Home signed the payment, and it can never be made: the address used its
+/// number for another payment, and the chain does not know this one.
+pub(in crate::api::gateway) const TRANSACTION_NUMBER_USED: &str =
+    "This payment was not made. The address already used its number for another payment. Start a new one.";
+
+const SITE_PAYMENT_MAYBE_SENT: &str =
+    "This payment may already have been sent. Check your wallet. To pay again, open this page in a new Browser window.";
+const WALLET_PAYMENT_MAYBE_SENT: &str =
+    "This payment may already have been sent. Check Activity before you send again.";
+
+/// How many blocks behind the head an address's payment count is read: far
+/// past any ordinary reorg and any source that lags, and near enough that
+/// every source still keeps that state.
+const USED_NUMBER_DEPTH_BLOCKS: u64 = 64;
+
 fn expired_connector_handoff(approval: &Value) -> bool {
     approval.get("status").and_then(Value::as_str) == Some("expired")
         && approval
@@ -40,11 +55,30 @@ fn expired_connector_handoff(approval: &Value) -> bool {
             .is_some_and(|value| !value.is_null())
 }
 
+/// Whether no other wallet can have sent this request: it needs none, it ended
+/// before that wallet got it, or that wallet declined it. Home copies a request
+/// when it is made, so a copy that is still "pending" says nothing about that.
+fn no_other_wallet_sent_it(approval: &Value) -> bool {
+    let ended = matches!(approval["status"].as_str(), Some("expired" | "rejected"));
+    approval["connector_id"].is_null()
+        || (ended
+            && (approval["approved_at"].is_null() || approval["wallet_outcome"] == "declined"))
+}
+
 const TRANSACTION_EFFECT_SCHEMA: &str = "elastos.runtime.transaction-effect/v1";
 const TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
     ".AppData/ElastOS/Runtime/transaction-effects.json";
+/// The ids of payments that left the list although they may have been sent.
+/// Nothing leaves this file. It is a file of its own because an earlier Home,
+/// which the owner can go back to, refuses a list with a field it does not know.
+const MAYBE_SENT_RELATIVE_PATH: &str =
+    ".AppData/ElastOS/Runtime/transaction-effects-maybe-sent.json";
 const MAX_TRANSACTION_EFFECTS: usize = 128;
+const MAX_WAITING_SITE_PAYMENTS: usize = 10;
+const MAX_WAITING_WINDOW_PAYMENTS: usize = 20;
 const MAX_TRANSACTION_EFFECT_STORE_BYTES: usize = 8 * 1024 * 1024;
+/// More than one payment takes with all its records.
+const TRANSACTION_EFFECT_ROOM_BYTES: usize = 1024 * 1024;
 const MAX_TRANSACTION_INTENT_BYTES: usize = 32 * 1024;
 const MAX_SIGNED_TRANSACTION_BYTES: usize = 256 * 1024;
 const MAX_TRANSACTION_RECEIPT_BYTES: usize = 128 * 1024;
@@ -190,6 +224,9 @@ struct RuntimeTransactionEffectStore {
     schema: String,
     principal_id: String,
     effects: Vec<RuntimeTransactionEffect>,
+    /// What left `effects` although it may have been sent. Each save notes it.
+    #[serde(skip)]
+    maybe_sent: BTreeSet<String>,
 }
 
 impl RuntimeTransactionEffectStore {
@@ -198,6 +235,7 @@ impl RuntimeTransactionEffectStore {
             schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
             principal_id: principal_id.to_string(),
             effects: Vec::new(),
+            maybe_sent: BTreeSet::new(),
         }
     }
 
@@ -221,21 +259,69 @@ impl RuntimeTransactionEffectStore {
         Ok(())
     }
 
-    fn prepare_capacity(&mut self) -> anyhow::Result<()> {
-        if self.effects.len() < MAX_TRANSACTION_EFFECTS {
+    /// Makes room for one more payment: attempts that ended and were not sent
+    /// go first, then finished payments, each the oldest first. `held` is what
+    /// Wallet holds, once it was asked, and `now` is not later than that. What
+    /// may have been sent is noted, so it is never offered again as new.
+    fn prepare_capacity(&mut self, now: u64, held: Option<&[Value]>) -> anyhow::Result<()> {
+        while self.effects.len() >= MAX_TRANSACTION_EFFECTS
+            || serde_json::to_vec_pretty(self)?.len()
+                > MAX_TRANSACTION_EFFECT_STORE_BYTES - TRANSACTION_EFFECT_ROOM_BYTES
+        {
+            let oldest = |goes: &dyn Fn(&RuntimeTransactionEffect) -> bool| {
+                let effects = self.effects.iter().enumerate();
+                effects
+                    .filter(|(_, effect)| goes(effect))
+                    .min_by_key(|(_, effect)| effect.updated_at)
+                    .map(|(index, _)| index)
+            };
+            let Some(index) = oldest(&|effect| effect.ended_unsent(now, held))
+                .or_else(|| oldest(&|effect| effect.state == TransactionEffectState::Complete))
+            else {
+                anyhow::bail!(
+                    "Too many payments are unfinished. Answer the waiting requests in Wallet, or try again in ten minutes."
+                );
+            };
+            let effect = self.effects.remove(index);
+            if !effect.ended_unsent(now, None) {
+                self.maybe_sent.insert(effect.effect_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// One site may have only a few open payments at a time, and so may one
+    /// Browser window, however many sites it names. So neither can fill this
+    /// list or the requests that Wallet shows.
+    fn admit_site(
+        &self,
+        request: &RuntimeTransactionRequest,
+        launch_id: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        if request.source != BROWSER_TRANSACTION_SOURCE {
             return Ok(());
         }
-        let Some((index, _)) = self
-            .effects
-            .iter()
-            .enumerate()
-            .filter(|(_, effect)| effect.state == TransactionEffectState::Complete)
-            .min_by_key(|(_, effect)| effect.updated_at)
-        else {
-            anyhow::bail!("transaction effect capacity is full");
+        let now = now_ts();
+        let (mut of_site, mut of_window) = (0, 0);
+        for effect in self.effects.iter().filter(|effect| {
+            effect.source == BROWSER_TRANSACTION_SOURCE
+                && effect.produced_nothing()
+                && !effect.answer_ended(now)
+        }) {
+            of_site += usize::from(effect.intent["origin"] == request.metadata["origin"]);
+            of_window += usize::from(effect.authority.launch_id == launch_id);
+        }
+        let asker = if of_site >= MAX_WAITING_SITE_PAYMENTS {
+            "site"
+        } else if of_window >= MAX_WAITING_WINDOW_PAYMENTS {
+            "Browser window"
+        } else {
+            return Ok(());
         };
-        self.effects.remove(index);
-        Ok(())
+        Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("This {asker} asked for too many payments. Try again in ten minutes."),
+        ))
     }
 }
 
@@ -274,6 +360,34 @@ impl RuntimeTransactionEffect {
                 self.state,
                 TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending
             )
+    }
+
+    /// Whether the request ran out of time or was rejected.
+    fn answer_ended(&self, now: u64) -> bool {
+        let shown = self.approval_snapshot.as_ref();
+        self.approval_expires_at <= now
+            || shown.is_some_and(|approval| approval["status"] == "rejected")
+    }
+
+    /// A site or Send attempt that nobody can answer any more and that Home
+    /// did not send. A signature that a site never came back for stays in
+    /// Wallet's own record. A purchase or publication is asked again under its
+    /// own id, so it stays. A request that another wallet may have sent stays
+    /// as long as Wallet holds it. Wallet takes no answer to one that has left
+    /// its history, so that one goes too, and Home notes that it may be sent.
+    fn ended_unsent(&self, now: u64, held: Option<&[Value]>) -> bool {
+        let id = self.approval_request_id.as_str();
+        self.produced_nothing()
+            && self.answer_ended(now)
+            && matches!(
+                self.authority.actor.as_str(),
+                BROWSER_CAPSULE_ID | WALLET_CAPSULE_ID
+            )
+            && (held.is_some_and(|held| held.iter().all(|record| record["request_id"] != id))
+                || self
+                    .approval_snapshot
+                    .as_ref()
+                    .is_none_or(no_other_wallet_sent_it))
     }
 
     fn validate(&self, principal_id: &str) -> anyhow::Result<()> {
@@ -434,6 +548,12 @@ impl RuntimeTransactionEffect {
             }) => Some(originating_address),
             _ => None,
         }
+    }
+
+    /// The chain check found that this payment can never be made.
+    fn number_used(&self) -> bool {
+        self.state == TransactionEffectState::Indeterminate
+            && self.completion_error.as_deref() == Some(TRANSACTION_NUMBER_USED)
     }
 
     fn externally_completed(&self) -> bool {
@@ -662,6 +782,8 @@ pub(in crate::api::gateway) enum RuntimeTransactionEffectProgress {
     HandoffExpired,
     /// Signed or sent, or approved in the Wallet; a transaction may exist.
     Signed,
+    /// Signed, and it can never be mined: its number went to another payment.
+    NumberUsed,
     /// The transaction has a receipt.
     Mined,
     /// Not completed, and the approval went to this external connector, which
@@ -696,6 +818,9 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     };
     if effect.receipt.is_some() {
         return Ok(RuntimeTransactionEffectProgress::Mined);
+    }
+    if effect.number_used() {
+        return Ok(RuntimeTransactionEffectProgress::NumberUsed);
     }
     if !effect.produced_nothing() {
         return Ok(RuntimeTransactionEffectProgress::Signed);
@@ -820,6 +945,12 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
         }
         true
     } else {
+        refuse_maybe_sent(
+            state,
+            principal_id,
+            &request.effect_id,
+            crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE,
+        )?;
         let mut intent = prepare_chain_transaction(state, &request, authority).await?;
         bind_transaction_intent_runtime_context(&mut intent, &request, authority, true)
             .map_err(internal_error)?;
@@ -860,7 +991,7 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
         )
         .map_err(internal_error)?;
         effect.validate(principal_id).map_err(internal_error)?;
-        store.prepare_capacity().map_err(conflict_error)?;
+        make_room(state, authority, &mut store, None).await?;
         if store
             .effects
             .iter()
@@ -996,6 +1127,17 @@ pub(in crate::api::gateway) async fn ensure_runtime_transaction_approval(
     authority: &RuntimeWalletAuthority,
     request: RuntimeTransactionRequest,
 ) -> Result<RuntimeTransactionApproval, (StatusCode, String)> {
+    ensure_runtime_transaction_approval_shown(state, authority, request, None).await
+}
+
+/// `shown` is the prepared payment that the person already saw. Nothing is
+/// prepared again then, so its fee and number are the ones that are signed.
+pub(in crate::api::gateway) async fn ensure_runtime_transaction_approval_shown(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    request: RuntimeTransactionRequest,
+    shown: Option<Value>,
+) -> Result<RuntimeTransactionApproval, (StatusCode, String)> {
     validate_transaction_request(authority, &request)?;
     let principal_id = authority.verified_context().principal_id();
     let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
@@ -1027,7 +1169,19 @@ pub(in crate::api::gateway) async fn ensure_runtime_transaction_approval(
         }
         index
     } else {
-        let mut intent = prepare_chain_transaction(state, &request, authority).await?;
+        let refusal = match request.source {
+            BROWSER_TRANSACTION_SOURCE => SITE_PAYMENT_MAYBE_SENT,
+            _ => WALLET_PAYMENT_MAYBE_SENT,
+        };
+        refuse_maybe_sent(state, principal_id, &request.effect_id, refusal)?;
+        make_room(state, authority, &mut store, Some(&request)).await?;
+        let mut intent = match shown {
+            Some(intent) => {
+                validate_prepared_transaction(&intent, &request)?;
+                intent
+            }
+            None => prepare_chain_transaction(state, &request, authority).await?,
+        };
         bind_transaction_intent_runtime_context(&mut intent, &request, authority, true)
             .map_err(internal_error)?;
         let approval_request_id = wallet_request_id(&request.effect_id, "approval");
@@ -1069,7 +1223,6 @@ pub(in crate::api::gateway) async fn ensure_runtime_transaction_approval(
         )
         .map_err(internal_error)?;
         effect.validate(principal_id).map_err(internal_error)?;
-        store.prepare_capacity().map_err(conflict_error)?;
         store.effects.push(effect);
         save_transaction_effect_store(state, &store)?;
         store.effects.len() - 1
@@ -1114,16 +1267,19 @@ pub(in crate::api::gateway) async fn resume_runtime_native_transaction_approval(
     let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
     let _guard = lock.lock().await;
     let mut store = load_transaction_effect_store(state, principal_id)?;
-    let effect_index = store
+    let found = store
         .effects
         .iter()
-        .position(|effect| effect.effect_id == effect_id)
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "recovered transaction step-up has no durable Runtime effect".to_string(),
-            )
-        })?;
+        .position(|effect| effect.effect_id == effect_id);
+    if found.is_none() {
+        refuse_maybe_sent(state, principal_id, effect_id, WALLET_PAYMENT_MAYBE_SENT)?;
+    }
+    let effect_index = found.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "recovered transaction step-up has no durable Runtime effect".to_string(),
+        )
+    })?;
     let effect = &store.effects[effect_index];
     if effect.source != NATIVE_TRANSACTION_SOURCE
         || effect.authority != transaction_authority(authority)
@@ -1143,6 +1299,43 @@ pub(in crate::api::gateway) async fn resume_runtime_native_transaction_approval(
         effect_id: effect_id.to_string(),
         approval_request: approval,
     })
+}
+
+/// Makes room for one more payment. Once places run short, Wallet's own record
+/// says which requests ended, wherever that was done, which of them another
+/// wallet got, and which it no longer holds.
+async fn make_room(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    store: &mut RuntimeTransactionEffectStore,
+    asked: Option<&RuntimeTransactionRequest>,
+) -> Result<(), (StatusCode, String)> {
+    let launch_id = authority.verified_context().launch_id();
+    let now = now_ts();
+    let room = |store: &mut RuntimeTransactionEffectStore, held: Option<&[Value]>| {
+        asked.map_or(Ok(()), |request| store.admit_site(request, launch_id))?;
+        store.prepare_capacity(now, held).map_err(conflict_error)
+    };
+    let Err(refusal) = room(store, None) else {
+        return Ok(());
+    };
+    let include_resolved = true;
+    let list = WalletProviderOperationV2::ListApprovals { include_resolved };
+    let list = runtime_wallet_data(state, authority, list).await;
+    let list = list.unwrap_or_default();
+    let Some(held) = list["approval_requests"].as_array() else {
+        return Err(refusal);
+    };
+    let ended = |record: &&Value| record["status"] == "rejected" || record["status"] == "expired";
+    for record in held.iter().filter(ended) {
+        let mut effects = store.effects.iter_mut();
+        if let Some(effect) =
+            effects.find(|effect| validate_approval_snapshot(effect, authority, record).is_ok())
+        {
+            effect.approval_snapshot = Some(record.clone());
+        }
+    }
+    room(store, Some(held))
 }
 
 async fn ensure_effect_wallet_approval(
@@ -1608,6 +1801,12 @@ async fn reconcile_transaction_effect(
     } else {
         &["receipt", "transaction"]
     };
+    // Read before the lookups, so a payment that used its number itself is
+    // seen by them. The first look after sending needs none of this.
+    let known_used = store.effects[effect_index].number_used();
+    let number_used = known_used
+        || (store.effects[effect_index].state == TransactionEffectState::Indeterminate
+            && payment_number_is_used(state, &store.effects[effect_index]).await);
     let mut lookup_errors = Vec::new();
     for op in lookup_operations {
         match transaction_chain_data(
@@ -1664,6 +1863,13 @@ async fn reconcile_transaction_effect(
             Err((_, err)) => lookup_errors.push(format!("{op}: {err}")),
         }
     }
+    if known_used || (number_used && lookup_errors.is_empty()) {
+        let effect = &mut store.effects[effect_index];
+        effect.completion_error = Some(TRANSACTION_NUMBER_USED.to_string());
+        stamp_effect_updated_at(effect);
+        save_transaction_effect_store(state, store)?;
+        return Err((StatusCode::CONFLICT, TRANSACTION_NUMBER_USED.to_string()));
+    }
     let message = if lookup_errors.is_empty() {
         "Chain could not independently determine the prior broadcast outcome".to_string()
     } else {
@@ -1685,6 +1891,40 @@ async fn reconcile_transaction_effect(
             format!("{message}; Runtime will not rebroadcast this transaction")
         },
     ))
+}
+
+/// Whether the address used this payment's number, long enough ago that no
+/// source can still miss it. Only for payments that Home signed: another
+/// wallet may send the same payment again under a new number and hash. A chain
+/// that does not answer is a "no".
+async fn payment_number_is_used(state: &GatewayState, effect: &RuntimeTransactionEffect) -> bool {
+    let quantity = |value: &Value| {
+        let digits = value.as_str()?.strip_prefix("0x")?;
+        u64::from_str_radix(digits, 16).ok()
+    };
+    let Some(number) = quantity(&effect.intent["nonce"]).filter(|_| !effect.externally_completed())
+    else {
+        return false;
+    };
+    let ask = |request| transaction_chain_data(state, &effect.authority, request);
+    let head = ask(json!({ "op": "block_number", "network": effect.network })).await;
+    let Some(settled) = head
+        .ok()
+        .and_then(|head| head["block_number"].as_u64())
+        .and_then(|head| head.checked_sub(USED_NUMBER_DEPTH_BLOCKS))
+    else {
+        return false;
+    };
+    ask(json!({
+        "op": "transaction_count",
+        "network": effect.network,
+        "address": effect.address,
+        "block": format!("0x{settled:x}"),
+    }))
+    .await
+    .ok()
+    .and_then(|count| quantity(&count["nonce"]))
+    .is_some_and(|made| made > number)
 }
 
 async fn create_browser_effect_from_approval(
@@ -1781,7 +2021,7 @@ async fn create_browser_effect_from_approval(
             "Browser Wallet approval has a stale or substituted operation binding".to_string(),
         ));
     }
-    store.prepare_capacity().map_err(conflict_error)?;
+    make_room(state, authority, store, None).await?;
     store.effects.push(effect);
     save_transaction_effect_store(state, store)?;
     Ok(store.effects.len() - 1)
@@ -1856,21 +2096,11 @@ async fn transaction_chain_data(
         .await
 }
 
-async fn prepare_chain_transaction(
+pub(super) async fn prepare_chain_transaction(
     state: &GatewayState,
     request: &RuntimeTransactionRequest,
     authority: &RuntimeWalletAuthority,
 ) -> Result<Value, (StatusCode, String)> {
-    let expected_chain_id = request
-        .chain_namespace
-        .strip_prefix("eip155:")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "transaction request has an invalid EVM namespace".to_string(),
-            )
-        })?;
     let intent = transaction_chain_data(
         state,
         &transaction_authority(authority),
@@ -1884,6 +2114,25 @@ async fn prepare_chain_transaction(
         }),
     )
     .await?;
+    validate_prepared_transaction(&intent, request)?;
+    Ok(intent)
+}
+
+/// The prepared payment is exactly the one that was asked for.
+fn validate_prepared_transaction(
+    intent: &Value,
+    request: &RuntimeTransactionRequest,
+) -> Result<(), (StatusCode, String)> {
+    let expected_chain_id = request
+        .chain_namespace
+        .strip_prefix("eip155:")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "transaction request has an invalid EVM namespace".to_string(),
+            )
+        })?;
     if intent.get("schema").and_then(Value::as_str)
         != Some("elastos.chain.unsigned_transaction_intent/v1")
         || intent.get("transaction_type").and_then(Value::as_str) != Some("eip155_legacy")
@@ -1921,22 +2170,22 @@ async fn prepare_chain_transaction(
     }
     validate_bounded_object(
         "Chain transaction intent",
-        &intent,
+        intent,
         MAX_TRANSACTION_INTENT_BYTES,
     )
     .map_err(bad_gateway_error)?;
     for field in ["nonce", "gas_price", "gas_limit", "value"] {
-        exact_payload_quantity(&intent, field).map_err(bad_gateway_error)?;
+        exact_payload_quantity(intent, field).map_err(bad_gateway_error)?;
     }
-    let to = exact_payload_bytes(&intent, "to").map_err(bad_gateway_error)?;
+    let to = exact_payload_bytes(intent, "to").map_err(bad_gateway_error)?;
     if to.len() != 20 {
         return Err((
             StatusCode::BAD_GATEWAY,
             "Chain transaction intent has an invalid EVM destination".to_string(),
         ));
     }
-    exact_payload_bytes(&intent, "data").map_err(bad_gateway_error)?;
-    Ok(intent)
+    exact_payload_bytes(intent, "data").map_err(bad_gateway_error)?;
+    Ok(())
 }
 
 fn validated_chain_outcome(
@@ -2040,6 +2289,63 @@ pub(in crate::api::gateway) fn wallet_display_transaction_bound(
         effect.source == BROWSER_TRANSACTION_SOURCE
             && validate_approval_snapshot(effect, authority, record).is_ok()
     })
+}
+
+/// Whether Home began to send this payment. A list that cannot be read says
+/// nothing about it, so that counts as begun.
+pub(in crate::api::gateway) fn sending_began(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    effect_id: &str,
+) -> bool {
+    load_transaction_effect_store(state, authority.verified_context().principal_id()).map_or(
+        true,
+        |store| {
+            store.effects.iter().any(|effect| {
+                effect.effect_id == effect_id
+                    && effect.wallet_transaction_hash.is_some()
+                    && effect.state != TransactionEffectState::Signed
+            })
+        },
+    )
+}
+
+/// What Send answers for a payment that may have been sent.
+pub(in crate::api::gateway) fn unconfirmed_send(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    effect_id: &str,
+) -> Value {
+    let store =
+        load_transaction_effect_store(state, authority.verified_context().principal_id()).ok();
+    let effect = store
+        .iter()
+        .flat_map(|store| &store.effects)
+        .find(|effect| effect.effect_id == effect_id);
+    json!({
+        "schema": "elastos.wallet.send-transaction-result/v1",
+        "request_id": effect.map(|effect| &effect.approval_request_id),
+        "transaction_hash": effect.and_then(|effect| effect.wallet_transaction_hash.as_ref()),
+        "approval_request": effect.and_then(|effect| effect.approval_snapshot.as_ref()),
+        "receipt": null,
+        "completion_status": "unknown",
+    })
+}
+
+/// What the chain said about the payment that `record` signed: it has it, it
+/// can never have it, or nothing yet.
+pub(in crate::api::gateway) fn chain_took_transaction(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    record: &Value,
+) -> Option<bool> {
+    let store =
+        load_transaction_effect_store(state, authority.verified_context().principal_id()).ok()?;
+    let effect = store
+        .effects
+        .iter()
+        .find(|effect| record["request_id"] == effect.approval_request_id.as_str())?;
+    (effect.receipt.is_some() || effect.number_used()).then_some(effect.receipt.is_some())
 }
 
 fn validate_approval_snapshot(
@@ -2628,7 +2934,11 @@ async fn check_tx_account(
     Ok(())
 }
 
-fn checked_tx_fields(p: &Value, chain: u64, handoff: Option<&Value>) -> anyhow::Result<Value> {
+pub(super) fn checked_tx_fields(
+    p: &Value,
+    chain: u64,
+    handoff: Option<&Value>,
+) -> anyhow::Result<Value> {
     let mut tx = json!({"chain_id":chain});
     let gas = [("gas", "gas_limit"), ("gasPrice", "gas_price")];
     let direct = ["from", "to", "data", "nonce", "value"];
@@ -2974,10 +3284,18 @@ fn transaction_effect_location(
     state: &GatewayState,
     principal_id: &str,
 ) -> Result<(String, String, PathBuf), (StatusCode, String)> {
+    transaction_file_location(state, principal_id, TRANSACTION_EFFECT_STORE_RELATIVE_PATH)
+}
+
+fn transaction_file_location(
+    state: &GatewayState,
+    principal_id: &str,
+    relative_path: &str,
+) -> Result<(String, String, PathBuf), (StatusCode, String)> {
     let root = super::gateway_home_token::wallet_principal_root(&state.data_dir, principal_id)
         .map_err(internal_error)?;
     let localhost_root = root.localhost_root().to_string();
-    let uri = format!("{localhost_root}/{TRANSACTION_EFFECT_STORE_RELATIVE_PATH}");
+    let uri = format!("{localhost_root}/{relative_path}");
     let path = rooted_localhost_fs_path(&state.data_dir, &uri).ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2990,11 +3308,16 @@ fn transaction_effect_location(
 pub(super) fn principal_root_protected_object_inventory(
     localhost_root: &str,
 ) -> Vec<crate::auth::PrincipalRootProtectedObjectDeclarationV1> {
-    vec![
-        crate::auth::PrincipalRootProtectedObjectDeclarationV1::exact(format!(
-            "{localhost_root}/{TRANSACTION_EFFECT_STORE_RELATIVE_PATH}"
-        )),
+    [
+        TRANSACTION_EFFECT_STORE_RELATIVE_PATH,
+        MAYBE_SENT_RELATIVE_PATH,
     ]
+    .map(|path| {
+        crate::auth::PrincipalRootProtectedObjectDeclarationV1::exact(format!(
+            "{localhost_root}/{path}"
+        ))
+    })
+    .to_vec()
 }
 
 fn transaction_effect_read_error(err: anyhow::Error) -> (StatusCode, String) {
@@ -3044,6 +3367,64 @@ fn load_transaction_effect_store(
     Ok(store)
 }
 
+fn load_maybe_sent(
+    state: &GatewayState,
+    principal_id: &str,
+) -> Result<BTreeSet<String>, (StatusCode, String)> {
+    let (localhost_root, uri, path) =
+        transaction_file_location(state, principal_id, MAYBE_SENT_RELATIVE_PATH)?;
+    if !path.is_file() {
+        return Ok(BTreeSet::new());
+    }
+    let bytes = crate::auth::read_principal_root_object(
+        &state.data_dir,
+        principal_id,
+        &localhost_root,
+        &uri,
+        &path,
+    )
+    .map_err(transaction_effect_read_error)?;
+    if bytes.len() > MAX_TRANSACTION_EFFECT_STORE_BYTES {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Runtime transaction effect store exceeds its bounded size".to_string(),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|err| transaction_effect_read_error(err.into()))
+}
+
+/// Drops every sent payment, as a list does that runs out of places.
+#[cfg(test)]
+pub(in crate::api::gateway) fn drop_sent_payments_for_test(
+    state: &GatewayState,
+    principal_id: &str,
+) {
+    let mut store = load_transaction_effect_store(state, principal_id).unwrap();
+    let (sent, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut store.effects)
+        .into_iter()
+        .partition(|effect| effect.state == TransactionEffectState::Complete);
+    assert_eq!(sent.len(), 1, "one payment was sent");
+    store.maybe_sent = sent.into_iter().map(|effect| effect.effect_id).collect();
+    store.effects = kept;
+    save_transaction_effect_store(state, &store).unwrap();
+}
+
+/// Refuses a payment that left the list although it may have been sent.
+/// `refusal` is what the person reads where the payment was asked.
+fn refuse_maybe_sent(
+    state: &GatewayState,
+    principal_id: &str,
+    effect_id: &str,
+    refusal: &str,
+) -> Result<(), (StatusCode, String)> {
+    if load_maybe_sent(state, principal_id)?.contains(effect_id) {
+        return Err((StatusCode::CONFLICT, refusal.to_string()));
+    }
+    Ok(())
+}
+
+/// Payments that may have been sent are noted before the list is saved without
+/// them.
 fn save_transaction_effect_store(
     state: &GatewayState,
     store: &RuntimeTransactionEffectStore,
@@ -3061,13 +3442,33 @@ fn save_transaction_effect_store(
             ),
         )
     })?;
+    let principal_id = store.principal_id.as_str();
+    if !store.maybe_sent.is_empty() {
+        let mut noted = load_maybe_sent(state, principal_id)?;
+        if !store.maybe_sent.is_subset(&noted) {
+            noted.extend(store.maybe_sent.iter().cloned());
+            let noted = serde_json::to_vec(&noted).map_err(|err| internal_error(err.into()))?;
+            write_transaction_file(state, principal_id, MAYBE_SENT_RELATIVE_PATH, &noted)?;
+        }
+    }
+    let path = TRANSACTION_EFFECT_STORE_RELATIVE_PATH;
+    write_transaction_file(state, principal_id, path, &bytes)
+}
+
+fn write_transaction_file(
+    state: &GatewayState,
+    principal_id: &str,
+    relative_path: &str,
+    bytes: &[u8],
+) -> Result<(), (StatusCode, String)> {
     if bytes.len() > MAX_TRANSACTION_EFFECT_STORE_BYTES {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "Runtime transaction effect store exceeds its bounded size".to_string(),
         ));
     }
-    let (localhost_root, uri, path) = transaction_effect_location(state, &store.principal_id)?;
+    let (localhost_root, uri, path) =
+        transaction_file_location(state, principal_id, relative_path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             (
@@ -3082,11 +3483,11 @@ fn save_transaction_effect_store(
     }
     crate::auth::write_principal_root_object(
         &state.data_dir,
-        &store.principal_id,
+        principal_id,
         &localhost_root,
         &uri,
         &path,
-        &bytes,
+        bytes,
     )
     .map_err(|err| {
         if err.is::<crate::auth::ProtectedRecordKeptElsewhere>() {
@@ -3176,20 +3577,23 @@ pub(in crate::api::gateway) fn settled_transaction_effect(
 }
 
 /// Whether this principal's Runtime ever raised the Wallet approval
-/// `approval_request_id` names. A store that cannot be read answers `true`:
-/// the request may be out with the person, and nothing may treat it as never
-/// raised.
+/// `approval_request_id` names, also when that payment left the list since. A
+/// store that cannot be read answers `true`: the request may be out with the
+/// person, and nothing may treat it as never raised.
 pub(in crate::api::gateway) fn runtime_transaction_approval_raised(
     state: &GatewayState,
     principal_id: &str,
     approval_request_id: &str,
 ) -> bool {
-    match load_transaction_effect_store(state, principal_id) {
-        Ok(store) => find_effect_index(
-            &store,
-            &RuntimeTransactionLookup::ApprovalId(approval_request_id),
-        )
-        .is_some(),
+    let raised = load_transaction_effect_store(state, principal_id).and_then(|store| {
+        let asked = RuntimeTransactionLookup::ApprovalId(approval_request_id);
+        Ok(find_effect_index(&store, &asked).is_some()
+            || load_maybe_sent(state, principal_id)?
+                .iter()
+                .any(|id| wallet_request_id(id, "approval") == approval_request_id))
+    });
+    match raised {
+        Ok(raised) => raised,
         Err((_, error)) => {
             tracing::debug!(%error, "transaction effects unreadable; the approval may be raised");
             true
@@ -5352,6 +5756,347 @@ mod approved_request_resume_tests {
         .await
         .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    /// A full list makes room for the next payment: site and Send attempts
+    /// that ended and were not sent go, the oldest first. Purchases and
+    /// publications, open requests and requests that another wallet got stay,
+    /// the last ones as long as Wallet holds them. Of the payments that went,
+    /// only those that were surely not sent can be asked again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_list_makes_room_for_the_next_payment() {
+        const METAMASK: Option<&str> = Some("wallet-metamask");
+        const SENT_UNKNOWN: &str = "sent on, expired, unknown";
+        for (actor, connector, end, data_bytes, room) in [
+            (BROWSER_CAPSULE_ID, None, "expired", 2, true),
+            (WALLET_CAPSULE_ID, None, "expired", 2, true),
+            // Full by size, long before 128 payments.
+            (BROWSER_CAPSULE_ID, None, "expired", 14_000, true),
+            ("library", None, "expired", 2, false),
+            (BROWSER_CAPSULE_ID, None, "pending", 2, false),
+            // Only Wallet knows of a rejection.
+            (BROWSER_CAPSULE_ID, None, "rejected", 2, true),
+            ("library", None, "rejected", 2, false),
+            // Only Wallet knows what another wallet got. That one may have sent it.
+            (BROWSER_CAPSULE_ID, METAMASK, "sent on, expired", 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, "sent on, rejected", 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, "sent on, approved", 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, "sent on, declined", 2, true),
+            // It ended before the other wallet got it.
+            (BROWSER_CAPSULE_ID, METAMASK, "expired", 2, true),
+            (BROWSER_CAPSULE_ID, METAMASK, "rejected", 2, true),
+            ("library", METAMASK, "expired", 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, "pending", 2, false),
+            // Wallet holds a hundred other requests and none of these.
+            (BROWSER_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
+            (WALLET_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
+            (BROWSER_CAPSULE_ID, METAMASK, SENT_UNKNOWN, 2, true),
+            ("library", METAMASK, "expired, unknown", 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, "pending, unknown", 2, false),
+            // Wallet answers without a list.
+            (BROWSER_CAPSULE_ID, METAMASK, "expired, no list", 2, false),
+            // The other wallet sent it, and Home knows its receipt.
+            (BROWSER_CAPSULE_ID, METAMASK, "completed", 2, true),
+        ] {
+            let case = format!("{actor} {connector:?} {end} data={data_bytes}");
+            let root = tempfile::tempdir().unwrap();
+            let data = format!("0x{}", "12".repeat(data_bytes));
+            let earlier = test_authority("principal:test", "session:earlier", actor, "launch:one");
+            let (_, mut effect, mut record, hash) = approved_resume_fixture(&earlier);
+            effect.intent["data"] = json!(data);
+            effect.created_at = 1;
+            let now = now_ts();
+            let over = end.contains("expired") || end.contains("approved");
+            effect.approval_expires_at = if over { now - 1 } else { now + 600 };
+            record["payload"] = effect.intent.clone();
+            record["connector_id"] = json!(connector);
+            record["expires_at"] = json!(effect.approval_expires_at);
+            record["status"] = json!("pending");
+            record["signed_result"] = Value::Null;
+            effect.approval_snapshot = Some(record.clone());
+            if end == "completed" {
+                complete_through_metamask(&mut effect, &hash);
+            }
+            let mut records = Vec::new();
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            let one = serde_json::to_vec_pretty(&effect).unwrap().len();
+            for index in 0..MAX_TRANSACTION_EFFECTS.min(MAX_TRANSACTION_EFFECT_STORE_BYTES / one) {
+                effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
+                effect.approval_request_id = format!("wallet-request:{index}");
+                effect.updated_at = 1000 - index as u64;
+                record["request_id"] = json!(effect.approval_request_id);
+                record["status"] = json!("pending");
+                effect.approval_snapshot = Some(record.clone());
+                // Wallet's own record goes on after Home copied it.
+                let mut known = record.clone();
+                let status = end.trim_start_matches("sent on, ");
+                let status = status.split(',').next().unwrap();
+                known["status"] = json!(status.replace("declined", "rejected"));
+                if end.starts_with("sent on, ") {
+                    known["approved_at"] = json!(now - 30);
+                }
+                if status == "declined" {
+                    known["wallet_outcome"] = json!("declined");
+                }
+                if end == SENT_UNKNOWN {
+                    // The site asked again, and Home copied Wallet's record then.
+                    effect.approval_snapshot = Some(known.clone());
+                }
+                if end.ends_with("unknown") {
+                    known["request_id"] = json!(format!("wallet-request:other-{index}"));
+                }
+                if !end.ends_with("unknown") || index < 100 {
+                    records.push(known);
+                }
+                store.effects.push(effect.clone());
+            }
+            let oldest = store.effects.last().unwrap().effect_id.clone();
+            let second = store.effects[store.effects.len() - 2].effect_id.clone();
+
+            let wallet = test_authority(
+                "principal:test",
+                "session:now",
+                WALLET_CAPSULE_ID,
+                "launch:two",
+            );
+            let (mut request, prepared, _, _) = approved_resume_fixture(&wallet);
+            request.data = data.clone();
+            let mut intent = prepared.intent;
+            intent["data"] = json!(data);
+            let registry = Arc::new(ProviderRegistry::new());
+            let mut approvals = MockApprovedWalletProvider::new(records);
+            if end.ends_with("no list") {
+                approvals = approvals.malformed_list();
+            }
+            registry
+                .register_sub_provider("wallet", Arc::new(approvals))
+                .await
+                .unwrap();
+            let chain = MockPrepareChainProvider::new(request.clone(), intent);
+            registry
+                .register_sub_provider("chain", Arc::new(chain))
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+            save_transaction_effect_store(&state, &store).unwrap();
+            let before = store.effects.len();
+
+            let asked = ensure_runtime_transaction_approval(&state, &wallet, request.clone()).await;
+            let kept = load_transaction_effect_store(&state, "principal:test").unwrap();
+            let has = |id: &str| kept.effects.iter().any(|effect| effect.effect_id == id);
+            assert_eq!(asked.is_ok(), room, "{case}: {asked:?}");
+            assert_eq!(has(&request.effect_id), room, "{case}");
+            assert_eq!(has(&oldest), !room, "{case}");
+            assert!(room || kept.effects.len() == before, "{case}");
+            if !room {
+                continue;
+            }
+
+            // Another payment takes one more place. Then the site of each
+            // payment that went asks for it again.
+            let ask = async |effect_id: &str, source: &'static str| {
+                let mut request = request.clone();
+                request.effect_id = effect_id.to_string();
+                request.source = source;
+                ensure_runtime_transaction_approval(&state, &wallet, request).await
+            };
+            let next = format!("transaction-effect:sha256:{}", "f".repeat(64));
+            ask(&next, NATIVE_TRANSACTION_SOURCE).await.unwrap();
+            for gone in [&oldest, &second] {
+                if end.ends_with("unknown") || end == "completed" {
+                    for (source, said) in [
+                        (BROWSER_TRANSACTION_SOURCE, "This payment may already have been sent. Check your wallet. To pay again, open this page in a new Browser window."),
+                        (NATIVE_TRANSACTION_SOURCE, "This payment may already have been sent. Check Activity before you send again."),
+                    ] {
+                        let Err((status, text)) = ask(gone, source).await else {
+                            panic!("{case}: offered again as new");
+                        };
+                        assert_eq!(status, StatusCode::CONFLICT, "{case}");
+                        assert_eq!(text, said, "{case}");
+                    }
+                } else {
+                    let again = ask(gone, NATIVE_TRANSACTION_SOURCE).await;
+                    assert!(again.is_ok(), "{case}: {again:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn complete_through_metamask(effect: &mut RuntimeTransactionEffect, hash: &str) {
+        effect.state = TransactionEffectState::Complete;
+        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
+            connector_id: "wallet-metamask".to_string(),
+            originating_address: effect.address.clone(),
+        });
+        effect.wallet_transaction_hash = Some(hash.to_string());
+        effect.receipt = Some(json!({"network": effect.network, "transaction_hash": hash}));
+        effect.requested_audit_completed = true;
+        effect.projection_completed = true;
+        effect.completion_audit_completed = true;
+    }
+
+    /// A payment that may have been sent leaves the list only after Home noted
+    /// it, and the list has no field that an earlier Home does not know.
+    #[cfg(unix)]
+    #[test]
+    fn a_payment_that_may_be_sent_is_noted_before_it_leaves_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(root.path(), None);
+        let site = test_authority(
+            "principal:test",
+            "session:now",
+            BROWSER_CAPSULE_ID,
+            "launch:one",
+        );
+        let (_, mut effect, _, hash) = approved_resume_fixture(&site);
+        complete_through_metamask(&mut effect, &hash);
+        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+        for index in 0..MAX_TRANSACTION_EFFECTS {
+            effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
+            effect.approval_request_id = format!("wallet-request:{index}");
+            store.effects.push(effect.clone());
+        }
+        save_transaction_effect_store(&state, &store).unwrap();
+        store.prepare_capacity(now_ts(), None).unwrap();
+        assert_eq!(store.effects.len(), MAX_TRANSACTION_EFFECTS - 1);
+
+        let on_disk = || load_transaction_effect_store(&state, "principal:test").unwrap();
+        let (_, _, notes) =
+            transaction_file_location(&state, "principal:test", MAYBE_SENT_RELATIVE_PATH).unwrap();
+        std::fs::create_dir_all(notes.join("in the way")).unwrap();
+        save_transaction_effect_store(&state, &store).unwrap_err();
+        assert_eq!(on_disk().effects.len(), MAX_TRANSACTION_EFFECTS);
+
+        std::fs::remove_dir_all(&notes).unwrap();
+        save_transaction_effect_store(&state, &store).unwrap();
+        assert_eq!(on_disk().effects.len(), MAX_TRANSACTION_EFFECTS - 1);
+        let noted = load_maybe_sent(&state, "principal:test").unwrap();
+        assert_eq!(noted, store.maybe_sent);
+        assert_eq!(noted.len(), 1);
+        let (_, _, list) = transaction_effect_location(&state, "principal:test").unwrap();
+        let list: Value = serde_json::from_slice(&std::fs::read(list).unwrap()).unwrap();
+        let fields: BTreeSet<_> = list.as_object().unwrap().keys().cloned().collect();
+        let known = ["schema", "principal_id", "effects"].map(String::from);
+        assert_eq!(fields, BTreeSet::from(known));
+
+        // The notes are read up to the size they are written, and no more.
+        let long = "a".repeat(MAX_TRANSACTION_EFFECT_STORE_BYTES);
+        std::fs::write(&notes, serde_json::to_vec(&[long]).unwrap()).unwrap();
+        let (_, refused) = load_maybe_sent(&state, "principal:test").unwrap_err();
+        assert_eq!(
+            refused,
+            "Runtime transaction effect store exceeds its bounded size"
+        );
+    }
+
+    /// A purchase or publication that was sent and then left the full list is
+    /// refused under its own id, while Wallet no longer knows it either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sent_purchase_or_publication_that_left_the_list_is_not_asked_again() {
+        use super::super::gateway_provider_proxy::complete_runtime_custody_purchase_stage;
+        use crate::protected_content_runtime::RuntimeCustodyApprovalClosed;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = test_authority("principal:test", "session:now", "library", "launch:one");
+        let (request, mut effect, _, hash) = exact_resume_fixture(&app);
+        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+        let chain = Arc::new(MockPrepareChainProvider::new(
+            request.clone(),
+            effect.intent.clone(),
+        ));
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("wallet", wallet.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("chain", chain.clone())
+            .await
+            .unwrap();
+        let state = test_gateway_state(root.path(), Some(registry));
+        complete_through_metamask(&mut effect, &hash);
+        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+        store.effects.push(effect.clone());
+        for index in 1..MAX_TRANSACTION_EFFECTS {
+            effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
+            effect.approval_request_id = format!("wallet-request:{index}");
+            effect.updated_at += 1;
+            store.effects.push(effect.clone());
+        }
+        store.prepare_capacity(now_ts(), None).unwrap();
+        save_transaction_effect_store(&state, &store).unwrap();
+        let kept = store.effects.iter();
+        assert_eq!(kept.filter(|e| e.effect_id == request.effect_id).count(), 0);
+        let asked = |id: &str| {
+            let approval = wallet_request_id(id, "approval");
+            runtime_transaction_approval_raised(&state, "principal:test", &approval)
+        };
+        assert!(asked(&request.effect_id));
+        assert!(!asked("transaction-effect:never-asked"));
+
+        let said = "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
+        let refused = ensure_exact_runtime_transaction_approval(&state, &app, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused, (StatusCode::CONFLICT, said.to_string()));
+        let refused = complete_runtime_custody_purchase_stage(&state, &app, &request).await;
+        let Err(refused) = refused else {
+            panic!("the purchase went on");
+        };
+        assert_eq!(refused.to_string(), said);
+        let closed = refused.downcast_ref::<RuntimeCustodyApprovalClosed>();
+        assert_eq!(closed.unwrap().reason_label(), "maybe_sent");
+        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Wallet asks again for the payment that its passkey approved. When that
+    /// one may have been sent and left the list, Wallet says so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wallet_payment_that_left_the_list_says_that_it_may_be_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(root.path(), None);
+        let wallet = test_authority(
+            "principal:test",
+            "session:now",
+            WALLET_CAPSULE_ID,
+            "launch:one",
+        );
+        let sha256 = "a".repeat(64);
+        let id = runtime_transaction_effect_id(
+            NATIVE_TRANSACTION_SOURCE,
+            &wallet,
+            &json!({"step_up_id": "step-up:one", "request_sha256": sha256}),
+        )
+        .unwrap();
+        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+        for (status, said) in [
+            (
+                StatusCode::NOT_FOUND,
+                "recovered transaction step-up has no durable Runtime effect",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "This payment may already have been sent. Check Activity before you send again.",
+            ),
+        ] {
+            let refused = resume_runtime_native_transaction_approval(
+                &state,
+                &wallet,
+                &id,
+                "step-up:one",
+                &sha256,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused, (status, said.to_string()));
+            store.maybe_sent.insert(id.clone());
+            save_transaction_effect_store(&state, &store).unwrap();
+        }
     }
 
     /// The test Wallet with every call held while `hold` is set.

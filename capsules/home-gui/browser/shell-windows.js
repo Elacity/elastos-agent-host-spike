@@ -62,7 +62,7 @@ let pendingSystemRecoverySave = null;
 
 // Presentation state only. A fresh Runtime launch authorizes every restore.
 export function probeHomeNavigation(entry, reset = false) {
-  if (!["library", "archive-manager", "gba-emulator", "chat-room"].includes(entry?.targetId) ||
+  if (!["library", "gba-emulator", "chat-room"].includes(entry?.targetId) ||
       shellState.windows.get(entry.id) !== entry || restorableLaunchQuery(entry.targetId, { query: entry.launchQuery }) === null) return false;
   const frame = entry.node.querySelector(".window-frame");
   const route = frame?.dataset.route;
@@ -594,7 +594,10 @@ export function normalizeRestorableSession(summary, storedSession, options = {})
       !targetId ||
       targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent" ||
       (isSingleWindowTarget(targetId, summary) && seenTargets.has(targetId)) ||
-      !targetById(summary, targetId)
+      !targetById(summary, targetId) ||
+      // An app that Home draws itself has no window. One that was open before an
+      // update would come up in front at every start.
+      targetById(summary, targetId).attach_kind === "component"
     ) {
       continue;
     }
@@ -646,7 +649,6 @@ function restorableLaunchQuery(targetId, item) {
     // Restore approved startup navigation only; current edits stay capsule-owned.
     const keys = {
       "chat-room": ["conversation_id"],
-      "archive-manager": ["objectUri", "uri", "name", "mime", "contentCid", "archiveSupport"],
       "gba-emulator": ["capsule", "objectUri", "uri", "name"],
       "elacity-player": ["mint_id"],
     }[targetId];
@@ -1232,13 +1234,6 @@ function postChatNavigate(entry, query) {
   return true;
 }
 
-function postPeopleNavigate(entry, query) {
-  const frame = entry.node.querySelector(".window-frame");
-  const homeToken = browserLaunchAuthority(frame?.dataset.route)?.homeToken;
-  if (!homeToken || !frame?.contentWindow) return;
-  frame.contentWindow.postMessage({ type: "elastos.people.navigate/v1", homeToken, query }, "*");
-}
-
 const BROWSER_ONE_WINDOW_MESSAGE =
   "Only one Browser window can be open at a time. Close the other one first.";
 let pendingBrowserWindowCreate = null;
@@ -1766,9 +1761,6 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   if (targetId === "marketplace" && Object.keys(options.query || {}).length > 0) {
     postMarketplaceNavigate(entry, options.query);
   }
-  if (targetId === "people" && Object.keys(options.query || {}).length > 0) {
-    postPeopleNavigate(entry, options.query);
-  }
   if ((targetId === "inbox" || targetId === "wallet") && Object.keys(options.query || {}).length > 0) {
     const ok = await requestSelectionWindow(entry, options.query);
     if (!ok) throw Object.assign(new Error("The app could not select this request."), { selectionOnly: true });
@@ -1930,8 +1922,10 @@ function launchFailureError(launched) {
     error.userMessage = "Sign in to open this app.";
   } else if (detail === "access_unchecked") {
     error.userMessage = "Home could not check your pass right now. Try again.";
+  } else if (detail === "access_web") {
+    error.userMessage = "Home may not ask for your pass yet. An owner can allow it in System > Models > Web access.";
   } else if (detail === "access_not_supported") {
-    error.userMessage = "This Home cannot check the pass for this app.";
+    error.userMessage = "This Home cannot check the pass for this app. Your pass is not affected. If paid apps are turned off in this Home, its owner can turn them on: run `elastos config set protected_content true`, then start Home again. If that changes nothing, this Home cannot open the app.";
   } else if (detail.includes("app_too_large:") || /component (file )?is larger than the \d+ byte limit/.test(detail)) {
     error.userMessage = "This app is too large to open.";
   } else if (detail.includes("app_not_prepared:")) {
@@ -2340,7 +2334,9 @@ export function focusWindow(id) {
     rememberRecentTarget(entry.targetId);
     fitLaunchedWindow(entry);
   }
-  focusWindowControl(entry);
+  // The window takes the keyboard, not its Close button: a person who types on
+  // must not close it. Tab goes on to its buttons.
+  entry.node.focus({ preventScroll: true });
   refreshWindowUi();
   persistBrowserSession();
 }
@@ -2348,30 +2344,6 @@ export function focusWindow(id) {
 function windowOwnsFocus(node) {
   const active = document.activeElement;
   return Boolean(active && node && (active === node || node.contains?.(active)));
-}
-
-function focusWindowControl(entry) {
-  const node = entry?.node;
-  if (!node) {
-    return false;
-  }
-  const target =
-    node.querySelector("[data-action='close']") ||
-    node.querySelector("[data-action='maximize']") ||
-    node.querySelector("[data-action='minimize']") ||
-    node.querySelector(".window-head-draggable") ||
-    node;
-  if (
-    !target ||
-    target.hidden ||
-    target.inert ||
-    target.disabled ||
-    typeof target.focus !== "function"
-  ) {
-    return false;
-  }
-  target.focus();
-  return true;
 }
 
 function topVisibleWindowEntryExcluding(entries) {

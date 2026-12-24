@@ -1,10 +1,10 @@
 import {
   BALANCE_NETWORKS,
-  isEvmChainNamespace,
   parseBalanceValue,
   readText,
+  servesAllEvmChains,
   unitsToNumber,
-} from "./wallet-format.js?v=wallet-20260819f";
+} from "./wallet-format.js?v=wallet-20261224d";
 import { WEB_ACCESS_REFUSED } from "./wallet-web-access.js?v=wallet-20261222a";
 
 export function createWalletStateLoader({ fetchJson, shellHeaders }) {
@@ -39,7 +39,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
       if (!address) {
         continue;
       }
-      const namespaces = isEvmChainNamespace(account.chain_namespace)
+      const namespaces = servesAllEvmChains(account)
         ? Object.keys(BALANCE_NETWORKS).filter((namespace) => namespace.startsWith("eip155:"))
         : [account.chain_namespace];
       for (const namespace of namespaces) {

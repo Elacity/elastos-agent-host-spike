@@ -17,8 +17,11 @@ const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const PART_LIMIT: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 const NOT_READABLE: &str = "The audit record cannot be read. Check the owner of its files, and that no link or other kind of file is in their place.";
+const MARK_MISSING: &str = "The signed end mark of the audit record is missing. Without it, a removed newest record cannot be noticed.";
+#[cfg(unix)]
+const SAVING: &str = "Home is saving new records right now. Run this check again.";
 const MARK_CHANGED: &str =
-    "The signed end mark of the audit record was changed, or another key signed it.";
+    "The signed end mark of the audit record was changed or damaged, or another key signed it.";
 
 /// The kept part of the record, after every check passed.
 pub struct HomeAuditRecord {
@@ -29,13 +32,45 @@ pub struct HomeAuditRecord {
     /// The signed hash of the last record. It covers every record before it.
     pub check_value: String,
     pub signer: String,
+    /// The owner's records from before `first`: how many, the first, the last.
+    pub owners: Option<(usize, u64, u64)>,
+    /// Whether they are the ones that Home saved last.
+    pub owners_fit: bool,
+    /// When Home last found that they did not, and began a new list.
+    pub owners_lost_at: Option<String>,
 }
 
 /// Check the record saved in `data_dir`.
 pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
-    saved_record(data_dir)?.ok_or_else(|| {
+    let record = saved_record(data_dir)?.ok_or_else(|| {
         anyhow!("This Home has no audit record yet. Home writes the first record when its owner is set up.")
-    })
+    })?;
+    anyhow::ensure!(record.owners_fit, owner_audit::FINDING);
+    Ok(record)
+}
+
+/// The first sentence of every refusal, for the owner's command and for a start.
+pub fn not_intact(why: &anyhow::Error) -> String {
+    format!("This Home's audit record is not intact. {why}")
+}
+
+/// What a person reads when Home did not start and its audit record is the reason.
+/// Nothing when the record is not the reason: this only names a refusal that the
+/// start already gave, and it decides nothing. A start accepts a record whose end
+/// mark is missing, so that one is never why Home did not start.
+#[cfg(unix)]
+pub(crate) fn start_refusal(data_dir: &Path) -> Option<String> {
+    let why = saved_record(data_dir).err()?;
+    if [MARK_MISSING, SAVING].contains(&why.to_string().as_str()) {
+        return None;
+    }
+    Some(format!(
+        "Home did not start. {}\n\
+         Home changed nothing in the record. It does not go on from a record like this, because the record would then prove nothing.\n\
+         To check it again, run: elastos security verify-audit\n\
+         To use this Home again, put back a complete backup of its folder. A single file from a backup is not enough.",
+        not_intact(&why)
+    ))
 }
 
 /// The checked record, or nothing when it is in order and has no entry yet.
@@ -66,7 +101,7 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
         anyhow::bail!("The audit record was removed from this Home's sign-in file.");
     };
     let Some(mark) = mark else {
-        anyhow::bail!("The signed end mark of the audit record is missing. Without it, a removed newest record cannot be noticed.");
+        anyhow::bail!(MARK_MISSING);
     };
     anyhow::ensure!(mark_holds(&mark, &chain.signer_did), MARK_CHANGED);
     if checkpoint.head_sequence < mark.checkpoint.head_sequence {
@@ -101,6 +136,9 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
         last_at: crate::rfc3339_utc(event.occurred_at),
         check_value: last.chain_hash.clone(),
         signer: last.signer_did.clone(),
+        owners: state.owner_audit.as_ref().and_then(|list| list.kept()),
+        owners_fit: owner_audit::fits(data_dir, &state),
+        owners_lost_at: owner_audit::lost_at(&state).map(crate::rfc3339_utc),
     }))
 }
 
@@ -249,7 +287,7 @@ fn wait_for_home(folder: &File) -> anyhow::Result<()> {
     match FileLock::exclusive_within(file, SAVE_WAIT) {
         Ok(lock) => Ok(lock.release()?),
         Err(error) if error.kind() == ErrorKind::WouldBlock => {
-            anyhow::bail!("Home is saving new records right now. Run this check again.")
+            anyhow::bail!(SAVING)
         }
         Err(_) => anyhow::bail!(NOT_READABLE),
     }
@@ -270,6 +308,10 @@ fn mark_holds(mark: &AuditChainActivationV2, signer: &str) -> bool {
             .is_ok()
         })
 }
+
+#[cfg(all(test, unix))]
+#[path = "audit_check_tests.rs"]
+mod tests;
 
 /// Why the record was refused. The refusal does not depend on this text.
 fn what_is_wrong(state: &AuthState) -> String {

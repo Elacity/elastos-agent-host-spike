@@ -118,6 +118,7 @@ const OPEN_REQUEST_ENV: &str = "ELASTOS_BROWSER_VM_OPEN_REQUEST";
 const VZ_TRANSPORT_AUTHORITY_SCHEMA: &str = "elastos.browser.vz-transport-authority/v1";
 const VZ_TRANSPORT_SECRET_SCHEMA: &str = "elastos.browser.vz-transport-secret/v1";
 const VZ_LAUNCH_SETTLEMENT_SCHEMA: &str = "elastos.browser.vz-launch-settlement/v1";
+const VZ_LAUNCH_SETTLE_SCHEMA: &str = "elastos.browser.vz-launch-settle/v1";
 const VZ_MEDIA_DIAGNOSTIC_SCHEMA: &str = "elastos.browser.media-diagnostic/v1";
 const DEFAULT_CONTROL_PORT: u32 = 19092;
 const TURN_PORT_ABSENCE_BUDGET: Duration = Duration::from_secs(3);
@@ -136,6 +137,10 @@ const LAUNCH_TRACE_LOG: &str = "last-launch-trace.log";
 const LAUNCH_TRACE_MAX_LINES: usize = 256;
 const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const TURN_PORT_ABSENCE_POLL: Duration = Duration::from_millis(50);
+/// What one question to a system tool may take. A process list is under 1 MiB
+/// on a busy computer.
+const SYSTEM_TOOL_BUDGET: Duration = Duration::from_secs(5);
+const SYSTEM_TOOL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_PROFILE_DISK_MIB: u64 = 2048;
 const UNIX_SOCKET_PATH_BUDGET: usize = 100;
 const EGRESS_COPY_BUFFER_BYTES: usize = 256 * 1024;
@@ -794,6 +799,11 @@ async fn run(
 ) -> Result<(), String> {
     trace_stage("read_request", "");
     let (request, request_from_stdin) = read_open_request().map_err(unbound_launch_error)?;
+    if request.get("schema").and_then(Value::as_str) == Some(VZ_LAUNCH_SETTLE_SCHEMA) {
+        let deadline = Instant::now() + CLEANUP_ATTEMPT_BUDGET;
+        println!("{}", settle_ended_launch(&request, &LaunchRoots::from_env(), deadline).await?);
+        return Ok(());
+    }
     let launch = request
         .get("launch_request")
         .ok_or_else(|| unbound_launch_error("Browser VM open request missing launch_request"))?;
@@ -2510,13 +2520,12 @@ impl LaunchPaths {
             let default_initrd = boot("initrd");
             default_initrd.is_file().then_some(default_initrd)
         });
-        let state_dir =
-            env_path("ELASTOS_BROWSER_VM_STATE_DIR").unwrap_or_else(|| data_dir.join("vz-browser"));
         let rootfs_cache_dir = data_dir.join("rootfs-cache");
-        let session_root =
-            env_path("ELASTOS_BROWSER_VM_ROOT").unwrap_or_else(|| PathBuf::from("/tmp/evzs"));
-        let socket_root = env_path("ELASTOS_BROWSER_VM_SOCKET_ROOT")
-            .unwrap_or_else(|| PathBuf::from("/tmp/evzrc"));
+        let LaunchRoots {
+            state: state_dir,
+            session: session_root,
+            socket: socket_root,
+        } = LaunchRoots::from_env();
         let (session_dir, socket_dir, control_socket_path) =
             bound_vz_launch_paths(&session_root, &socket_root, launch)?;
         let runtime_stream_path = PathBuf::from(
@@ -2589,6 +2598,260 @@ impl LaunchPaths {
             )?,
         })
     }
+}
+
+struct LaunchRoots {
+    state: PathBuf,
+    session: PathBuf,
+    socket: PathBuf,
+}
+
+impl LaunchRoots {
+    fn from_env() -> Self {
+        let path = |key, default: &str| env_path(key).unwrap_or_else(|| PathBuf::from(default));
+        Self {
+            state: env_path("ELASTOS_BROWSER_VM_STATE_DIR")
+                .unwrap_or_else(|| browser_data_dir().join("vz-browser")),
+            session: path("ELASTOS_BROWSER_VM_ROOT", "/tmp/evzs"),
+            socket: path("ELASTOS_BROWSER_VM_SOCKET_ROOT", "/tmp/evzrc"),
+        }
+    }
+}
+
+/// Answers for a launch whose launcher ended without its own receipt. It ends
+/// a TURN process that outlived the launcher, proves that nothing writes the
+/// profile disk or holds the launch's ports, and only then removes the
+/// launch's folders and calls the launch ended. Without every proof the
+/// answer stays "cleanup_pending" and the folders stay.
+async fn settle_ended_launch(
+    request: &Value,
+    roots: &LaunchRoots,
+    deadline: Instant,
+) -> Result<String, String> {
+    let authority = request
+        .get("transport_authority")
+        .cloned()
+        .ok_or("Browser launch settlement requires its transport authority")?;
+    validate_vz_transport_authority(&authority, false)?;
+    let (_, disk) = profile_disk_from_request(request)?;
+    let (session_dir, socket_dir, control_socket) =
+        bound_vz_launch_paths(&roots.session, &roots.socket, request)?;
+    let vm_state = roots
+        .state
+        .join(authority["vm_id"].as_str().unwrap_or_default());
+    let transport = VzTransportLaunch {
+        authority,
+        secret: Value::Null,
+    };
+
+    let turn_absent = end_left_turn(&session_dir.join("turnserver.conf"), deadline).await;
+    let writers = [disk.clone(), session_dir.join("rootfs.ext4")];
+    // Kept until the folders are gone, so no other launch starts in between.
+    let mut disk_lock = None;
+    let vm_absent = loop {
+        if disk_lock.is_none() {
+            disk_lock =
+                LifetimeFileLock::acquire_disk_sidecar(&disk, "principal Browser profile disk")
+                    .ok();
+        }
+        if disk_lock.is_some() && no_process_holds(&writers, deadline) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(TURN_PORT_ABSENCE_POLL).await;
+    };
+    let (listener_absent, relays_absent) = wait_for_owned_turn_ports_absent_until(
+        &transport,
+        deadline.min(Instant::now() + TURN_PORT_ABSENCE_BUDGET),
+    )
+    .await;
+    let writers_absent = turn_absent && vm_absent && listener_absent && relays_absent;
+    let removed = |path: &Path| {
+        writers_absent && remove_directory_if_present(path).is_ok() && !path.exists()
+    };
+    let control_absent = writers_absent
+        && remove_file_if_present(&control_socket).is_ok()
+        && !control_socket.exists();
+    let folders_absent = removed(&socket_dir) && removed(&session_dir) && removed(&vm_state);
+    let absence = json!({
+        "child_absent": turn_absent && vm_absent,
+        "supervisor_child_absent": true,
+        "control_socket_absent": control_absent,
+        "route_absent": vm_absent,
+        "turn_listener_absent": listener_absent,
+        "turn_relay_ports_absent": relays_absent,
+        // Both bridges were threads of the launcher that ended.
+        "ordinary_stream_bridge_absent": true,
+        "media_stream_bridge_absent": true,
+        "session_directory_absent": folders_absent,
+        "vm_absent": vm_absent,
+    });
+    let authority = &transport.authority;
+    Ok(json!({
+        "schema": VZ_LAUNCH_SETTLEMENT_SCHEMA,
+        "state": if absence_is_complete(&absence) {
+            "terminal_post_effect_cleanup"
+        } else {
+            "cleanup_pending"
+        },
+        "message": "Browser launcher ended before its launch was settled",
+        "binding_hash": authority["binding_hash"],
+        "generation": authority["generation"],
+        "page_id": authority["page_id"],
+        "vm_id": authority["vm_id"],
+        "stream_id": authority["egress"]["stream_id"],
+        "media_stream_id": authority["media"]["stream_id"],
+        // Nobody can say how far the launcher came: each effect may have happened.
+        "effects": {
+            "session_directory": true,
+            "control_socket": true,
+            "ordinary_stream_bridge": true,
+            "media_stream_bridge": true,
+            "turn_process": true,
+            "supervisor_child": false,
+            "vm": true,
+        },
+        "absence": absence,
+    })
+    .to_string())
+}
+
+/// Ends the TURN process that was started with exactly this launch's
+/// configuration file. True only when the process list shows none.
+async fn end_left_turn(config: &Path, deadline: Instant) -> bool {
+    let argument = format!(" -c {}", config.display());
+    loop {
+        let mut list = process::Command::new("/bin/ps");
+        list.args(["-axww", "-o", "pid=,pgid=,command="]);
+        let Ok(output) = system_tool_answer(&mut list, deadline) else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let mut found = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next().and_then(|value| value.parse::<i32>().ok());
+            let group = fields.next().and_then(|value| value.parse::<i32>().ok());
+            let (Some(pid), Some(group)) = (pid, group) else {
+                continue;
+            };
+            if !line.trim_end().ends_with(&argument) || pid <= 1 {
+                continue;
+            }
+            found = true;
+            if group == pid {
+                signal_owned_turn_process_group(pid, libc::SIGKILL);
+            } else {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        if !found {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(TURN_PORT_ABSENCE_POLL).await;
+    }
+}
+
+/// What a system tool answers. When it does not end in time, says too much or
+/// cannot be asked, nothing is known, and it is ended.
+fn system_tool_answer(
+    tool: &mut process::Command,
+    deadline: Instant,
+) -> Result<process::Output, &'static str> {
+    let now = Instant::now();
+    if deadline <= now {
+        return Err("no time left");
+    }
+    let deadline = deadline.min(now + SYSTEM_TOOL_BUDGET);
+    // Its own group, so a helper that it started ends with it.
+    let mut child = tool
+        .process_group(0)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped())
+        .spawn_gated()
+        .map_err(|_| "not started")?;
+    let (send, answers) = std::sync::mpsc::channel();
+    let streams: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|stream| Box::new(stream) as _),
+        child.stderr.take().map(|stream| Box::new(stream) as _),
+    ];
+    for (index, stream) in streams.into_iter().enumerate() {
+        let send = send.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stream?
+                .take(SYSTEM_TOOL_MAX_BYTES + 1)
+                .read_to_end(&mut bytes);
+            let whole = read.is_ok() && bytes.len() as u64 <= SYSTEM_TOOL_MAX_BYTES;
+            send.send((index, whole.then_some(bytes))).ok()
+        });
+    }
+    let answer = (|| {
+        let mut texts = [Vec::new(), Vec::new()];
+        for _ in 0..2 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (index, bytes) = answers.recv_timeout(left).map_err(|_| "too slow")?;
+            texts[index] = bytes.ok_or("too long")?;
+        }
+        loop {
+            if let Some(status) = child.try_wait().map_err(|_| "not known")? {
+                let [stdout, stderr] = texts;
+                return Ok(process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err("too slow");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    if answer.is_err() {
+        // Not waited for here: a tool that is stuck in the system ends later.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        thread::spawn(move || child.wait());
+    }
+    answer
+}
+
+/// On a Mac the machine runs in a system process that holds the disk without
+/// our lock, so the open files are asked too. On Linux the machine's own
+/// process holds the lock.
+#[cfg(target_os = "macos")]
+fn no_process_holds(files: &[PathBuf], deadline: Instant) -> bool {
+    files.iter().all(|file| {
+        let mut list = Command::new("/usr/sbin/lsof");
+        list.args(["-t", "--"]).arg(file);
+        says_unheld(&mut list, file, deadline)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn no_process_holds(_files: &[PathBuf], _deadline: Instant) -> bool {
+    true
+}
+
+/// lsof answers 1 and prints nothing when no process has the file open. It
+/// complains about a file that does not exist, which nobody can hold.
+#[cfg(any(test, target_os = "macos"))]
+fn says_unheld(lsof: &mut Command, file: &Path, deadline: Instant) -> bool {
+    system_tool_answer(lsof, deadline).is_ok_and(|output| {
+        output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && (output.stderr.is_empty()
+                || fs::symlink_metadata(file)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound))
+    })
 }
 
 fn bound_vz_launch_paths(
@@ -7251,6 +7514,178 @@ mod tests {
                 ShutdownWaitReason::TransportExpired { .. }
             ));
         }
+    }
+
+    /// A launcher that ended without a receipt: the launch counts as ended only
+    /// when its TURN process is gone and nobody holds the profile disk.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ended_launch_is_settled_only_after_its_last_writer() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let free = |udp: bool| {
+            let address = ("127.0.0.1", 0);
+            if udp {
+                std::net::UdpSocket::bind(address).unwrap().local_addr()
+            } else {
+                std::net::TcpListener::bind(address).unwrap().local_addr()
+            }
+            .unwrap()
+            .port()
+        };
+        let mut transport = transport_fixture_on_port('e', free(false));
+        let relay = free(true);
+        let authority = &mut transport.authority;
+        authority["turn"]["relay_host"] = json!("127.0.0.1");
+        authority["turn"]["relay_port_min"] = json!(relay);
+        authority["turn"]["relay_port_max"] = json!(relay);
+        authority.as_object_mut().unwrap().remove("binding_hash");
+        let hash = sha256_label(&canonical_json_bytes(authority).unwrap());
+        authority["binding_hash"] = json!(hash);
+        let disk = root.path().join("BrowserProfiles/default/profile.ext4");
+        let mut request = launch_for_transport(&transport);
+        request["transport_authority"] = transport.authority.clone();
+        request["profile"] = json!({
+            "schema": "elastos.browser.profile/v1", "scope": "active_principal",
+            "profile_key": format!("profile-{}", "a".repeat(64)), "disk_path": disk,
+            "storage": "principal_owned_profile_disk",
+            "storage_posture": "principal_owned_reset_scoped_unprotected",
+            "protected_storage": false, "encrypted": false, "recoverable": false,
+            "recovery": "not_recovery_kit_packaged", "reset": "whole_profile",
+            "uri": "localhost://Users/0123456789ab/BrowserProfiles/default/profile.ext4",
+            "public_uri": "localhost://Users/self/BrowserProfiles/default/profile.ext4",
+        });
+        let roots = LaunchRoots {
+            state: root.path().join("state"),
+            session: root.path().join("s"),
+            socket: root.path().join("c"),
+        };
+        let (session, socket, _) =
+            bound_vz_launch_paths(&roots.session, &roots.socket, &request).unwrap();
+        for folder in [&session, &socket, disk.parent().unwrap()] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(&disk, b"kept profile").unwrap();
+        let config = session.join("turnserver.conf");
+        let mut turn = Command::new("/usr/bin/perl");
+        turn.args(["-e", "sleep 600", "--", "-c"]).arg(&config);
+        unsafe {
+            turn.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            })
+        };
+        let mut turn = turn.spawn_gated().unwrap();
+        let writer = LifetimeFileLock::acquire_disk_sidecar(&disk, "a writer").unwrap();
+
+        let settle = |budget| {
+            let (request, roots) = (&request, &roots);
+            async move {
+                let deadline = Instant::now() + Duration::from_millis(budget);
+                let answer = settle_ended_launch(request, roots, deadline).await.unwrap();
+                serde_json::from_str::<Value>(&answer).unwrap()
+            }
+        };
+        let reaper = thread::spawn(move || turn.wait().unwrap());
+        let pending = settle(1500).await;
+        assert_eq!(pending["state"], "cleanup_pending", "{pending}");
+        assert_eq!(pending["absence"]["vm_absent"], false);
+        assert!(session.exists() && socket.exists());
+        assert!(!reaper.join().unwrap().success(), "the left TURN was ended");
+
+        drop(writer);
+        // A Mac's machine process has the disk open without our lock.
+        #[cfg(target_os = "macos")]
+        {
+            let open = File::open(&disk).unwrap();
+            assert_eq!(settle(1500).await["state"], "cleanup_pending");
+            assert!(session.exists());
+            drop(open);
+        }
+        let ended = settle(10_000).await;
+        assert_eq!(ended["state"], "terminal_post_effect_cleanup", "{ended}");
+        assert!(!session.exists() && !socket.exists());
+        assert_eq!(fs::read(&disk).unwrap(), b"kept profile");
+        assert_eq!(ended["binding_hash"], transport.authority["binding_hash"]);
+    }
+
+    /// Asks a stand-in for a system tool about a file that does not exist, and
+    /// waits until the stand-in and its helper have ended. Gives the limit that
+    /// was hit, and after how long.
+    fn ask_stand_in(script: &str, budget: Duration) -> (&'static str, Duration) {
+        let root = tempfile::tempdir().unwrap();
+        let pids = root.path().join("pids");
+        let tool = || {
+            let mut tool = Command::new("/bin/sh");
+            tool.args(["-c", script, "stand-in"]).arg(&pids);
+            tool
+        };
+        let start = Instant::now();
+        let limit = system_tool_answer(&mut tool(), start + budget).unwrap_err();
+        let took = start.elapsed();
+        let missing = root.path().join("missing");
+        assert!(!says_unheld(&mut tool(), &missing, Instant::now() + budget));
+        let pids = fs::read_to_string(pids).unwrap();
+        assert_eq!(pids.split_whitespace().count(), 4, "{pids}");
+        for pid in pids.split_whitespace() {
+            let pid: i32 = pid.parse().unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(Instant::now() < end, "{pid} is still running");
+                // Another Linux test can make this process adopt the helper.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        (limit, took)
+    }
+
+    #[test]
+    fn a_system_tool_that_hangs_says_nothing_and_is_ended() {
+        let script = "sleep 600 & echo $$ $! >> \"$1\"; wait; exit 1";
+        // What is left of the settlement's time, when that is less than the cap.
+        let (limit, took) = ask_stand_in(script, Duration::from_millis(1500));
+        assert_eq!(limit, "too slow");
+        assert!(took < SYSTEM_TOOL_BUDGET, "{took:?}");
+        // Otherwise the cap.
+        let (limit, took) = ask_stand_in(script, Duration::from_secs(60));
+        assert_eq!(limit, "too slow");
+        assert!(took < Duration::from_secs(30), "{took:?}");
+    }
+
+    #[test]
+    fn a_system_tool_that_floods_says_nothing_and_is_ended() {
+        // Only the kill ends the sleeping helper.
+        let script = "sleep 600 & echo $$ $! >> \"$1\"; exec yes >&2";
+        assert_eq!(ask_stand_in(script, SYSTEM_TOOL_BUDGET).0, "too long");
+    }
+
+    #[test]
+    fn a_system_tool_is_not_started_without_time() {
+        let root = tempfile::tempdir().unwrap();
+        let started = root.path().join("started");
+        let mut tool = Command::new("/usr/bin/touch");
+        let answer = system_tool_answer(tool.arg(&started), Instant::now());
+        assert_eq!(answer.unwrap_err(), "no time left");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!started.exists());
+    }
+
+    #[test]
+    fn a_system_tool_that_answers_is_believed() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("disk");
+        let ask = |script: &str| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            says_unheld(
+                Command::new("/bin/sh").args(["-c", script]),
+                &file,
+                deadline,
+            )
+        };
+        let complains = "echo no such file >&2; exit 1";
+        assert!(ask("exit 1") && ask(complains));
+        fs::write(&file, b"disk").unwrap();
+        assert!(ask("exit 1") && !ask(complains));
+        assert!(!ask("echo 7") && !ask("echo 7; exit 1") && !ask("exit 0"));
     }
 
     #[tokio::test(flavor = "current_thread")]

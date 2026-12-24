@@ -147,28 +147,6 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
         },
-        TrustColumn {
-            file: "elastos-server/src/api/gateway_home_terminal.rs",
-            function: "attach_home_terminal_shell_identity",
-            call: "libc::fexecve",
-            class: "other",
-            checks: "protected resolved path+held descriptor",
-            trust_root: "OS-owned /etc/shells class",
-            verified_when: "at-every-start",
-            evidence: ["libc::", "fexecve("].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/api/gateway_home_terminal.rs",
-            function: "attach_home_terminal_shell_identity",
-            call: "libc::execve",
-            class: "other",
-            checks: "protected resolved path+held descriptor",
-            trust_root: "OS-owned /etc/shells class",
-            verified_when: "at-every-start",
-            evidence: ["libc::", "execve("].concat(),
-            os_path: "",
-        },
         // Installed-component start (slice 2): the held descriptor matched the
         // signed release digest in VerifiedExecutable::prepare.
         TrustColumn {
@@ -323,6 +301,28 @@ fn columns() -> Vec<TrustColumn> {
             evidence: "let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?".into(),
             os_path: "",
         },
+        TrustColumn {
+            file: "elastos-server/src/api/browser_front.rs",
+            function: "start",
+            call: "command",
+            class: "n/a",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(program)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/browser_front.rs",
+            function: "start",
+            call: "spawn()",
+            class: "n/a",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: [".spa", "wn()"].concat(),
+            os_path: "",
+        },
         // The re-execed elastos watcher installs its own Seatbelt profile and
         // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
         // CheckedExecutable copy built by macos_start. watch itself does not
@@ -370,28 +370,6 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ensure_capsule_compo", "nent_for_home_launch("].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/api/gateway_home_terminal.rs",
-            function: "start_home_terminal_session",
-            call: "command",
-            class: "other",
-            checks: "admitted Runtime or OS-owned shell",
-            trust_root: "release-signature or OS-owned /etc/shells class",
-            verified_when: "at-every-start",
-            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/api/gateway_home_terminal.rs",
-            function: "start_home_terminal_session",
-            call: "spawn()",
-            class: "other",
-            checks: "admitted Runtime or OS-owned shell",
-            trust_root: "release-signature or OS-owned /etc/shells class",
-            verified_when: "at-every-start",
-            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2530,8 +2508,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
     // The worker adds one caller-pinned launch row and reclassifies one signed row.
-    // Terminal adds two exec rows and checks the existing command/spawn rows.
-    // All four are checked at each start; the existing two leave the gate queue.
+    // Home's Terminal is a sealed app now. The program that a page could start
+    // is gone, and with it two exec rows and one command and spawn row.
     // Resident bundle starts add one staged-cid component.load_admitted row.
     // Slice 4 pins the VM helper executables.
     // Windows moves the ten signed-start rows
@@ -2576,17 +2554,22 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Hermetic builds add two unchecked PATH commands in build_cmd/hermetic.rs.
     // inspect checks the image and run_hermetic_cargo runs Docker or Podman.
     // Both add to other, none, never, and to_gate on each platform.
+    // Settling an ended Browser start asks /bin/ps and /usr/sbin/lsof, two more
+    // fixed OS tools.
+    // CORE-2 adds the browser front, the running elastos program itself: its
+    // command and its spawn, class n/a, so the gate queue is unchanged.
+    // The four rows of the web terminal went with it.
     assert_eq!(columns.len(), 150);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&4)
     );
     assert_eq!(times.get("at-every-read"), Some(&3));
-    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&77));
-    assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&40));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&8));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&8));
+    assert_eq!(classes.get("n/a"), Some(&79));
+    assert_eq!(classes.get("os-tool"), Some(&11));
+    assert_eq!(classes.get("other"), Some(&36));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
@@ -2598,12 +2581,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&25));
+        assert_eq!(roots.get("none"), Some(&27));
         assert_eq!(roots.get("release-signature"), Some(&69));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&40));
+        assert_eq!(roots.get("none"), Some(&42));
         assert_eq!(roots.get("release-signature"), Some(&53));
     }
     assert_eq!(
@@ -2612,17 +2595,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("signed-capsule-folder"), Some(&9));
     assert_eq!(roots.get("staged-cid"), Some(&9));
-    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
-    assert_eq!(
-        roots.get("release-signature or OS-owned /etc/shells class"),
-        Some(&2)
-    );
+    assert_eq!(roots.get("OS-owned /etc/shells class"), None);
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&96));
+    assert_eq!(times.get("at-every-start"), Some(&92));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&80));
+        assert_eq!(times.get("at-every-start"), Some(&76));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&5)
@@ -2633,7 +2612,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&25));
+    assert_eq!(times.get("never"), Some(&27));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 17);
     #[cfg(windows)]
@@ -2914,10 +2893,6 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
         (
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
-        ),
-        (
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "start_home_terminal_session",
         ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),

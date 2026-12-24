@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-auth"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64",
  "bitcoin",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-contracts"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-custody"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-provider-contracts"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "elastos-protected-content-contracts",
  "serde",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-protected-content-rights"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "ed25519-dalek",
  "elastos-protected-content-contracts",

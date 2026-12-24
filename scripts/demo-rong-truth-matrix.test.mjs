@@ -111,12 +111,12 @@ test("truth-in-labeling matrix aligns security-boundary rows with SECURITY.md an
   assert.equal(
     til03.status,
     "partial-v3.0-continued-v3.1",
-    "TIL-03 stays partial while Home runs Components in-process",
+    "TIL-03 stays partial while Home can obtain the capability of each app",
   );
   assert.match(til03.shipped, /separate worker runs Bus v1 and v2 guests/i);
-  assert.match(til03.shipped, /Home launches Components in-process/i);
+  assert.match(til03.shipped, /Home runs each Component in a closed worker process of its own/i);
   assert.doesNotMatch(til03.shipped, /admitted bytes only|no guest start yet/i);
-  assert.match(til03.shipped, /Home does not launch that worker/i);
+  assert.doesNotMatch(til03.shipped, /in-process|does not launch that worker/i);
   assert.match(til03.follows, /#173\b/, "TIL-03 follow-up must cite #173");
   assert.match(til03.follows, /#285\b/, "TIL-03 follow-up must cite #285");
   assert.match(til03.proof, /`SECURITY\.md`/, "TIL-03 proofs must cite SECURITY.md");

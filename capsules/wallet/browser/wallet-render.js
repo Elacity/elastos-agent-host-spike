@@ -59,8 +59,13 @@ export function createWalletRender({ statusNode }) {
   };
 }
 
+// Home refuses with a whole sentence that names the cause. It is for the person;
+// the status in front of it is not. Other words are for the developer.
+const HOME_REFUSAL = /^request failed: \d{3} (\p{Lu}[^<>{}]*[.!?])$/u;
+
 export function publicWalletText(value, fallback = "Wallet action could not be completed.") {
-  const message = String(value || "").trim();
+  const raw = String(value || "").trim();
+  const message = raw.match(HOME_REFUSAL)?.[1] || raw;
   if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
     return fallback;
   }

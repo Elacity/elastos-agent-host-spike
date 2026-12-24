@@ -235,6 +235,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
+        "account_in_use",
+        "require_runtime_wallet_authority",
+        1,
+        mark("delegated", "caller's launch token", "person", "Before an import moves a passkey to another account, Home asks Wallet whether the person has an address of the built-in Wallet"),
+    ),
+    row(
+        "elastos-server/src/api/auth_gateway.rs",
         "require_passkey_add_launch",
         "require_carried_home_launch_token",
         1,
@@ -560,7 +567,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
-        "forward_frame_input",
+        "send_frame_input",
         "bearer_auth",
         1,
         mark(
@@ -1146,6 +1153,13 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "audit chain signature", "Home", "Home signs an audit-chain anchor with this device"),
     ),
     row(
+        "elastos-server/src/auth/owner_audit.rs",
+        "keep",
+        "load_or_create_did",
+        1,
+        mark("home-own", "audit chain signature", "Home", "Home signs the list of the owner's earlier audit records, and that it is there, with this device"),
+    ),
+    row(
         "elastos-server/src/auth.rs",
         "sign_audit_chain_link",
         "load_or_create_did",
@@ -1555,15 +1569,15 @@ fn rows() -> Vec<HeldRow> {
         "elastos-server/src/resource_bridge.rs",
         "handle_request_with_launch",
         "capability_manager.grant",
-        2,
-        mark("runtime-own", "launch capability", "capsule", "The bridge grants access to bound launch content or output, or grants a single-use read after the component provider approves the document claim"),
+        5,
+        mark("runtime-own", "launch capability", "capsule", "The bridge grants access to bound launch content or output, grants a single-use read after the component provider approves the document claim, grants the Sharing app and the People app of Home's own release the one name that each of them has, or grants Archive its three questions about the file that its person opened"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
         "capability_token_response",
         "encode_bridge_capability_token",
         1,
-        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
+        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, the Sharing app's own grant, and shell-approved grants"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
@@ -1615,11 +1629,25 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "Home", "A managed runtime uses this device's DID"),
     ),
     row(
+        "elastos-server/src/saved_permission.rs",
+        "renew",
+        "capability_manager.grant",
+        1,
+        mark("delegated", "saved version 1 capability", "the holder the token names", "After an update Home grants the same permission again, to the same holder and until the same end, when the saved token still passes every check"),
+    ),
+    row(
         "elastos-server/src/security_cmd.rs",
         "run_emergency",
         "CapabilityManager::load_or_generate",
         1,
         mark("runtime-own", "capability signer", "Runtime", "Emergency control loads the Runtime capability signer"),
+    ),
+    row(
+        "elastos-server/src/model_runs.rs",
+        "cancel_request",
+        "RuntimeAccessBinding {",
+        1,
+        mark("delegated", "caller capability", "ended capsule", "The binding of a capsule's own model run ends that run with the capsule"),
     ),
     row(
         "elastos-server/src/localhost_file_migration.rs",

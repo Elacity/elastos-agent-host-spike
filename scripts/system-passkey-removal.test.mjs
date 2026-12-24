@@ -25,6 +25,13 @@ async function fixture(run, engine = "chromium") {
   const writes = [];
   const server = await startSystemFixtureServer({
     title: "Passkey removal",
+    // Home answers an approval request with the person's passkey.
+    hostScript: `window.approvals = [];
+      window.addEventListener("message", event => {
+        if (event.source !== document.querySelector("iframe").contentWindow || event.data?.type !== "elastos.home.passkey-step-up.request/v1") return;
+        window.approvals.push([event.data.operation, event.data.request]);
+        event.source.postMessage({type:"elastos.home.passkey-step-up.result/v1", requestId:event.data.requestId, stepUpToken:"fresh-approval"}, "*");
+      });`,
     async onApiRequest({ request, response, url }) {
       if (url.pathname === "/api/apps/system/summary") {
         const summary = makeSystemSummary(makeAppearanceRecord({ theme }));
@@ -52,7 +59,8 @@ async function fixture(run, engine = "chromium") {
         return true;
       }
       if (/\/(revoke|promote-admin|demote-guest)$/.test(url.pathname)) {
-        writes.push({ path: url.pathname, method: request.method, token: request.headers["x-elastos-home-token"] });
+        const approval = request.headers["x-elastos-step-up-token"];
+        writes.push({ path: url.pathname, method: request.method, token: request.headers["x-elastos-home-token"], ...(approval ? { approval } : {}) });
         if (failure) {
           if (afterFailurePasskeys) passkeys = afterFailurePasskeys;
           textResponse(response, failure.body, failure.status);
@@ -312,6 +320,28 @@ test("only the removal 409 shows its sentence and refreshes the stale list", asy
 });
 
 
+test("Make admin asks for the passkey in every session, and System names a passkey only when it asks", async () => {
+  await fixture(async ({ page, open, writes }) => {
+    for (const [action, target, approvals] of [
+      ["promote", guest, [["auth.account.promote", { proof_binding_id: guest.proof_binding_id }]]],
+      ["demote", { ...guest, role: "admin" }, []],
+    ]) {
+      const frame = await open([owner, target]);
+      await frame.evaluate(() => {
+        window.said = [];
+        const status = document.querySelector('[data-field="passkey-status"]');
+        new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true, characterData: true, subtree: true });
+      });
+      await frame.locator(`.passkey-${action}`).click();
+      await frame.waitForFunction(() => document.querySelector('[data-field="passkey-status"]').textContent === "Updated");
+      assert.deepEqual(await page.evaluate(() => window.approvals), approvals, action);
+      assert.equal(writes.at(-1).approval, approvals.length ? "fresh-approval" : undefined, action);
+      assert.equal(await frame.evaluate(() => window.said.includes("Confirm with your passkey.")), approvals.length > 0, action);
+    }
+  });
+});
+
+
 test("System opens passkey removal with Cancel focused and no cross-origin autofocus error", async () => {
   await fixture(async ({ page, open, writes, consoleErrors }) => {
     const frame = await open([owner, guestBackup, guest]);
@@ -365,6 +395,40 @@ test("System distinguishes two passkeys and identifies this window at desktop an
   });
 });
 
+
+test("Remove account says what a person cannot open again without a Recovery Kit", async () => {
+  await fixture(async ({ page, open, writes }) => {
+    const cannot = "Without a Recovery Kit, this account’s private files and built-in Wallet addresses cannot be opened again.";
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [keys, options, next] of [
+        [[{ ...guest, current: true }], { role: "guest" }, button => `Cancel and save one first: System > Security > ${button}.`],
+        [[owner, guest], {}, () => "They can save one first: System > Security > Recovery Kit."],
+      ]) {
+        const frame = await open(keys, options);
+        const dialog = frame.getByRole("dialog", { name: "Remove account?" });
+        await frame.locator(".account-block").last().getByRole("button", { name: "Remove account", exact: true }).click();
+        const button = await frame.locator("#recovery-download").textContent();
+        assert.match(button, /Recovery Kit$/);
+        const sentence = dialog.getByText(`${cannot} ${next(button)}`, { exact: true });
+        await sentence.waitFor();
+        // A screen reader reads it with the question.
+        assert.equal(await sentence.evaluate(node => node.closest("dialog").querySelector("#passkey-remove-details").contains(node)), true);
+        const box = await dialog.boundingBox();
+        assert.ok(box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 900, JSON.stringify(box));
+        await screenshot(page, `remove-account-${options.role || "admin"}-${width}`);
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      }
+    }
+    // One passkey of several leaves the account as it is.
+    const frame = await open([owner, { ...owner, current: false, proof_binding_id: "proof:passkey:backup" }]);
+    await frame.locator(".passkey-remove").last().click();
+    const dialog = frame.getByRole("dialog", { name: "Remove passkey?" });
+    await dialog.waitFor();
+    assert.doesNotMatch(await dialog.innerText(), /Recovery Kit/);
+    assert.equal(writes.length, 0);
+  });
+});
 
 for (const engine of ["chromium", "webkit"]) test(`Accounts renders canonical wallet connectors with their local images and network labels in ${engine}`, windowTestOptions(engine, 30000), async () => {
   await fixture(async ({ open }) => {

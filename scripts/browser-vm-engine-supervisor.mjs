@@ -810,79 +810,50 @@ async function waitForMatchingVmControlStatus(controlSocket, fingerprints, timeo
   );
 }
 
-function startupLockRecord(lockPath) {
-  let stat;
-  try {
-    stat = fs.lstatSync(lockPath);
-  } catch (error) {
-    if (error?.code === "ENOENT") return { kind: "absent" };
-    throw error;
-  }
-  if (!stat.isFile()) {
-    throw launchError(
-      "control_service_startup_busy",
-      "Browser VM control startup lock is not a regular file",
-    );
-  }
-  try {
-    const record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    if (
-      record?.schema === "elastos.browser.vm-control-startup-lock/v1" &&
-      Number.isInteger(record.pid) &&
-      record.pid > 1 &&
-      typeof record.token === "string" &&
-      /^[0-9a-f]{32}$/.test(record.token)
-    ) {
-      return { kind: "owned", record, stat };
-    }
-  } catch {}
-  return { kind: "incomplete", stat };
-}
+// The system's own lock on an open file, held by a small helper. The helper
+// ends when its input closes, so the lock ends with this process however it
+// ends. What is in the file, and who wrote it, does not matter.
+const STARTUP_LOCK_TOOL = process.platform === "darwin"
+  ? ["/usr/bin/lockf", "-k", "-s", "-t", "0"]
+  // Only flock itself holds the lock (-o), not the program it starts.
+  : ["/usr/bin/flock", "-n", "-o", "-E", "75"];
+const STARTUP_LOCK_BUSY = 75;
 
 function tryAcquireStartupLock(lockPath) {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
-  const token = crypto.randomBytes(16).toString("hex");
-  let fd;
-  try {
-    fd = fs.openSync(lockPath, "wx", 0o600);
-  } catch (error) {
-    if (error?.code !== "EEXIST") throw error;
-    startupLockRecord(lockPath);
-    return null;
-  }
-  try {
-    fs.writeFileSync(fd, JSON.stringify({
-      schema: "elastos.browser.vm-control-startup-lock/v1",
-      pid: process.pid,
-      token,
-      created_at: new Date().toISOString(),
+  const [tool, ...options] = STARTUP_LOCK_TOOL;
+  const unavailable = (reason) => launchError(
+    "control_service_startup_unavailable",
+    `Browser cannot open its start lock ${lockPath}: ${reason}`,
+  );
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+    const holder = spawn(
+      tool,
+      [...options, lockPath, "/bin/sh", "-c", "echo held; exec cat >/dev/null"],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+    holder.stdin.on("error", () => {});
+    holder.once("error", (error) => reject(unavailable(error.message)));
+    // Rejects when the helper ends before this start gives the lock back.
+    const lost = new Promise((_resolve, rejectLost) => holder.once("exit", (code) => {
+      if (code === STARTUP_LOCK_BUSY) resolve(null);
+      // Without "held" there was never a lock, so this is no lost one.
+      reject(unavailable(`${tool} ended with ${code}`));
+      rejectLost(launchError(
+        "control_service_startup_lock_lost",
+        "Browser's start lock ended before the start was finished. Open Browser again.",
+      ));
     }));
-    fs.fsyncSync(fd);
-    return { fd, stat: fs.fstatSync(fd) };
-  } catch (error) {
-    fs.closeSync(fd);
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {}
-    throw error;
-  }
+    lost.catch(() => {});
+    holder.stdout.once("data", () => resolve({ holder, lost }));
+  });
 }
 
-function releaseStartupLock(lockPath, lock) {
-  try {
-    const current = fs.lstatSync(lockPath);
-    if (
-      current.isFile() &&
-      current.dev === lock.stat.dev &&
-      current.ino === lock.stat.ino
-    ) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
-  } finally {
-    fs.closeSync(lock.fd);
-  }
+function releaseStartupLock({ holder }) {
+  const ended = holder.exitCode !== null || holder.signalCode !== null
+    ? undefined : new Promise((resolve) => holder.once("exit", resolve));
+  holder.stdin.end();
+  return ended;
 }
 
 // Returns how the service was obtained, for ELASTOS_BROWSER_VM_TRACE.
@@ -914,15 +885,16 @@ async function ensureVmControlAvailable({ controlSocket, dataDir, platform, root
     );
   }
 
-  const lockPath = `${controlSocket}.start.lock`;
+  // Never removed: a lock works only while everybody opens the same file.
+  const lockPath = `${controlSocket}.start.flock`;
   const deadline = Date.now() + STARTUP_LOCK_WAIT_MS;
   while (Date.now() < deadline) {
-    const startupLock = tryAcquireStartupLock(lockPath);
+    const startupLock = await tryAcquireStartupLock(lockPath);
     if (!startupLock) {
       await sleep(100);
       continue;
     }
-    try {
+    const start = async () => {
       const lockedExisting = await probeVmControlSocket(controlSocket, 1000);
       if (lockedExisting.kind === "verified" && matches(lockedExisting.status)) {
         return "reused";
@@ -955,8 +927,14 @@ async function ensureVmControlAvailable({ controlSocket, dataDir, platform, root
       }
       await waitForMatchingVmControlStatus(controlSocket, fingerprints, 7000);
       return lockedExisting.kind === "verified" ? "replaced" : "started";
+    };
+    try {
+      // Without the lock another start may run, so this one ends at once.
+      return await Promise.race([start(), startupLock.lost]);
     } finally {
-      releaseStartupLock(lockPath, startupLock);
+      // The exclusive file of earlier versions says nothing any more.
+      fs.rmSync(`${controlSocket}.start.lock`, { force: true });
+      await releaseStartupLock(startupLock);
     }
   }
   throw launchError(

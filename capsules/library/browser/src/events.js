@@ -201,12 +201,12 @@ export function bindLibraryEvents({
   elements.content.addEventListener("drop", (event) => {
     event.preventDefault();
     const files = event.dataTransfer?.files;
-    if (files?.length) {
-      uploadFiles(files).catch(showError);
-      return;
-    }
     const item = event.target.closest(".item");
     const object = item ? objectByUri(item.dataset.uri) : null;
+    if (files?.length) {
+      uploadFiles(files, isDirectory(object) ? object.uri : "").catch(showError);
+      return;
+    }
     if (object && isDirectory(object) && selectedObjects().length) {
       const action = event.altKey ? copySelectedObjectsTo : moveSelectedObjectsTo;
       action(object.uri).catch(showError);

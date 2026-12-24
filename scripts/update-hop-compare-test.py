@@ -926,7 +926,9 @@ class CliFixtureTests(unittest.TestCase):
                 observer.cli_local_rehearsal(reference)
             with self.assertRaisesRegex(ValueError, "source commit differs"):
                 observer.cli_local_rehearsal(reference.replace("a" * 40, "c" * 40))
-            with patch.object(observer.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "native Mac"):
+            with patch.object(observer.sys, "platform", "linux"):
+                self.assertEqual(observer.cli_local_rehearsal(reference), self.manifest["source"])
+            with patch.object(observer.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "native Mac or Linux"):
                 observer.cli_local_rehearsal(reference)
             with self.assertRaisesRegex(ValueError, "exact source commit"):
                 observer.cli_local_rehearsal("local-rehearsal:short:fixture")
@@ -1495,21 +1497,27 @@ class CliFixtureTests(unittest.TestCase):
             for name in observer.CLI_NATIVE_SETUP}}
         for name in observer.CLI_WEB_CAPSULES:
             capsule = support / "capsules" / name
-            (capsule / "browser").mkdir(parents=True, exist_ok=True)
+            capsule.mkdir(parents=True, exist_ok=True)
+            entrypoint = observer.cli_entrypoint(name, bool(marker))  # with a marker this is the published release
+            page = entrypoint == "browser/index.html"
             observer.write(capsule / "capsule.json", {"schema": "elastos.capsule/v1", "name": name, "role": "app",
-                           "type": "wasm", "entrypoint": "browser/index.html", "execution": "web-projection"})
-            (capsule / "browser/index.html").write_bytes(b"<html>installed " + marker + name.encode() + b" fixture</html>")
-            (capsule / "browser/shell.js").write_bytes(b"export const home = true;")
-            document = capsule / "browser/index.html"
+                           "type": "wasm", "entrypoint": entrypoint, "execution": "web-projection" if page else "component"})
+            document = capsule / entrypoint
+            if page:
+                (capsule / "browser").mkdir(exist_ok=True)
+                (capsule / "browser/shell.js").write_bytes(b"export const home = true;")
+            document.write_bytes((b"<html>installed " if page else b"program ") + marker + name.encode() + b" fixture</html>")
             registry["capsules"][name] = {"cid": "", "sha256": "", "size": 0, "install_path": "capsules/" + name,
-                "entrypoint": "browser/index.html", "entrypoint_sha256": "sha256:" + observer.digest(document),
+                "entrypoint": entrypoint, "entrypoint_sha256": "sha256:" + observer.digest(document),
                 "entrypoint_size": document.stat().st_size, "platforms": ["darwin-arm64"],
                 "browser_assets": [{"path": path.relative_to(capsule).as_posix(), "sha256": "sha256:" + observer.digest(path),
                                     "size": path.stat().st_size} for path in sorted((capsule / "browser").rglob("*")) if path.is_file()]}
         # Release 2.0.2 names its services elastos://; this tree names them localhost://.
         local = "elastos" if marker else "localhost"
         for name, provides in (("ipfs-provider", local + "://ipfs/*"), ("localhost-provider", "localhost://*"),
-                               ("object-provider", local + "://object/*"), ("wallet-provider", local + "://wallet/meta/status")):
+                               ("object-provider", local + "://object/*"), ("wallet-provider", local + "://wallet/meta/status"),
+                               ("net-provider", local + "://net/*"), ("exit-provider", local + "://exit/*"),
+                               ("browser-engine-adapter", local + "://browser-engine/*")):
             registry["external"][name]["provider_runtime"] = {"role": "provider", "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider", "provides": provides}
         if observer.CLI_DID_SETUP:
@@ -2349,6 +2357,29 @@ class CliFixtureTests(unittest.TestCase):
         self.assertTrue(proof["authenticated_health"])
         self.assertEqual(manager.providers, {45002: identities[45002]["start"]})
         manager.observe_providers.assert_called_once_with(45002)
+
+    def test_a_journey_can_have_a_temporary_folder_of_its_own(self):
+        self.assertNotIn("TMPDIR", observer.cli_environment(self.root))
+        with patch.object(observer, "CLI_OWN_TEMP", str(self.root)):
+            self.assertEqual(observer.cli_environment(self.root)["TMPDIR"], str(self.root))
+            self.assertEqual(observer.cli_home_temp_dir(), self.root.resolve())
+
+    def test_only_an_older_updater_may_miss_the_lock_of_its_copy(self):
+        """2.0.2 does not know the lock, so it cannot hold it when a newer Home starts it from a private copy."""
+        knows, older = b"new .exec-copy.lock", b"old"
+        with patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+            for number, (content, handed_over, held, change, matches) in enumerate((
+                    (older, True, False, None, True), (older, True, True, None, True), (knows, True, True, None, True),
+                    (older, False, False, None, False), (knows, True, False, None, False),
+                    (older, True, False, "bytes", False), (older, True, False, "mode", False))):
+                with self.subTest(number=number), self.private_exec_copy(self.root, f"Cop{number:03d}", content) as (image, lock):
+                    binding = {"bytes": len(content), "sha256": hashlib.sha256(content if change != "bytes" else b"bad").hexdigest()}
+                    if change == "mode":
+                        image.chmod(0o700)
+                    if not held:
+                        observer.fcntl.flock(lock, observer.fcntl.LOCK_UN)
+                    with patch.object(observer, "cli_process_executable", return_value=str(image)):
+                        self.assertEqual(observer.cli_executable_matches(1, "/elsewhere", binding, handed_over=handed_over), matches)
 
     def test_initial_home_refuses_invalid_private_copy_before_attach(self):
         home, _, process, status, identities, installed, _ = self.initial_home_fixture()
@@ -3879,6 +3910,11 @@ class CliFixtureTests(unittest.TestCase):
             self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
     # What the pretend Home's one account comes to; its fields are in the page test below.
+    # The two messages that the page test writes, as its stand-in for Chat numbers them.
+    MESSAGES = hashlib.sha256(json.dumps([[2, "Owner", "First message before the update.", 1700000000],
+                                          [3, "Owner", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d.", 1700000000]],
+                                         ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    CONTACT = "c" * 64  # update-hop-kept.test.mjs has the contact and the apps; the page test has a stand-in for them.
     WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
 
     def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
@@ -3897,9 +3933,10 @@ class CliFixtureTests(unittest.TestCase):
             self.addCleanup(override.stop)
         refused = ("wrong-signer-head", "wrong-signer-release", "tampered-binary", "wrong-platform", "wrong-version")
         seeds, linux = (*refused, "unknown-kind"), platform.endswith("-linux")
-        setups = {"m1-setup": "old", "crash-setup": "old", "initial-home-setup": "old",
+        setups = {"m1-setup": "old", "contact-setup": "old", "crash-setup": "old", "initial-home-setup": "old",
                   **{"seed-setup-" + case: "new" for case in seeds}, **({"ubuntu-setup": "new"} if linux else {})}
-        locked = [*setups, "m1-install", "m1-version", "main-identity", "crash-install", "crash-version", "crash-identity",
+        locked = [*setups, "m1-install", "m1-version", "main-identity", "contact-install", "contact-version", "contact-identity",
+                  "crash-install", "crash-version", "crash-identity",
                   "initial-home-install", "initial-home-version", "initial-home-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat",
                   "m2-repeat-noop", "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", *("m2-" + case for case in seeds),
                   *("seed-" + case for case in seeds), *("seed-version-" + case for case in seeds), *("seed-" + case + "-identity" for case in seeds),
@@ -3909,6 +3946,7 @@ class CliFixtureTests(unittest.TestCase):
                 *(("staging-pending", "staging-offline") if staging == "offline" else ())]
         killed = ["rollback-home-start", "staging-restored", "cli-interrupt"]
         others = ["holder-kubo-init", "holder-identity", "holder-2", "holder-9", "cli-crash-home", "cli-system", "cli-restored", "previous-did",
+                  "contact-authority", "contact-bootstrap", "contact-network", "contact-first-start", "contact-home", "contact-person",
                   "initial-home-start", "fresh-home-start", "home-system", "cold-restored", "cutover-version", "undo-rollback", "undo-version", "undo-home-start",
                   "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage", "v3-bundle-run", "v3-lock-status", *(("ubuntu-home",) if linux else ())]
         labels = list(dict.fromkeys((*locked, *ones, *killed, *others)))
@@ -3931,7 +3969,7 @@ class CliFixtureTests(unittest.TestCase):
                     "start": ("linux:c6077142-e9b7-4fa1-9665-5bb0eca05245:26" if linux else "macos:1797854639:26") + str(pid)}
         # Which process each Home's lock names: the installer's child, then the update of that Home.
         holders = {label: 66 for label in ("m1-install", "m1-setup", "m1-version", "main-identity", "m2-check")}
-        for index, home in enumerate(("crash", "initial-home", "ubuntu")):
+        for index, home in enumerate(("crash", "initial-home", "ubuntu", "contact")):
             holders.update({home + "-" + step: 70 + index for step in ("install", "setup", "version", "identity")})
         for index, case in enumerate(seeds):
             holders.update(dict.fromkeys(("seed-" + case, "seed-setup-" + case, "seed-version-" + case, "seed-" + case + "-identity",
@@ -3952,9 +3990,10 @@ class CliFixtureTests(unittest.TestCase):
         source, earlier = {"commit": "a" * 40, "tree": "b" * 40}, {"commit": "c" * 40, "tree": "d" * 40}
         gone = [{"pid": 77, "reason": "gone, zombie or not owned"}]
         command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
-        flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "sentinels_match": True}
+        flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "guests_allowed": True, "sentinels_match": True,
+                 "app_yes_works": True, "app_no_refuses": True, "apps_ask_nothing_again": True}
         document = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
-        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
+        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "messages_sha256": self.MESSAGES, "contact_sha256": self.CONTACT, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
         crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
@@ -3984,7 +4023,7 @@ class CliFixtureTests(unittest.TestCase):
             "desktop_opener": {"suppressed": True, "sha256": "8" * 64, "manual_ux": "requires operator acceptance"},
             "cleanup": {"controller_exit": 0, "reaped": True, "groups_absent": True, "ports_released": True, "locks_released": True,
                         "coordinates_removed": True, "data_preserved": True},
-            "user_data_zero_loss": data, "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
+            "contact_message": {"delivered": True, "answered": True}, "user_data_zero_loss": data, "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
             "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new, "elapsed_ms": 1000,
                                      "authenticated_health": True, "preserved": True, "v3_paths": v3_data},
             "v3_migration": {
@@ -4073,6 +4112,91 @@ class CliFixtureTests(unittest.TestCase):
                 with self.subTest(case=case, row=row), patch.dict(checks, {case: row}), \
                         self.assertRaisesRegex(ValueError, "command-line update did not"):
                     observer.cli_check_result(result, "x86_64-linux")
+
+    def never_ready_result(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", platform="aarch64-linux", rehearsal=True)
+        source = result["build"]["source"]
+        result["build"][observer.CLI_NEVER_READY] = {"version": "3.0.1", "sha256": "d" * 64, "source": source,
+                                                     "version_environment": "3.0.1", "planted": list(observer.CLI_NEVER_READY_PLANT)}
+        rows = result["build"]["cleanup"]["owned_processes"]
+        rows += [{"label": label, "pid": 900 + index, "exit": 0} for index, label in enumerate(("build-never-ready", "never-ready-version"))]
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        offer = home["system"]["stages"]["next-offer"]
+        said = {**offer, "changes": "Fixture never-ready", "same_window": False, "status":
+                "The update could not start. Your previous release is ready. Check the update again."}
+        home["never_ready"] = {**home["post_update_rollback"], "elapsed_ms": 128_000, "system": said}
+        home["never_ready_first"] = {"from": "3.0.1", "to": self.v3_start(), "elapsed_ms": 131_000, "authenticated_health": True, "preserved": True,
+                                     "system": {**said, "current_version": self.v3_start(), "installed_version": self.v3_start()}}
+        return result
+
+    def test_check_result_holds_a_run_to_the_release_that_never_becomes_ready(self):
+        good = self.never_ready_result()
+        self.assertEqual(observer.cli_check_result(good, "aarch64-linux")["proof_scope"], "local-rehearsal")
+        text = json.dumps(good)
+        def home(result):
+            return result["paths"]["m1-install"]["checks"]["initial-home"]
+        for name, change in (
+            ("the built release was never tried", lambda result: home(result).pop("never_ready")),
+            ("the published release never met it", lambda result: home(result).pop("never_ready_first")),
+            ("the published release stayed broken", lambda result: home(result)["never_ready_first"].update(to="3.0.1")),
+            ("an undescribed release was tried", lambda result: result["build"].pop("never-ready")),
+            ("the program is an ordinary one", lambda result: result["build"]["never-ready"].update(sha256="c" * 64)),
+            ("another fault was planted", lambda result: result["build"]["never-ready"].update(planted=["a", "b", "c"])),
+            ("Home came back before the updater gave up", lambda result: home(result)["never_ready"].update(elapsed_ms=2_000)),
+            ("Home stayed on the broken release", lambda result: home(result)["never_ready"].update(to="3.0.1")),
+            ("data changed", lambda result: home(result)["never_ready"].update(preserved=False)),
+            ("System said something else", lambda result: home(result)["never_ready"]["system"].update(status="Home is up to date.")),
+        ):
+            changed = json.loads(text)
+            change(changed)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "aarch64-linux")
+
+    def test_a_local_result_never_passes_where_ci_runs(self):
+        path = self.root / "local-result.json"
+        path.write_text(json.dumps(self.never_ready_result()))
+        for hosted, code in (("", 0), ("true", 2)):
+            with self.subTest(hosted=hosted), patch.object(observer.sys, "argv", ["observer", "check-result", str(path)]), \
+                 patch.dict(observer.os.environ, {"CI": hosted, "GITHUB_ACTIONS": hosted}), patch.object(observer, "cli_host_platform", return_value="aarch64-linux"), \
+                 patch.object(observer.os, "umask"), patch.object(observer.signal, "signal"), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(observer.main(), code, stderr.getvalue())
+            self.assertEqual("not CI's own result" in stderr.getvalue(), bool(hosted))
+
+    def test_a_result_says_who_built_the_programs(self):
+        result = self.never_ready_result()
+        build = result["build"]
+        build["built_by"] = observer.CLI_BUILT_BY
+        built = [row for row in build["cleanup"]["owned_processes"] if row["label"].startswith("build-")]
+        self.assertTrue(built)
+        with self.assertRaises(ValueError):  # they were built before, so the harness built nothing
+            observer.cli_check_result(result, "aarch64-linux")
+        build["cleanup"]["owned_processes"] = [row for row in build["cleanup"]["owned_processes"] if row not in built]
+        observer.cli_check_result(result, "aarch64-linux")
+        build["command"] = observer.cli_build_commands("aarch64-linux")[1]
+        observer.cli_check_result(result, "aarch64-linux")
+        for command in ([*observer.CLI_BUILD_COMMAND, "--features", "more"], observer.cli_build_commands("x86_64-linux")[1]):
+            build["command"] = command
+            with self.assertRaises(ValueError):
+                observer.cli_check_result(result, "aarch64-linux")
+
+    def test_people_is_a_page_before_the_update_and_a_program_after_it(self):
+        support, published = self.qualified_home_support(), self.qualified_home_support(self.root / "published-support", b"old ")
+        for folder, old, found in ((support, False, ("people.component.wasm", False)), (published, True, ("browser/index.html", True))):
+            entry, _, _ = observer.cli_qualified_home(folder, "darwin-arm64", "people", old)
+            self.assertEqual((entry["entrypoint"], bool(entry["browser_assets"])), found)
+            with self.assertRaisesRegex(ValueError, "entrypoint differs"):
+                observer.cli_qualified_home(folder, "darwin-arm64", "people", not old)
+
+    def test_the_planted_fault_lives_only_in_a_copy(self):
+        name, before, planted = observer.CLI_NEVER_READY_PLANT
+        product = Path(observer.__file__).resolve().parents[1] / name
+        kept = product.read_bytes()
+        copy = observer.cli_planted_source(self.root)
+        committed = subprocess.check_output(["git", "show", "HEAD:" + name], cwd=product.parent).decode()
+        self.assertEqual((copy / name).read_text(), committed.replace(before, planted + before))
+        self.assertNotIn(planted, committed)
+        self.assertEqual(product.read_bytes(), kept)
 
     # All that may differ between good runs without the checker seeing it. These texts only have
     # to say something, and Home itself may restore these two windows.
@@ -4841,9 +4965,13 @@ echo '{"ready":true}'
         root, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         for release in ("old", "new"):
             registry = observer.cli_json(root / manifest["publications"][release]["components"])
-            self.assertLessEqual({"library", "object-provider", "wallet-provider"},
+            self.assertLessEqual({"library", "browser", *observer.CLI_DATA_PROVIDERS},
                                  set(registry["profiles"]["home"]["components"]) & registry["external"].keys())
-        for name in ("object-provider", "wallet-provider"):
+        # 3.0 opens an app only when the release has everything that its manifest names (judge_installed_closure in setup.rs).
+        for name in observer.CLI_WEB_CAPSULES:
+            card = json.loads((Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_text())
+            self.assertLessEqual({row["name"] for row in card.get("requires") or []}, registry["external"].keys(), name)
+        for name in observer.CLI_DATA_PROVIDERS:
             self.assertIn("capsule_metadata", registry["external"][name])
             info = registry["external"][name]["capsule_metadata"]["platforms"]["darwin-arm64"]
             with observer.tarfile.open(root / manifest["setup"]["artifacts"][info["release_path"]]) as archive:
@@ -4863,7 +4991,8 @@ import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
-const HOME_PASSPHRASE = "the phrase of the page test";
+const HOME_PASSPHRASE = "the phrase of the page test", HOME_URL = "http://localhost:8090/home/";
+const launchTokenFromRoute = route => new URLSearchParams(route.split("#")[1]).get("home_token");
 // Like the real one: the owner of an updated Home answers "Later" once, on a page that asks.
 const openHomeKeys = async () => { if (newPage && !phrase) later++; };
 const openInstalledHomeKeys = async (_, action, timeout, passphrase) => {
@@ -4910,6 +5039,11 @@ const markers = [], waitForJourneyEvidence = async (read, predicate) => check(pr
 const existsSync = name => {
   // Home has restarted when the runner says so, and is locked if it has a passphrase.
   if (name.startsWith("restart-") && phrase) [locked, reloaded] = [corrupt !== "stays_open", false];
+  if (name.startsWith("controller-never-ready")) {
+    // The runner has checked the Home that came back by itself. With a passphrase it is locked, as after any start.
+    if (phrase && !returned) [returned, locked, reloaded] = [true, true, false];
+    return true;
+  }
   if (!name.startsWith("controller-")) return Boolean(markers.push(name));
   if (name === "controller-next-updated.json" && approvals >= nextFrom && phrase && !nextLocked) {
     [nextLocked, locked, reloaded] = [true, true, false];
@@ -4938,7 +5072,10 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
     aborted = false;
     throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
   },
-  on: (event, listener) => { check.equal(event, "framenavigated"); navigated = listener; },
+  on: (event, listener) => {
+    check(["framenavigated", "response", "requestfailed"].includes(event), event);
+    if (event === "framenavigated") navigated = listener;
+  },
   mainFrame: () => page, evaluate: async ask => {
     const question = String(ask).includes("#home-keys");
     if (question && cutLook) {
@@ -4993,7 +5130,7 @@ function journeyStates() {
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
 let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
-let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
+let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
   return states.length === 1 ? states[0] : states.shift();
@@ -5013,6 +5150,16 @@ const openDesktopAppWindow = async (_, target) => {
   }
   return {evaluate: (fn, args) => fn(args)};
 };
+// update-hop-kept.test.mjs tests this for real; here only that every step asks it, with an app that Home opened.
+const keptByUpdates = ({folder, request}) => ({
+  check: async (name, launch) => {
+    check.deepEqual([folder, request, locked, await launch("people")], ["contact", appRequest, false, "chat"]);
+    if (corrupt === "contact_lost" && rows.before) throw new Error(`Home lost the contact at ${name}`);
+    return {contact_sha256: "c".repeat(64), app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true};
+  },
+  message: async launch => { check.equal(await launch("chat-room"), "chat"); return {delivered: true, answered: true}; },
+});
+process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT = "contact";
 let trusted = [];
 const readFileSync = name => {
   check.equal(name, "publisher-request.json");
@@ -5030,6 +5177,7 @@ function browserApi(_, token, path, opts) {
     refusals++;
     return corrupt === "summary_open" ? {ok: true, status: 200, body: {}} : {ok: false, status: 423, body: {code: "home_locked"}};
   }
+  if (path === "/api/apps/home/launch") return {ok: true, status: 200, body: {route: "/apps/chat-room/#home_token=chat"}};
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
   // A status read after that export no longer shows the planted loss.
@@ -5079,6 +5227,25 @@ async function fetch(path, options) {
     const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
     return Response.json({available: true, accounts: [account, ...second]});
   }
+  if (path === "http://localhost:8090/api/apps/system/access/guest-registration") {
+    guests = JSON.parse(options.body).enabled;
+    return Response.json({guest_registration_enabled: guests});
+  }
+  if (path.startsWith("http://localhost:8090/api/apps/chat-room/")) {
+    check.equal(options.headers["x-elastos-home-token"], "chat");
+    const sent = JSON.parse(options.body);
+    if (path.endsWith("/session/start") && !messages.length) messages.push({seq: 1, body: "You are here"});
+    if (path.endsWith("/objects/send")) {
+      messages.push({seq: messages.length + 1, sender: "Owner", body: sent.body, created_at: 1700000000});
+      return Response.json(messages.at(-1));
+    }
+    const lost = rows.before && corrupt === "message_lost" ? 2 : 0;
+    const changed = rows.before && corrupt === "message_changed" ? messages.map(row => ({...row, body: "other"})) : messages;
+    return Response.json(path.endsWith("/poll") ? {objects: changed.slice(lost)} : {});
+  }
+  if (path === "http://localhost:8090/api/apps/system/summary") {
+    return Response.json({access: {guest_registration_enabled: guests && !(rows.before && corrupt === "guests_lost")}});
+  }
   if (String(path).startsWith("http://localhost:8090/api/")) {
     check.equal(options.redirect, "error");
     const body = JSON.parse(options.body);
@@ -5109,7 +5276,8 @@ async function fetch(path, options) {
 }
 const registration = /^Home did not register the terminal request$/;
 const delivery = /^Home did not deliver the approved terminal grant$/;
-const failures = {wallet_changed: /^Home changed the wallet account at rollback$/,
+const failures = {contact_lost: /^Home lost the contact at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
+  message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
@@ -5130,7 +5298,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
-  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
   [newPage, reloaded, nextLocked, later, refusals, trusted] = [false, false, false, 0, 0, []];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   [loading, cutOff, uncounted, aborted] = [false, false, 0, false];
@@ -5183,7 +5351,7 @@ for (const next of [false, true]) {
     [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, corrupt === "late" ? timeout + 1 : 2000];
     // System matches one poll before expiry. Signed Home finishes 1 ms after it.
     if (corrupt === "slow_verify") readyAt = timeout - 1000;
-    [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
+    [reads, writes, rows, appearance, doc, recoveryExports, guests, messages] = [0, 0, {}, null, null, 0, false, []];
     const fresh = {...updated(version), status:"Home is up to date.", offer:false};
     if (corrupt === "old_runtime") fresh.current_version = "2.0.2";
     if (corrupt === "old_install") fresh.installed_version = "2.0.2";
@@ -5219,23 +5387,38 @@ for (const next of [false, true]) {
     }
   }
 }
-for (const mode of ["cli", "system"]) {
+const comesBack = "The update could not start. Your previous release is ready. Check the update again.";
+for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesBack], ["system", "Another sentence."]]) {
+  process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY = neverReady;
+  returned = false;
   markers.length = 0;
   // Three crash retries come before the first cutover.
-  [nextFrom, dropAt] = [7, null];
+  [nextFrom, dropAt] = [neverReady ? 8 : 7, null];
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "1";
-  [phrase, approved, unlocks, locked, wallets] = [null, false, 0, false, 0];
+  [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
   [newPage, reloaded, nextLocked, later, refusals] = [false, false, false, 0, 0];
   [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
   const first = offer("new", "2.0.2", "3.0.0");
-  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
-    updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
-    {...kept, status:"install"}, offer("next"), updated("3.0.1"), offer("next")];
+  const broken = version => {
+    const seen = offer("never-ready", version);
+    return neverReady ? [seen, {...seen, installed_version: version, status: comesBack}] : [];
+  };
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first), ...broken("2.0.2"),
+    ...(neverReady ? [first] : []), updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
+    {...kept, status:"install"}, offer("next"), updated("3.0.1"),
+    ...broken("3.0.0"), offer("next")];
+  if (neverReady === "Another sentence.") {
+    states.length = 8;
+    await check.rejects(checkSystemUpdate(page, passkey), /System did not say that the release before is back/);
+    check.equal(rows["never-ready-first"], undefined);
+    continue;
+  }
   await checkSystemUpdate(page, passkey);
   check.deepEqual(Object.keys(rows), mode === "cli" ? ["before", "cli"]
-    : ["before", "rollback", "staging", "automatic", "cold", "cutover", "next", "undo", "crash"]);
+    : ["before", "rollback", "staging", "automatic", "cold", ...(neverReady ? ["never-ready-first"] : []), "cutover", "next", "undo",
+      ...(neverReady ? ["never-ready"] : []), "crash"]);
   check.equal(writes, 1);
   check.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
     ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
@@ -5550,6 +5733,40 @@ for (const mode of ["cli", "system"]) {
         self.assertEqual([argv for argv, _, _ in calls if argv == receipt["command"]], [receipt["command"]] * 2)
         if local_rehearsal is not None:
             self.assertEqual((receipt["proof_scope"], receipt["reference"]), ("local-rehearsal", local_rehearsal))
+
+    def test_programs_that_were_built_before_are_taken_as_they_are(self):
+        header = b"\xcf\xfa\xed\xfe" + (0x0100000c).to_bytes(4, "little") + b"\0" * 4 + (2).to_bytes(4, "little") + b"\0" * 16
+        published = self.root / "published-runtime"
+        published.write_bytes(header + b"published")
+        previous, _ = self.previous_release(published, "2.0.2")
+        programs = {name: self.root / ("built-" + name) for name in ("new", observer.CLI_SYSTEM_PHASE, observer.CLI_NEVER_READY)}
+        for name, path in programs.items():
+            path.write_bytes(header + name.encode())
+        says = {"old-version": "2.0.2", "new-version": "3.0.0"}
+        for wrong, message in ((None, None), ("new-version", "new Runtime exact version or bytes differ")):
+            destination, labels = self.root / ("inputs-" + str(wrong)), []
+
+            def command(manager, argv, env, cwd, label, timeout):
+                labels.append(label)
+                version = "3.0.0-dev" if label == wrong else says.get(label, "3.0.1")
+                (destination / (label + ".stdout")).write_text(f"elastos {version}\n")
+                (destination / (label + ".stderr")).write_bytes(b"")
+                return {"exit": 0}
+            with self.subTest(wrong=wrong), patch.dict(observer.os.environ, {"CI": "true", "GITHUB_ACTIONS": "true"}), \
+                 patch.object(observer.sys, "platform", "darwin"), patch.object(observer.platform, "machine", return_value="arm64"), \
+                 patch.object(observer.subprocess, "check_output", side_effect=lambda argv, **_: "" if argv[1] == "status" else "a" * 40 + "\n"), \
+                 patch.object(observer.shutil, "disk_usage", return_value=SimpleNamespace(total=100 * 1024**3, free=50 * 1024**3)), \
+                 patch.object(observer.CliProcesses, "command", command), \
+                 patch.object(observer.CliProcesses, "cleanup", return_value={"errors": []}), \
+                 (self.assertRaisesRegex(ValueError, message) if wrong else contextlib.nullcontext()):
+                receipt = observer.cli_build_hop(destination, None, previous, target_version="3.0.0", never_ready=True,
+                                                 programs=programs, shipped=True)
+            if wrong is None:
+                self.assertEqual(labels, ["old-version", "new-version", "next-version", "never-ready-version"])  # nothing was compiled
+                self.assertEqual(receipt["built_by"], observer.CLI_BUILT_BY)
+                self.assertEqual(receipt["command"], observer.CLI_BUILD_COMMAND)  # a Mac's own target needs no name
+                self.assertEqual([receipt[name]["sha256"] for name in programs], [observer.digest(path) for path in programs.values()])
+                self.assertEqual(receipt[observer.CLI_NEVER_READY]["planted"], list(observer.CLI_NEVER_READY_PLANT))
 
     def test_hop_builder_refuses_a_published_runtime_that_differs_from_its_pin_or_this_host(self):
         header = b"\xcf\xfa\xed\xfe" + (0x0100000c).to_bytes(4, "little") + b"\0" * 4 + (2).to_bytes(4, "little") + b"\0" * 16
@@ -6502,7 +6719,7 @@ class PreviousReleaseInstallTests(unittest.TestCase):
                 external[name] = {"install_path": "capsules/" + name, "platforms": {"*": signed}}
             else:
                 metadata = {"install_path": "capsules/" + name, "platforms": {"*": signed}}
-        for name in ("ipfs-provider", "localhost-provider", "object-provider", "wallet-provider", *observer.CLI_PROTECTED_PROVIDERS, "custody-provider"):
+        for name in ("ipfs-provider", "localhost-provider", *observer.CLI_DATA_PROVIDERS, *observer.CLI_PROTECTED_PROVIDERS, "custody-provider"):
             natives[name] = b"native " + name.encode()
             put((installed if name in home_components else optional) / "bin" / name, natives[name], 0o755)
             external[name] = {"install_path": "bin/" + name, "platforms": {self.PLATFORM: entry(
@@ -6592,7 +6809,7 @@ class PreviousReleaseInstallTests(unittest.TestCase):
         # generate-ci-hop republishes the exact signed metadata archive and qualifies each web capsule.
         self.assertEqual((previous / observer.CLI_LOCALHOST_METADATA).read_bytes(), fixture["archives"]["localhost-provider"])
         for name in observer.CLI_WEB_CAPSULES:
-            observer.cli_qualified_home(support, self.PLATFORM, name)
+            observer.cli_qualified_home(support, self.PLATFORM, name, True)
         self.assertEqual({name: (support / "bin" / name).read_bytes() for name in fixture["natives"]}, fixture["natives"])
         self.assertFalse((fixture["root"] / "home").exists())
 

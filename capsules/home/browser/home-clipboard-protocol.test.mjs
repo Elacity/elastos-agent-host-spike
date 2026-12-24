@@ -217,7 +217,7 @@ test("Library identifiers are bounded, write-only, and not arbitrary text", () =
   );
 });
 
-for (const target of ["people", "chat-room"]) {
+for (const target of ["chat-room"]) {
   test(`${target} can copy a bounded Profile DID but cannot read the clipboard`, () => {
     assert.equal(homeClipboardOperationAllowed(target, "profile.id", "write"), true);
     assert.equal(homeClipboardOperationAllowed(target, "profile.id", "read"), false);
@@ -227,6 +227,11 @@ for (const target of ["people", "chat-room"]) {
     assert.equal(homeClipboardOperationAllowed("browser", "profile.id", "write"), false);
   });
 }
+
+test("People has no page of its own, so it has no clipboard either", () => {
+  assert.equal(homeClipboardOperationAllowed("people", "profile.id", "write"), false);
+  assert.equal(homeClipboardOperationAllowed("people", "profile.id", "read"), false);
+});
 
 test("Custody identifiers and fingerprints are bounded and write-only", () => {
   const identifiers = [

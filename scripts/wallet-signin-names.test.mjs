@@ -60,22 +60,22 @@ test('Home and System load the current sign-in module graph after an update',asy
   ].map(path=>readFile(path,'utf8')));
   let imports=0;
   for(const source of sources)for(const match of source.matchAll(/from\s+['"]([^'"]*wallet-signin[^'"]*\.mjs[^'"]*)['"]/g)){
-    imports++;assert.match(match[1],/\?v=wallet-signin-2$/);
+    imports++;assert.match(match[1],/\?v=wallet-signin-4$/);
   }
   assert.ok(imports>10);
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
   const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  const frameVersion = 'home-frame-app-title-picker-media-4';
+  const frameVersion = 'home-sixth-1';
   const loadsFrame = (page, shell) =>
     page.includes(`./home-shell-host.js?v=${frameVersion}"`) &&
     shell.includes(`./home-frame.js?v=${frameVersion}"`);
-  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-app-title-picker-media-3');
+  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-app-title-picker-media-4');
   assert.equal(loadsFrame(homePage, host), true);
   assert.equal(loadsFrame(stale(homePage), host), false);
   assert.equal(loadsFrame(homePage, stale(host)), false);
-  assert.match(host,/shell-auth\.js\?v=home-sync202-2/);
-  assert.match(systemPage,/system\.js\?v=wallet-signin-2/);
+  assert.match(host,/shell-auth\.js\?v=home-sixth-1/);
+  assert.match(systemPage,/system\.js\?v=home-sixth-1/);
 });
 
 test('the browser fixture replaces the current Home entry module',async()=>{

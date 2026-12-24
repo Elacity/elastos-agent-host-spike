@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 process.env.ELASTOS_BROWSER_REMOTE_VZ_SOCKET_ROOT = "/tmp/evzlt";
@@ -652,4 +652,68 @@ test("one failed absence proof does not contaminate independent cleanup fields",
     "media_stream_bridge_absent",
   );
   assert.equal(proof.zero_owned_residue, true);
+});
+
+test("an ended launch is settled on both computers, or stays pending", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync("/tmp/evzse."));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const request = transportRequest(`${root}/e.sock`, `${root}/m.sock`, await availableTcpPort());
+  const authority = request.launch_request.transport_authority;
+  // The other computer is this one: the stand-in runs each command here.
+  const ssh = path.join(root, "ssh");
+  fs.writeFileSync(ssh, `#!/bin/bash
+for last; do :; done
+[[ " $* " == *" -N "* ]] && { sleep 600 & trap "kill $!; exit" TERM; wait; }
+eval "$last"
+`, { mode: 0o700 });
+  // The native program proves its part once nothing holds the profile.
+  const native = path.join(root, "data/bin/browser-vz-engine-supervisor");
+  fs.mkdirSync(path.dirname(native), { recursive: true });
+  fs.writeFileSync(native, `#!${process.execPath}
+const fs = require("node:fs"), request = JSON.parse(fs.readFileSync(0));
+const a = request.transport_authority, free = !fs.existsSync("${root}/left-writer");
+fs.writeFileSync("${root}/asked", JSON.stringify(request));
+const all = (keys, value) => Object.fromEntries(keys.split(" ").map(key => [key, value]));
+console.log(JSON.stringify({ schema: "elastos.browser.vz-launch-settlement/v1",
+  state: free ? "terminal_post_effect_cleanup" : "cleanup_pending", message: "native",
+  binding_hash: a.binding_hash, generation: a.generation, page_id: a.page_id, vm_id: a.vm_id,
+  stream_id: a.egress.stream_id, media_stream_id: a.media.stream_id,
+  effects: all("session_directory control_socket ordinary_stream_bridge media_stream_bridge turn_process supervisor_child vm", true),
+  absence: all("child_absent supervisor_child_absent control_socket_absent route_absent turn_listener_absent turn_relay_ports_absent ordinary_stream_bridge_absent media_stream_bridge_absent session_directory_absent vm_absent", free) }));
+`, { mode: 0o700 });
+  const connection = (binding) => {
+    const child = spawn(ssh, ["-o", `SendEnv=ELASTOS_VZ_${binding}`, "-N", "-L",
+      `127.0.0.1:${authority.turn.listen_port}:127.0.0.1:${authority.turn.listen_port}`, "vz-host"], { stdio: "ignore" });
+    t.after(() => child.kill("SIGKILL"));
+    return child;
+  };
+  const left = connection(authority.binding_hash.slice(7, 39));
+  // Another launch may have the same port by now. It is left alone.
+  const other = connection("f".repeat(32));
+  const ended = new Promise((resolve) => left.once("exit", resolve));
+  const settle = () => {
+    const result = spawnSync(process.execPath, [launcherPath], {
+      input: JSON.stringify({ schema: "elastos.browser.vz-launch-settle/v1", transport_authority: authority,
+        profile: { uri: "localhost://Users/alice/BrowserProfiles/default/profile.ext4", disk_path: "/here/BrowserProfiles/default/profile.ext4" } }),
+      encoding: "utf8", timeout: 60_000,
+      env: { ...process.env, ELASTOS_BROWSER_REMOTE_VZ_SSH: "vz-host", ELASTOS_BROWSER_REMOTE_VZ_SSH_BIN: ssh,
+        ELASTOS_BROWSER_REMOTE_VZ_DATA_DIR: path.join(root, "data"), ELASTOS_BROWSER_REMOTE_VZ_LOCAL_ROOT: `${root}/l`,
+        ELASTOS_BROWSER_REMOTE_VZ_ROOT: `${root}/s`, ELASTOS_BROWSER_REMOTE_VZ_SOCKET_ROOT: `${root}/lc`,
+        ELASTOS_BROWSER_REMOTE_VZ_REMOTE_SOCKET_ROOT: `${root}/rc` },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.binding_hash, authority.binding_hash);
+    return { state: receipt.state, stderr: result.stderr, receipt };
+  };
+  fs.writeFileSync(`${root}/left-writer`, "");
+  assert.equal(settle().state, "cleanup_pending");
+  await ended; // the ended launcher's own connection is gone
+  const asked = JSON.parse(fs.readFileSync(`${root}/asked`));
+  assert.equal(asked.profile.disk_path, `${root}/data/Users/alice/BrowserProfiles/default/profile.ext4`);
+  fs.unlinkSync(`${root}/left-writer`);
+  const done = settle();
+  assert.equal(done.state, "terminal_post_effect_cleanup", `${done.stderr}\n${JSON.stringify(done.receipt.absence)}`);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // an end would be noticed now
+  assert.equal(other.exitCode ?? other.signalCode, null, "another launch's connection was ended");
 });

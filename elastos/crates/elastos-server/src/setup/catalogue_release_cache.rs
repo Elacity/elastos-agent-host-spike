@@ -46,19 +46,46 @@ impl From<fs::Metadata> for FileState {
 }
 
 impl FileState {
-    /// The same folder with the same owner and access. Home writes its own files
+    /// How a file or folder differs from what a check saw.
+    pub(super) fn change(old: &Option<Self>, now: &Option<Option<Self>>) -> Option<&'static str> {
+        let (old, now) = match (old, now) {
+            (_, None) => return Some("unreadable"),
+            (None, Some(None)) => return None,
+            (None, Some(Some(_))) => return Some("new"),
+            (Some(_), Some(None)) => return Some("missing"),
+            (Some(old), Some(Some(now))) => (old, now),
+        };
+        if (old.dev, old.ino) != (now.dev, now.ino) {
+            Some("replaced")
+        } else if (old.mode, old.uid) != (now.mode, now.uid) {
+            Some("access")
+        } else if old.len != now.len {
+            Some("size")
+        } else {
+            (old != now).then_some("time")
+        }
+    }
+
+    /// How a folder's identity, owner or access differs. Home writes its own files
     /// in some folders above an input, which changes their times and nothing the
     /// check depends on. Every file the check reads keeps its full state.
-    pub(super) fn same_folder(old: &Option<Self>, now: &Option<Self>) -> bool {
-        match (old, now) {
-            (Some(old), Some(now)) => {
-                old.dev == now.dev
-                    && old.ino == now.ino
-                    && old.uid == now.uid
-                    && old.mode == now.mode
-            }
-            (None, None) => true,
-            _ => false,
+    pub(super) fn folder_change(
+        old: &Option<Self>,
+        now: &Option<Option<Self>>,
+    ) -> Option<&'static str> {
+        let (old, now) = match (old, now) {
+            (_, None) => return Some("unreadable"),
+            (None, Some(None)) => return None,
+            (None, Some(Some(_))) => return Some("new"),
+            (Some(_), Some(None)) => return Some("missing"),
+            (Some(old), Some(Some(now))) => (old, now),
+        };
+        if (old.dev, old.ino) != (now.dev, now.ino) {
+            Some("replaced")
+        } else if (old.mode, old.uid) != (now.mode, now.uid) {
+            Some("access")
+        } else {
+            None
         }
     }
 
@@ -114,20 +141,25 @@ impl ReleaseKey {
     }
 
     pub(super) fn is_current(&self) -> bool {
+        self.changed_input().is_none()
+    }
+
+    /// The first input that is no longer current, and how it differs.
+    pub(super) fn changed_input(&self) -> Option<(&PathBuf, &'static str)> {
         let publisher = publisher_release_head_path(&self.data);
-        self.inputs.iter().all(|(path, state)| {
-            let Some(current) = file_state(path) else {
-                return false;
-            };
+        self.inputs.iter().find_map(|(path, state)| {
+            let current = file_state(path);
             // Runtime creates its start lock and coordinates in the Home root
             // while the shell loads, and saves wallet, library and publisher
             // files in the folders above the publisher's release. Bind those
             // folders by identity and access mode. Each release input below
             // them keeps its full stamp.
-            if self.home_folder(path, &publisher) {
-                return FileState::same_folder(state, &current);
-            }
-            current == *state
+            let how = if self.home_folder(path, &publisher) {
+                FileState::folder_change(state, &current)
+            } else {
+                FileState::change(state, &current)
+            }?;
+            Some((path, how))
         })
     }
 }

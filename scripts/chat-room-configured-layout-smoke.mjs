@@ -374,7 +374,7 @@ function startServer(scenario) {
         response.writeHead(200, { "content-type":"application/javascript", "content-length":body.length });
         response.end(body); return;
       }
-      if (["/home-external-link.js", "/byte-format.js"].includes(url.pathname)) {
+      if (["/home-external-link.js", "/home-top-question.js", "/byte-format.js", "/yes-no-sheet.js"].includes(url.pathname)) {
         const body = await readFile(join(repoRoot, "capsules/home/browser", url.pathname.slice(1)));
         response.writeHead(200, { "content-type": "application/javascript" }); response.end(body); return;
       }
@@ -444,13 +444,6 @@ function startServer(scenario) {
               || event.data?.type !== "home:open-target" || event.data.target !== "people"
               || event.data.homeToken !== "test-token") return;
             window.fixtureOpenPeople.push(event.data);
-            const frame = document.createElement("iframe");
-            frame.title = "People";
-            frame.sandbox = "allow-forms allow-scripts";
-            frame.style = "position:fixed;inset:0;width:100%;height:100%;background:white";
-            const query = new URLSearchParams({ ...event.data.query, home_origin: location.origin });
-            frame.src = "/apps/people/?" + query + "#home_token=test-token";
-            document.body.append(frame);
           });
         </script>` : "";
         const sharedHost = ["shared-file-via-home", "community-attach"].includes(scenario) ? `
@@ -514,29 +507,6 @@ function startServer(scenario) {
           "content-length": body.length,
           "content-type": "text/html; charset=utf-8",
         });
-        response.end(body);
-        return;
-      }
-      if (didLinkScenario && url.pathname.startsWith("/api/apps/people/")) {
-        if (request.method === "POST") {
-          trace.contactRequests += 1;
-          return json(response, { error: "Unexpected automatic contact request" }, 400);
-        }
-        return json(response, {
-          profile_id: "did:key:z6MkLocal",
-          identity: { profile: { display_name: "Local Profile" },
-            profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } },
-          people: { contacts: [] }, discovery: {},
-        });
-      }
-      if (didLinkScenario && url.pathname.startsWith("/apps/people/")) {
-        const relative = url.pathname === "/apps/people/" ? "index.html" : url.pathname.slice("/apps/people/".length);
-        const root = join(repoRoot, "capsules/people/browser");
-        const path = resolve(root, relative);
-        assert(path.startsWith(`${root}/`), "invalid People asset path");
-        const body = await readFile(path);
-        response.writeHead(200, { "access-control-allow-origin": "null", "content-length": body.length,
-          "content-type": { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" }[extname(path)] });
         response.end(body);
         return;
       }
@@ -1029,20 +999,15 @@ async function runScenario(scenario) {
         assert(await link.getAttribute("href") === null, "DID link can navigate Chat");
         if (mode === "Community") await link.click();
         else { await link.focus(); await link.press("Enter"); }
-        const handle = await page.waitForSelector('iframe[title="People"]');
-        const people = await handle.contentFrame();
-        await people.waitForFunction(did => {
-          const input = document.querySelector("#add-contact-id");
-          return input?.value === did && document.activeElement === input;
-        }, did);
-        assert(await people.locator("#add-contact-form").isVisible(), "People did not open Add by DID");
+        // People takes it from here: capsules/people/src/tests.rs,
+        // an_id_from_another_app_waits_for_the_persons_press.
+        await page.waitForFunction((count) => window.fixtureOpenPeople.length === count, mode === "Community" ? 1 : 2);
         assert(trace.contactRequests === 0, "Opening a DID sent a contact request");
         const messages = await page.evaluate(() => window.fixtureOpenPeople);
         const message = messages.at(-1);
         assert(message.type === "home:open-target" && message.target === "people" && message.homeToken === "test-token"
           && message.query.did === did && Object.keys(message.query).length === 1,
           "DID launch changed its parameter", messages);
-        await handle.evaluate(node => node.remove());
       }
       assert((await page.evaluate(() => window.fixtureOpenPeople.length)) === 2, "DID activation asked Home twice");
       return;
@@ -1882,9 +1847,9 @@ async function runScenario(scenario) {
         });
       });
       await frame.locator("#participant-card-copy").click();
-      await frame.waitForFunction(() => document.querySelector("#participant-card-state").textContent === "DID could not be copied. Try again.");
+      await frame.waitForFunction(() => document.querySelector("#participant-card-state").textContent === "ID could not be copied. Try again.");
       await frame.locator("#participant-card-copy").click();
-      await frame.waitForFunction(() => document.querySelector("#participant-card-state").textContent === "DID copied.");
+      await frame.waitForFunction(() => document.querySelector("#participant-card-state").textContent === "ID copied.");
       const copies = await page.evaluate(() => window.didCopies);
       assert(trace.profileCopies === 2 && copies.length === 2
         && copies.every(item => item.text === "did:key:zFixtureFriend" && item.purpose === "profile.id"), "Copy DID bypassed Home", copies);

@@ -1471,16 +1471,34 @@ pub(crate) async fn start_carrier_plane(
     data_dir: &Path,
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
+    module: Option<Arc<elastos_server::carrier::module_link::ModuleLink>>,
 ) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
-    let carrier_node = elastos_server::carrier::start_carrier_node_with_registry_bound(
-        signing_key,
-        did,
-        data_dir.to_path_buf(),
-        Some(Arc::downgrade(provider_registry)),
-        bind_addr,
-        community_bootstrap_node_ids,
-    )
-    .await?;
+    let registry = Some(Arc::downgrade(provider_registry));
+    let home = data_dir.to_path_buf();
+    let carrier_node = match module {
+        Some(link) => {
+            elastos_server::carrier::start_carrier_node_over_module(
+                signing_key,
+                did,
+                home,
+                registry,
+                link,
+                community_bootstrap_node_ids,
+            )
+            .await?
+        }
+        None => {
+            elastos_server::carrier::start_carrier_node_with_registry_bound(
+                signing_key,
+                did,
+                home,
+                registry,
+                bind_addr,
+                community_bootstrap_node_ids,
+            )
+            .await?
+        }
+    };
     provider_registry
         .set_carrier_invoker(Arc::new(
             elastos_server::carrier::CarrierProviderInvoker::with_carrier_node_and_registry(
@@ -1875,7 +1893,9 @@ async fn setup_server_infrastructure_impl(
                     match object_bridge.await {
                         Ok(bridge) => {
                             let object_provider =
-                                elastos_server::library::installed_object_provider(bridge);
+                                elastos_server::library::installed_object_provider(
+                                    bridge, &data_dir,
+                                );
                             if let Err(e) = provider_registry
                                 .register_sub_provider("object", object_provider)
                                 .await
@@ -2567,6 +2587,22 @@ async fn setup_server_infrastructure_impl(
     let start_carrier = async {
         let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
         let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
+        // The owner's own choice, or the built-in connection. Never both.
+        let module = if elastos_server::connection_module::is_chosen(&data_dir) {
+            let own = carrier_signing_key.verifying_key().to_bytes();
+            let made;
+            let runtime = match runtime {
+                Some(runtime) => Ok(runtime),
+                None => {
+                    made = crate::create_runtime(data_dir.join("storage")).await;
+                    made.as_ref()
+                        .map_err(|error| anyhow::anyhow!("Home cannot check the module: {error}"))
+                }
+            };
+            Some(elastos_server::connection_module::open_chosen(runtime, &data_dir, own).await)
+        } else {
+            None
+        };
         tracing::info!("collaboration startup: starting Carrier");
         match start_carrier_plane(
             &provider_registry,
@@ -2575,6 +2611,7 @@ async fn setup_server_infrastructure_impl(
             &data_dir,
             carrier_bind_addr,
             &bootstrap_node_ids,
+            module,
         )
         .await
         {
@@ -4710,15 +4747,20 @@ fn main() {
         // The signed source names this path. Canonicalize it so the release
         // record and the start-time check name the same file.
         let data_dir = fs::canonicalize(&data_dir).unwrap();
+        let binary = install_did_probe(temp.path(), &data_dir);
+        (temp, data_dir, binary)
+    }
+
+    fn install_did_probe(scratch: &Path, data_dir: &Path) -> PathBuf {
         let bin = data_dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let binary = bin.join("did-provider");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let source = temp.path().join("did-probe.rs");
+            let source = scratch.join("did-probe.rs");
             let text = include_str!("../tests/fixtures/did_confined_probe.rs").replace(
                 "@@ROOT@@",
-                &fs::canonicalize(&data_dir)
+                &fs::canonicalize(data_dir)
                     .unwrap()
                     .join("did")
                     .to_string_lossy(),
@@ -4772,8 +4814,130 @@ fn main() {
         )
         .unwrap();
         #[cfg(unix)]
-        sign_test_home(&data_dir);
-        (temp, data_dir, binary)
+        sign_test_home(data_dir);
+        binary
+    }
+
+    /// Home as `elastos gateway` runs it, with Community on and one confined
+    /// helper. The end of the process waits for every helper, so a service that
+    /// kept the helpers would keep Home.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn a_home_with_community_ends_by_itself_and_leaves_no_helper() {
+        const CHILD: &str = "ELASTOS_HOME_WITH_COMMUNITY";
+        const TEST: &str =
+            "server_infra::tests::a_home_with_community_ends_by_itself_and_leaves_no_helper";
+        let runtime = || tokio::runtime::Runtime::new().unwrap();
+        if std::env::var_os(CHILD).is_some() {
+            elastos_server::tls_provider::install_process_provider().unwrap();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .init();
+            let home = crate::gateway_entry::run_gateway("127.0.0.1:0".into(), false, None, None);
+            runtime().block_on(home).unwrap();
+            return;
+        }
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data) = fence_grant_free_home();
+        let data = fs::canonicalize(data).unwrap();
+        let scratch = fs::canonicalize(scratch.path()).unwrap();
+        let program = data.join("runtime");
+        crate::test_support::copy_program(&std::env::current_exe().unwrap(), &program, 0o755);
+        install_did_probe(&scratch, &data);
+        write_community_network(&scratch, &data, runtime());
+        let log = scratch.join("home.log");
+        let output = fs::File::create(&log).unwrap();
+        let mut child = Command::new(&program);
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("ELASTOS_CARRIER_NETWORK", "direct")
+            .env("ELASTOS_CARRIER_MDNS", "0")
+            .env(CHILD, "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output);
+        struct Ended(std::process::Child);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Ended(child.spawn().unwrap());
+        let home = i32::try_from(child.0.id()).unwrap();
+        let said = || fs::read_to_string(&log).unwrap();
+        let mut within = |limit: u64, done: &dyn Fn(Option<i32>) -> bool| {
+            let asked = std::time::Instant::now();
+            loop {
+                let ended = child.0.try_wait().unwrap();
+                if done(ended.map(|status| status.code().unwrap_or(-1))) {
+                    return;
+                }
+                assert!(
+                    ended.is_none() && asked.elapsed() < Duration::from_secs(limit),
+                    "after {:?}, ended {ended:?}: {}",
+                    asked.elapsed(),
+                    said()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        within(60, &|_| said().contains("Cache is unbounded"));
+        assert!(said().contains("background workers started"), "{}", said());
+        let helper: i32 = fs::read_to_string(data.join("did/child.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 asks only whether the process is there.
+        let helper_runs = || unsafe { libc::kill(helper, 0) } == 0;
+        assert!(helper_runs());
+        // SAFETY: the child is not reaped yet, so the number is still its own.
+        assert_eq!(unsafe { libc::kill(home, libc::SIGTERM) }, 0);
+        within(20, &|ended| ended == Some(0));
+        assert!(!helper_runs(), "the helper outlived Home: {}", said());
+    }
+
+    /// The network file a person gets with Community, made by its own commands.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn write_community_network(scratch: &Path, data: &Path, runtime: tokio::runtime::Runtime) {
+        use elastos_server::collaboration_config::{
+            run_collaboration_config_command as run, CollaborationConfigCommand as Network,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let node = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let ticket = serde_json::to_vec(&serde_json::json!({
+            "topic": null, "endpoints": [iroh::EndpointAddr::from(node)],
+        }))
+        .unwrap();
+        let ticket = data_encoding::BASE32_NOPAD.encode(&ticket);
+        let peer = scratch.join("bootstrap.json");
+        let bytes = serde_json::json!({
+            "node_id": node.to_string(), "connect_ticket": ticket.to_ascii_lowercase(),
+        });
+        fs::write(&peer, serde_json::to_vec(&bytes).unwrap()).unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+        let key = scratch.join("authority.key");
+        runtime
+            .block_on(run(Network::CreateAuthorityKey { key: key.clone() }))
+            .unwrap();
+        runtime
+            .block_on(run(Network::GenerateInitial {
+                authority_key: key,
+                network_id: "ci.one-home".into(),
+                conversation_id: "community".into(),
+                bootstrap_peer: peer,
+                output: data.join("collaboration-network-v1.json"),
+            }))
+            .unwrap();
     }
 
     #[cfg(any(
@@ -15249,8 +15413,11 @@ fn main() {
             .unwrap()
         };
         let runtime = data_dir.join("runtime");
-        let runtime_bytes = b"fixture runtime";
-        fs::write(&runtime, runtime_bytes).unwrap();
+        // A test that runs Home has put its own program there.
+        if !runtime.exists() {
+            fs::write(&runtime, b"fixture runtime").unwrap();
+        }
+        let runtime_bytes = fs::read(&runtime).unwrap();
         // These native rows use fixture bytes in place of published artifacts.
         // A real signed release carries a signed capsule record for each
         // native provider the Home starts. Sign that row without requiring a
@@ -15327,7 +15494,7 @@ fn main() {
                 "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
                 "capsule_records": v1, "capsule_records_v2": v2,
                 "platforms": {(elastos_server::update::detect_release_platform()): {
-                    "binary": descriptor(runtime_bytes), "components": descriptor(&components)
+                    "binary": descriptor(&runtime_bytes), "components": descriptor(&components)
                 }}
             }),
             "elastos.release.v1",

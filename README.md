@@ -33,9 +33,8 @@ network and file read and write except the paths that profile names. Linux
 x86_64 and aarch64 attach a seccomp filter to the model command: the filter
 allows Unix sockets for the private local engine path and refuses Internet
 sockets. Another Linux architecture refuses that start. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+also runs as a native host process. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
 Passkeys control sign-in; stored data and keys remain accessible to the Runtime

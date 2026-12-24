@@ -1,4 +1,4 @@
-import {walletConnectorId,walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-2';
+import {walletConnectorId,walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-4';
 // Home owns ceremonies. Signatures, secrets and retry bodies live in this tab only.
 export function walletBrowserSecret() {
   return [...crypto.getRandomValues(new Uint8Array(32))].map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -20,6 +20,7 @@ export function walletSigninError(error, action) {
   if(error?.code === 'wallet-unavailable') return 'Open the wallet with this account, then try again.';
   if(error?.code === 'payment-pending')return 'Finish or check the payment in Wallet, then select Try again.';
   if(error?.code === 'walletconnect_internet_off') return action === 'signin' ? 'Choose another way to sign in.' : 'Allow WalletConnect internet access in Inbox to continue.';
+  if(error?.code === 'walletconnect_update_finishing') return `WalletConnect continues when the update finishes.${action === 'signin' ? ' Choose another way to sign in.' : ''}`;
   if(error?.code === 'permission-cleanup') return action === 'signin' ? 'Choose another way to sign in.' : 'Choose Finish disconnecting in Inbox before you allow internet access again.';
   if(error?.code === 'permission' && action==='signin')return 'Choose another way to sign in.';
   if(error?.code === 'permission') return 'Allow WalletConnect internet access in Inbox, then select Try again.';
@@ -164,7 +165,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
   }
   function fail(current,error) {
     if(!live(current))return;
-    show('error',{message:walletSigninError(error,state.action),refresh:error?.status===409 && state.action!=='signin',walletconnectOff:error?.code==='walletconnect_internet_off'});
+    show('error',{message:walletSigninError(error,state.action),refresh:error?.status===409 && state.action!=='signin',walletconnectOff:['walletconnect_internet_off','walletconnect_update_finishing'].includes(error?.code)});
     run=null;clearTimeout(timer);void clear(current);
   }
   function unknown(current) {
@@ -175,7 +176,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       current.rechecks=(current.rechecks||0)+1;
       timer=setTimeout(()=>{if(live(current))void reconcile(current);},delay);
     }
-    show('unknown',{message:state.action==='signin'?'Home has not confirmed sign-in; select Check again.':'Home has not confirmed the change; select Check again.'});
+    show('unknown',{message:state.action==='signin'?'Home has not confirmed sign-in; select Check again.':'Home is still checking.'});
   }
   async function reconcile(current) {
     if(!live(current) || current.effect==='dispatched' || current.reading)return;
@@ -195,7 +196,8 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
         && list.open_changes.every(id=>typeof id==='string'&&id.length<=256)
         && !list.open_changes.includes(current.ceremony.ceremony_id)) {
         current.effect='not-applied';clearTimeout(timer);run=null;stopLocal(current);
-        show('error',{message:current.refusal||'Home did not save this change.',refresh:Boolean(current.refusal)});
+        if(current.cancelRequested){show('closed');void clear(current);}
+        else show('error',{message:current.refusal||'Home did not save this change.',refresh:Boolean(current.refusal)});
       } else unknown(current);
     } catch { if(live(current))unknown(current); }
     finally {current.reading=false;}
@@ -288,7 +290,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
         else show('approval',{message:'Home could not confirm your passkey; select Use passkey or Cancel.'});
       }
     },
-    async retry() { if(run && state.stage==='unknown')try{if(state.action==='signin')await complete(run);else await reconcile(run);}catch(error){fail(run,error);} },
+    async retry() { if(run && state.stage==='unknown')try{run.cancelRequested=false;if(state.action==='signin')await complete(run);else await reconcile(run);}catch(error){fail(run,error);} },
     async sessionEnded() {
       const current=run;
       if(!current || state.action!=='remove' || current.effect==='open' || state.method?.proof_binding_id!==state.sessionMethodId)return false;
@@ -296,6 +298,24 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       const result={status:'removed',proof_binding_id:state.method.proof_binding_id,sign_in_enabled:false};
       show('done',{result});await onComplete(result,state.action);return true;
     },
-    async cancel() { if(run && state.action!=='signin' && run.effect!=='open')return;const current=run;run=null;clearTimeout(timer);show('closed');await clear(current); },
+    async cancel() {
+      const current=run;
+      if(current && state.action!=='signin' && current.effect!=='open') {
+        current.cancelRequested=true;
+        current.wallet?.close?.();
+        show('unknown',{message:'Home is still checking.'});
+        if(current.effect==='unknown')await reconcile(current);
+        return;
+      }
+      run=null;clearTimeout(timer);show('closed');await clear(current);
+    },
+    // The person changed or Home locked. A change already sent is neither
+    // cancelled nor read again; an open question is withdrawn.
+    retire() {
+      const current=run;run=null;clearTimeout(timer);state={stage:'closed'};
+      if(!current)return;
+      if(current.effect==='open')return clear(current);
+      stopLocal(current);
+    },
   };
 }

@@ -26,7 +26,7 @@ thread_local! {
     static CLIENT: RefCell<RuntimeClient> = RefCell::new(RuntimeClient::new());
 }
 
-const COMMAND_CONTRACT_JSON: &str = include_str!("../browser/commands.json");
+const COMMAND_CONTRACT_JSON: &str = include_str!("commands.json");
 const TUI_TAB_ROW: u16 = 1;
 const DESCRIPTOR_AUTHORITY_COPY: &str = "descriptors are declared capabilities, not grants";
 const TUI_FOOTER_TEXT: &str =
@@ -364,10 +364,7 @@ struct CommandContract {
 struct TerminalContract {
     renderer: Option<String>,
     transport: Option<String>,
-    transport_scope: Option<String>,
     input: Option<String>,
-    pty: Option<String>,
-    xterm: Option<String>,
     entrypoint: Option<String>,
 }
 

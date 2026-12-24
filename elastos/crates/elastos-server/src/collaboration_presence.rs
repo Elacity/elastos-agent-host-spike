@@ -880,6 +880,23 @@ impl CollaborationPresenceSnapshotRecord {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_named(
+        sender_profile_did: &str,
+        display_name: &str,
+        handle: Option<&str>,
+        last_seen_at: u64,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            sender_profile_did: sender_profile_did.to_string(),
+            display_name: display_name.to_string(),
+            handle: handle.map(str::to_string),
+            last_seen_at,
+            expires_at,
+        }
+    }
+
     pub fn sender_profile_did(&self) -> &str {
         &self.sender_profile_did
     }

@@ -58,6 +58,10 @@ const MAX_APPROVAL_REQUEST_TTL_SECS: u64 = 30 * 60;
 const MAX_APPROVAL_PAYLOAD_BYTES: usize = 32 * 1024;
 const MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL: usize = 100;
 const MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL: usize = 100;
+/// How many of them sites can hold, which ask through Browser. The others stay
+/// free for the person's own payments and for apps.
+const MAX_ACTIVE_SITE_REQUESTS_PER_PRINCIPAL: usize = 80;
+const SITE_REQUEST_ACTOR: &str = "browser";
 const MAX_BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
 const MAX_EFFECTFUL_LIFECYCLE_HISTORY: usize = 512;
 const MANAGED_EVM_PROOF_TYPE: &str = "managed_evm";
@@ -420,7 +424,8 @@ impl WalletProvider {
         let now = now_ts();
         let mut store = prune_store(store, now);
         let pre_v2_approvals_rejected = reject_pre_v2_pending_approvals(&mut store, now);
-        if pre_v2_approvals_rejected > 0 {
+        let ended_with_account = end_requests_of_removed_accounts(&mut store, now);
+        if pre_v2_approvals_rejected + ended_with_account > 0 {
             if let Err(err) = save_store(&store_path, &store) {
                 return Response::error("storage_error", err);
             }

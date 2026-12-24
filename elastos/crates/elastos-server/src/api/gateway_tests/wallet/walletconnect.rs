@@ -73,6 +73,7 @@ struct Fixture {
     connector: String,
     inbox: String,
     home: String,
+    system: String,
     addr: String,
     calls: Arc<AtomicUsize>,
     pings: Arc<AtomicUsize>,
@@ -213,6 +214,7 @@ impl Fixture {
             connector,
             inbox,
             home: owner.home_token,
+            system: owner.system_token,
             addr,
             calls,
             pings,
@@ -233,7 +235,12 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let origin = "null";
+        // Home's own page starts a sign-in; every other caller here is an opaque frame.
+        let origin = if path.starts_with("/api/auth/wallet") {
+            format!("http://{}", self.addr)
+        } else {
+            "null".into()
+        };
         let revision = require_carried_home_launch_token(
             self.data.path(),
             token,
@@ -350,6 +357,16 @@ impl Fixture {
             Message::Text("{\"ready\":true}".into())
         );
         socket
+    }
+    async fn wait_for_heartbeat(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.pings.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WalletConnect relay heartbeat did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -1581,6 +1598,380 @@ async fn walletconnect_opaque_relay_redeems_once_and_rechecks_launch() {
 }
 
 #[tokio::test]
+async fn walletconnect_relay_closes_after_sign_out() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let mut socket = f.ready().await;
+    f.wait_for_heartbeat().await;
+    let signed_out = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header(HOST, f.addr.as_str())
+                .header("origin", format!("http://{}", f.addr))
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("http://{}/home/", f.addr))
+                .header("x-elastos-home-token", &f.home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status(), StatusCode::OK);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+}
+
+async fn second_session_connector(f: &Fixture) -> (String, String) {
+    let owner = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    );
+    let other_context = HomeLaunchTokenContext::resolved(
+        crate::auth::ResolvedPrincipalRoot::resolve(
+            f.data.path(),
+            &crate::api::gateway::home_launch_auth_data_dir(f.data.path()),
+            owner.home_launch_context().principal_id(),
+        )
+        .unwrap(),
+        format!("auth:{}", uuid_like_token()),
+        owner
+            .home_launch_context()
+            .proof_binding_id()
+            .map(ToString::to_string),
+        format!("grant:{}", uuid_like_token()),
+    );
+    crate::auth::store_session_grant(
+        f.data.path(),
+        AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: other_context.grant_id.clone(),
+            session_id: other_context.session_id.clone(),
+            principal_did: None,
+            principal_id: owner.home_launch_context().principal_id().to_string(),
+            proof_binding_id: owner
+                .home_launch_context()
+                .proof_binding_id()
+                .unwrap()
+                .to_string(),
+            issued_at: crate::auth::now_ts(),
+            expires_at: crate::auth::now_ts() + 3600,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        },
+    )
+    .unwrap();
+    let connector = issue_home_projection_launch_token_with_context(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &other_context,
+    )
+    .unwrap();
+    (other_context.session_id, connector)
+}
+
+async fn ready_connector(
+    f: &Fixture,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut socket = f.connect(token, RELAY).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Text("{\"ready\":true}".into())
+    );
+    socket
+}
+
+#[tokio::test]
+async fn walletconnect_relay_sign_out_closes_only_that_session() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let mut first = f.ready().await;
+    let (_other_session, other_connector) = second_session_connector(&f).await;
+    let mut second = ready_connector(&f, &other_connector).await;
+    f.wait_for_heartbeat().await;
+    let signed_out = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header(HOST, f.addr.as_str())
+                .header("origin", format!("http://{}", f.addr))
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("http://{}/home/", f.addr))
+                .header("x-elastos-home-token", &f.home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status(), StatusCode::OK);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), first.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), second.next())
+            .await
+            .is_err(),
+        "sign-out closed another session's WalletConnect relay"
+    );
+}
+
+#[tokio::test]
+async fn walletconnect_relay_session_revoke_closes_only_that_session() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let mut first = f.ready().await;
+    let (_other_session, other_connector) = second_session_connector(&f).await;
+    let mut second = ready_connector(&f, &other_connector).await;
+    f.wait_for_heartbeat().await;
+    let session_id = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    )
+    .home_launch_context()
+    .session_id()
+    .to_string();
+    let revoked = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/auth/sessions/{session_id}/revoke"))
+                .header(HOST, f.addr.as_str())
+                .header("origin", format!("http://{}", f.addr))
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("http://{}/home/", f.addr))
+                .header("x-elastos-home-token", &f.home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), first.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), second.next())
+            .await
+            .is_err(),
+        "session revoke closed another session's WalletConnect relay"
+    );
+}
+
+#[tokio::test]
+async fn walletconnect_relay_passkey_revoke_closes_every_session() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let mut first = f.ready().await;
+    let (_other_session, other_connector) = second_session_connector(&f).await;
+    let mut second = ready_connector(&f, &other_connector).await;
+    f.wait_for_heartbeat().await;
+    let owner = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    );
+    let proof_binding_id = owner
+        .home_launch_context()
+        .proof_binding_id()
+        .unwrap()
+        .to_string();
+    let principal_id = owner.home_launch_context().principal_id().to_string();
+    let other = passkey_authority_with_name_role_credential(
+        f.data.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "walletconnect-relay-remove-other-admin",
+    );
+    let removal = json!({
+        "proof_binding_id": proof_binding_id,
+        "account_id": principal_id,
+        "remove_account": true,
+    });
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        f.data.path(),
+        &other.system_token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &removal,
+    )
+    .unwrap();
+    let revoked = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/auth/passkeys/{proof_binding_id}/revoke"))
+                .header(HOST, f.addr.as_str())
+                .header("origin", "null")
+                .header("x-elastos-home-token", &other.system_token)
+                .header("x-elastos-step-up-token", step_up)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"remove_account": true, "account_id": principal_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = revoked.status();
+    let body = axum::body::to_bytes(revoked.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), first.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), second.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+}
+
+#[tokio::test]
+async fn walletconnect_relay_closes_after_session_revoke() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let mut socket = f.ready().await;
+    f.wait_for_heartbeat().await;
+    let session_id = runtime_wallet_authority_for_app_token(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &f.connector,
+    )
+    .home_launch_context()
+    .session_id()
+    .to_string();
+    let revoked = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/auth/sessions/{session_id}/revoke"))
+                .header(HOST, f.addr.as_str())
+                .header("origin", format!("http://{}", f.addr))
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("http://{}/home/", f.addr))
+                .header("x-elastos-home-token", &f.home)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+}
+
+#[tokio::test]
+async fn walletconnect_relay_closes_after_passkey_revoke() {
+    let f = Fixture::new().await;
+    f.allow().await;
+    let other = passkey_authority_with_name_role_credential(
+        f.data.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "walletconnect-relay-revoke-other",
+    );
+    let other_connector = projection_launch_token_for_authority_context(
+        f.data.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &other,
+    );
+    let mut socket = f.connect(&other_connector, RELAY).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Text("{\"ready\":true}".into())
+    );
+    f.wait_for_heartbeat().await;
+    let removal = json!({
+        "proof_binding_id": other.proof_binding_id,
+        "account_id": other.principal_id,
+        "remove_account": true,
+    });
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        f.data.path(),
+        &f.system,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &removal,
+    )
+    .unwrap();
+    let revoked = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/auth/passkeys/{}/revoke",
+                    other.proof_binding_id
+                ))
+                .header(HOST, f.addr.as_str())
+                .header("origin", "null")
+                .header("x-elastos-home-token", &f.system)
+                .header("x-elastos-step-up-token", step_up)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"remove_account": true, "account_id": other.principal_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = revoked.status();
+    let body = axum::body::to_bytes(revoked.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_))) | None
+    ));
+}
+
+#[tokio::test]
 async fn walletconnect_caps_unadmitted_opaque_sockets_and_recovers() {
     let f = Fixture::new().await;
     let mut sockets = Vec::new();
@@ -1879,6 +2270,7 @@ async fn walletconnect_turn_off_keeps_cleanup_retry_in_its_inbox_entry() {
     let context = runtime_wallet_authority_for_app_token(f.data.path(), INBOX_CAPSULE_ID, &f.inbox)
         .home_launch_context();
     assert!(gateway_walletconnect::notification(&f.state, &context)
+        .await
         .unwrap()
         .action_ref
         .is_some());
@@ -1895,6 +2287,7 @@ async fn walletconnect_turn_off_keeps_cleanup_retry_in_its_inbox_entry() {
         StatusCode::OK
     );
     assert!(gateway_walletconnect::notification(&f.state, &context)
+        .await
         .unwrap()
         .action_ref
         .is_none());
@@ -2181,4 +2574,204 @@ async fn walletconnect_one_grant_turn_off_closes_real_signin_relay() {
         Some(Ok(Message::Close(_))) | None
     ));
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+const SAVED_KEY: &str = r#"{"key":"session","value":"fixture"}"#;
+
+/// A Home whose owner allowed WalletConnect before the update, as 2.0.2 saved it.
+async fn saved_walletconnect_permission(name: &str) -> (Fixture, PathBuf) {
+    use crate::saved_permission::fixture;
+    let data = tempfile::Builder::new()
+        .prefix("wc-")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
+        .unwrap();
+    fixture::write_signing_key(data.path());
+    let f = Fixture::with_data(data).await;
+    let owner = crate::auth::list_passkey_principals(f.data.path())
+        .unwrap()
+        .remove(0);
+    let path = f
+        .data
+        .path()
+        .join("ElastOS/SystemServices/WalletConnect/internet.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        json!({"status":"granted","id":"answered-before-the-update","at":1_700_000_000,
+            "principal":owner.principal_id,"proof":owner.proof_binding_id,
+            "capability":fixture::saved(name),"cleanup_pending":false})
+        .to_string(),
+    )
+    .unwrap();
+    (f, path)
+}
+
+impl Fixture {
+    /// The connector saves its session. It needs the owner's permission.
+    async fn saves_a_session(&self) -> (StatusCode, Value) {
+        self.route(
+            &self.connector,
+            STORAGE,
+            Some(serde_json::from_str(SAVED_KEY).unwrap()),
+        )
+        .await
+    }
+
+    /// What Inbox says about the saved permission. The owner can turn it off there.
+    async fn inbox_says(&self) -> String {
+        let (_, summary) = self
+            .route(&self.inbox, "/api/apps/inbox/summary", None)
+            .await;
+        let entries = summary["notifications"]["entries"].as_array().unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry["id"] == "walletconnect-internet:permission")
+            .unwrap();
+        assert_eq!(
+            entry["action_ref"]["action_id"],
+            "walletconnect-internet-turn-off:answered-before-the-update"
+        );
+        entry["body"].as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn walletconnect_goes_on_with_the_permission_given_before_the_update() {
+    use elastos_runtime::capability::CapabilityToken;
+    let (f, path) = saved_walletconnect_permission("walletconnect").await;
+    let old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // Someone signs in with a wallet: nobody has opened Wallet before that.
+    gateway_walletconnect::preflight(&f.state, true, None, None, None)
+        .await
+        .unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(
+        f.saves_a_session().await,
+        (StatusCode::OK, json!({"session":"fixture"}))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), after, "saved once");
+
+    let mut record: Value = serde_json::from_slice(&after).unwrap();
+    let token = CapabilityToken::from_base64(record["capability"].as_str().unwrap()).unwrap();
+    assert_eq!(token.version(), CapabilityToken::CURRENT_VERSION);
+    assert_eq!(token.capsule(), old["principal"]);
+    record["capability"] = old["capability"].clone();
+    assert_eq!(record, old, "only the token changes");
+
+    // The owner can still turn it off, and then it stays off.
+    let (_, grant) = f.route(&f.inbox, INTERNET, None).await;
+    f.answer(&grant, true).await;
+    assert_eq!(
+        f.saves_a_session().await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"error":"walletconnect_internet_off"})
+        )
+    );
+    let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["status"], "revoked");
+}
+
+#[tokio::test]
+async fn walletconnect_permission_waits_while_an_update_can_go_back() {
+    let (f, path) = saved_walletconnect_permission("walletconnect").await;
+    let before = std::fs::read(&path).unwrap();
+    let update = crate::saved_permission::fixture::update_in_progress(f.data.path());
+    assert_eq!(f.saves_a_session().await.0, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(update);
+    assert_eq!(f.saves_a_session().await.0, StatusCode::OK);
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn walletconnect_says_that_it_continues_when_the_update_finishes() {
+    const WAITS: &str = "WalletConnect continues when the update finishes.";
+    const WORKS: &str = "WalletConnect can use the internet for wallet connections and sign-in.";
+    let (f, _) = saved_walletconnect_permission("walletconnect").await;
+    let begin = json!({"action":"add","connector":"wallet-walletconnect","address":"",
+        "chain_id":20,"browser_secret":"11".repeat(32)});
+    let refused = |code: &str| (StatusCode::FORBIDDEN, json!({ "error": code }));
+
+    let update = crate::saved_permission::fixture::update_in_progress(f.data.path());
+    let waits = refused("walletconnect_update_finishing");
+    for path in [
+        "/api/auth/wallet/signin/begin",
+        "/api/auth/wallet-methods/begin",
+    ] {
+        let answer = f.route(&f.home, path, Some(begin.clone())).await;
+        assert_eq!(answer, waits, "{path}");
+    }
+    assert_eq!(f.saves_a_session().await, waits);
+    let (_, permission) = f.route(&f.connector, INTERNET, None).await;
+    assert_eq!(permission["status"], "granted");
+    assert_eq!(permission["update_finishing"], true);
+    assert_eq!(f.inbox_says().await, WAITS);
+
+    // Only a permission that Home will renew waits. Another one is off, as before.
+    let (other, _) = saved_walletconnect_permission("browser").await;
+    let other_update = crate::saved_permission::fixture::update_in_progress(other.data.path());
+    assert_eq!(
+        other.saves_a_session().await,
+        refused("walletconnect_internet_off")
+    );
+    drop(other_update);
+
+    drop(update);
+    let (_, permission) = f.route(&f.connector, INTERNET, None).await;
+    assert_eq!(permission["update_finishing"], false);
+    assert_eq!(f.inbox_says().await, WORKS);
+    assert_eq!(f.saves_a_session().await.0, StatusCode::OK);
+    assert_eq!(f.inbox_says().await, WORKS);
+}
+
+#[tokio::test]
+async fn walletconnect_does_not_renew_a_permission_that_fails_a_check() {
+    use crate::saved_permission::fixture;
+    for case in ["revoked", "epoch", "resource", "person", "owner"] {
+        let (f, path) = saved_walletconnect_permission(match case {
+            "resource" => "browser",
+            "person" => "presence_always",
+            _ => "walletconnect",
+        })
+        .await;
+        let before = std::fs::read(&path).unwrap();
+        let manager = f.state.browser_internet.capability_manager().unwrap();
+        match case {
+            "revoked" => manager
+                .revoke(*fixture::token("walletconnect").id(), "test")
+                .await
+                .unwrap(),
+            "epoch" => drop(manager.revoke_all("test").unwrap()),
+            "owner" => {
+                let mut auth = crate::auth::load_auth_state(f.data.path()).unwrap();
+                for person in &mut auth.principals {
+                    person.role = crate::auth::RuntimePrincipalRole::Guest;
+                }
+                crate::auth::save_auth_state(f.data.path(), &auth, None).unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(f.saves_a_session().await.0, StatusCode::FORBIDDEN, "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+
+        // It does not wait for an update either, and the words say so.
+        let off = json!({"error":"walletconnect_internet_off"});
+        let update = fixture::update_in_progress(f.data.path());
+        assert_eq!(f.saves_a_session().await.1, off, "{case}");
+        let (_, permission) = f.route(&f.connector, INTERNET, None).await;
+        assert_eq!(permission["status"], "granted", "{case}");
+        assert_eq!(permission["update_finishing"], false, "{case}");
+        // Inbox shows this entry to an admin, and the "owner" case has none.
+        if case != "owner" {
+            let says = f.inbox_says().await;
+            assert_eq!(says, "WalletConnect is off on this Home.", "{case}");
+        }
+        drop(update);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+    }
 }

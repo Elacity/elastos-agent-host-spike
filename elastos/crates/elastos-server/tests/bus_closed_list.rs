@@ -946,7 +946,9 @@ fn declared_versus_mapped_open() {
     // mapped and absent from the object-provider manifest.
     // The local Assistant bridge owns get and put without a provider manifest.
     // The Runtime owns messaging send and next_event, so no manifest does.
-    assert_eq!(mapped_only.len(), 52);
+    // Home answers services list and change itself, for its own Sharing app,
+    // and the seven of people, for its own People app.
+    assert_eq!(mapped_only.len(), 61);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -983,7 +985,9 @@ fn file_operations_first() {
     assert_eq!(file.len(), 65);
     // Assistant get and put operate on the caller's workspace, outside WebSpace.
     // Messaging send and next_event name a person, not a file.
-    assert_eq!(all.len() - file.len(), 98);
+    // Services list and change are about what a person shares, not a file, and
+    // the seven of people are about whom they know.
+    assert_eq!(all.len() - file.len(), 107);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1004,9 +1008,13 @@ fn third_party_operation_open() {
         "inspect",
         "messaging",
         "peer",
+        "people",
+        "services",
     ];
     assert!(!first_party.contains_key("assistant"));
     assert!(!first_party.contains_key("messaging"));
+    assert!(!first_party.contains_key("people"));
+    assert!(!first_party.contains_key("services"));
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1245,8 +1253,10 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Of the 18 pairs, `assistant/get` and `assistant/put` use the local workspace
-/// bridge directly. The generic builder cannot dispatch either operation.
+/// Of the 27 pairs, `assistant/get` and `assistant/put` use the local workspace
+/// bridge directly. The generic builder cannot dispatch either operation. Nor
+/// can it dispatch `services/list` and `services/change` or the seven of
+/// `people`: Home answers those itself, for its own Sharing and People apps.
 /// Retiring `drm` (7), `key` (7), `decrypt` (6) and `rights` (4) previously
 /// reduced the gap from 40 to 16. Those schemes shared the nine-operation
 /// `read_only_provider_action` helper with smaller builders. `did` 6
@@ -1262,7 +1272,7 @@ fn not_dispatchable(
 /// the action map does not classify them, and the Message grant list does
 /// not name them. `list_peers` stays on that list. The three archive object
 /// operations are dispatchable, so they stay outside this gap. The mapped
-/// pair count is 163.
+/// pair count is 172.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1299,6 +1309,14 @@ fn mapped_but_not_dispatchable_today() {
             .as_slice(),
         ),
         (
+            "people",
+            [
+                "add", "profile", "public", "refresh", "remove", "request", "summary",
+            ]
+            .as_slice(),
+        ),
+        ("services", ["change", "list"].as_slice()),
+        (
             "webspace",
             [
                 "delete", "exists", "list", "mkdir", "ping", "read", "resolve", "stat", "write",
@@ -1316,7 +1334,7 @@ fn mapped_but_not_dispatchable_today() {
     .collect();
     // object_resource dispatches all three archive operations. Only the
     // local Assistant bridge dispatches assistant/get and assistant/put.
-    assert_eq!(pairs(&table).len(), 163);
-    assert_eq!(total, 18);
+    assert_eq!(pairs(&table).len(), 172);
+    assert_eq!(total, 27);
     assert_eq!(gap, expected);
 }

@@ -175,10 +175,6 @@ test("touch and narrow shell changes key on the phone class, never pointer or wi
   }
   assert.match(css, /\.expose-caption \{[^}]*transform: translateX\(-50%\);/, "desktop caption keeps its plain transform");
 
-  const people = read("people/browser/style.css");
-  const peopleNarrow = people.slice(people.indexOf("@media (max-width: 760px)"));
-  assert.doesNotMatch(peopleNarrow.slice(0, peopleNarrow.indexOf(".people-sidebar")), /grid-template-rows/,
-    "a narrow desktop People window keeps the desktop sidebar row");
   const inbox = read("inbox/browser/index.html");
   assert.match(inbox, /\n\s*\.entry-split \{\s*grid-template-columns: 1fr;\s*grid-template-rows: minmax\(160px, 42%\) minmax\(0, 1fr\);/);
   assert.match(inbox, /html\[data-el-form-factor="phone"\] \.entry-rows \{\s*max-height: 40dvh;/);

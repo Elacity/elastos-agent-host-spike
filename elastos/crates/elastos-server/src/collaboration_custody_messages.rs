@@ -372,7 +372,7 @@ struct CustodyInner {
     /// every custody message it sends or answers is signed as.
     signer_did: String,
     network: VerifiedCollaborationNetworkProfile,
-    registry: Arc<ProviderRegistry>,
+    registry: crate::collaboration_delivery::DeliveryRegistry,
     contexts: Mutex<BTreeMap<String, CustodyContext>>,
     handler: RwLock<Arc<dyn CustodyMessageHandler>>,
     receipts: Mutex<BTreeMap<String, StoredCustodyReceipt>>,
@@ -430,7 +430,7 @@ impl CollaborationCustodyMessageService {
             signing_key,
             signer_did,
             network,
-            registry: registry.clone(),
+            registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             contexts: Mutex::new(BTreeMap::new()),
             handler: RwLock::new(Arc::new(NotOfferingCustodyHandler)),
             receipts: Mutex::new(BTreeMap::new()),
@@ -546,15 +546,11 @@ impl CollaborationCustodyMessageService {
             CustodyContextAuthority::RuntimeOwned { proof_binding_id } => {
                 // Read the durable authority from disk, so a revoked passkey
                 // stops custody messages in a running Home.
-                let principal = crate::auth::load_principal_for_proof_binding(
+                crate::auth::ensure_person_still_receives(
                     context.contact_store.data_root(),
+                    context.contact_store.principal_id(),
                     proof_binding_id,
-                )?;
-                crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-                if principal.principal_id != context.contact_store.principal_id() {
-                    anyhow::bail!("custody principal no longer owns the contact store");
-                }
-                Ok(())
+                )
             }
         }
     }

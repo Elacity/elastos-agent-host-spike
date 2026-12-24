@@ -15,9 +15,18 @@
 //! so does what the person allowed it. The record ends with the session, a
 //! Home lock, the app and either process.
 //!
+//! Two apps of Home's own release have a record too: People shows a person's
+//! contacts, and Sharing what they share. Opening one is the person's yes to
+//! what that app is for. That is decided by the record alone, without a
+//! question, and no other record can get it.
+//!
+//! What Archive asks about a file needs no such record. What counts there is
+//! the person's opening of the file, kept in [`super::opened_archives`].
+//!
 //! The first process trusts the second one to say which running app calls.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
@@ -36,11 +45,15 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
-use super::gateway::HomeLaunchTokenContext;
+use super::gateway::{GatewayState, HomeLaunchTokenContext, SharingCall, SHARING_APP};
+use super::opened_archives::{self, ArchiveAsk, OpenedArchives};
+use super::people_app::{self, PeopleCall};
 use crate::collaboration_direct_messages::app_inbox::{self, AppCall};
+use crate::collaboration_discovery_runtime::CollaborationDiscoveryService;
+use crate::provider_resource::SHARING_OFFERS;
 
 /// 32 KiB of message body can take six bytes a character in JSON.
-const MAX_FRAME_BYTES: usize = 256 * 1024;
+pub(super) const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_LAUNCHES: usize = 256;
 const MAX_CARDS_PER_LAUNCH: usize = 32;
 const MAX_OPEN_CALLS: usize = 256;
@@ -54,6 +67,17 @@ const MINUTE: Duration = Duration::from_secs(60);
 const NEXT_EVENT_TIMEOUT: Duration = Duration::from_secs(28);
 /// Over the 7.5 s of `send`, inside the app's own 10 s deadline.
 const SEND_TIMEOUT: Duration = Duration::from_secs(9);
+/// Over the 25 s that Home may wait for news about people or work on a change,
+/// inside the app's own 30 s deadline.
+const PEOPLE_TIMEOUT: Duration = Duration::from_secs(28);
+/// How long an app that Home is just opening waits for its record.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Home's page reads a shown app's screen every 2 s.
+const LOOK_LASTS: Duration = Duration::from_secs(6);
+/// For each launch. One press can be a change and a few looks at the list.
+const SHARING_CALLS_PER_MINUTE: usize = 120;
+/// Inside the app's own 30 s deadline. A request may have to reach another Home.
+const SHARING_TIMEOUT: Duration = Duration::from_secs(28);
 const MESSAGING: &str = "elastos://messaging/";
 const SEND_RESOURCE: &str = crate::principal_did::MESSAGING_SEND;
 const NEXT_EVENT_RESOURCE: &str = crate::principal_did::MESSAGING_NEXT_EVENT;
@@ -63,14 +87,44 @@ const NEXT_EVENT_RESOURCE: &str = crate::principal_did::MESSAGING_NEXT_EVENT;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum HomeCall {
     Message(AppCall),
+    People(PeopleCall),
+    Sharing(SharingCall),
+    Archive(ArchiveAsk),
+}
+
+/// What must be true before Home answers a call.
+enum Right<'a> {
+    /// The person allowed this launch this action on this resource.
+    Allowed(&'static str, &'static str),
+    /// It is Home's own app with this name.
+    Own(&'static str),
+    /// The person opened the file that is asked about.
+    Opened(&'a ArchiveAsk),
 }
 
 impl HomeCall {
-    /// The resource and action the person must have allowed this launch.
-    fn right(&self) -> (&'static str, &'static str) {
+    fn right(&self) -> Right<'_> {
         match self {
-            HomeCall::Message(AppCall::Send(_)) => (SEND_RESOURCE, "message"),
-            HomeCall::Message(AppCall::NextEvent(_)) => (NEXT_EVENT_RESOURCE, "message"),
+            HomeCall::Message(AppCall::Send(_)) => Right::Allowed(SEND_RESOURCE, "message"),
+            HomeCall::Message(AppCall::NextEvent(_)) => {
+                Right::Allowed(NEXT_EVENT_RESOURCE, "message")
+            }
+            HomeCall::People(_) => Right::Own(people_app::NAME),
+            HomeCall::Sharing(_) => Right::Own(SHARING_APP),
+            HomeCall::Archive(ask) => Right::Opened(ask),
+        }
+    }
+
+    /// Whether the answer can come long after the call. What let the call in is
+    /// then asked again before the app gets the answer.
+    fn waits(&self) -> bool {
+        match self {
+            HomeCall::Message(AppCall::Send(_)) => false,
+            HomeCall::Message(AppCall::NextEvent(_)) => true,
+            HomeCall::People(call) => !call.changes(),
+            HomeCall::Sharing(SharingCall::List(_)) => true,
+            HomeCall::Sharing(SharingCall::Change(_)) => false,
+            HomeCall::Archive(_) => true,
         }
     }
 
@@ -105,26 +159,61 @@ impl HomeCall {
                 }
                 launch.waiting = Some(id);
             }
+            HomeCall::People(call) if call.changes() => {
+                if !has_room(&mut launch.sends, SENDS_PER_MINUTE) {
+                    return Err(refused(
+                        "busy",
+                        "Too many changes in one minute. Wait a moment.",
+                    ));
+                }
+                launch.sends.push_back(Instant::now());
+            }
+            HomeCall::People(_) => {}
+            HomeCall::Sharing(_) => {
+                if !has_room(&mut launch.sends, SHARING_CALLS_PER_MINUTE) {
+                    return Err(refused("busy", "too many changes in one minute"));
+                }
+                launch.sends.push_back(Instant::now());
+            }
+            // One question about a file at a time, counted with the file.
+            HomeCall::Archive(_) => {}
         }
         Ok(())
     }
 
     async fn answer(
         &self,
+        data_dir: &Path,
         admitted: &Admitted,
         launch: &str,
         since: Instant,
         over: impl Fn() -> bool,
+        looks: impl Fn() -> bool,
     ) -> Value {
         match self {
+            HomeCall::People(call) => {
+                let Some(state) = &admitted.gateway else {
+                    return refused("unavailable", "People is not available on this Home.");
+                };
+                people_app::answer(state, &admitted.context, call, since, over, looks).await
+            }
             HomeCall::Message(call) => {
                 let asker = app_inbox::Asker {
-                    person: Some(&admitted.principal_id),
+                    person: Some(admitted.context.principal_id()),
                     app: &admitted.app,
                     launch,
                     since,
                 };
                 app_inbox::ask(&admitted.registry, &asker, call, over).await
+            }
+            HomeCall::Sharing(call) => {
+                let (person, registry) = (&admitted.context, admitted.registry.clone());
+                let contacts = admitted.contacts.clone();
+                super::gateway::answer_sharing(data_dir, person, contacts, registry, call).await
+            }
+            HomeCall::Archive(ask) => {
+                let (person, registry) = (&admitted.context, &admitted.registry);
+                opened_archives::answer(data_dir, registry, person, ask, over).await
             }
         }
     }
@@ -138,13 +227,24 @@ impl HomeCall {
             HomeCall::Message(AppCall::NextEvent(_)) => {
                 refused("timeout", "Home gave no answer in time")
             }
+            HomeCall::People(call) => refused("timeout", call.no_answer()),
+            HomeCall::Sharing(SharingCall::List(_)) => {
+                refused("timeout", "Home gave no answer in time. Try again.")
+            }
+            HomeCall::Sharing(SharingCall::Change(_)) => refused(
+                "timeout",
+                "Home gave no answer in time. Look at the list to see whether it changed.",
+            ),
+            HomeCall::Archive(_) => refused("working", "Home is still working on this archive."),
         }
     }
 
     fn timeout(&self) -> Duration {
         match self {
             HomeCall::Message(AppCall::Send(_)) => SEND_TIMEOUT,
-            HomeCall::Message(AppCall::NextEvent(_)) => NEXT_EVENT_TIMEOUT,
+            HomeCall::Message(AppCall::NextEvent(_)) | HomeCall::Archive(_) => NEXT_EVENT_TIMEOUT,
+            HomeCall::People(_) => PEOPLE_TIMEOUT,
+            HomeCall::Sharing(_) => SHARING_TIMEOUT,
         }
     }
 }
@@ -213,10 +313,21 @@ fn write_frames(mut to: OwnedWriteHalf) -> mpsc::Sender<Vec<u8>> {
 
 // -- the first process ------------------------------------------------------
 
+/// Which program a launch runs.
+#[derive(Clone, PartialEq, Eq)]
+enum Program {
+    /// An installed app, by its bundle.
+    Bundle(LabCid),
+    /// One of Home's own apps, by the name of its folder in the release.
+    Own(&'static str),
+}
+
 struct Launch {
     context: HomeLaunchTokenContext,
-    cid: LabCid,
+    program: Program,
     app_name: String,
+    /// When Home's page last read the screen of this app.
+    looked: Option<Instant>,
     /// What the person allowed this launch, by resource pattern and action.
     allowed: Vec<(String, String)>,
     sends: VecDeque<Instant>,
@@ -236,6 +347,10 @@ pub(in crate::api) struct Card {
 
 struct Home {
     registry: Arc<ProviderRegistry>,
+    /// Answers about people. A Home that was only tried out has none.
+    gateway: Option<GatewayState>,
+    /// Home's connection to its contacts, when it has one.
+    contacts: Option<CollaborationDiscoveryService>,
     /// The child that holds the other end now, and which start it is.
     child: Option<u32>,
     start: u64,
@@ -249,6 +364,7 @@ struct Home {
     /// Every send of a person's apps in the last minute.
     sends: BTreeMap<String, VecDeque<Instant>>,
     cards: BTreeMap<String, Card>,
+    archives: OpenedArchives,
     /// Launches whose record ended. The app may still run for a moment, and
     /// nobody is shown what it asks for.
     closed: VecDeque<String>,
@@ -301,6 +417,8 @@ pub(crate) fn host(data_dir: &Path, registry: Arc<ProviderRegistry>) -> HostedHo
     let key = home_key(data_dir);
     let home = Home {
         registry,
+        gateway: None,
+        contacts: None,
         child: None,
         start: 0,
         serving: None,
@@ -309,13 +427,28 @@ pub(crate) fn host(data_dir: &Path, registry: Arc<ProviderRegistry>) -> HostedHo
         ended_early: Vec::new(),
         sends: BTreeMap::new(),
         cards: BTreeMap::new(),
+        archives: OpenedArchives::default(),
         closed: VecDeque::new(),
     };
     homes().insert(key.clone(), home);
     HostedHome(key)
 }
 
+/// This Home has started, and `state` can answer about its people.
+pub(in crate::api) fn answer_people(state: &GatewayState) {
+    let state = state.clone();
+    with_home(&state.data_dir.clone(), |home| home.gateway = Some(state));
+}
+
 pub(crate) struct HostedHome(PathBuf);
+
+impl HostedHome {
+    /// Sharing reaches the contacts of this Home over this connection.
+    pub(crate) fn with_contacts(self, contacts: Option<CollaborationDiscoveryService>) -> Self {
+        with_home(&self.0, |home| home.contacts = contacts);
+        self
+    }
+}
 
 impl Drop for HostedHome {
     fn drop(&mut self) {
@@ -398,7 +531,10 @@ async fn answer_apps(data_dir: &Path, stream: UnixStream) {
                 open_calls.insert(id, cancelled.clone());
                 let data_dir = data_dir.to_path_buf();
                 tokio::spawn(async move {
-                    answer_call(&data_dir, &launch, call, cancelled, (id, frames)).await;
+                    let answer = answer_call(&data_dir, &launch, call, cancelled, id).await;
+                    if let Some(frame) = frame(&Answer { id, answer }) {
+                        let _ = frames.send(frame).await;
+                    }
                 });
             }
             FromApps::Cancel { id } => {
@@ -443,6 +579,46 @@ impl Drop for Launching {
     }
 }
 
+/// The apps of Home's own release that call through this door, by their folder.
+pub(in crate::api) fn own_app(name: &str) -> Option<&'static str> {
+    [people_app::NAME, SHARING_APP]
+        .into_iter()
+        .find(|own| *own == name)
+}
+
+/// Remembers who opened one of Home's own apps that call through this door.
+/// Only the launch of the app in Home's own release calls this.
+pub(in crate::api) fn record_own_launch(
+    data_dir: &Path,
+    launch: &str,
+    name: &str,
+    context: &HomeLaunchTokenContext,
+) {
+    if let Some(own) = own_app(name).filter(|_| !launch.is_empty()) {
+        insert_launch(
+            data_dir,
+            launch,
+            Program::Own(own),
+            own.to_string(),
+            context,
+        );
+    }
+}
+
+/// Home's page read the screen of the person's own `app`. It asks for the one
+/// opening that it shows, by its launch, or for the app by its name.
+pub(in crate::api) fn looked_at(data_dir: &Path, person: &str, app: &str) {
+    with_home(data_dir, |home| {
+        for (id, launch) in &mut home.launches {
+            let own = launch.program == Program::Own(people_app::NAME);
+            let shown = app == people_app::NAME || app == id;
+            if own && shown && launch.context.principal_id() == person {
+                launch.looked = Some(Instant::now());
+            }
+        }
+    });
+}
+
 /// Remembers who opened an app. Only Home's own launch by bundle calls this,
 /// after it checked the person, with the id the child answered.
 pub(in crate::api) fn record_launch(
@@ -467,11 +643,21 @@ pub(in crate::api) fn record_launch(
             return;
         }
     };
+    insert_launch(data_dir, launch, Program::Bundle(cid), app_name, context);
+}
+
+fn insert_launch(
+    data_dir: &Path,
+    launch: &str,
+    program: Program,
+    app_name: String,
+    context: &HomeLaunchTokenContext,
+) {
     with_home(data_dir, |home| {
         // Opening a running app again answers its old id. The same person
         // keeps what they allowed; anyone else starts with nothing.
         if let Some(running) = home.launches.get_mut(launch) {
-            if running.context == *context && running.cid == cid {
+            if running.context == *context && running.program == program {
                 return;
             }
             home.retire(|id, _| id == launch);
@@ -487,8 +673,9 @@ pub(in crate::api) fn record_launch(
             launch.to_string(),
             Launch {
                 context: context.clone(),
-                cid,
+                program,
                 app_name,
+                looked: None,
                 allowed: Vec::new(),
                 sends: VecDeque::new(),
                 waiting: None,
@@ -540,7 +727,7 @@ fn may_see(record: &Launch, principal_id: &str, resource: &str) -> bool {
 }
 
 /// Whether this person opened the app of this launch.
-pub(in crate::api) fn opened_by(data_dir: &Path, launch: &str, principal_id: &str) -> bool {
+pub(crate) fn opened_by(data_dir: &Path, launch: &str, principal_id: &str) -> bool {
     with_home(data_dir, |home| {
         let launch = home.launches.get(launch);
         launch.is_some_and(|launch| launch.context.principal_id() == principal_id)
@@ -565,6 +752,10 @@ pub(in crate::api) fn show_card(
             };
         };
         if !may_see(record, principal_id, request.resource) {
+            return Shown::Hidden;
+        }
+        // No answer can give an app the right that is the Sharing app's own.
+        if crate::principal_did::covers(request.resource, SHARING_OFFERS) {
             return Shown::Hidden;
         }
         // One card is one operation: a pattern over messages is not shown.
@@ -642,28 +833,47 @@ pub(crate) fn retire_ended(data_dir: &Path) {
     let open: Vec<_> = with_home(data_dir, |home| {
         let launches = home.launches.iter();
         launches
-            .map(|(id, launch)| (id.clone(), launch.context.clone(), launch.cid))
+            .map(|(id, launch)| (id.clone(), launch.context.clone(), launch.program.clone()))
             .collect()
     })
     .unwrap_or_default();
     // The files are read without holding the record.
-    for (ended, context, cid) in open {
-        if session_ends(data_dir, &context, &cid).is_none() {
+    for (ended, context, program) in open {
+        if session_ends(data_dir, &context, &program).is_none() {
             with_home(data_dir, |home| home.retire(|id, _| id == ended));
         }
     }
 }
 
 /// When this launch's session ends, or `None` when it has, or when Home would
-/// not accept the app now.
-fn session_ends(data_dir: &Path, context: &HomeLaunchTokenContext, cid: &LabCid) -> Option<u64> {
-    super::gateway::home_session_expiry(data_dir, context)
-        .filter(|_| crate::runtime::accepted_bundle_name(data_dir, cid).is_ok())
+/// not accept the app now. The launch of an own app has checked its files, and
+/// they run until it ends.
+fn session_ends(
+    data_dir: &Path,
+    context: &HomeLaunchTokenContext,
+    program: &Program,
+) -> Option<u64> {
+    super::gateway::home_session_expiry(data_dir, context).filter(|_| match program {
+        Program::Bundle(cid) => crate::runtime::accepted_bundle_name(data_dir, cid).is_ok(),
+        Program::Own(_) => true,
+    })
 }
 
 /// Home was locked, or its owner was replaced.
 pub(crate) fn retire_all(data_dir: &Path) {
-    with_home(data_dir, |home| home.retire(|_, _| true));
+    with_home(data_dir, |home| {
+        home.retire(|_, _| true);
+        home.archives.clear();
+    });
+}
+
+/// The archives people opened in this process's Home. A new second process
+/// does not end them: the first app that is opened starts it.
+pub(super) fn with_archives<T>(
+    data_dir: &Path,
+    act: impl FnOnce(&mut OpenedArchives) -> T,
+) -> Option<T> {
+    with_home(data_dir, |home| act(&mut home.archives))
 }
 
 fn allows(launch: &Launch, resource: &str, action: &str) -> bool {
@@ -689,24 +899,45 @@ pub(crate) fn readers() -> Vec<String> {
 
 struct Admitted {
     registry: Arc<ProviderRegistry>,
-    principal_id: String,
+    gateway: Option<GatewayState>,
+    contacts: Option<CollaborationDiscoveryService>,
+    context: HomeLaunchTokenContext,
     app: String,
     retired: Arc<AtomicBool>,
     session_ends: u64,
 }
 
+/// The sign-in under which the person opened this file, and when it ends.
+fn opener(data_dir: &Path, ask: &ArchiveAsk) -> Option<(HomeLaunchTokenContext, u64)> {
+    let openers = with_archives(data_dir, |archives| archives.openers(ask))?;
+    // The files are read without holding the record.
+    openers.into_iter().find_map(|context| {
+        let ends = super::gateway::home_session_expiry(data_dir, &context)?;
+        Some((context, ends))
+    })
+}
+
 /// What this launch may do now, by the record and by the files: when its
 /// session ends. A launch that is over is retired.
 fn standing(data_dir: &Path, id: &str, call: &HomeCall) -> Result<u64, Value> {
+    let right = call.right();
+    if let Right::Opened(ask) = right {
+        let opener = opener(data_dir, ask).ok_or_else(opened_archives::not_opened);
+        return opener.map(|(_, session_ends)| session_ends);
+    }
     let not_opened = || refused("denied", "this app was not opened from Home");
-    let (context, cid, allowed) = with_home(data_dir, |home| {
+    let (context, program, allowed) = with_home(data_dir, |home| {
         let launch = home.launches.get(id)?;
-        let allowed = is_allowed(launch, call.right());
-        Some((launch.context.clone(), launch.cid, allowed))
+        let allowed = match right {
+            Right::Allowed(resource, action) => is_allowed(launch, (resource, action)),
+            Right::Own(name) => launch.program == Program::Own(name),
+            Right::Opened(_) => false,
+        };
+        Some((launch.context.clone(), launch.program.clone(), allowed))
     })
     .flatten()
     .ok_or_else(not_opened)?;
-    let Some(session_ends) = session_ends(data_dir, &context, &cid) else {
+    let Some(session_ends) = session_ends(data_dir, &context, &program) else {
         with_home(data_dir, |home| home.retire(|launch, _| launch == id));
         return Err(not_opened());
     };
@@ -724,6 +955,19 @@ fn admit(
     call: &HomeCall,
     cancelled: &AtomicBool,
 ) -> Result<Admitted, Value> {
+    if let Right::Opened(ask) = call.right() {
+        let opened = opener(data_dir, ask).ok_or_else(opened_archives::not_opened)?;
+        let registry = with_home(data_dir, |home| home.registry.clone());
+        return Ok(Admitted {
+            registry: registry.ok_or_else(opened_archives::not_opened)?,
+            gateway: None,
+            contacts: None,
+            context: opened.0,
+            app: opened_archives::ARCHIVE_APP.into(),
+            retired: Arc::default(),
+            session_ends: opened.1,
+        });
+    }
     let session_ends = standing(data_dir, launch, call)?;
     with_home(data_dir, |home| {
         // A cancelled call takes no place. One that is cancelled after this
@@ -733,11 +977,16 @@ fn admit(
         }
         let launch = home.launches.get_mut(launch)?;
         let person = launch.context.principal_id().to_string();
-        let sends = home.sends.entry(person.clone()).or_default();
+        let sends = home.sends.entry(person).or_default();
         Some(call.within_limits(id, launch, sends).map(|()| Admitted {
             registry: home.registry.clone(),
-            principal_id: person,
-            app: launch.cid.to_string(),
+            gateway: home.gateway.clone(),
+            contacts: home.contacts.clone(),
+            context: launch.context.clone(),
+            app: match &launch.program {
+                Program::Bundle(cid) => cid.to_string(),
+                Program::Own(name) => name.to_string(),
+            },
             retired: launch.retired.clone(),
             session_ends,
         }))
@@ -755,20 +1004,34 @@ fn end_wait(data_dir: &Path, id: u64) {
     });
 }
 
+/// An own app can ask before Home has written down who opened it: its launch is
+/// answered only when it runs. One that runs since an earlier sign-in has lost
+/// its record with that, and gets a new one in the same way.
+async fn wait_for_record(data_dir: &Path, launch: &str, over: impl Fn() -> bool) {
+    let since = Instant::now();
+    let not_yet = || {
+        with_home(data_dir, |home| {
+            home.launching > 0 && !home.launches.contains_key(launch)
+        })
+        .unwrap_or(false)
+    };
+    while not_yet() && !over() && since.elapsed() < RECORD_TIMEOUT {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn answer_call(
     data_dir: &Path,
     launch: &str,
     call: HomeCall,
     cancelled: Arc<AtomicBool>,
-    (id, frames): (u64, mpsc::Sender<Vec<u8>>),
-) {
+    id: u64,
+) -> Value {
     // The checks below count too, so Home's limit ends before the child's.
     let since = Instant::now();
-    let say = async |answer: Value| {
-        if let Some(frame) = frame(&Answer { id, answer }) {
-            let _ = frames.send(frame).await;
-        }
-    };
+    if matches!(call.right(), Right::Own(_)) {
+        wait_for_record(data_dir, launch, || cancelled.load(Ordering::Acquire)).await;
+    }
     // The checks read files.
     let call = Arc::new(call);
     let checked = tokio::task::spawn_blocking({
@@ -785,32 +1048,67 @@ async fn answer_call(
     let unavailable = |_| Err(refused("unavailable", "this is not available on this Home"));
     let admitted = match checked.await.unwrap_or_else(unavailable) {
         Ok(admitted) => admitted,
-        Err(refusal) => return say(refusal).await,
+        Err(refusal) => return refusal,
     };
     let ended = || {
         admitted.retired.load(Ordering::Acquire) || crate::auth::now_ts() >= admitted.session_ends
     };
     let over = || cancelled.load(Ordering::Acquire) || ended();
-    let mut answer = call.answer(&admitted, launch, since, over).await;
-    if !matches!(*call, HomeCall::Message(AppCall::NextEvent(_))) {
-        return say(answer).await;
+    let looks = || {
+        with_home(data_dir, |home| home.launches.get(launch)?.looked)
+            .flatten()
+            .is_some_and(|looked| looked.elapsed() < LOOK_LASTS)
+    };
+    let mut answer = call
+        .answer(data_dir, &admitted, launch, since, over, looks)
+        .await;
+    if !call.waits() {
+        return answer;
     }
     if answer["status"] == "ok" {
-        // The event came after a wait. The app gets it only if all that let
+        // The answer came after a wait. The app gets it only if all that let
         // the call in is still true. If not, the launch is no reader any
-        // more, and the event is the next one again.
+        // more, and an event is the next one again.
         let still = tokio::task::spawn_blocking({
             let (data_dir, launch, call) =
                 (data_dir.to_path_buf(), launch.to_string(), call.clone());
             move || standing(&data_dir, &launch, &call).is_ok()
         });
         if !still.await.unwrap_or(false) || ended() {
-            answer = refused("stopped", "this app may no longer read messages");
+            answer = match *call {
+                HomeCall::Archive(_) => opened_archives::not_opened(),
+                _ => refused("stopped", "this app may no longer read this"),
+            };
         }
     }
     // Before the answer: the app may ask again as soon as it has it.
     end_wait(data_dir, id);
-    say(answer).await;
+    answer
+}
+
+/// The same for an app that runs in this process, beside its Home.
+pub(crate) async fn ask_here(
+    data_dir: &Path,
+    launch: &str,
+    call: HomeCall,
+    stopped: impl Fn() -> bool,
+) -> Value {
+    static CALLS: AtomicU64 = AtomicU64::new(1 << 63);
+    let id = CALLS.fetch_add(1, Ordering::Relaxed);
+    let no_answer = call.no_answer();
+    let (timeout, cancelled) = (call.timeout(), Arc::new(AtomicBool::new(false)));
+    let ended = async {
+        while !stopped() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let answer = answer_call(data_dir, launch, call, cancelled.clone(), id);
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(timeout, answer) => answer.unwrap_or(no_answer),
+        () = ended => refused("stopped", "this app is stopping"),
+    };
+    cancelled.store(true, Ordering::Release);
+    answer
 }
 
 // -- the second process -----------------------------------------------------
@@ -945,21 +1243,41 @@ pub(crate) fn home_is_elsewhere() -> bool {
     ENTRANCE.get().is_some()
 }
 
-/// Passes one call of a running app on to Home.
-pub(crate) async fn ask_home(launch: &str, call: HomeCall, stopped: impl Fn() -> bool) -> Value {
-    let unavailable = || refused("unavailable", "this is not available on this Home");
-    let Some(Some(entrance)) = ENTRANCE.get() else {
-        return unavailable();
-    };
+/// What Archive asks about a file its person opened. Home answers it, in
+/// this process or in the one that started it.
+pub(crate) async fn ask_about_archive(
+    data_dir: &Path,
+    launch: &str,
+    ask: ArchiveAsk,
+    stopped: impl Fn() -> bool,
+) -> Value {
+    if home_is_elsewhere() {
+        return ask_home(launch, HomeCall::Archive(ask), stopped).await;
+    }
+    let answer = answer_call(data_dir, launch, HomeCall::Archive(ask), Arc::default(), 0);
+    unless_stopped(answer, stopped).await
+}
+
+async fn unless_stopped(answer: impl Future<Output = Value>, stopped: impl Fn() -> bool) -> Value {
     let ended = async {
         while !stopped() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
     tokio::select! {
-        answer = entrance.ask(launch, call) => answer.unwrap_or_else(unavailable),
+        answer = answer => answer,
         () = ended => refused("stopped", "this app is stopping"),
     }
+}
+
+/// Passes one call of a running app on to Home.
+pub(crate) async fn ask_home(launch: &str, call: HomeCall, stopped: impl Fn() -> bool) -> Value {
+    let unavailable = || refused("unavailable", "this is not available on this Home");
+    let Some(Some(entrance)) = ENTRANCE.get() else {
+        return unavailable();
+    };
+    let answer = async { entrance.ask(launch, call).await.unwrap_or_else(unavailable) };
+    unless_stopped(answer, stopped).await
 }
 
 /// Tells Home that a launch ended here, so its record ends too.
@@ -977,6 +1295,7 @@ mod tests {
     use crate::api::gateway::gateway_tests::resident_launch::{
         approve, signed_in_owner, stage, stager,
     };
+    use crate::api::gateway::gateway_tests::test_state;
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
 
     /// Takes every message, gives the one event it has, and notes each call.
@@ -1146,7 +1465,10 @@ mod tests {
             .collect();
         assert!(names.len() >= 3, "{names:?}");
         let calls = [message(&[]), next_event()];
-        for (resource, _) in calls.iter().map(HomeCall::right) {
+        for call in &calls {
+            let Right::Allowed(resource, _) = call.right() else {
+                panic!("a message needs what its person allowed");
+            };
             let name = resource.strip_prefix("elastos://").unwrap();
             assert!(names.contains(&name), "{resource} is not written here");
         }
@@ -1156,6 +1478,119 @@ mod tests {
             let kept = elastos_common::localhost::canonicalize_resource_uri(&uri);
             assert_eq!(kept, uri, "add this name to ELASTOS_NETWORK_NAMES");
         }
+    }
+
+    /// The owner with the folder that their choices are kept in.
+    fn with_a_folder(home: &Fixture) -> HomeLaunchTokenContext {
+        let owner = &home.owner;
+        let dir = home.dir();
+        HomeLaunchTokenContext::resolved(
+            crate::auth::ResolvedPrincipalRoot::resolve(dir, dir, owner.principal_id()).unwrap(),
+            owner.session_id().to_string(),
+            owner.proof_binding_id().map(str::to_string),
+            owner.grant_id().to_string(),
+        )
+    }
+
+    fn sharing(operation: &str, request: Value) -> HomeCall {
+        HomeCall::Sharing(SharingCall::read(operation, &request).unwrap())
+    }
+
+    /// Opening Sharing is the yes to its own two calls. An app from a bundle
+    /// has neither, whatever it asks for, and no card can give it one.
+    #[tokio::test]
+    async fn only_the_sharing_app_reads_and_changes_what_its_person_shares() {
+        let home = Fixture::new().await;
+        let owner = with_a_folder(&home);
+        record_own_launch(home.dir(), "sharing-1", SHARING_APP, &owner);
+        let name = elastos_common::localhost::canonicalize_resource_uri(SHARING_OFFERS);
+        assert_eq!(name, SHARING_OFFERS);
+        let list = || sharing("list", json!({}));
+        let answer = home.child.ask("sharing-1", list()).await.unwrap();
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert_eq!(answer["data"]["people"], json!([]));
+
+        std::fs::create_dir_all(home.dir().join("bin")).unwrap();
+        std::fs::write(home.dir().join("bin/model-provider"), "").unwrap();
+        let change = |selected: bool| {
+            let offer = json!({"offer_id": "local:provider:model", "section": "mine",
+                "selected": selected});
+            sharing("change", offer)
+        };
+        let shared = async || {
+            let answer = home.child.ask("sharing-1", list()).await.unwrap();
+            let mine = answer["data"]["mine"].as_array().unwrap().clone();
+            assert_eq!(mine.len(), 1, "{answer}");
+            mine[0]["shared"].as_bool().unwrap()
+        };
+        assert!(!shared().await);
+        let answer = home.child.ask("sharing-1", change(true)).await.unwrap();
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert!(shared().await);
+
+        // The other app has messages allowed, and that is all it can have.
+        home.allow("app-1", SEND_RESOURCE, "message");
+        for (launch, call) in [
+            ("app-1", list()),
+            ("app-1", change(false)),
+            ("app-9", list()),
+            ("sharing-1", message(&[])),
+            ("sharing-1", next_event()),
+        ] {
+            let answer = home.child.ask(launch, call).await.unwrap();
+            assert_eq!(code(&answer), "denied", "{launch}");
+        }
+        let person = home.owner.principal_id();
+        for resource in [
+            SHARING_OFFERS,
+            "elastos://services/offers",
+            "localhost://services/*",
+        ] {
+            for action in ["read", "write"] {
+                let shown = home.show(person, "r-1", "app-1", (resource, action));
+                assert!(matches!(shown, Shown::Hidden), "{resource}");
+            }
+        }
+        assert!(shared().await, "nobody else changed it");
+
+        // It ends with the sign-in, like every other launch.
+        retire_all(home.dir());
+        let answer = home.child.ask("sharing-1", list()).await.unwrap();
+        assert_eq!(code(&answer), "denied");
+    }
+
+    /// Sharing asks as soon as it runs. Home opened it and will hear its launch
+    /// in a moment, so the call waits for that and for nothing else.
+    #[tokio::test]
+    async fn a_call_of_sharing_waits_while_home_is_opening_it() {
+        let home = Fixture::new().await;
+        let owner = with_a_folder(&home);
+        let list = || sharing("list", json!({}));
+        let opening = launching(home.dir());
+        let asked = home.child.ask("sharing-2", list());
+        let recorded = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            record_own_launch(home.dir(), "sharing-2", SHARING_APP, &owner);
+        };
+        let (answer, ()) = tokio::join!(asked, recorded);
+        assert_eq!(answer.unwrap()["status"], "ok");
+        // The person signs in again and opens the app that still runs.
+        retire_all(home.dir());
+        let asked = home.child.ask("sharing-2", list());
+        let recorded = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            record_own_launch(home.dir(), "sharing-2", SHARING_APP, &owner);
+        };
+        let (answer, ()) = tokio::join!(asked, recorded);
+        assert_eq!(answer.unwrap()["status"], "ok");
+        drop(opening);
+        let started = Instant::now();
+        let answer = home.child.ask("sharing-3", list()).await.unwrap();
+        assert_eq!(code(&answer), "denied");
+        assert!(
+            started.elapsed() < RECORD_TIMEOUT,
+            "nothing is being opened"
+        );
     }
 
     /// Nothing is allowed until the person approves it, and then only what
@@ -1554,6 +1989,139 @@ mod tests {
         crate::bundle_revocation::record_revocations(home.dir(), &[notice]).unwrap();
         assert_eq!(code(&home.send("app-1").await), "denied");
         assert_eq!(home.asked(), 2);
+    }
+
+    fn people(params: Value) -> HomeCall {
+        HomeCall::People(PeopleCall::read("summary", params).unwrap())
+    }
+
+    /// Contacts are for the app that Home opened as its own People app, and for
+    /// the person who opened it. No approval gives them to another app.
+    #[tokio::test]
+    async fn only_homes_own_people_app_may_ask_about_people() {
+        let home = Fixture::new().await;
+        answer_people(&test_state(home.dir()));
+        record_own_launch(home.dir(), "own-1", "people", &home.owner);
+        record_own_launch(home.dir(), "own-2", "documents", &home.owner);
+        let ask = |launch: &'static str| home.child.ask(launch, people(json!({})));
+        let answer = ask("own-1").await.unwrap();
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert!(answer["data"]["contacts"]["rows"].is_array(), "{answer}");
+        for resource in ["localhost://people/app/*", "elastos://*"] {
+            for action in ["read", "write"] {
+                home.allow("app-1", resource, action);
+            }
+        }
+        for launch in ["app-1", "own-2", "never-opened", ""] {
+            assert_eq!(code(&ask(launch).await.unwrap()), "denied", "{launch}");
+        }
+        // Its record gives no right to messages.
+        assert_eq!(code(&home.send("own-1").await), "denied");
+        assert_eq!(home.asked(), 0);
+        let now = crate::auth::now_ts();
+        crate::auth::revoke_session_grant(home.dir(), home.owner.session_id(), now).unwrap();
+        assert_eq!(code(&ask("own-1").await.unwrap()), "denied", "signed out");
+        record_own_launch(home.dir(), "own-3", "people", &home.owner);
+        retire_all(home.dir());
+        assert_eq!(code(&ask("own-3").await.unwrap()), "denied", "locked");
+    }
+
+    /// Somebody who only visits this Home may look at People. Home gives their
+    /// app no right to change it.
+    #[test]
+    fn a_visitors_people_app_gets_only_the_right_to_look() {
+        use crate::enclave::bridge::{current, tests::with_guest};
+        use crate::resource_bridge::{
+            handle_component_resource_request, tests::plan_wait_bridge_for_test, ActivationStopFlag,
+        };
+        let resource = crate::provider_resource::PEOPLE_APP_PATTERN;
+        let ask = async |home: &Fixture, action: &str, visits: bool| {
+            let person = home.owner.principal_id();
+            let mut ctx = plan_wait_bridge_for_test(home.dir(), person, "own-1", "own-1");
+            ctx.manifest_capabilities
+                .push(elastos_common::AuthorityBound {
+                    resource: resource.into(),
+                    actions: None,
+                });
+            ctx.stop = Some(Arc::new(ActivationStopFlag {
+                guest: current().filter(|_| visits),
+                ..Default::default()
+            }));
+            let request =
+                json!({"type": "request_capability", "resource": resource, "action": action});
+            let line = json!({"id": 1, "request": request}).to_string();
+            let reply = handle_component_resource_request(&line, ctx).await.unwrap();
+            code(&reply["response"]).to_string()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        with_guest(|_| {
+            rt.block_on(async {
+                let home = Fixture::new().await;
+                answer_people(&test_state(home.dir()));
+                record_own_launch(home.dir(), "own-1", "people", &home.owner);
+                for action in ["read", "write"] {
+                    assert_eq!(ask(&home, action, false).await, "none", "{action}");
+                }
+                assert_eq!(ask(&home, "read", true).await, "none");
+                assert_eq!(ask(&home, "write", true).await, "denied");
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The app runs before its launch is answered, so its first call can come
+    /// before Home knows who opened it.
+    #[tokio::test]
+    async fn an_own_app_that_asks_early_waits_for_its_record() {
+        let home = Fixture::new().await;
+        answer_people(&test_state(home.dir()));
+        let opening = launching(home.dir());
+        let child = home.child.clone();
+        let asked = tokio::spawn(async move { child.ask("own-1", people(json!({}))).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!asked.is_finished());
+        record_own_launch(home.dir(), "own-1", "people", &home.owner);
+        drop(opening);
+        assert_eq!(asked.await.unwrap().unwrap()["status"], "ok");
+        // Nobody opens an app now, so an unknown one is refused at once.
+        let since = Instant::now();
+        let refused = home.child.ask("own-9", people(json!({}))).await.unwrap();
+        assert_eq!(code(&refused), "denied");
+        assert!(since.elapsed() < RECORD_TIMEOUT / 2);
+    }
+
+    /// This door is the only caller of the People answers, so a build without
+    /// the door has none of them.
+    #[test]
+    fn the_people_answers_are_built_only_with_this_door() {
+        let answers = "\n#[cfg(unix)]\n#[path = \"gateway_people_app.rs\"]\n";
+        assert!(include_str!("gateway.rs").contains(answers));
+        assert!(include_str!("mod.rs").contains("\n#[cfg(unix)]\npub mod home_door;\n"));
+    }
+
+    /// Home's page reads the screen of the shown app, for its own person.
+    #[tokio::test]
+    async fn a_look_counts_for_the_persons_own_app_only() {
+        let home = Fixture::new().await;
+        record_own_launch(home.dir(), "own-1", "people", &home.owner);
+        let looked = |launch: &str| {
+            with_home(home.dir(), |home| home.launches[launch].looked.is_some()).unwrap()
+        };
+        looked_at(home.dir(), "person:b", "people");
+        looked_at(home.dir(), home.owner.principal_id(), "documents");
+        looked_at(home.dir(), "person:b", "own-1");
+        looked_at(home.dir(), home.owner.principal_id(), "app-1");
+        assert!(!looked("own-1"));
+        looked_at(home.dir(), home.owner.principal_id(), "people");
+        assert!(looked("own-1") && !looked("app-1"));
+        // Home's page names the opening that it shows.
+        record_own_launch(home.dir(), "own-2", "people", &home.owner);
+        looked_at(home.dir(), home.owner.principal_id(), "own-2");
+        assert!(looked("own-2") && !looked("app-1"));
     }
 
     /// An earlier child keeps its end of the old pair and gets nothing for

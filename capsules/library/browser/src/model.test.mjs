@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  childUri,
   isRuntimeCustodyProtectable,
   pathCrumbs,
   protectedContentKindFor,
@@ -192,4 +193,14 @@ test("Library place paths use the longest root and decoded names", () => {
   ]);
   assert.deepEqual(pathCrumbs(roots, "localhost://Users/other/Documents"), []);
   assert.deepEqual(pathCrumbs(roots, "localhost://Users/testing"), []);
+});
+
+test("A file goes to Home with the name the person sees", () => {
+  const folder = "localhost://Users/test/Documents";
+  for (const name of ["Rechnung März.pdf", "Invoice, March.pdf", "100%.txt", "Счёт за квартиру.pdf"]) {
+    assert.equal(childUri(`${folder}/`, name), `${folder}/${name}`);
+  }
+  for (const name of ["a/b.txt", "a\\b.txt"]) {
+    assert.throws(() => childUri(folder, name), /A name cannot contain \/ or \\\./);
+  }
 });

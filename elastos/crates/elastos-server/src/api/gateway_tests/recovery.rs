@@ -510,6 +510,16 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
         .unwrap()
         .unwrap();
         assert_eq!(stale_revision.document().revision, 2);
+        // The stored Profile is lost, so the Kit's older one is all there is and
+        // comes back while memory still holds the newer one.
+        std::fs::remove_file(
+            crate::collaboration_profile_authority::profile_authority_path(
+                dir.path(),
+                &principal.localhost_root,
+            )
+            .unwrap(),
+        )
+        .unwrap();
 
         let (status, body) = import_raw_full_recovery_bundle(
             &app,
@@ -641,6 +651,766 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
             );
         }
     }
+}
+
+/// A Kit is a copy from an earlier day. Importing it on the Home where the
+/// Profile and contacts went on keeps what was changed since.
+#[tokio::test]
+async fn an_older_recovery_kit_keeps_the_newer_profile_and_contacts() {
+    import_an_older_kit(false).await;
+}
+
+/// Contacts that are gone come back from the Kit, and Home says so.
+#[tokio::test]
+async fn an_older_recovery_kit_brings_lost_contacts_back() {
+    import_an_older_kit(true).await;
+}
+
+async fn import_an_older_kit(contacts_lost: bool) {
+    use crate::collaboration_contact_store::{
+        export_contact_store_state_for_recovery, CollaborationContactStore,
+    };
+    use crate::collaboration_profile_authority::load_profile_authority;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let authority = passkey_authority_with_profile(dir, "Saved Name");
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &authority.proof_binding_id).unwrap();
+    let (id, root) = (&principal.principal_id, &principal.localhost_root);
+    let app = gateway_router(wallet_test_state(dir).await);
+    let (_, device) = elastos_identity::load_or_create_did(dir).unwrap();
+    let (trusted_key, _) = elastos_runtime::signature::generate_keypair();
+    let network = super::home_system::configured_discovery_network_profile_for_test(
+        &trusted_key,
+        "older-kit",
+    );
+    let profile = || load_profile_authority(dir, id, root).unwrap().unwrap();
+    let contacts = || export_contact_store_state_for_recovery(dir, id, root).unwrap();
+    let store = |profile| {
+        CollaborationContactStore::new(dir, id, root, network.clone(), &profile, &device).unwrap()
+    };
+    let now = now_ts();
+    store(profile()).set_discovery_enabled(true, now).unwrap();
+    let saved = create_and_export_raw_full_recovery_bundle(&app, dir, &authority, &principal).await;
+    let bundle = saved.get("bundle").unwrap_or(&saved);
+    assert!(bundle["people_identity"]["contact_store_state"].is_object());
+
+    crate::collaboration_profile_authority::update_profile_authority(
+        dir,
+        id,
+        root,
+        &authority.proof_binding_id,
+        "Changed Name",
+        None,
+        now_ts(),
+    )
+    .unwrap();
+    store(profile()).set_discovery_enabled(false, now).unwrap();
+    let newer = contacts();
+    assert_ne!(
+        newer.as_ref(),
+        bundle["people_identity"].get("contact_store_state")
+    );
+
+    if contacts_lost {
+        let uri = format!("{root}/.AppData/ElastOS/People/contact-state.json");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let (status, body) =
+        import_raw_full_recovery_bundle(&app, &authority.system_token, id, root, bundle, false)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["people_identity_restore"]["status"], "restored",
+        "{body}"
+    );
+    let told = body["people_identity_restore"]["reason"].as_str().unwrap();
+    let of_contacts = match contacts_lost {
+        true => "so it stayed. Your contacts came from the Recovery Kit.",
+        false => "so it stayed. Your contacts stayed too.",
+    };
+    assert!(told.ends_with(of_contacts), "{told}");
+    assert_eq!(profile().document().display_name, "Changed Name");
+    assert_eq!(profile().document().revision, 2);
+    let expected = match contacts_lost {
+        true => bundle["people_identity"]
+            .get("contact_store_state")
+            .cloned(),
+        false => newer,
+    };
+    assert_eq!(contacts(), expected);
+}
+
+/// The person's own Home: a Profile, a kit saved from it, and what they did
+/// after they saved it.
+struct HomeWithKit {
+    dir: tempfile::TempDir,
+    app: axum::Router,
+    authority: TestPasskeyAuthority,
+    root: String,
+    kit: Value,
+}
+
+impl HomeWithKit {
+    async fn new(contact_in_kit: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = passkey_authority_with_profile(dir.path(), "Name In The Kit");
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
+                .unwrap();
+        let app = gateway_router(wallet_test_state(dir.path()).await);
+        let mut home = Self {
+            dir,
+            app,
+            authority,
+            root: principal.localhost_root.clone(),
+            kit: Value::Null,
+        };
+        if contact_in_kit {
+            home.add_contact();
+        }
+        let exported = export_full_recovery_bundle_response(
+            &home.app,
+            home.dir.path(),
+            &home.authority,
+            &principal,
+        )
+        .await;
+        assert_eq!(exported.status(), StatusCode::OK);
+        let exported = axum::body::to_bytes(exported.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        home.kit = serde_json::from_slice(&exported).unwrap();
+        home
+    }
+
+    fn profile(
+        &self,
+    ) -> crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument {
+        load_profile_for_authority(self.dir.path(), &self.authority)
+    }
+
+    fn contacts(&self) -> crate::collaboration_contact_store::CollaborationContactStore {
+        let (trusted_key, _) = elastos_runtime::signature::generate_keypair();
+        crate::collaboration_contact_store::CollaborationContactStore::new(
+            self.dir.path(),
+            &self.authority.principal_id,
+            &self.root,
+            super::home_system::configured_discovery_network_profile_for_test(
+                &trusted_key,
+                super::remote_model::NETWORK,
+            ),
+            &self.profile(),
+            &elastos_identity::load_or_create_did(self.dir.path())
+                .unwrap()
+                .1,
+        )
+        .unwrap()
+    }
+
+    fn contact_count(&self) -> usize {
+        self.contacts().snapshot().unwrap().contacts().len()
+    }
+
+    fn add_contact(&self) {
+        let contact = tempfile::tempdir().unwrap();
+        let (owner_key, _) = elastos_identity::load_or_create_did(self.dir.path()).unwrap();
+        let (contact_key, contact_did) =
+            elastos_identity::load_or_create_did(contact.path()).unwrap();
+        super::remote_model::accept_seed_contact(
+            &self.contacts(),
+            &owner_key,
+            &self.profile(),
+            &contact_key,
+            &contact_did,
+        );
+    }
+
+    fn rename(&self, name: &str) {
+        crate::collaboration_profile_authority::update_profile_authority(
+            self.dir.path(),
+            &self.authority.principal_id,
+            &self.root,
+            &self.authority.proof_binding_id,
+            name,
+            None,
+            now_ts(),
+        )
+        .unwrap();
+    }
+
+    fn profile_path(&self) -> std::path::PathBuf {
+        crate::collaboration_profile_authority::profile_authority_path(self.dir.path(), &self.root)
+            .unwrap()
+    }
+
+    /// `reassign` is what the sign-in screen sends after a lost passkey; System
+    /// sends the import without it.
+    async fn recover(&self, reassign: bool) -> Value {
+        let (status, body) = import_raw_full_recovery_bundle(
+            &self.app,
+            &self.authority.system_token,
+            &self.authority.principal_id,
+            &self.root,
+            &self.kit,
+            reassign,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let people = body["people_identity_restore"].clone();
+        assert_eq!(people["status"], "restored", "{body}");
+        people
+    }
+}
+
+/// The owner saves a kit in January, adds a contact and a new name until June,
+/// loses the passkey and recovers with the January kit on the same Home.
+#[tokio::test]
+async fn recovery_keeps_a_profile_and_contacts_the_kit_is_not_newer_than() {
+    for reassign in [true, false] {
+        let home = HomeWithKit::new(false).await;
+        home.rename("Name Since The Kit");
+        home.add_contact();
+        let before = home.profile();
+
+        let people = home.recover(reassign).await;
+
+        assert_eq!(home.profile(), before, "reassign={reassign}");
+        assert_eq!(home.contact_count(), 1, "reassign={reassign}");
+        assert_eq!(people["profile_kept"], true, "{people}");
+        assert_eq!(people["contact_store_kept"], true, "{people}");
+        assert_eq!(people["contact_store_restored"], false, "{people}");
+        assert_eq!(people["rebound_device"], false, "{people}");
+    }
+    // The same revision: a contact made after the kit was saved stays too.
+    let home = HomeWithKit::new(false).await;
+    home.add_contact();
+    let people = home.recover(true).await;
+    assert_eq!(home.contact_count(), 1);
+    assert_eq!(people["profile_kept"], true, "{people}");
+}
+
+/// A kit whose Profile does not verify is not called restored, and the Profile
+/// and contacts of this Home stay as they are.
+#[tokio::test]
+async fn recovery_refuses_an_unusable_profile_in_the_kit_beside_a_good_one() {
+    let home = HomeWithKit::new(true).await;
+    let before = home.profile();
+    let signed = "/signed_profile/payload/revision";
+    for (field, value) in [
+        (signed, Value::Null),
+        (signed, json!("1")),
+        ("/signed_profile/signature", json!("00".repeat(64))),
+        ("/profile_signing_seed_hex", json!("11".repeat(32))),
+    ] {
+        let mut kit = home.kit.clone();
+        *kit.pointer_mut(&format!("/people_identity/profile_authority_bundle{field}"))
+            .unwrap() = value;
+        let (status, body) = import_raw_full_recovery_bundle(
+            &home.app,
+            &home.authority.system_token,
+            &home.authority.principal_id,
+            &home.root,
+            &kit,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{field}: {body}");
+        let people = &body["people_identity_restore"];
+        assert_eq!(people["status"], "incomplete", "{field}: {body}");
+        assert_eq!(
+            people["reason"], "the Profile in this Recovery Kit cannot be used",
+            "{field}: {body}"
+        );
+        assert_eq!(home.profile(), before, "{field}");
+        assert_eq!(home.contact_count(), 1, "{field}");
+    }
+}
+
+/// Only what this Home no longer has, or can no longer read, comes from the kit.
+#[tokio::test]
+async fn recovery_takes_from_the_kit_only_what_is_missing_or_damaged() {
+    for damaged in [false, true] {
+        let lose = |path: &std::path::Path| {
+            if !damaged {
+                return std::fs::remove_file(path).unwrap();
+            }
+            // The label stays whole; the contents no longer open.
+            let text = std::fs::read_to_string(path).unwrap();
+            let file: Value = serde_json::from_str(&text).unwrap();
+            let body = file["ciphertext"].as_str().unwrap();
+            let first = if body.starts_with('A') { 'B' } else { 'A' };
+            let text = text.replacen(body, &format!("{first}{}", &body[1..]), 1);
+            std::fs::write(path, text).unwrap();
+        };
+        // The contacts are lost, the Profile is not.
+        let home = HomeWithKit::new(true).await;
+        home.rename("Name Since The Kit");
+        let before = home.profile();
+        let contacts = elastos_common::localhost::rooted_localhost_fs_path(
+            home.dir.path(),
+            &format!("{}/.AppData/ElastOS/People/contact-state.json", home.root),
+        )
+        .unwrap();
+        lose(&contacts);
+        let people = home.recover(true).await;
+        assert_eq!(home.profile(), before);
+        assert_eq!(home.contact_count(), 1, "{people}");
+        assert_eq!(people["profile_kept"], true, "{people}");
+        assert_eq!(people["contact_store_kept"], false, "{people}");
+        assert_eq!(people["contact_store_restored"], true, "{people}");
+
+        // The Profile is lost, the contacts are not.
+        let home = HomeWithKit::new(false).await;
+        home.add_contact();
+        let before = home.profile();
+        lose(&home.profile_path());
+        let people = home.recover(true).await;
+        assert_eq!(home.profile(), before);
+        assert_eq!(home.contact_count(), 1, "{people}");
+        assert_eq!(people["profile_kept"], false, "{people}");
+        assert_eq!(people["contact_store_kept"], true, "{people}");
+    }
+    // This Home is older than the kit, so the kit's Profile and contacts come back.
+    let home = HomeWithKit::new(false).await;
+    let older = std::fs::read(home.profile_path()).unwrap();
+    home.rename("Name In The Later Kit");
+    home.add_contact();
+    let later = home.profile();
+    let principal = crate::auth::load_principal_for_proof_binding(
+        home.dir.path(),
+        &home.authority.proof_binding_id,
+    )
+    .unwrap();
+    let kit = export_full_recovery_bundle_response(
+        &home.app,
+        home.dir.path(),
+        &home.authority,
+        &principal,
+    )
+    .await;
+    let kit = axum::body::to_bytes(kit.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let home = HomeWithKit {
+        kit: serde_json::from_slice(&kit).unwrap(),
+        ..home
+    };
+    std::fs::write(home.profile_path(), older).unwrap();
+    let people = home.recover(true).await;
+    assert_eq!(home.profile(), later);
+    assert_eq!(home.contact_count(), 1);
+    assert_eq!(people["profile_kept"], false, "{people}");
+    assert_eq!(people["contact_store_restored"], true, "{people}");
+}
+
+/// What Home and System say about the kit: the summary's readiness and the
+/// status route's actions.
+async fn kit_answers(app: &axum::Router, authority: &TestPasskeyAuthority) -> (Value, Vec<String>) {
+    let (status, summary) = super::home_system::home_test_get_json(
+        app,
+        "/api/apps/home/summary",
+        &authority.home_token,
+        "http://localhost:61180",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let (status, recovery) = super::home_system::home_test_get_json(
+        app,
+        "/api/auth/recovery/status",
+        &authority.system_token,
+        "null",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovery}");
+    (
+        summary["identity"]["recovery_readiness"].clone(),
+        serde_json::from_value(recovery["required_actions"].clone()).unwrap(),
+    )
+}
+
+fn kit_ready() -> (Value, Vec<String>) {
+    let ready = json!({"schema": "elastos.recovery.readiness/v1", "status": "ready"});
+    (ready, Vec::new())
+}
+
+fn kit_lacks_a_wallet_key() -> (Value, Vec<String>) {
+    (
+        json!({
+            "schema": "elastos.recovery.readiness/v1",
+            "status": "setup_required",
+            "reason": "recovery_kit_outdated",
+        }),
+        vec!["download_recovery_kit_with_wallet_keys".to_string()],
+    )
+}
+
+/// The rows Wallet keeps for its keys: whose, made or imported when, deleted when.
+#[cfg(unix)]
+fn write_wallet_keys(dir: &std::path::Path, keys: &[(&str, u64, Option<u64>)]) {
+    let wallet = dir.join("ElastOS/SystemServices/Wallet");
+    std::fs::create_dir_all(&wallet).unwrap();
+    let keys: Vec<Value> = keys
+        .iter()
+        .map(|(principal_id, created_at, revoked_at)| {
+            let mut key = json!({"principal_id": principal_id, "created_at": created_at});
+            if let Some(revoked_at) = revoked_at {
+                key["revoked_at"] = json!(revoked_at);
+            }
+            key
+        })
+        .collect();
+    std::fs::write(
+        wallet.join("wallet-state.json"),
+        json!({ "managed_wallets": keys }).to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kit_without_every_wallet_key_is_out_of_date() {
+    let home = HomeWithKit::new(false).await;
+    let (dir, person) = (home.dir.path(), home.authority.principal_id.as_str());
+    let protection = crate::auth::load_principal_root_protection(dir, person, &home.root)
+        .unwrap()
+        .unwrap();
+    let saved = protection.protectors[0]
+        .profile_coverage
+        .as_ref()
+        .unwrap()
+        .exported_at;
+    assert_eq!(kit_answers(&home.app, &home.authority).await, kit_ready());
+    // In the kit, deleted since, or somebody else's: the kit is still current.
+    let covered = [
+        (person, saved - 1, None),
+        (person, saved + 1, Some(saved + 2)),
+        ("person:local:somebody-else", saved + 1, None),
+    ];
+    write_wallet_keys(dir, &covered);
+    assert_eq!(kit_answers(&home.app, &home.authority).await, kit_ready());
+    // Made after the kit, or too close to it to tell.
+    for made in [saved + 1, saved] {
+        write_wallet_keys(dir, &[covered[0], (person, made, None)]);
+        assert_eq!(
+            kit_answers(&home.app, &home.authority).await,
+            kit_lacks_a_wallet_key()
+        );
+    }
+    // A new kit has the key.
+    while now_ts() <= saved {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &home.authority.proof_binding_id)
+            .unwrap();
+    let kit =
+        export_full_recovery_bundle_response(&home.app, dir, &home.authority, &principal).await;
+    assert_eq!(kit.status(), StatusCode::OK);
+    assert_eq!(kit_answers(&home.app, &home.authority).await, kit_ready());
+    // Home does not call a kit ready when it cannot read which keys there are.
+    std::fs::write(
+        dir.join("ElastOS/SystemServices/Wallet/wallet-state.json"),
+        "damaged",
+    )
+    .unwrap();
+    let (readiness, actions) = kit_answers(&home.app, &home.authority).await;
+    assert_eq!(readiness["status"], "unavailable");
+    assert_eq!(actions, ["check_wallet_keys"]);
+}
+
+/// Without a Profile, Home has no record of when a kit left it, so it does not
+/// say that the kit has the Wallet keys.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kit_saved_without_a_profile_is_not_ready_beside_a_wallet_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("owner"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    assert_eq!(kit_answers(&app, &authority).await, kit_ready());
+    write_wallet_keys(dir.path(), &[(&authority.principal_id, 1, None)]);
+    assert_eq!(
+        kit_answers(&app, &authority).await,
+        kit_lacks_a_wallet_key()
+    );
+}
+
+/// The same with the installed Wallet program: the owner saves a kit, makes an
+/// address, and Home asks for a new kit.
+#[cfg(all(
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn an_address_made_after_the_kit_asks_for_a_new_kit() {
+    use super::wallet_migration::{confined, home, register, router};
+    let (_dir, root) = home();
+    let owner = passkey_authority_with_profile(&root, "Owner");
+    let principal =
+        crate::auth::load_principal_for_proof_binding(&root, &owner.proof_binding_id).unwrap();
+    let mut running = confined::spawn_wallet(&root).await;
+    let (app, registry) = router(&root);
+    register(&registry, running.provider.take().unwrap()).await;
+    let unlocked = crate::test_support::on_provider_runtime(running.bridge.send_raw(&json!({
+        "op": "unlock",
+        "storage_key_hex": "11".repeat(32),
+    })))
+    .await
+    .unwrap();
+    assert_eq!(unlocked["status"], "ok", "{unlocked}");
+    let save_kit = || export_full_recovery_bundle_response(&app, &root, &owner, &principal);
+    assert_eq!(save_kit().await.status(), StatusCode::OK);
+    assert_eq!(kit_answers(&app, &owner).await, kit_ready());
+
+    let wallet_token = app_token_for_authority(&root, WALLET_CAPSULE_ID, &owner);
+    let (status, made) = super::home_system::home_test_post_json(
+        &app,
+        "/api/apps/wallet/wallet/managed",
+        &wallet_token,
+        "null",
+        json!({"chain_namespace": "eip155:20", "label": "Savings", "create_new": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(kit_answers(&app, &owner).await, kit_lacks_a_wallet_key());
+
+    let made_at = made["accounts"][0]["linked_at"].as_u64().unwrap();
+    while now_ts() <= made_at {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(save_kit().await.status(), StatusCode::OK);
+    assert_eq!(kit_answers(&app, &owner).await, kit_ready());
+    crate::test_support::on_provider_runtime(running.bridge.shutdown())
+        .await
+        .unwrap();
+}
+
+/// What Anna's account on this Home has when she finds the kit of her old one.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holds {
+    Profile,
+    File,
+    WalletAddress,
+}
+
+/// Anna uses this Home with one passkey, and imports the Recovery Kit of her
+/// earlier account. While nothing else leads to the account she uses now, Home
+/// asks her to save its kit first. After that both kits open both accounts.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_account_in_use_is_left_only_when_its_own_kit_is_saved() {
+    for holds in [Holds::Profile, Holds::File, Holds::WalletAddress] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let app = gateway_router(wallet_test_state(dir).await);
+        let admin = crate::auth::RuntimePrincipalRole::Admin;
+        let named = passkey_authority_with_name_role_credential;
+        let old = named(dir, Some("Old"), admin, "anna-old-passkey");
+        crate::auth::archive_custody::unlock_fixture(dir);
+        let old_record =
+            crate::auth::load_principal_for_proof_binding(dir, &old.proof_binding_id).unwrap();
+        let old_kit =
+            create_and_export_raw_full_recovery_bundle(&app, dir, &old, &old_record).await;
+
+        let anna = named(dir, Some("Anna"), admin, "anna-daily-passkey");
+        let record =
+            crate::auth::load_principal_for_proof_binding(dir, &anna.proof_binding_id).unwrap();
+        match holds {
+            Holds::Profile => {
+                let context = crate::api::auth_gateway::initialize_local_profile(
+                    &test_state(dir),
+                    &record,
+                    &anna.session_id,
+                    "Anna",
+                );
+                context.unwrap();
+            }
+            Holds::File => {
+                let uri = format!("{}/Documents/diary.txt", record.localhost_root);
+                let path = rooted_localhost_fs_path(dir, &uri).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"Dear diary").unwrap();
+            }
+            Holds::WalletAddress => {
+                let wallet = app_token_for_authority(dir, WALLET_CAPSULE_ID, &anna);
+                let request = test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/wallet/wallet/managed")
+                    .header("x-elastos-home-token", wallet)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"chain_namespace":"eip155:20","create_new":true}"#,
+                    ))
+                    .unwrap();
+                let made = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(made.status(), StatusCode::OK);
+            }
+        }
+        let account = || {
+            crate::auth::load_principal_for_proof_binding(dir, &anna.proof_binding_id)
+                .unwrap()
+                .principal_id
+        };
+        let token = anna.system_token.as_str();
+        let (id, root) = (&record.principal_id, &record.localhost_root);
+
+        let (status, body) =
+            import_raw_full_recovery_bundle(&app, token, id, root, &old_kit, true).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{holds:?}: {body}");
+        assert_eq!(
+            body["error"],
+            "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.",
+        );
+        // The same when Wallet does not answer.
+        let silent = gateway_router(test_state(dir));
+        let (status, body) =
+            import_raw_full_recovery_bundle(&silent, token, id, root, &old_kit, true).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{holds:?}: {body}");
+        if holds == Holds::WalletAddress {
+            // Days later the audit record has lost the row about the address.
+            for _ in 0..crate::auth::AUDIT_RETENTION_LIMIT {
+                let row = "auth.session.refreshed";
+                crate::home_key_custody::record_home_audit(dir, row, None, "later", "ok").unwrap();
+            }
+            let (status, body) =
+                import_raw_full_recovery_bundle(&silent, token, id, root, &old_kit, true).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+        assert_eq!(&account(), id, "{holds:?}: her passkey opens her account");
+        assert!(
+            crate::auth::load_principal_for_proof_binding(dir, &old.proof_binding_id).is_ok(),
+            "{holds:?}: nothing changed for the other account"
+        );
+
+        let saved = export_full_recovery_bundle_response(&app, dir, &anna, &record).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let saved = axum::body::to_bytes(saved.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        let (status, body) =
+            import_raw_full_recovery_bundle(&app, token, id, root, &old_kit, true).await;
+        assert_eq!(status, StatusCode::OK, "{holds:?}: {body}");
+        assert_eq!(account(), old.principal_id);
+
+        // The saved kit brings her back, and she leaves nothing behind: the
+        // kit of the account she leaves now is saved as well.
+        let token = body["system_token"].as_str().unwrap();
+        let (id, root) = (&old_record.principal_id, &old_record.localhost_root);
+        let (status, body) =
+            import_raw_full_recovery_bundle(&app, token, id, root, &saved, true).await;
+        assert_eq!(status, StatusCode::OK, "{holds:?}: {body}");
+        assert_eq!(account(), record.principal_id);
+    }
+}
+
+/// With a second passkey the account stays open, and an account that has
+/// nothing yet is left at once: that is how somebody comes to a new Home.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_account_with_another_passkey_or_without_anything_is_left_at_once() {
+    for another in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let app = gateway_router(wallet_test_state(dir).await);
+        let admin = crate::auth::RuntimePrincipalRole::Admin;
+        let named = passkey_authority_with_name_role_credential;
+        let old = named(dir, Some("Old"), admin, "anna-old-passkey");
+        crate::auth::archive_custody::unlock_fixture(dir);
+        let old_record =
+            crate::auth::load_principal_for_proof_binding(dir, &old.proof_binding_id).unwrap();
+        let old_kit =
+            create_and_export_raw_full_recovery_bundle(&app, dir, &old, &old_record).await;
+        let anna = named(dir, Some("Anna"), admin, "anna-daily-passkey");
+        let record =
+            crate::auth::load_principal_for_proof_binding(dir, &anna.proof_binding_id).unwrap();
+        if another {
+            let state = test_state(dir);
+            let made = crate::api::auth_gateway::initialize_local_profile;
+            made(&state, &record, &anna.session_id, "Anna").unwrap();
+            add_second_active_passkey(dir, &anna.principal_id, admin);
+        }
+        let (status, body) = import_raw_full_recovery_bundle(
+            &app,
+            &anna.system_token,
+            &record.principal_id,
+            &record.localhost_root,
+            &old_kit,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "another {another}: {body}");
+        assert_eq!(body["principal_id"], old.principal_id);
+        let left = crate::auth::active_passkey_principals(dir).unwrap();
+        let left = left.iter().any(|one| one.principal_id == anna.principal_id);
+        assert_eq!(left, another);
+    }
+}
+
+/// Anna removes her other passkey while Home imports the kit of her old account.
+/// The passkey she imports with is then the only way into the account in use.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passkey_removed_during_an_import_leaves_the_last_one_with_its_account() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let app = gateway_router(wallet_test_state(dir).await);
+    let admin = crate::auth::RuntimePrincipalRole::Admin;
+    let named = passkey_authority_with_name_role_credential;
+    let old = named(dir, Some("Old"), admin, "anna-old-passkey");
+    crate::auth::archive_custody::unlock_fixture(dir);
+    let old_record =
+        crate::auth::load_principal_for_proof_binding(dir, &old.proof_binding_id).unwrap();
+    let old_kit = create_and_export_raw_full_recovery_bundle(&app, dir, &old, &old_record).await;
+    let anna = named(dir, Some("Anna"), admin, "anna-daily-passkey");
+    let record =
+        crate::auth::load_principal_for_proof_binding(dir, &anna.proof_binding_id).unwrap();
+    let made = crate::api::auth_gateway::initialize_local_profile;
+    made(&test_state(dir), &record, &anna.session_id, "Anna").unwrap();
+    add_second_active_passkey(dir, &anna.principal_id, admin);
+    let people = crate::auth::active_passkey_principals(dir).unwrap();
+    let other = people.iter().find(|one| {
+        one.principal_id == anna.principal_id && one.proof_binding_id != anna.proof_binding_id
+    });
+
+    let pause = crate::agents::arm_agent_writer_pause(dir, crate::agents::PAUSE_BEFORE_STORE);
+    let (token, asking) = (anna.system_token.clone(), record.clone());
+    let import = tokio::spawn(async move {
+        let (id, root) = (&asking.principal_id, &asking.localhost_root);
+        import_raw_full_recovery_bundle(&app, &token, id, root, &old_kit, true).await
+    });
+    while !crate::agents::agent_writer_pause_arrived(dir) {
+        assert!(!import.is_finished(), "the import takes the writer");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    crate::auth::revoke_passkey_for_actor(
+        dir,
+        &anna.principal_id,
+        &anna.proof_binding_id,
+        &other.unwrap().proof_binding_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    drop(pause);
+    let (status, body) = import.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["error"],
+        "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.",
+    );
+    let still = crate::auth::load_principal_for_proof_binding(dir, &anna.proof_binding_id).unwrap();
+    assert_eq!(still.principal_id, anna.principal_id);
 }
 
 /// Someone signed in while their Profile could not be read. Their own Recovery
@@ -2680,7 +3450,7 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
-    assert_owner_recovery_restores_same_home(false, false).await;
+    assert_owner_recovery_restores_same_home(false, false, false).await;
 }
 
 /// The same Kit was already imported on this Home (an earlier recovery or a
@@ -2689,7 +3459,7 @@ async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_with_a_kit_imported_here_before_records_its_outcome() {
-    assert_owner_recovery_restores_same_home(true, false).await;
+    assert_owner_recovery_restores_same_home(true, false, false).await;
 }
 
 /// The recovery's auth file is written, then its save fails. The sessions the
@@ -2698,12 +3468,21 @@ async fn test_owner_recovery_with_a_kit_imported_here_before_records_its_outcome
 #[cfg(unix)]
 #[tokio::test]
 async fn owner_recovery_drops_frame_shells_when_its_save_fails_after_writing() {
-    assert_owner_recovery_restores_same_home(false, true).await;
+    assert_owner_recovery_restores_same_home(false, true, false).await;
+}
+
+/// Recovery needs the passkey and the Recovery Kit, and no wallet. A wallet
+/// sign-in file that cannot be read stops neither it nor the import after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_recovery_goes_through_beside_a_damaged_wallet_sign_in_file() {
+    assert_owner_recovery_restores_same_home(false, false, true).await;
 }
 
 async fn assert_owner_recovery_restores_same_home(
     kit_imported_before: bool,
     fail_after_write: bool,
+    wallet_file_damaged: bool,
 ) {
     let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2759,12 +3538,29 @@ async fn assert_owner_recovery_restores_same_home(
     let code =
         crate::auth::arm_owner_recovery(dir.path(), "http://localhost:61180", "localhost", 300)
             .unwrap();
+    if wallet_file_damaged {
+        let file = crate::auth::auth_state_path(dir.path())
+            .unwrap()
+            .with_file_name("wallet-signin.json");
+        crate::auth_state_files::write_secret_bytes_atomic(&file, b"damaged").unwrap();
+    }
+    // In one case a guest is signed in at the browser where the owner recovers.
+    let guest = fail_after_write.then(|| {
+        let role = crate::auth::RuntimePrincipalRole::Guest;
+        passkey_authority_with_name_role_credential(dir.path(), None, role, "recovery-guest")
+    });
+    let cookie = guest.as_ref().map_or(String::new(), |guest| {
+        let headers = kit_import_headers(&guest.home_token);
+        let name = super::super::gateway_home_token::home_session_cookie_name(&headers).unwrap();
+        format!("{name}={}", guest.home_token)
+    });
     let request = |path: &str, body: Value| {
         axum::http::Request::builder()
             .method("POST")
             .uri(path)
             .header("host", "localhost:61180")
             .header("origin", "http://localhost:61180")
+            .header("cookie", &cookie)
             .header("x-elastos-owner-recovery", code.as_str())
             .header(CONTENT_TYPE, "application/json")
             .extension(axum::extract::ConnectInfo(
@@ -2833,6 +3629,10 @@ async fn assert_owner_recovery_restores_same_home(
             keys.contains(&bystander_shell),
             "another person's shell stays"
         );
+        // The owner's session began in that file, and the guest's ended in it.
+        let guest = guest.unwrap();
+        let now = crate::auth::now_ts();
+        assert!(!crate::auth::is_auth_session_active(dir.path(), &guest.session_id, now).unwrap());
         return;
     }
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));

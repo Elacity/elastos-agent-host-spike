@@ -26,6 +26,7 @@ pub(super) async fn inbox_summary(
         &state.data_dir,
         contact_authority.as_ref(),
         state.community_reads(&context),
+        ensure_admin_context(&state.data_dir, &context).is_ok(),
         &mut notifications,
     ) {
         return inbox_error_response(err);
@@ -110,12 +111,12 @@ pub(super) async fn append_inbox_requests(
         notifications.attention_count += 1;
         notifications.entries.push(card);
     }
-    if let Some(card) = gateway_browser_internet::notification(state, context) {
+    if let Some(card) = gateway_browser_internet::notification(state, context).await {
         notifications.unread_count += usize::from(!card.read);
         notifications.attention_count += usize::from(card.severity == "attention");
         notifications.entries.push(card);
     }
-    if let Some(card) = gateway_walletconnect::notification(state, context) {
+    if let Some(card) = gateway_walletconnect::notification(state, context).await {
         notifications.unread_count += usize::from(!card.read);
         notifications.attention_count += usize::from(card.severity == "attention");
         notifications.entries.push(card);
@@ -235,12 +236,34 @@ pub(super) async fn append_inbox_requests(
                 }
             };
             let shown = delta.as_ref().unwrap_or(&request);
+            let module = request.scheme == crate::provider_install::CONNECTION_SCHEME;
+            let (title, body) = if module {
+                connection_module_card(&state.data_dir, &request)
+            } else {
+                let list = |values: &[String]| {
+                    values
+                        .iter()
+                        .map(|value| value.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                (format!("{} {}", if delta.is_some() { "Update" } else { "Install" }, request.scheme),
+                 format!("{notice}Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", shown.scheme, list(&shown.operations), shown.asks.join(", "), list(&shown.rights), request.bundle_cid, request.publisher_did))
+            };
             notifications.entries.push(HomeNotificationEntrySummary {
-                id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
-                kind: "provider_install_request".into(), title: format!("{} {}", if delta.is_some() { "Update" } else { "Install" }, request.scheme),
-                body: format!("{notice}Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", shown.scheme, shown.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), shown.asks.join(", "), shown.rights.iter().map(|right| right.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.bundle_cid, request.publisher_did),
-                action_ref: Some(HomeNotificationActionSummary { app: "inbox".into(), action_id: format!("provider-install-approve:{}", request.bundle_cid) }),
-                request_binding: serde_json::to_value(&request).ok(), severity: "attention".into(), read: false, created_at: 0,
+                id: format!("provider-install-request:{}", request.bundle_cid),
+                source_app: "inbox".into(),
+                kind: "provider_install_request".into(),
+                title,
+                body,
+                action_ref: Some(HomeNotificationActionSummary {
+                    app: "inbox".into(),
+                    action_id: format!("provider-install-approve:{}", request.bundle_cid),
+                }),
+                request_binding: serde_json::to_value(&request).ok(),
+                severity: "attention".into(),
+                read: false,
+                created_at: 0,
                 ..Default::default()
             });
             notifications.unread_count += 1;
@@ -297,9 +320,23 @@ pub(super) async fn append_inbox_requests(
             &agent_asks,
         );
     }
-    if let Ok(inspect_requests) =
+    if let Ok(mut inspect_requests) =
         pending_inspect_action_requests(&state.data_dir, context.principal_id())
     {
+        // The owner named their agents, and reads that name on the card.
+        let mut plans = inspect_requests
+            .iter_mut()
+            .filter(|request| request["requester_id"].is_string())
+            .peekable();
+        let agents = plans.peek().map(|_| owned_agents(&state.data_dir));
+        for plan in plans {
+            let named = agents.iter().flatten().find(|agent| {
+                plan["requester_id"] == agent.id.as_str() && agent.owner == context.principal_id()
+            });
+            if let Some(agent) = named {
+                plan["requester_name"] = serde_json::json!(agent.name);
+            }
+        }
         append_inspect_action_notifications(notifications, inspect_requests);
     }
 }
@@ -411,7 +448,6 @@ pub(super) fn append_wallet_approval_notifications(
         let review_in_wallet = request.intent == "browser_account_access"
             || !is_managed_wallet_proof_type(&request.proof_type)
             || request.connector_id.is_some();
-        let passkey_approval = !review_in_wallet;
         let source_app =
             if request.capsule_id == crate::protected_content_runtime::RUNTIME_PROVIDER_ID {
                 String::new()
@@ -462,7 +498,8 @@ pub(super) fn append_wallet_approval_notifications(
             severity: "attention".to_string(),
             read: false,
             created_at: request.created_at,
-            passkey_approval,
+            // Only Wallet shows what a request signs, so only Wallet approves it.
+            passkey_approval: false,
             step_up_request: None,
             ..Default::default()
         });
@@ -656,7 +693,9 @@ fn agent_ask_location<'a>(
     ask: &'a RuntimeCapabilityPendingRequest,
 ) -> Result<AgentAsk<'a>, &'static str> {
     use crate::bundle_admission::{ask_is_canonical, ask_matches_runtime_resource};
-    use crate::provider_resource::{request_target, RequestTarget, WALLET_STATUS_RESOURCE};
+    use crate::provider_resource::{
+        request_target, RequestTarget, OPENED_ARCHIVE_DENIAL, WALLET_STATUS_RESOURCE,
+    };
     use elastos_common::localhost::{
         canonicalize_resource_uri, is_localhost_root_name, parse_local_service_uri,
     };
@@ -695,7 +734,9 @@ fn agent_ask_location<'a>(
         }
         RequestTarget::Wallet => Err("Only read access to Wallet status can be granted here. Open Wallet for other requests."),
         RequestTarget::Launch => Err("A launch request cannot be approved in Inbox."),
+        RequestTarget::PeopleApp => Err("Only Home's own People app can use this."),
         RequestTarget::BrowserInternet => Err("Browser Internet access cannot be approved in Inbox."),
+        RequestTarget::OpenedArchive => Err(OPENED_ARCHIVE_DENIAL),
     }
 }
 
@@ -782,7 +823,8 @@ const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this
 
 /// Who asks, who published it, and for what. An app chooses its own name and
 /// the path it asks for, so both stand in quotes, where they cannot pass for
-/// Home's words. The publisher's key stands right behind the name.
+/// Home's words. The publisher's key stands right behind the name. Only a grant
+/// that reaches the conversations with Assistant is described as one for them.
 fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
     let asking = &ask.asking;
     if asking.app.is_empty() {
@@ -791,16 +833,27 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
             ask.action, ask.resource
         );
     }
+    let who = asking_name(asking);
+    let conversations = crate::provider_resource::ASSISTANT_WORKSPACE;
+    let talks = crate::principal_did::covers(&ask.resource, conversations);
     let word = match ask.action.as_str() {
         "read" => "read",
+        "write" if talks => "change",
         "write" => "write",
         _ => "use",
     };
-    let place = match asking.place.as_str() {
-        "" => format!("{:?}", ask.resource),
-        place => place.into(),
+    let service = elastos_common::localhost::service_name(&ask.resource);
+    let place = match (asking.place.as_str(), service) {
+        ("", _) if talks => {
+            return format!(
+                "{who} wants to {word} your conversations with Assistant, with your drafts and notes."
+            );
+        }
+        ("", Some("object")) => format!("{:?} in your Library", ask.resource),
+        ("", _) => format!("{:?}", ask.resource),
+        (place, _) => place.into(),
     };
-    format!("{} asks to {word} {place}.", asking_name(asking))
+    format!("{who} asks to {word} {place}.")
 }
 
 fn not_owner(caller: &str, name: &str) -> String {
@@ -818,7 +871,8 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
 
 /// Who sees and answers an app's request. What is only about the person is
 /// answered by that person alone, guest or administrator, and so is a request
-/// for their own files. What touches the Home is answered by an administrator.
+/// for their own files, their conversations or their Library. What touches the
+/// Home is answered by an administrator.
 fn may_answer(
     ask: &RuntimeCapabilityPendingRequest,
     viewer: Option<&str>,
@@ -827,7 +881,11 @@ fn may_answer(
 ) -> bool {
     use crate::principal_did::{belongs, Belongs};
     match belongs(&ask.resource) {
-        Belongs::Asker => viewer.is_some() && ask.principal_did.as_deref() == viewer,
+        // Someone without a Profile has no identity, and is known by their folder.
+        Belongs::Asker if ask.principal_did.is_none() => {
+            folder.is_some_and(|name| ask.asking.folder == name)
+        }
+        Belongs::Asker => ask.principal_did.as_deref() == viewer,
         Belongs::Folder(name) => folder == Some(name),
         Belongs::Nobody => false,
         Belongs::Home => admin,
@@ -836,9 +894,7 @@ fn may_answer(
 
 /// The name of this person's own folder below `localhost://Users/`.
 fn folder_of(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> Option<String> {
-    let root = crate::auth::principal_stored_localhost_root(Some(data_dir), context.principal_id());
-    let root = root.ok()?;
-    root.strip_prefix("localhost://Users/").map(str::to_owned)
+    crate::principal_did::folder_of(Some(data_dir), context.principal_id())
 }
 
 /// Refuses this answer to a request that is not this person's to answer.
@@ -1047,6 +1103,9 @@ fn wallet_approval_title(intent: &str) -> String {
         "browser_personal_sign" => "Sign a message".to_string(),
         "browser_typed_data_sign" => "Sign typed data".to_string(),
         "bitcoin_bip322_proof" => "Confirm this Bitcoin account is yours".to_string(),
+        elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT => {
+            "Open paid content".to_string()
+        }
         "revocation" => "Review request".to_string(),
         _ => "Review request".to_string(),
     }
@@ -1240,6 +1299,7 @@ async fn dispatch_inbox_action(
         provider_install_owner(&state.data_dir, launch)?;
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
         let runtime = app_admission_runtime(&dir).await?;
+        installs_for(&runtime, state, context).await;
         provider_install_owner(&state.data_dir, launch)?;
         crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
             .await
@@ -1267,9 +1327,15 @@ async fn dispatch_inbox_action(
     // that account.
     let viewer = super::gateway_home_system::profile_to_open_home(data_dir, context)
         .map(|profile| profile.document().profile_did.clone());
+    let admin = ensure_admin_context(data_dir, context).is_ok();
     if let Some(notification_id) = action_id.strip_prefix("notification-read:") {
         return Ok(
-            match crate::notifications::mark_read(data_dir, viewer.as_deref(), notification_id)? {
+            match crate::notifications::mark_read(
+                data_dir,
+                viewer.as_deref(),
+                admin,
+                notification_id,
+            )? {
                 true => "Marked inbox entry read.".to_string(),
                 false => "That inbox entry was already read or is no longer present.".to_string(),
             },
@@ -1277,7 +1343,12 @@ async fn dispatch_inbox_action(
     }
     if let Some(notification_id) = action_id.strip_prefix("notification-dismiss:") {
         return Ok(
-            match crate::notifications::dismiss(data_dir, viewer.as_deref(), notification_id)? {
+            match crate::notifications::dismiss(
+                data_dir,
+                viewer.as_deref(),
+                admin,
+                notification_id,
+            )? {
                 true => "Dismissed inbox entry.".to_string(),
                 false => "That inbox entry is already gone.".to_string(),
             },
@@ -1335,37 +1406,16 @@ async fn dispatch_inbox_action(
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
         return Ok(message);
     }
+    // Only Wallet shows what a request signs, so Inbox approves none of them.
     if let Some(request_id) = action_id.strip_prefix("wallet-approve-request:") {
         let pending = pending_wallet_approval_request(state, authority, request_id).await?;
         if pending.intent == "browser_account_access" {
             anyhow::bail!("Review Browser account access in Wallet before allowing it");
         }
-        let Some(step_up_token) = action.step_up_token.as_deref() else {
-            anyhow::bail!("fresh passkey verification is required to sign with a built-in wallet");
-        };
-        consume_passkey_step_up_token(
-            data_dir,
-            step_up_token,
-            launch,
-            180,
-            "wallet.approve",
-            &serde_json::json!({
-                "request_id": request_id,
-                "reason": "Approved in Inbox",
-            }),
-        )?;
-        let outcome = approve_pending_managed_wallet_request(
-            state,
-            data_dir,
-            context,
-            authority,
-            pending,
-            "Approved in Inbox",
-            INBOX_CAPSULE_ID,
-        )
-        .await?;
-        let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
-        return Ok(outcome.message);
+        if pending.connector_id.is_some() {
+            anyhow::bail!("Open the approval method to approve external wallet requests");
+        }
+        anyhow::bail!("Review this request in Wallet before you approve it");
     }
     if let Some(request_id) = action_id.strip_prefix("wallet-reject-request:") {
         let rejected = runtime_wallet_data(
@@ -1575,6 +1625,7 @@ async fn dispatch_inbox_action(
         return Ok("Approved Marketplace directory.".to_string());
     }
     if MARKET_DIRECTORY.is_deny_action(action_id) {
+        ensure_admin_context(data_dir, context)?;
         let _ = crate::notifications::dismiss_external_http_request(
             data_dir,
             MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID,
@@ -1589,6 +1640,7 @@ async fn dispatch_inbox_action(
         return Ok("Rejected Marketplace directory.".to_string());
     }
     if CREATOR_CHANNEL_DIRECTORY.is_deny_action(action_id) {
+        ensure_admin_context(data_dir, context)?;
         let _ = crate::notifications::dismiss_external_http_request(
             data_dir,
             CREATOR_CHANNELS_HTTP_REQUEST_ID,
@@ -1603,6 +1655,7 @@ async fn dispatch_inbox_action(
         return Ok("Rejected Creator channel directory.".to_string());
     }
     if action_id.strip_prefix(WALLET_PRICE_HTTP_DENY_ACTION_PREFIX) == Some("coingecko") {
+        ensure_admin_context(data_dir, context)?;
         let _ = crate::notifications::dismiss_external_http_request(
             data_dir,
             WALLET_PRICE_HTTP_REQUEST_ID,
@@ -2249,6 +2302,29 @@ pub(super) fn provider_install_owner(data: &std::path::Path, launch: &RequiredHo
     anyhow::ensure!(launch.launch_context.executable_actor == INBOX_CAPSULE_ID && launch.context.root().kind() == Some(crate::auth::PrincipalKind::Human), "admin passkey required for provider install");
     ensure_admin_context(data, &launch.context)
 }
+/// The other install cards list what a separate, confined program may do. A
+/// connection module has no such list: it is part of Home.
+fn connection_module_card(
+    data: &std::path::Path,
+    request: &crate::provider_install::InstallRequest,
+) -> (String, String) {
+    let name = crate::provider_install::stored_bundle_name(data, &request.bundle_cid)
+        .unwrap_or_else(|| "without a readable name".into());
+    let next = if crate::connection_module::SUPPORTED {
+        "After you approve it, choose it in System under Connection and restart Home."
+    } else {
+        "The ElastOS program on this computer cannot load connection modules, so you could not use it here."
+    };
+    (
+        "Install a connection module".into(),
+        format!(
+            "Module: {}\nThis module connects your Home to other people's Homes. It runs as part of Home itself, not in a box of its own: it can read and change everything Home can. Approve it only if you trust its publisher with your whole Home.\n{next}\nPublisher: {}\nBundle CID: {}",
+            name.escape_debug(),
+            request.publisher_did.strip_prefix("did:key:").unwrap_or(&request.publisher_did),
+            request.bundle_cid
+        ),
+    )
+}
 #[rustfmt::skip]
 fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToken, cid: &str, approve: bool, token: Option<&str>) -> anyhow::Result<String> {
     let data = &state.data_dir; provider_install_owner(data, launch)?;
@@ -2264,7 +2340,7 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
     };
     let audit = crate::provider_install::with_store(data, false, |store| {
         let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
-        if approve { crate::provider_install::ensure_scheme_free(data, store, &request, None)?; }
+        if approve { crate::provider_install::ensure_scheme_free(store, &request)?; }
         let event = elastos_runtime::auth::RuntimeAuditEventV1 {
             schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
             event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
@@ -2357,6 +2433,7 @@ mod tests {
                 app: "notes".into(),
                 publisher_did: did.clone(),
                 place: app.own_place(&own).unwrap(),
+                folder: String::new(),
             };
             app_ask_sentence(&request)
         };
@@ -2651,6 +2728,7 @@ mod tests {
                 app: "notes\" your public".into(),
                 publisher_did: crate::crypto::encode_signing_key_did(&key),
                 place: String::new(),
+                folder: String::new(),
             };
             let key = crate::publisher_key::fingerprint(&key.verifying_key());
             let body = says(&wants);
@@ -2707,6 +2785,60 @@ mod tests {
         own.principal_did = alice.map(str::to_owned);
         assert!(may_answer(&own, alice, Some("a11ce"), false));
         assert!(!may_answer(&own, bob, Some("b0b"), true));
+    }
+
+    /// What a person talks about with Assistant, and their Library, are theirs
+    /// too, however an app writes the name.
+    #[test]
+    fn a_request_for_a_persons_conversations_is_that_persons_alone() {
+        let (alice, bob) = (Some("did:key:alice"), Some("did:key:bob"));
+        for scheme in ["localhost://", "elastos://"] {
+            for name in [
+                "assistant/workspace-v2",
+                "assistant/*",
+                "assistant",
+                "/./assistant//workspace-v2",
+                "object/read",
+                "object/*",
+            ] {
+                let name = format!("{scheme}{name}");
+                for action in ["read", "write", "delete", "buy", "execute"] {
+                    let mut wants = ask(&name, action);
+                    wants.principal_did = alice.map(str::to_owned);
+                    for admin in [false, true] {
+                        assert!(may_answer(&wants, alice, Some("a11ce"), admin), "{name}");
+                        assert!(!may_answer(&wants, bob, Some("b0b"), admin), "{name}");
+                        assert!(!may_answer(&wants, None, None, admin), "{name}");
+                    }
+                    // Without a Profile a person is known by their folder.
+                    wants.principal_did = None;
+                    assert!(!may_answer(&wants, bob, Some("b0b"), true), "of nobody");
+                    wants.asking.folder = "a11ce".into();
+                    for admin in [false, true] {
+                        assert!(may_answer(&wants, None, Some("a11ce"), admin), "{name}");
+                        assert!(!may_answer(&wants, bob, Some("b0b"), admin), "{name}");
+                        assert!(!may_answer(&wants, None, None, admin), "{name}");
+                    }
+                }
+            }
+        }
+        // A name that only begins like theirs stays the Home's.
+        let other = ask("localhost://assistants/workspace-v2", "read");
+        assert!(may_answer(&other, bob, None, true));
+        assert!(!may_answer(&other, alice, Some("a11ce"), false));
+        // No app can ask for everything at once, and that opens neither of the two.
+        use elastos_runtime::capability::{Action, ResourceId};
+        for all in ["localhost://*", "elastos://*"] {
+            let refused = crate::principal_did::why_it_cannot_ask(all, Action::Read, alice);
+            assert!(refused.is_some(), "{all}");
+            for theirs in [
+                "localhost://assistant/workspace-v2",
+                "localhost://object/read",
+            ] {
+                let theirs = ResourceId::new(theirs);
+                assert!(!theirs.matches(&ResourceId::new(all)), "{all}");
+            }
+        }
     }
 
     #[test]

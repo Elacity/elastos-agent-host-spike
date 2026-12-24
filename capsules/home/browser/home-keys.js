@@ -1,4 +1,12 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { createHomeAuthorityCheck, fetchJson, getHomeAuthorityToken } from "./shell-core.js?v=home-wallpaper-20261030b";
+
+// Ends on Escape, Cancel, a person switch and a lock. The next person can open the same
+// sheet, so an answer that comes later writes nothing there.
+const work = elastosSheet.run(() => {
+  const dialog = document.querySelector("#home-keys");
+  if (dialog?.open) dialog.close();
+});
 
 // `done` runs once Home took the change. Closing the prompt first calls `closed`.
 export async function manageHomeKeys(done, closed = () => {}) {
@@ -8,10 +16,11 @@ export async function manageHomeKeys(done, closed = () => {}) {
   const later = form.querySelector('[type="button"]');
   const info = form.querySelector("p"), button = form.querySelector("button");
   const current = createHomeAuthorityCheck();
+  const shown = work.begin();
   let finished = false;
   const ask = async (action, body) => {
     const response = await fetch("/api/auth/home/" + action, {
-      method: body ? "POST" : "GET", body: body && JSON.stringify(body), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(60000),
+      method: body ? "POST" : "GET", body: body && JSON.stringify(body), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(120000),
       headers: { "content-type": "application/json", "x-elastos-home-token": getHomeAuthorityToken() },
     });
     if (response.ok) return response.json();
@@ -19,7 +28,7 @@ export async function manageHomeKeys(done, closed = () => {}) {
   };
   const show = (input, visible) => { input.parentElement.hidden = input.disabled = !visible; };
   let updated = false, answer = {};
-  const render = ({ locked, kek_backend, wallet_closed }) => {
+  const render = ({ locked, kek_backend, wallet_closed, lock_unfinished, protection_stopped }) => {
     // A new Home gets its first key here. An updated one wraps the key it has.
     updated = kek_backend === "legacy-plaintext";
     const setup = updated || kek_backend === "none";
@@ -31,8 +40,8 @@ export async function manageHomeKeys(done, closed = () => {}) {
     info.textContent = updated
       ? "A Home passphrase protects your private files and Wallet on this device. Home works as before until you set one. Choose 12 to 128 characters. Home cannot reset it, and you cannot change it yet. After a restart or power cut this Home waits until you unlock it. You can do that from another device."
       : setup
-      ? "Choose 12 to 128 characters. Home cannot reset it, and you cannot change it yet. After a restart or power cut this Home waits until you unlock it. You can do that from another device."
-      : locked ? "Home is locked. Private files, Wallet and apps stay closed until you unlock it." : (wallet_closed ? "Wallet is closed. " + wallet_closed + " " : "") + "Locking Home closes Wallet and private files and stops running apps.";
+      ? "It protects your private files and Wallet. If you forget it and have no Recovery Kit, they are lost for good. Save the kit next. Choose 12 to 128 characters. Home cannot reset it, and you cannot change it yet. After a restart or power cut this Home waits until you unlock it. You can do that from another device."
+      : locked ? (protection_stopped ? protection_stopped + " " : "") + (lock_unfinished || "Home is locked. Private files, Wallet and apps stay closed until you unlock it.") + " If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit." : (wallet_closed ? "Wallet is closed. " + wallet_closed + " " : "") + "Locking Home closes Wallet and private files and stops running apps.";
     button.textContent = setup ? "Set passphrase" : locked ? "Unlock Home" : "Lock Home";
     button.disabled = false;
     form.onsubmit = event => {
@@ -48,17 +57,18 @@ export async function manageHomeKeys(done, closed = () => {}) {
     };
     (field.disabled ? button : field).focus();
   };
-  const finish = () => { dialog.close(); done(); };
+  // The next person's Home has nothing to do with a yes to the person before.
+  const finish = () => { if (shown.live()) dialog.close(); if (finished) done(); };
   const change = async (actions, key) => {
     button.disabled = true;
     try {
       let result = null;
       for (const action of actions) {
-        if (!current()) return dialog.close();
+        if (!current()) return void (shown.live() && dialog.close());
         result = await ask(action, action === "wrap-keys" && accept.checked ? { ...key, ...answer } : key);
       }
-      finished = true;
-      if (!result?.wallet_closed) return finish();
+      finished = current();
+      if (!finished || !shown.live() || !result?.wallet_closed) return finish();
       // Home opened without its wallet, so it says so before it goes on.
       show(field, false);
       show(repeat, false);
@@ -68,15 +78,19 @@ export async function manageHomeKeys(done, closed = () => {}) {
       button.disabled = false;
       form.onsubmit = event => { event.preventDefault(); finish(); };
     } catch (error) {
+      if (!shown.live()) return;
       if (error.status !== 428) {
         // Part of the change can be done, so show what Home needs next.
         const status = error.status && error.status !== 403 ? await ask("lock-status").catch(() => null) : null;
+        if (!shown.live()) return;
         if (status) render(status);
-        info.textContent = error.status ? error.message : "Home did not respond. Reopen Home keys to check its state.";
+        const why = status?.lock_unfinished || error.message;
+        info.textContent = error.status ? elastosSheet.clean(why) : "Home did not respond. Reopen Home keys to check its state.";
         button.disabled = !status;
         return;
       }
-      info.textContent = error.message;
+      // It can name people of this Home.
+      info.textContent = elastosSheet.clean(error.message);
       button.disabled = false;
       const made = error.message.startsWith("Check that these people");
       answer = made ? { recovery_kit_saved: true } : { without_recovery_kit: true };
@@ -90,8 +104,10 @@ export async function manageHomeKeys(done, closed = () => {}) {
   };
   later.onclick = () => dialog.close();
   dialog.onclose = () => {
+    shown.done();
     form.reset();
     form.onsubmit = null;
+    info.textContent = "";
     // Inbox reminds the owner once a week from here.
     if (!finished && updated && current()) ask("later", {}).catch(() => {});
     if (!finished) closed();
@@ -102,8 +118,11 @@ export async function manageHomeKeys(done, closed = () => {}) {
   button.disabled = true;
   info.textContent = "";
   dialog.showModal();
-  try { render(await ask("lock-status")); }
-  catch (error) {
+  try {
+    const status = await ask("lock-status");
+    if (shown.live()) render(status);
+  } catch (error) {
+    if (!shown.live()) return;
     // Home says what is wrong, for example which key file is missing.
     info.textContent = error?.status ? error.message : "Home did not respond. Reopen Home keys to check its state.";
   }

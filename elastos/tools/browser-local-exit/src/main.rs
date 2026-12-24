@@ -6,14 +6,17 @@
 //! Browser capsules, Browser Engine adapters, and web pages never see this
 //! socket or direct host networking.
 
+mod asker;
 mod forward;
+#[path = "../../../crates/elastos-common/src/public_ip.rs"]
+mod public_ip;
 use forward::forward_pair;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -121,10 +124,14 @@ fn run_server(config: LocalExitConfig, stdout: &mut dyn Write) -> Result<(), Str
     let path = Path::new(&config.relay_ipc_path);
     prepare_socket_path(path, config.replace_existing_socket)?;
     let listener = UnixListener::bind(path).map_err(|err| err.to_string())?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| err.to_string())?;
     let owned_socket = OwnedSocket::identify(path)?;
     let _socket_guard = SocketFileGuard::new(owned_socket.clone());
 
-    if parent_eof_watch_requested() {
+    // Home decides what may go out. So nobody but the Home that started this
+    // helper gets an answer from it, and it ends with that Home.
+    let home = parent_eof_watch_requested().then(std::os::unix::process::parent_id);
+    if home.is_some() {
         spawn_parent_eof_watch(owned_socket);
     }
 
@@ -149,7 +156,11 @@ fn run_server(config: LocalExitConfig, stdout: &mut dyn Write) -> Result<(), Str
     serve_incoming(listener.incoming(), ACCEPT_ERROR_BACKOFF, |stream| {
         let config = config.clone();
         thread::spawn(move || {
-            if let Err(err) = handle_session(stream, &config) {
+            let known = match home {
+                Some(home) => asker::is_process(&stream, home),
+                None => Ok(()),
+            };
+            if let Err(err) = known.and_then(|()| handle_session(stream, &config)) {
                 eprintln!("browser-local-exit session failed: {err}");
             }
         });
@@ -587,7 +598,7 @@ fn validate_public_host(host: &str, allow_private: bool) -> Result<(), String> {
 fn validate_public_host_shape(host: &str) -> Result<(), String> {
     validate_host_shape(host)?;
     let host = host.trim().trim_matches(['[', ']']);
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
         return Err(format!("private host blocked: {host}"));
     }
@@ -616,34 +627,7 @@ fn validate_public_socket_addr(addr: SocketAddr, allow_private: bool) -> Result<
 }
 
 fn validate_public_ip(ip: IpAddr) -> Result<(), ()> {
-    match ip {
-        IpAddr::V4(ip) => {
-            if ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-            {
-                Err(())
-            } else {
-                Ok(())
-            }
-        }
-        IpAddr::V6(ip) => {
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
-                return validate_public_ip(IpAddr::V4(ipv4));
-            }
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-            {
-                Err(())
-            } else {
-                Ok(())
-            }
-        }
-    }
+    public_ip::is_public_ip(ip).then_some(()).ok_or(())
 }
 
 fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {

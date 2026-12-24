@@ -38,8 +38,14 @@ pub enum AccessDenial {
     NoVerifiedWallet,
     UnsupportedChain(String),
     OwnershipDenied,
+    /// The owner has not allowed an address that the check has to ask.
+    WebAccess(String),
     Unavailable(String),
 }
+
+/// What the text of [`AccessDenial::WebAccess`] begins with, so the text still
+/// says that an owner can help.
+const WEB_ACCESS: &str = "the rights check is unavailable until the owner allows it: ";
 
 impl std::fmt::Display for AccessDenial {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,6 +62,7 @@ impl std::fmt::Display for AccessDenial {
                 write!(formatter, "this Home has no rights check for chain {chain}")
             }
             Self::OwnershipDenied => formatter.write_str("this person does not hold the paid item"),
+            Self::WebAccess(reason) => write!(formatter, "{WEB_ACCESS}{reason}"),
             Self::Unavailable(reason) => {
                 write!(formatter, "the rights check is unavailable: {reason}")
             }
@@ -74,6 +81,7 @@ impl AccessDenial {
             Self::PrincipalRequired => "access_sign_in",
             Self::NoVerifiedWallet => "access_no_wallet",
             Self::OwnershipDenied => "access_not_held",
+            Self::WebAccess(_) => "access_web",
             Self::Unavailable(_) => "access_unchecked",
         }
     }
@@ -92,10 +100,31 @@ impl AccessDenial {
             Self::PrincipalRequired,
             Self::NoVerifiedWallet,
             Self::OwnershipDenied,
+            Self::WebAccess("allow it in System > Models > Web access".into()),
             Self::Unavailable("try again".into()),
         ]
         .into_iter()
         .find(|known| known.code() == code)
+    }
+
+    /// The refusal behind a text that [`Display`](std::fmt::Display) wrote. A
+    /// bundle's refusal keeps only the text.
+    pub(crate) fn from_text(text: &str) -> Self {
+        if let Some(chain) = text.strip_prefix("this Home has no rights check for chain ") {
+            return Self::UnsupportedChain(chain.into());
+        }
+        if let Some(reason) = text.strip_prefix(WEB_ACCESS) {
+            return Self::WebAccess(reason.into());
+        }
+        [
+            Self::NotConfigured,
+            Self::PrincipalRequired,
+            Self::NoVerifiedWallet,
+            Self::OwnershipDenied,
+        ]
+        .into_iter()
+        .find(|known| known.to_string() == text)
+        .unwrap_or_else(|| Self::Unavailable(text.into()))
     }
 }
 
@@ -305,10 +334,13 @@ mod tests {
             AccessDenial::NoVerifiedWallet,
             AccessDenial::UnsupportedChain("base".to_string()),
             AccessDenial::OwnershipDenied,
+            AccessDenial::WebAccess("allow chain.example".to_string()),
             AccessDenial::Unavailable("the check did not answer".to_string()),
         ];
         for denial in samples {
             assert_plain_words(&denial.to_string());
+            let again = AccessDenial::from_text(&denial.to_string());
+            assert_eq!(again.code(), denial.code());
         }
     }
 

@@ -1,3 +1,4 @@
+import "../yes-no-sheet.js?v=yes-no-sheet-1";
 import { formatBytes } from "../byte-format.js?v=download-progress-20261112";
 export function escapeHtml(value) {
   return String(value || "")
@@ -6,6 +7,10 @@ export function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
+
+// A name from outside stays in its own element on a yes-or-no sheet.
+// Direction marks become a visible sign. The stored name does not change.
+export const outsideNameHtml = elastosSheet.nameHtml;
 
 export function shortUri(uri) {
   if (!uri) return "";
@@ -24,8 +29,10 @@ export function parentUri(uri) {
   return index > "localhost://".length ? clean.slice(0, index) : clean;
 }
 
+// Home keeps a name as the person wrote it.
 export function childUri(parent, name) {
-  return String(parent || "").replace(/\/+$/, "") + "/" + encodeURIComponent(name).replace(/%20/g, " ");
+  if (/[/\\]/.test(name)) throw new Error("A name cannot contain / or \\.");
+  return String(parent || "").replace(/\/+$/, "") + "/" + name;
 }
 
 // The longest place root that holds the URI, or null.
@@ -71,6 +78,25 @@ export function nextObjectName(objects, base, extension = "") {
 
 export function isDirectory(object) {
   return object && object.kind === "directory";
+}
+
+// A link is shown and can be moved or deleted. Library never follows it.
+export function isLink(object) {
+  return !!object && object.kind === "link";
+}
+
+export const LINK_TEXT = "This is a link. Library does not open links. Open the file or folder where it really is.";
+
+export function copiedText(message, results) {
+  const links = results.reduce((sum, result) => sum + Number(result?.links_left_out || 0), 0);
+  if (!links) return message;
+  return `${message} ${links === 1 ? "1 link was" : `${links} links were`} not copied.`;
+}
+
+export function movedText(message, results) {
+  const links = results.reduce((sum, result) => sum + Number(result?.links_left_behind || 0), 0);
+  if (!links) return message;
+  return `${message} ${links === 1 ? "1 link" : `${links} links`} stayed in the old folder.`;
 }
 
 export function inTrash(object) {
@@ -128,18 +154,6 @@ export function isArchiveObject(object) {
     ["application/zip", "application/x-tar", "application/gzip", "application/x-7z-compressed"].includes(mime);
 }
 
-export function archiveLibraryObjectPayload(object) {
-  const payload = {
-    uri: object?.uri || "",
-    name: object?.name || "",
-    mime: object?.mime || "application/octet-stream",
-  };
-  const localCid = contentCid(object);
-  if (localCid) payload.contentCid = localCid;
-  if (object?.metadata?.archive_support) payload.archiveSupport = object.metadata.archive_support;
-  return payload;
-}
-
 export function contentCid(object) {
   return String(object?.content_cid || "").trim();
 }
@@ -194,6 +208,8 @@ const LIBRARY_ERROR_TEXT = {
 const UNSUPPORTED_REASON_TEXT = {
   folder: "Folders can't be shared.",
   protected: "Protected files can't be shared.",
+  too_many_links: "This folder holds more than 4,096 links. Move the folders in it one by one.",
+  link: "This is a link, or it is in a linked folder. Library does not open or copy it.",
 };
 
 // Plain words for a Library error code; empty for an unknown code.

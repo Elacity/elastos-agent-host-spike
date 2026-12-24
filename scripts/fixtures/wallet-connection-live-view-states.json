@@ -170,6 +170,12 @@
     },
     {
       "window": "walletconnect",
+      "stage": "update-finishing",
+      "origin": "window-local: produced by the window lane",
+      "source": "gateway_walletconnect.rs update_finishing; existing Close only"
+    },
+    {
+      "window": "walletconnect",
       "stage": "home-read-unavailable",
       "origin": "window-local: produced by the window lane",
       "source": "sharedview-needs-walletconnect 19; existing read/cleanup actions only"

@@ -163,6 +163,25 @@ pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
     custody::write_secret_json_atomic(&path, &merged_store(&dir, &verified, envelopes)?)
 }
 
+/// What one publisher takes of the list.
+#[cfg(unix)]
+#[derive(Default)]
+struct Share {
+    rows: usize,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+fn shares(set: &RevocationSet) -> Result<BTreeMap<String, Share>> {
+    let mut shares = BTreeMap::<String, Share>::new();
+    for ((did, _), (_, envelope)) in set {
+        let share = shares.entry(did.clone()).or_default();
+        share.rows += 1;
+        share.bytes += serde_json::to_vec_pretty(envelope)?.len();
+    }
+    Ok(shares)
+}
+
 #[cfg(unix)]
 fn merged_store(
     dir: &Path,
@@ -170,6 +189,7 @@ fn merged_store(
     envelopes: &[EnvelopeV1],
 ) -> Result<RevocationStore> {
     let mut set = read_store(dir)?;
+    let before = shares(&set)?;
     for (p, envelope) in verified.iter().zip(envelopes) {
         let key = (p.publisher_did.clone(), p.revoked_cid.clone());
         let previous = set.get(&key).map_or(0, |(old, _)| old.sequence);
@@ -178,6 +198,21 @@ fn merged_store(
         }
     }
     ensure!(set.len() <= MAX_REVOCATIONS, "too many revocations");
+    // The list is one for the whole Home. A publisher who adds to it leaves at
+    // least as much room free as he takes himself, so whatever one of them
+    // sends, the next one can still withdraw an app.
+    let after = shares(&set)?;
+    let taken = |at: fn(&Share) -> usize| after.values().map(at).sum::<usize>();
+    let rows_free = MAX_REVOCATIONS.saturating_sub(taken(|share| share.rows));
+    let bytes_free = MAX_STORE_BYTES.saturating_sub(taken(|share| share.bytes));
+    for (did, share) in &after {
+        let grows = |old: &Share| old.bytes < share.bytes || old.rows < share.rows;
+        let grows = before.get(did).is_none_or(grows);
+        ensure!(
+            !grows || (share.rows <= rows_free && share.bytes <= bytes_free),
+            "this publisher's share of the revocations is full"
+        );
+    }
     let store = RevocationStore {
         schema: REVOCATION_STORE_SCHEMA.into(),
         revocations: set.into_values().map(|(_, envelope)| envelope).collect(),
@@ -240,6 +275,37 @@ mod tests {
         assert!(!fresh.try_exists()?);
         assert!(record_revocations(dir, &vec![many[0].clone(); MAX_REVOCATIONS + 1]).is_err());
         assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
+    /// Whatever one publisher sends, the next one can still withdraw an app.
+    #[test]
+    fn one_publisher_leaves_room_for_the_others() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let batch = |seed: u8, from: u16| -> Result<Vec<EnvelopeV1>> {
+            (from..from + 64)
+                .map(|n| {
+                    let digest = [n.to_be_bytes(), [seed, 0]].concat().repeat(8);
+                    let hash = cid::multihash::Multihash::<64>::wrap(0x12, &digest)?;
+                    let cid = cid::Cid::new_v1(0x55, hash).to_string();
+                    sign_revocation(&key(seed), &notice(seed, &cid, 1, "Withdrawn"))
+                })
+                .collect()
+        };
+        let sent = (0..16)
+            .take_while(|round| record_revocations(dir, &batch(1, round * 64).unwrap()).is_ok())
+            .count();
+        assert!((1..16).contains(&sent), "{sent}");
+        let kept = load_revocations(dir)?.len();
+        assert_eq!(kept, sent * 64);
+        for seed in 2..5 {
+            record_revocations(dir, &batch(seed, 0)?[..16])?;
+        }
+        assert_eq!(load_revocations(dir)?.len(), kept + 48);
+        // What is on the list stays on it, and is no reason to refuse.
+        record_revocations(dir, &batch(1, 0)?)?;
+        assert_eq!(load_revocations(dir)?.len(), kept + 48);
         Ok(())
     }
 

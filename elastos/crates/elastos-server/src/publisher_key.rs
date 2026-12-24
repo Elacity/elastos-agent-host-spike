@@ -120,6 +120,17 @@ fn run_before_signature_parent_swap() {
 /// What `elastos keys publisher` tells the person.
 pub const PUBLISHER_KEY_LINE: &str = "Your publisher key stays in your ElastOS folder.";
 
+/// What a publisher has to keep. The folder also holds the state of the app
+/// catalog: other Homes refuse one that does not go on from the last they read.
+pub fn keep_publisher_folder(key: &Path) -> String {
+    format!(
+        "Your Recovery Kit does not contain your publisher key. Without this key you can never \
+         update or withdraw your apps.\nKeep a private copy of the whole folder {}. Make a new copy after each \
+         app that you publish or withdraw.",
+        key.parent().unwrap_or(key).display()
+    )
+}
+
 /// What `elastos sign-bundle` tells the person.
 pub const SIGN_BUNDLE_LINE: &str = "Sign the bundle's name, not its files.";
 
@@ -477,6 +488,7 @@ fn generated_publisher_key_notice(path: &Path) -> String {
 fn store_new_publisher_key(directory: &std::fs::File, path: &Path) -> anyhow::Result<SigningKey> {
     let signing_key = create_publisher_key_file(directory)?;
     eprintln!("{}", generated_publisher_key_notice(path));
+    eprintln!("{}", keep_publisher_folder(path));
     Ok(signing_key)
 }
 
@@ -583,11 +595,12 @@ fn publisher_key_io(error: std::io::Error) -> anyhow::Error {
 pub fn publisher_key_text(data_dir: &Path) -> anyhow::Result<String> {
     let key = open_publisher_key(data_dir)?;
     Ok(format!(
-        "publisher key: {}\nDID: {}\nfingerprint: {}\n{}\n",
+        "publisher key: {}\nDID: {}\nfingerprint: {}\n{}\n{}\n",
         key.path.display(),
         key.did,
         key.fingerprint,
         PUBLISHER_KEY_LINE,
+        keep_publisher_folder(&key.path),
     ))
 }
 
@@ -807,7 +820,7 @@ fn module_record(
     Ok(step)
 }
 
-/// The step, and whether the bundle is an app with its program.
+/// The step, and whether Home can already be asked about the whole bundle.
 fn record_step(
     bundle: &CheckedBundle,
     key: &PublisherKey,
@@ -816,10 +829,17 @@ fn record_step(
     let Some(manifest) = bundle
         .entry("capsule.json")
         .and_then(|bytes| crate::bundle_admission::ordinary_manifest(bytes).ok())
-        .filter(|manifest| manifest.is_component_capsule())
+        .filter(|manifest| {
+            let provides = manifest.provides.as_deref();
+            manifest.is_component_capsule()
+                || provides.is_some_and(crate::bundle_admission::provides_is_carrier)
+        })
     else {
         return Ok((RecordStep::Keep, false));
     };
+    // Home admits a connection module only with its record, so the question
+    // about the whole bundle waits until the record is there.
+    let is_app = manifest.is_component_capsule();
     let module = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
         SignBundleError::Record(format!(
             "the app's program {} is missing; build the app again",
@@ -852,7 +872,7 @@ fn record_step(
     let (signature, did) = domain_separated_sign(key.signing_key(), record::DOMAIN, &payload);
     let module_sha256 = record::encode_lower_hex(&record::content_sha256(module));
     record::canonical_record_bytes(&manifest.name, &did, &module_sha256, &[], &signature)
-        .map(|record| (RecordStep::Write(record), true))
+        .map(|record| (RecordStep::Write(record), is_app))
         .map_err(made)
 }
 

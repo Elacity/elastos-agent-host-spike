@@ -98,6 +98,6 @@ test("background saves, other refusals and successes show nothing", async () => 
 test("every shipped web app that can save loads the shared script", () => {
   const apps = readdirSync(new URL("capsules/", root)).filter((name) => existsSync(new URL(`capsules/${name}/browser/index.html`, root)));
   const without = apps.filter((name) => !read(`capsules/${name}/browser/index.html`).includes("elastos-theme.js"));
-  // Two players that save nothing, and the terminal, which refuses guests itself.
-  assert.deepEqual(without, ["elacity-player", "elacity-reader", "home-cli"]);
+  // Two players that save nothing.
+  assert.deepEqual(without, ["elacity-player", "elacity-reader"]);
 });

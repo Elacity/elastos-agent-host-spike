@@ -524,6 +524,7 @@ test("first-run Allow returns focus to the existing Browser, and off links selec
 test("internet grant refusal points to the permission request", async () => {
   const {friendlyOpenError} = await import("../capsules/browser/browser/browser-status.js");
   assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_grant_required"}}),"Internet access is off for Browser. Open Inbox to change it.");
+  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_update_finishing"}}),"Browser opens websites again when the update finishes.");
 });
 
  test("System contains no optional Browser permission integration",()=>{

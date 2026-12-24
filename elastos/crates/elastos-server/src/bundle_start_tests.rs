@@ -262,6 +262,7 @@ struct RealBridge {
     #[cfg(unix)]
     store: Arc<CapabilityStore>,
     provider: Arc<BusConformanceProvider>,
+    _registry: Arc<ProviderRegistry>,
 }
 
 impl RealBridge {
@@ -296,7 +297,12 @@ impl RealBridge {
         let data = dir.path().join("runtime-data");
         fs::create_dir(&data).unwrap();
         runtime
-            .set_provider_registry(registry, capabilities.clone(), pending.clone(), data)
+            .set_provider_registry(
+                registry.clone(),
+                capabilities.clone(),
+                pending.clone(),
+                data,
+            )
             .await;
         let keys: Vec<String> = keys
             .iter()
@@ -316,6 +322,7 @@ impl RealBridge {
             #[cfg(unix)]
             store,
             provider,
+            _registry: registry,
         }
     }
 
@@ -12271,7 +12278,7 @@ pub(crate) fn v2_manifest(name: &str, asks: serde_json::Value) -> String {
     json.to_string()
 }
 
-fn write_approved_publishers_config(dir: &Path, keys: &[&SigningKey]) {
+pub(crate) fn write_approved_publishers_config(dir: &Path, keys: &[&SigningKey]) {
     let mut text = String::new();
     for signing_key in keys {
         let publisher_did = did(&signing_key.verifying_key());
@@ -13345,13 +13352,51 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
     assert_eq!(bridge.runtime.ceiling_of(asking.id.as_str()), None);
 }
 
-/// KT3-e PR1 revoke boundary: revoking a publisher in `config.toml` does not
-/// fence an admission that already took its trust reading (that in-flight
-/// start may complete), while any start beginning after the atomic replace is
-/// refused.
+/// A bounded app has no row. It cannot be installed, and a signed one that runs
+/// from the store all the same ends when its publisher is revoked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_ends_a_bounded_app_that_runs() {
+    let (anchor, publisher) = (key(139), key(140));
+    let home = Home::trusting(&[&anchor, &publisher]).await;
+    empty_installed_inventory(&home.data());
+    let busy = include_str!("../../../tests/fixtures/components/v1-long-running.wat");
+    let busy = wat::parse_str(busy).unwrap();
+    let cid = home
+        .staged("busy", &manifest("busy"), &busy, &publisher)
+        .await;
+    home.trust(&[&anchor]).await;
+    let data = home.data();
+    write_approved_publishers_config(home.dir.path(), &[&publisher]);
+    assert!(matches!(
+        home.runtime.admit_app_install(&data, &cid).await,
+        Err(BundleRefusal::NotAComponent(_))
+    ));
+    let start = async {
+        let ran = home.runtime.run_by_bundle(&data, &cid, Vec::new(), None);
+        (ran.await, std::time::Instant::now())
+    };
+    let revoke = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        write_approved_publishers_config(home.dir.path(), &[]);
+        let at = std::time::Instant::now();
+        home.runtime.stop_revoked_bundles(&data).await.unwrap();
+        at
+    };
+    let both = async { tokio::join!(start, revoke) };
+    let within = std::time::Duration::from_secs(60);
+    let ((ran, ended), at) = tokio::time::timeout(within, both).await.unwrap();
+    assert!(ended > at, "it ended before the revoke");
+    assert_eq!(ran.unwrap_err(), BundleRefusal::SignatureNotAccepted);
+    assert!(ended.duration_since(at) < std::time::Duration::from_secs(5));
+}
+
+/// KT3-e PR1 revoke boundary: a start that already took its trust reading asks
+/// again before its app runs, so a publisher revoked in between has no app
+/// running afterwards. A start beginning after the atomic replace is refused.
 #[cfg(unix)]
 #[tokio::test]
-async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start_completes() {
+async fn a_publisher_revoked_during_a_start_has_no_app_running_after_it() {
     let anchor = key(137);
     let publisher = key(138);
     let home = Home::trusting(&[&anchor, &publisher]).await;
@@ -13395,7 +13440,7 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
     // bundle is walked, while this in-flight admission still holds its
     // pre-revoke trust reading.
     let mut revoked = false;
-    let (handle, accepted) = home
+    let in_flight = home
         .runtime
         .start_resident_by_bundle_observed(&data_dir, &root, person(), BUNDLE_WALK_BUDGET, |cid| {
             if !revoked && cid.to_string() == root {
@@ -13415,14 +13460,15 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
                 revoked = true;
             }
         })
-        .await
-        .unwrap();
+        .await;
     assert!(revoked, "revoke ran during the in-flight closure walk");
-    assert_eq!(accepted.signer_did, publisher_did);
-    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    assert_eq!(in_flight.unwrap_err(), BundleRefusal::SignatureNotAccepted);
+    let rows = home.runtime.list_capsules().await;
+    assert!(
+        rows.iter().all(|row| row.ended_at.is_some()),
+        "one still runs"
+    );
 
-    // Any start beginning after the atomic revoke is refused, even while the
-    // pre-revoke resident is still running.
     assert_eq!(
         home.runtime
             .start_resident_by_bundle(&data_dir, &root, person())
@@ -13437,14 +13483,6 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
             .unwrap_err(),
         BundleRefusal::SignatureNotAccepted
     );
-
-    let stopped = home
-        .runtime
-        .stop_capsule_by_id(handle.id.as_str())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
 }
 
 #[cfg(unix)]
@@ -16257,6 +16295,47 @@ async fn launch_notes(
     .await
 }
 
+/// An app that a person opens from Home's desktop is theirs at once, so what
+/// they allow it in Inbox (its messages) holds for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_opened_from_the_desktop_belongs_to_who_opened_it() -> anyhow::Result<()> {
+    use crate::api::home_door::{host, opened_by};
+    let publisher = key(155);
+    let server = ServerHome::trusting(&publisher).await;
+    let home = Home {
+        runtime: server.bridge.runtime,
+        dir: Arc::new(server.bridge.dir),
+        calls: Default::default(),
+    };
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &cid).await?;
+    // The Runtime's own folder is there, as Home makes it before a start.
+    fs::create_dir_all(home.dir.path().join("runtime-data"))?;
+    let state = crate::auth::load_auth_state(&data)?;
+    let person = state.sessions.last().unwrap().grant.principal_id.clone();
+    let _hosted = host(
+        &data,
+        Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+    );
+    let (status, body) = APP_RUNTIME
+        .scope(
+            (server.app, server.shell_token),
+            launch_notes(&router, &data),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["capsule_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(opened_by(&data, id, &person), "{body}");
+    assert!(!opened_by(&data, id, "person:local:other"));
+    home.runtime.stop_capsule_by_id(id).await?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_reports_revocation() -> anyhow::Result<()> {
@@ -16682,7 +16761,17 @@ async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyh
         .await;
     write_approved_publishers_config(&data, &[&publisher]);
     let router = notes_gateway(&data, &notes).await?;
-    crate::app_install::install_or_update_staged_app(&home.runtime, &data, &shadow).await?;
+    // Home does not take such an app any more. One from before is still listed.
+    let refused = crate::app_install::install_or_update_staged_app(&home.runtime, &data, &shadow);
+    let told = refused.await.unwrap_err().to_string();
+    assert!(
+        told.contains("One of Home's own apps has this name"),
+        "{told}"
+    );
+    let mut earlier = crate::app_install::list_installed_apps(&data)?.remove(0);
+    earlier.app_name = "home-gui".into();
+    earlier.active_cid = shadow.clone();
+    crate::app_install::list_app_for_test(&data, earlier)?;
     let catalog = crate::api::gateway::capsule_catalog_snapshot(&data);
     let rows: Vec<_> = catalog["capsules"]
         .as_array()
@@ -17219,6 +17308,42 @@ mod release_by_cid {
         assert_eq!(run.await.err().unwrap().code(), "bundle_not_release_row");
     }
 
+    /// A Home with a signed release takes a connection module of a publisher
+    /// its owner approved, and no other provider from outside the release.
+    /// Falsifier: let `release_for_root` treat every provider alike.
+    #[tokio::test]
+    async fn an_approved_publishers_connection_module_is_staged_beside_a_release() {
+        let (publisher, maker) = (key(71), key(72));
+        let fixture = release(&[(program("anchor"), &quiet_component())]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[&publisher]).await;
+        let sources = Home::trusting(&[]).await;
+        let stage = async |label: &str, name: &str, signer: &SigningKey, library: bool| {
+            let mut manifest = match library {
+                true => carrier_library_manifest(),
+                false => provider_manifest(),
+            };
+            manifest["name"] = name.into();
+            let maker = did(&signer.verifying_key());
+            let record = module_record(name, &maker, &sha256_hex(b"native"), signer);
+            let record = library.then_some(record.as_str());
+            let folder = write_bundle(&sources, label, &manifest, b"native", record);
+            let cid = bundle_cid(&folder).unwrap();
+            let signature = sources.dir.path().join(format!("{cid}.sig.json"));
+            fs::write(&signature, signed(&cid, signer)).unwrap();
+            let staged = stage_bundle(&runtime, data, &folder, &signature).await;
+            staged.map(|_| ()).map_err(|error| error.code())
+        };
+        let outside = Err("bundle_not_release_row");
+        let unknown = Err("bundle_signature_not_accepted");
+        assert_eq!(stage("unknown", "line", &maker, true).await, unknown);
+        write_approved_publishers_config(data, &[&maker]);
+        assert_eq!(stage("approved", "line", &maker, true).await, Ok(()));
+        assert_eq!(stage("trusted", "line", &publisher, true).await, outside);
+        assert_eq!(stage("named", "anchor", &maker, true).await, outside);
+        assert_eq!(stage("provider", "service", &maker, false).await, outside);
+    }
+
     /// The owner's approval of a publisher covers that publisher's own apps in
     /// a Home with a signed release. It does not cover a name the release uses,
     /// and a key that is only trusted still vouches through the release alone.
@@ -17710,3 +17835,7 @@ async fn paid_viewer_core_keeps_the_bounded_refusal_before_imports() {
     );
     assert!(bridge.runtime.list_capsules().await.is_empty());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "connection_module_tests.rs"]
+mod connection_module_tests;

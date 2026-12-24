@@ -1569,6 +1569,8 @@ struct RealCase {
     agent: String,
     token: String,
     id: String,
+    /// The guest's Home keeps its providers for as long as the case runs.
+    _guest: Option<crate::resource_bridge::BridgeContext>,
 }
 
 impl RealCase {
@@ -1592,6 +1594,7 @@ impl RealCase {
             agent,
             token,
             id: String::new(),
+            _guest: None,
         }
     }
 
@@ -1606,7 +1609,7 @@ impl RealCase {
         journal_uri: &str,
     ) -> (Self, String, String, String) {
         let mut case = Self::empty().await;
-        let (response, journal, capsule, session) =
+        let (response, journal, guest) =
             crate::resource_bridge::tests::a15r_guest_journal_and_submit(
                 case.dir.path(),
                 &case.agent,
@@ -1618,6 +1621,8 @@ impl RealCase {
             .as_str()
             .expect("bridge pending record id")
             .to_string();
+        let (capsule, session) = (guest.capsule_id.clone(), guest.session_id.clone());
+        case._guest = Some(guest);
         (case, journal, capsule, session)
     }
 

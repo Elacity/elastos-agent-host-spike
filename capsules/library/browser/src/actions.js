@@ -1,5 +1,4 @@
 import {
-  archiveLibraryObjectPayload,
   baseName,
   canPublishObject,
   canPreviewObject,
@@ -11,19 +10,26 @@ import {
   isArchiveObject,
   isBlockedObject,
   isDirectory,
+  isLink,
   isRuntimeCustodyProtectable,
   isTrashRootUri,
   isTrashUri,
   isWebSpaceUri,
+  LINK_TEXT,
+  copiedText,
   libraryErrorText,
+  movedText,
+  nextObjectName,
+  outsideNameHtml,
   parentUri,
   publishFailureText,
   publishedLink,
   viewerForProtectedContent,
   viewerOptions,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
 
 export function createLibraryActions({
+  askSameName,
   clearSelection,
   closeSelf,
   confirmDestructive,
@@ -68,6 +74,10 @@ export function createLibraryActions({
       await navigate(object.uri);
       return;
     }
+    if (isLink(object)) {
+      setStatus(LINK_TEXT);
+      return;
+    }
     if (isBlockedObject(object)) {
       setStatus("This item is unavailable because it is not protected for this account.");
       showProperties(object);
@@ -75,10 +85,6 @@ export function createLibraryActions({
     }
     if (isAttachMode()) {
       await attachObject(object);
-      return;
-    }
-    if (isArchiveOpenMode()) {
-      await deliverArchiveObject(object);
       return;
     }
     if (isRuntimeCustodyProtected(object)) {
@@ -132,9 +138,6 @@ export function createLibraryActions({
     };
     const localCid = contentCid(object);
     if (localCid) query.contentCid = localCid;
-    if (viewer === "archive-manager" && object.metadata?.archive_support) {
-      query.archiveSupport = JSON.stringify(object.metadata.archive_support);
-    }
     return openTarget(viewer, query);
   }
 
@@ -170,24 +173,6 @@ export function createLibraryActions({
     }
   }
 
-  async function deliverArchiveObject(object) {
-    if (!isArchiveObject(object)) {
-      setStatus("Select a ZIP, tar, tar.gz, or tgz archive.");
-      return false;
-    }
-    const payload = {
-      type: "archive:open-library-object",
-      object: archiveLibraryObjectPayload(object),
-    };
-    if (await deliverToTarget("archive-manager", payload)) {
-      setStatus("Opening in Archive.");
-      closeSelf();
-      return true;
-    }
-    setStatus("Open Archive from Home, then choose this archive again.");
-    return false;
-  }
-
   async function createFolder() {
     if (currentFolderReadOnly()) {
       setStatus("This Space is read-only.");
@@ -196,18 +181,36 @@ export function createLibraryActions({
     startCreateObject("directory");
   }
 
-  async function uploadFiles(files) {
+  // Nothing that is there is written over: Home refuses that. The person says
+  // whether an old file goes to Trash first or the new one takes a free name.
+  async function uploadFiles(files, folderUri = "") {
     const list = Array.from(files || []);
     if (!list.length) return;
     if (currentFolderReadOnly()) {
       setStatus("This Space is read-only.");
       return;
     }
-    const destinationUri = state.currentUri;
+    const destinationUri = folderUri || state.currentUri;
+    const there = (folderUri ? (await providerApi("list", { uri: folderUri })).objects : state.objects) || [];
+    const sameName = (object, name) => String(object.name).toLowerCase() === name.toLowerCase();
+    const inTheWay = there.filter((object) => list.some((file) => sameName(object, file.name)));
+    const answer = inTheWay.length ? await askSameName(inTheWay) : "both";
+    if (!answer) {
+      setStatus("Nothing was uploaded.");
+      return;
+    }
+    const replaced = new Set(answer === "replace" ? inTheWay : []);
+    const taken = there.filter((object) => !replaced.has(object));
+    const names = list.map((file) => {
+      const [, base, extension] = file.name.match(/^([^]+?)(\.[^.]*)?$/);
+      const name = nextObjectName(taken, base, extension);
+      taken.push({ name });
+      return name;
+    });
     const batch = ++uploadBatchId;
     const uploads = list.map((file, index) => ({
       id: `${batch}:${index}`,
-      name: file.name,
+      name: names[index],
       progress: 0,
       completed_bytes: 0,
       total_bytes: file.size,
@@ -222,11 +225,16 @@ export function createLibraryActions({
       for (let index = 0; index < list.length; index += 1) {
         const file = list[index];
         const upload = uploads[index];
+        let oldFile = "Check the destination before retrying.";
         try {
-          setStatus(`Uploading ${file.name}...`);
+          setStatus(`Uploading ${upload.name}...`);
           setUploadProgress(upload.id, { status: "Preparing", progress: 0 });
+          for (const object of [...replaced].filter((object) => sameName(object, upload.name))) {
+            await providerApi("trash", { uri: object.uri, if_revision: object.revision });
+            oldFile = "The old file is in Trash.";
+          }
           await uploadObject({
-            uri: childUri(destinationUri, file.name),
+            uri: childUri(destinationUri, upload.name),
             file,
             mime: file.type || "application/octet-stream",
             onProgress: (fraction) => {
@@ -245,7 +253,7 @@ export function createLibraryActions({
           setUploadProgress(upload.id, { status: "Complete", progress: 100, confirmed: true });
         } catch (error) {
           setUploadProgress(upload.id, {
-            status: "Upload not confirmed. Check the destination before retrying.",
+            status: `Upload not confirmed. ${oldFile}`,
           });
           for (const pending of uploads.slice(index + 1)) {
             setUploadProgress(pending.id, { status: "Not started" });
@@ -560,27 +568,32 @@ export function createLibraryActions({
   }
 
   async function trashObject(object) {
-    await providerApi("trash", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Moved ${object.name} to Trash.`);
+    const result = await providerApi("trash", { uri: object.uri, if_revision: object.revision });
+    setStatus(movedText(`Moved ${object.name} to Trash.`, [result]));
     await loadRoots?.();
     await loadCurrentFolder();
   }
 
+  // An item whose old place Home does not know goes to Documents.
+  function placedInDocuments(object, result) {
+    return !object.metadata?.trash && baseName(parentUri(result?.object?.uri)) === "Documents";
+  }
+
   async function restoreObject(object) {
     const name = object.name || baseName(object.uri);
-    await providerApi("restore", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Restored ${name}.`);
+    const result = await providerApi("restore", { uri: object.uri, if_revision: object.revision });
     await loadRoots?.();
-    await loadCurrentFolder();
+    const said = placedInDocuments(object, result) ? `Restored ${name} to Documents.` : `Restored ${name}.`;
+    await showAfterReload(movedText(said, [result]));
   }
 
   async function deleteObject(object) {
     const trash = inTrash(object);
     const confirmed = await confirmDestructive({
       title: "Delete permanently?",
-      message: trash
-        ? `${object.name} will be removed from Trash and cannot be restored.`
-        : `${object.name} will be permanently removed from this location. This cannot be restored.`,
+      messageHtml: trash
+        ? `${outsideNameHtml(object.name)} will be removed from Trash and cannot be restored.`
+        : `${outsideNameHtml(object.name)} will be permanently removed from this location. This cannot be restored.`,
       confirmLabel: "Delete Permanently",
       targetUris: [object.uri],
     });
@@ -597,8 +610,10 @@ export function createLibraryActions({
     setStatus(`${label} ${list.length} item${list.length === 1 ? "" : "s"}...`);
     let note;
     let confirmed = true;
+    const results = [];
     for (const object of list) {
       const result = await action(object);
+      results.push(result);
       const next = result?.availability?.note || "";
       confirmed &&= next === "Home deleted the stored copy." || next === "Home kept the stored copy because another item uses it.";
       if (note === undefined) note = next;
@@ -607,7 +622,7 @@ export function createLibraryActions({
         : "Home could not confirm deletion for every item.";
     }
     clearSelection(false);
-    const message = `${label} ${list.length} item${list.length === 1 ? "" : "s"}.`;
+    const message = movedText(`${label} ${list.length} item${list.length === 1 ? "" : "s"}.`, results);
     await showAfterReload(label === "Stopped sharing" ? withCopyResult(message, note) : message);
   }
 
@@ -650,23 +665,29 @@ export function createLibraryActions({
     );
   }
 
+  function transferText(op, count, results) {
+    const items = `${count} item${count === 1 ? "" : "s"}.`;
+    return op === "move" ? movedText(`Moved ${items}`, results) : copiedText(`Copied ${items}`, results);
+  }
+
   async function pasteClipboardTo(targetParentUri) {
     if (!canPasteInto(targetParentUri)) return;
     const uris = [...state.clipboard.uris];
     const op = state.clipboard.op;
+    const results = [];
     for (const uri of uris) {
       if (targetParentUri === uri || targetParentUri.startsWith(uri + "/")) {
         continue;
       }
-      await providerApi(op === "move" ? "move" : "copy", {
+      results.push(await providerApi(op === "move" ? "move" : "copy", {
         uri,
         target_parent_uri: targetParentUri,
-      });
+      }));
     }
     if (op === "move") {
       state.clipboard = { op: "", uris: [] };
     }
-    setStatus(`${op === "move" ? "Moved" : "Copied"} ${uris.length} item${uris.length === 1 ? "" : "s"}.`);
+    setStatus(transferText(op, uris.length, results));
     await loadCurrentFolder();
   }
 
@@ -679,7 +700,7 @@ export function createLibraryActions({
       !inTrash(object) &&
       hasCapability(object, capability)
     ));
-    let changed = 0;
+    const results = [];
     for (const object of objects) {
       if (targetParentUri === object.uri || targetParentUri.startsWith(object.uri + "/")) {
         continue;
@@ -687,15 +708,14 @@ export function createLibraryActions({
       if (op === "move" && parentUri(object.uri) === targetParentUri) {
         continue;
       }
-      await providerApi(op, {
+      results.push(await providerApi(op, {
         uri: object.uri,
         target_parent_uri: targetParentUri,
         if_revision: object.revision,
-      });
-      changed += 1;
+      }));
     }
-    if (changed) {
-      setStatus(`${op === "move" ? "Moved" : "Copied"} ${changed} item${changed === 1 ? "" : "s"}.`);
+    if (results.length) {
+      setStatus(transferText(op, results.length, results));
       await loadCurrentFolder();
     }
   }
@@ -718,11 +738,16 @@ export function createLibraryActions({
 
   async function restoreSelectedObjects() {
     const objects = selectedObjects().filter(inTrash);
-    await runBatchAction("Restored", objects, (object) => providerApi("restore", {
-      uri: object.uri,
-      if_revision: object.revision,
-    }));
+    let placed = 0;
+    const results = [];
+    await runBatchAction("Restored", objects, async (object) => {
+      const result = await providerApi("restore", { uri: object.uri, if_revision: object.revision });
+      placed += Number(placedInDocuments(object, result));
+      results.push(result);
+      return result;
+    });
     await loadRoots?.();
+    if (placed) setStatus(movedText(`Restored ${objects.length} item${objects.length === 1 ? "" : "s"}, ${placed} of them to Documents.`, results));
   }
 
   async function deleteSelectedObjects() {
@@ -733,9 +758,9 @@ export function createLibraryActions({
     const allTrash = objects.every(inTrash);
     const confirmed = await confirmDestructive({
       title: "Delete permanently?",
-      message: allTrash
-        ? `${describeObjects(objects)} will be removed from Trash and cannot be restored.`
-        : `${describeObjects(objects)} will be permanently removed. This cannot be restored.`,
+      messageHtml: allTrash
+        ? `${describeObjectsHtml(objects)} will be removed from Trash and cannot be restored.`
+        : `${describeObjectsHtml(objects)} will be permanently removed. This cannot be restored.`,
       confirmLabel: "Delete Permanently",
       targetUris: objects.map((object) => object.uri),
     });
@@ -777,10 +802,6 @@ export function createLibraryActions({
       state.mode === "attach" &&
       (state.returnTarget === "chat-room" || state.returnTarget === "browser")
     );
-  }
-
-  function isArchiveOpenMode() {
-    return state.mode === "archive-open" && state.returnTarget === "archive-manager";
   }
 
   function principalIdFromHomeToken(token) {
@@ -847,9 +868,9 @@ export function createLibraryActions({
   };
 }
 
-function describeObjects(objects, limit = 3) {
+function describeObjectsHtml(objects, limit = 3) {
   const count = `${objects.length} item${objects.length === 1 ? "" : "s"}`;
-  const names = objects.slice(0, limit).map((object) => object.name || object.uri);
+  const names = objects.slice(0, limit).map((object) => outsideNameHtml(object.name || object.uri));
   const more = objects.length - names.length;
   return `${count} (${names.join(", ")}${more ? ` and ${more} more` : ""})`;
 }

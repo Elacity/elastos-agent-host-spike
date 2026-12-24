@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import vm from "node:vm";
 import {
   SYSTEM_CUTOVER_ATTEMPTS,
   SYSTEM_MODULE_SPECIFIERS,
@@ -53,8 +54,43 @@ test("a module that stays refused does not start System", async () => {
   );
 });
 
+/** The section that System opens: `active` stands open on the page, and Home asked for `asked`. */
+function openedSection(active, asked) {
+  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const piece = (start, end) => system.slice(system.indexOf(start), system.indexOf(end, system.indexOf(start)) + end.length);
+  const boot = system.slice(system.indexOf("configureSettingsSearch();", system.indexOf("async function boot()")));
+  const opens = boot.slice(0, boot.indexOf('readQueryParam("focus"));')) + 'readQueryParam("focus"));';
+  let shown;
+  vm.runInNewContext([
+    piece("const ALLOWED_SETTINGS_TABS", ";"),
+    piece("const requestedSettingsTab =", ";"),
+    piece("function normalizedRequestedSettingsTab(", "\n}"),
+    piece("function settingsTabChosenWhileLoading(", "\n}"),
+    opens,
+  ].join("\n"), {
+    SETTINGS_SEARCH_KEYWORDS: { account: [], security: [], sharing: [], about: [] },
+    readText: (value) => String(value ?? "").trim(),
+    readQueryParam: (name) => name === "settings" ? asked : "",
+    document: { querySelector: (selector) => {
+      assert.equal(selector, ".settings-sidebar-item.active");
+      return active ? { dataset: { settings: active } } : null;
+    } },
+    configureSettingsSearch() {},
+    activateSettingsTab: (tab) => { shown = tab; },
+  });
+  return shown;
+}
+
+test("a section that the person chose before System had started stays", () => {
+  assert.equal(openedSection("security", ""), "security", "System went back to its first section");
+  assert.equal(openedSection("account", ""), "account");
+  assert.equal(openedSection(null, ""), "account");
+  assert.equal(openedSection("account", "about"), "about", "the section that Home asked for lost");
+  assert.equal(openedSection("security", "about"), "security", "the person's own choice lost");
+});
+
 test("the system document retries its loader instead of a one-shot module tag", () => {
-  assert.equal(page.includes('src="./system.js?v=wallet-signin-2"'), false);
+  assert.equal(page.includes('src="./system.js?v=home-sixth-1"'), false);
   assert.equal(page.includes('src="./model-management.js?v=download-progress-20261112"'), false);
   assert.match(page, /data-system-cutover-retry/);
   assert.match(page, /system-load\.mjs\?v=update-hop-1/);
@@ -74,6 +110,18 @@ test("system-tabs.js loads through the cutover module list", () => {
   assert.equal(page.includes('src="./system-tabs.js?v=download-progress-20261112"'), false);
   assert.equal(tabs.includes("startSystemAfterCutover"), false);
   assert.equal(tabs.includes("__elastosSystemCutover"), false);
+});
+
+test("a section that a person chose while System loads stays open", () => {
+  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  // The page starts with Accounts, and Home can ask for another section.
+  assert.equal(openedSection("account", ""), "account");
+  assert.equal(openedSection("account", "security"), "security");
+  assert.equal(openedSection("sharing", ""), "sharing");
+  assert.equal(openedSection("sharing", "security"), "sharing");
+  assert.equal(openedSection(null, "nothing"), "account");
+  assert.match(system, /\n {2}activateSettingsTab\(requestedSettingsTab \|\| "account"/);
+  assert.match(page, /settings-sidebar-item [^>]*\bactive" [^>]*data-settings="account"/);
 });
 
 test("a refused system-tabs.js retries with a fresh module url", async () => {
@@ -189,4 +237,21 @@ test("System opened during an update asks as long as an open window does, then s
   const late = run((ask, held) => { if (ask < 150) throw held; return {}; });
   await Promise.race([late.ended, new Promise((resolve) => { setTimeout(resolve, 200); })]);
   assert.deepEqual([late.seen.asks, late.seen.reloads], [150, 1]);
+});
+
+test("a page pressed while System loads stays open when it starts", () => {
+  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const parts = ["readText", "normalizedRequestedSettingsTab", "settingsTabChosenWhileLoading"]
+    .map((name) => system.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))?.[0] ?? "");
+  parts.push(system.match(/^const requestedSettingsTab = .*$/m)[0], "requestedSettingsTab");
+  const first = (pressed, asked) => vm.runInNewContext(parts.join("\n"), {
+    ALLOWED_SETTINGS_TABS: new Set(["account", "shell", "about"]),
+    document: { querySelector: () => (pressed ? { dataset: { settings: pressed } } : null) },
+    readQueryParam: () => asked,
+  });
+  assert.equal(first("shell", ""), "shell");
+  assert.equal(first("shell", "about"), "shell", "the person's press is newer than the address");
+  assert.equal(first("account", "about"), "about");
+  assert.equal(first(null, "about"), "about");
+  assert.equal(first("account", ""), "");
 });

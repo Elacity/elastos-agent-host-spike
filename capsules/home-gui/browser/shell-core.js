@@ -487,7 +487,6 @@ const WINDOW_CHROME_BY_TARGET = {
 
 const WINDOW_CHROME_CONTINUOUS_TARGETS = new Set([
   "wallet",
-  "archive-manager",
   "gba-emulator",
   "wallet-metamask",
   "wallet-unisat",

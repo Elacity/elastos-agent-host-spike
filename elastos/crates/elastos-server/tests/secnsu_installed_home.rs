@@ -81,6 +81,39 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// People as a release carries it: its manifest, its icons and its program,
+/// which is built once for all Homes of this test.
+fn lay_out_people(dir: &Path) -> Result<()> {
+    static BUILT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+    const PROGRAM: &str = "people.component.wasm";
+    let (source, place) = (repo().join("capsules/people"), dir.join("capsules/people"));
+    fs::create_dir_all(&place)?;
+    copy_tree(&source.join("icons"), &place.join("icons"))?;
+    fs::copy(source.join("capsule.json"), place.join("capsule.json"))?;
+    let mut built = BUILT.lock().unwrap_or_else(|error| error.into_inner());
+    if built.is_none() {
+        let work = tempfile::tempdir()?;
+        let output = std::process::Command::new("bash")
+            .arg(repo().join("scripts/build-component-capsule.sh"))
+            .arg(&source)
+            .current_dir(repo())
+            .env("COMPONENT_CAPSULE_OUT_DIR", work.path())
+            .env("CARGO_TARGET_DIR", work.path().join("cargo-target"))
+            .env("CARGO_BUILD_BUILD_DIR", work.path().join("cargo-build"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "People does not build: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        *built = Some(fs::read(work.path().join(PROGRAM))?);
+    }
+    fs::write(place.join(PROGRAM), built.as_ref().expect("a program"))?;
+    Ok(())
+}
+
 fn descriptor(bytes: &[u8]) -> Result<Value> {
     let digest = Sha256::digest(bytes);
     let hash = cid::multihash::Multihash::<64>::wrap(0x12, digest.as_slice())?;
@@ -232,12 +265,13 @@ fn install(dir: &Path) -> Result<()> {
         dir.join("config.toml"),
         "dev_mode = true\ncarrier_bind_addr = \"127.0.0.1:0\"\n",
     )?;
-    for name in ["library", "people", "browser", "wallet"] {
+    for name in ["library", "browser", "wallet"] {
         copy_tree(
             &repo().join("capsules").join(name),
             &dir.join("capsules").join(name),
         )?;
     }
+    lay_out_people(dir)?;
     // This release signs its providers as programs, not as app folders. It has no
     // Browser Engine: the Browser app only asks the wallet for a signature here.
     for name in ["library", "browser"] {
@@ -941,6 +975,70 @@ async fn app_token(page: &Page, owner: &Owner, target: &str) -> Result<String> {
         .to_owned())
 }
 
+/// People draws its screen in Home, and the owner uses it there.
+struct People<'a> {
+    page: &'a Page,
+    owner: &'a Owner,
+}
+
+impl<'a> People<'a> {
+    async fn open(page: &'a Page, owner: &'a Owner) -> Result<Self> {
+        let (status, body) = page.launch(owner, "people").await?;
+        ensure!(
+            status == 200 && body["capsule_id"] == "people",
+            "People launch {status} {body}"
+        );
+        Ok(Self { page, owner })
+    }
+
+    /// The screen with all of this on it.
+    async fn sees(&self, wanted: &[&str]) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let path = "/api/apps/home/frame?app=people";
+            let token = Some(self.owner.home.as_str());
+            let (status, _, frame) = self.page.send(path, token, false, None, None).await?;
+            let text = frame.to_string();
+            if status == 200 && wanted.iter().all(|want| text.contains(want)) {
+                return Ok(frame);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "People never showed {wanted:?}: {text}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The Profile page. A person without a Profile starts there.
+    async fn profile(&self) -> Result<Value> {
+        let shown = self.sees(&["\"view."]).await?;
+        if !shown.to_string().contains("\"view.profile\"") {
+            return Ok(shown);
+        }
+        self.does("press", json!({"action": "view.profile"}), &shown)
+            .await?;
+        self.sees(&["\"name\""]).await
+    }
+
+    async fn does(&self, kind: &str, mut input: Value, shown: &Value) -> Result<()> {
+        input["app"] = "people".into();
+        input["revision"] = shown["revision"].clone();
+        let path = format!("/api/apps/home/frame/{kind}");
+        let (status, body) = self.page.post(&path, &self.owner.home, input).await?;
+        ensure!(matches!(status, 200 | 204), "People {kind} {status} {body}");
+        Ok(())
+    }
+
+    async fn save_name(&self, name: &str) -> Result<()> {
+        let shown = self.profile().await?;
+        self.does("submit", json!({"action": "name", "text": name}), &shown)
+            .await?;
+        self.sees(&["Profile ", "ed.", name]).await?;
+        Ok(())
+    }
+}
+
 async fn library(page: &Page, owner: &Owner) -> Result<Notes> {
     let token = app_token(page, owner, "library").await?;
     let (status, roots) = page
@@ -1046,6 +1144,40 @@ async fn assert_signs(page: &Page, owner: &Owner, account: &str, text: &str) -> 
         .with_context(|| format!("no request id: {asked}"))?;
     let reason = "Approved in Wallet";
     let wallet = app_token(page, owner, "wallet").await?;
+    // The owner reads the whole text in Wallet, and approves exactly that.
+    let (status, _, body) = page
+        .send(
+            "/api/apps/wallet/wallet/summary",
+            Some(&wallet),
+            true,
+            None,
+            None,
+        )
+        .await?;
+    let shown = body["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["request_id"] == request))
+        .with_context(|| format!("Wallet does not show the request: {status} {body}"))?;
+    ensure!(
+        shown["review"] == json!({"kind": "message", "text": text}),
+        "Wallet shows something else: {shown}"
+    );
+    let review_hash = &shown["review_hash"];
+    // System has no door for approvals.
+    let (status, body) = page
+        .app_post(
+            &format!("/api/apps/system/wallet/approvals/{request}/approve"),
+            &owner.system,
+            json!({"reason": reason}),
+        )
+        .await?;
+    ensure!(
+        status == 400
+            && body
+                .to_string()
+                .contains("unknown wallet connector capsule"),
+        "System approves {status} {body}"
+    );
     let (status, begin) = page
         .post(
             "/api/auth/passkey-step-up/begin",
@@ -1053,7 +1185,7 @@ async fn assert_signs(page: &Page, owner: &Owner, account: &str, text: &str) -> 
             json!({
                 "schema": "elastos.auth.passkey-step-up.begin.request/v1",
                 "app_token": wallet, "operation": "wallet.approve",
-                "request": {"request_id": request, "reason": reason}
+                "request": {"request_id": request, "reason": reason, "review_hash": review_hash}
             }),
         )
         .await?;
@@ -1074,7 +1206,7 @@ async fn assert_signs(page: &Page, owner: &Owner, account: &str, text: &str) -> 
         .app_post(
             &format!("/api/apps/wallet/wallet/managed-approvals/{request}/approve"),
             &wallet,
-            json!({"reason": reason, "step_up_token": done["step_up_token"]}),
+            json!({"reason": reason, "step_up_token": done["step_up_token"], "review_hash": review_hash}),
         )
         .await?;
     ensure!(status == 200, "approve {status} {body}");
@@ -1236,13 +1368,11 @@ async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Re
         ensure!(status["locked"] == false && status["kek_backend"] == "passphrase-argon2id");
         // The public name of the account form is enough: the owner has their
         // identity at once, without a second sign-in.
-        let people = app_token(&page, &owner, "people").await?;
-        let (status, _, body) = page
-            .send("/api/apps/people/summary", Some(&people), true, None, None)
-            .await?;
+        let people = People::open(&page, &owner).await?;
+        let shown = people.profile().await?.to_string();
         ensure!(
-            status == 200 && body["profile_id"].is_string(),
-            "no identity after setup {status} {body}"
+            shown.contains("Your ID") && shown.contains("did:key:z"),
+            "no identity after setup {shown}"
         );
         // Their apps can save at once too.
         let first = library(&page, &owner).await?;
@@ -1252,14 +1382,10 @@ async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Re
             "no app saves after setup {status} {body}"
         );
         ensure!(read_note(&page, &first).await?.as_deref() == Some(SECRET));
-        let (status, body) = page
-            .app_post(
-                "/api/apps/people/profile",
-                &app_token(&page, &owner, "people").await?,
-                json!({"display_name": "Home owner"}),
-            )
+        People::open(&page, &owner)
+            .await?
+            .save_name("Home owner")
             .await?;
-        ensure!(status == 200, "Profile {status} {body}");
         let (status, body) = managed_wallet(&page, &owner).await?;
         ensure!(status == 200, "wallet {status} {body}");
         let account = address(&body)?;
@@ -1573,12 +1699,10 @@ async fn an_updated_home_keeps_its_data_and_wraps_its_keys() -> Result<()> {
     ensure!(files_holding(&dir, &keys)?.len() == 2, "the scan is blind");
     let kept = visit(&home, &dir, async |page| {
         let owner = page.register_owner().await?;
-        let people = app_token(&page, &owner, "people").await?;
-        let name = json!({"display_name": "Home owner"});
-        let (status, body) = page
-            .app_post("/api/apps/people/profile", &people, name)
+        People::open(&page, &owner)
+            .await?
+            .save_name("Home owner")
             .await?;
-        ensure!(status == 200, "Profile {status} {body}");
         let (status, body) = managed_wallet(&page, &owner).await?;
         ensure!(status == 200, "wallet {status} {body}");
         let note = library(&page, &owner).await?;

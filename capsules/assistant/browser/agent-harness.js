@@ -150,7 +150,7 @@ let turnBusy = false;
 let sessionMode = "chat";
 /** Prompt prefs — persisted in the capsule workspace. */
 let systemPrompt = "";
-/** Wave 7 — sticky On-Home notes (host-persisted; appended to Live system). */
+/** Wave 7 — sticky On-Home notes (host-persisted; sent only to a model on this Home). */
 let agentNotes = "";
 let maxTokens = 8192;
 /** Requested reasoning effort — recorded on the turn manifest; the typed

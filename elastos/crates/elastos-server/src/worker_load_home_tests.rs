@@ -1483,3 +1483,15 @@ async fn test_owners_lose_or_stall_the_worker() -> Result<()> {
     }
     Ok(())
 }
+
+/// Two spellings of one Home's folder are one Home. Another Home has its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_home_has_one_worker_copy_however_its_folder_is_named() {
+    let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let link = other.path().join("link");
+    std::os::unix::fs::symlink(home.path(), &link).unwrap();
+    let real = Workers::new(home.path());
+    assert!(Arc::ptr_eq(&real.copy, &Workers::new(&link).copy));
+    assert!(!Arc::ptr_eq(&real.copy, &Workers::new(other.path()).copy));
+}

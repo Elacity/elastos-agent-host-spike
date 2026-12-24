@@ -769,18 +769,17 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     Ok(app)
 }
 
-/// SIGINT and SIGTERM. Registered before the caller is told the socket is ready.
+/// Every stop, also one that came earlier in this start. Registered before the
+/// caller is told the socket is ready.
 pub fn host_stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static>
 {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
+        let mut stop = crate::stop_request::StopSignals::listen()?;
         Ok(async move {
             tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+                _ = stop.recv() => {}
+                () = crate::stop_request::asked() => {}
             }
         })
     }
@@ -811,6 +810,10 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
     let agents_only = config.agents_only;
     let app = build_router(config)?;
     let shutdown = server_stop_signal(agents_only)?;
+    // Stopped while the host was starting: it takes no port any more.
+    if shutdown.is_some() && crate::stop_request::stop_asked() {
+        return Ok(());
+    }
     let connections = axum_server::Handle::new();
 
     // Start server with or without TLS
@@ -832,7 +835,8 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
         } else {
             let listener = match bound {
                 Some(listener) => listener,
-                None => TcpListener::bind(&addr).await?,
+                // Of two starts at the same moment one gets the port, as for Home.
+                None => crate::api::gateway::asking_again(|| TcpListener::bind(&addr)).await?,
             };
             tracing::info!("API server listening on http://{} (sessions enabled)", addr);
             if has_capsule {
@@ -1224,6 +1228,31 @@ pub(crate) mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// `elastos serve` that was stopped during its setup ends without taking
+    /// its port, so the next start finds it free.
+    #[tokio::test]
+    async fn a_host_stopped_while_it_starts_takes_no_port() {
+        const CHILD: &str = "ELASTOS_STOPPED_SERVE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "api::server::tests::a_host_stopped_while_it_starts_takes_no_port";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // An attempt to take this port would be an error.
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = server_config(&dir).await;
+        config.addr = held.local_addr().unwrap().to_string();
+        config.listener = None;
+        crate::stop_request::note_stop();
+        start_server_with_sessions(config).await.unwrap();
     }
 
     #[cfg(unix)]

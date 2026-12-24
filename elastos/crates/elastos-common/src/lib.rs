@@ -21,9 +21,11 @@ mod cid_form;
 pub mod collaboration_protocol;
 mod did_shape;
 pub mod document_model;
+pub mod durable_file;
 pub mod elf_needed;
 mod error;
 mod free_space;
+pub mod held_path;
 pub mod host_memory;
 pub mod local_engine;
 pub mod localhost;
@@ -35,6 +37,7 @@ mod pinned_manifest;
 pub mod process_identity;
 #[cfg(unix)]
 pub mod process_lifetime;
+pub mod public_ip;
 pub mod wit_pins;
 #[cfg(unix)]
 #[rustfmt::skip]

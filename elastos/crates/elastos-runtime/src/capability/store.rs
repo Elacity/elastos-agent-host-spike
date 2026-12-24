@@ -241,6 +241,7 @@ impl CapabilityStore {
     /// Increment the use count for a token
     ///
     /// Returns the new use count.
+    #[cfg(test)]
     pub async fn increment_use_count(&self, token_id: &TokenId) -> u32 {
         let mut counts = self.use_counts.write().await;
         let count = counts.entry(*token_id).or_insert(0);

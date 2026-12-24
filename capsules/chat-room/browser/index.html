@@ -6,7 +6,7 @@
   <title>Chat</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css" />
-  <link rel="stylesheet" href="./style.css?v=chat-room-20260930c" />
+  <link rel="stylesheet" href="./style.css?v=chat-room-20261224a" />
 </head>
 <body data-room-session-active="false">
   <script src="./chat-access.js"></script>
@@ -47,6 +47,7 @@
         <p id="error-text" class="error" hidden></p>
         <button id="reconnect-button" type="button" class="secondary reconnect" hidden>Reconnect</button>
         <button id="community-presence-request" type="button" class="secondary community-presence-request" hidden>Show me in Community</button>
+        <p class="detail direct-keeps">Your Home keeps up to 4,096 direct messages (24 MB) for you. When that is full, the oldest in long conversations go first. Chat shows the newest 200 of a conversation.</p>
         <ol id="message-list" class="messages"></ol>
         <section id="library-post" class="library-post" role="region" aria-labelledby="library-post-title" aria-live="polite" hidden>
           <h2 id="library-post-title"></h2>
@@ -105,7 +106,7 @@
         <h3 id="participant-card-name" class="participant-card-name"></h3>
         <p id="participant-card-state" class="participant-card-state" role="status"></p>
         <button id="participant-card-action" type="button" class="participant-card-action" hidden></button>
-        <button id="participant-card-copy" type="button" class="participant-card-action" hidden>Copy DID</button>
+        <button id="participant-card-copy" type="button" class="participant-card-action" hidden>Copy ID</button>
       </section>
       <section id="browser-access-section" class="browser-access" hidden>
         <div class="browser-access-head">

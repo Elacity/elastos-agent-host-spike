@@ -9512,3 +9512,33 @@ fn resolve_protected_content_verified_listing_pins_lagging_sources_to_the_lowest
     assert_eq!(listing["quantity"], "0x7");
     assert_eq!(listing["price"], "0x5");
 }
+
+/// The owner allowed a name. The helper looks at what it leads to when it
+/// connects, and asks no private address.
+#[test]
+fn a_listed_name_with_a_private_answer_is_not_asked() {
+    use std::net::SocketAddr;
+    static LOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    here.set_nonblocking(true).unwrap();
+    let port = here.local_addr().unwrap().port();
+    let private: named_addresses::Lookup = |_| {
+        LOOKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+    };
+    let mut provider = provider_with_rpc("https://rpc.example".into());
+    provider.client = http_client_with_lookup(
+        outbound_tls::outbound_https_config(),
+        Duration::from_secs(5),
+        private,
+    );
+    provider.networks[0].rpc_url = format!("http://rpc.example:{port}");
+    let network = provider.networks[0].id.clone();
+    let Response::Error { message, .. } = provider.handle(Request::BlockNumber { network }) else {
+        panic!("the name was asked");
+    };
+    assert!(!message.contains("127.0.0.1"), "{message}");
+    // Every client of the helper is built with this one lookup.
+    assert!(LOOKED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(here.accept().is_err(), "this computer was asked");
+}

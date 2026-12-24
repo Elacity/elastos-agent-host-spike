@@ -1,5 +1,6 @@
 """Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1)."""
 import base64
+import calendar
 import contextlib
 import http.client
 import json
@@ -18,8 +19,11 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from app_interfaces import WHOLE_APP, whole_interface
+import connection_modules
+import people_app
 import v3home
-from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, sha
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, script, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
@@ -31,6 +35,7 @@ ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l
 KNOWN = {"base-mainnet": "0x4200000000000000000000000000000000000006", "btc-mainnet": ADDRESS["btc-mainnet"]}
 PUBLIC = {"base-mainnet": "https://mainnet.base.org", "btc-mainnet": "https://mempool.space/api",
           "items": "https://base.ela.city/api/2.0/graphql"}
+PUBLISHER = "https://elastos.elacitylabs.com"  # the web gateway of the ElastOS publisher, which says where to reach it
 
 
 class WebServer:
@@ -232,6 +237,7 @@ def sign_in(home):
         "ceremony_id": begin["ceremony_id"],
         "response": home.passkey.sign(begin["options"]["publicKey"], home.origin)}, token="")
     home.token = done["home_token"]
+    home.opener = home.token, home.jar  # the page now has this session, and opens the keys with it after the next start
     open_apps(home)
 
 
@@ -324,11 +330,10 @@ def in_a_browser(home, item, hosts, gone=False):
     """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item.
     With `gone` only the sentence, and no item. Returns the ended program."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
-    node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
+    node = v3home.browser_node()
     if not node:
-        raise Outside("tool", "this machine has no node, so nobody pressed Allow")
-    # The repository's own loader finds Playwright: where `scripts/test-behaviour.sh inputs` installs it, or where
-    # ELASTOS_PLAYWRIGHT_MODULE says.
+        raise Outside("tool", "this machine has no node or no browser library, so nobody pressed Allow")
+    # The repository's own loader takes Playwright from where ELASTOS_PLAYWRIGHT_MODULE says; run.py sets it.
     names = ("ELASTOS_PLAYWRIGHT_MODULE", "BEHAVIOUR_INPUTS", "BROWSER_OPERATOR_PLAYWRIGHT_CORE", "RUNNER_TEMP", "BRAVE_BIN")
     chosen = {name: os.environ[name] for name in names if name in os.environ}
     key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(home.passkey.path)],
@@ -515,13 +520,109 @@ def public_balances(home, hosts):
     bitcoin_works()
 
 
+def public_gateway():
+    """Which publisher the real gateway speaks for, asked by this test itself: its node, and the ticket that reaches it."""
+    try:
+        with urllib.request.urlopen(PUBLISHER + "/.well-known/elastos/carrier-bootstrap.json?role=publisher", timeout=30) as reply:
+            told = json.load(reply)
+        assert re.fullmatch(r"[0-9a-f]{64}", told["node_id"])
+        return told["node_id"], told["ticket"].strip()
+    except OSError as error:
+        raise Outside("service", f"not proven: the public gateway at {PUBLISHER} gives no answer: {error}") from error
+    except (ValueError, LookupError, AssertionError) as error:
+        raise NoResult(f"not proven: the public gateway at {PUBLISHER} answers something else: {error}") from error
+
+
+def out_of_date(node):
+    """A ticket for the same publisher at an address where nobody answers, as an old installation may have it."""
+    ticket = {"endpoints": [{"id": node, "addrs": [{"Ip": "127.0.0.1:9"}]}]}
+    return base64.b32encode(json.dumps(ticket).encode()).decode().rstrip("=").lower()
+
+
+def trust_the_publisher(home):
+    """Before the first start: this Home's source is one whose publisher has the real gateway and has moved since."""
+    home.node, _ = public_gateway()
+    place = home.data / "sources.json"
+    trusted = json.loads(place.read_text())
+    trusted["sources"][0].update(gateways=[PUBLISHER], publisher_node_id=home.node, connect_ticket=out_of_date(home.node))
+    place.write_text(json.dumps(trusted))
+
+
+def real_gateway(home, allowed):
+    """A person opens a content link that only the publisher could have. Home does not reach the publisher, and its gateway
+    knows the new address. Home asks it only while the owner allows it, and tells the owner in Inbox what it would need."""
+    place, host = home.data / "sources.json", PUBLISHER.split("/")[2]
+
+    def ticket():
+        return json.loads(place.read_text())["sources"][0]["connect_ticket"]
+
+    def open_a_link():
+        """The link names content that nobody has, so each one is new and Home keeps no answer from before."""
+        content, began = script("holder-canary-fixture").raw_cid(os.urandom(32)), time.monotonic()
+        reply = home.get(f"/ipfs/{content}")
+        print(f"a link that only the publisher could have: {time.monotonic() - began:.0f} s, {reply}", file=sys.stderr)
+        assert reply.status >= 400, f"content that nobody has was found: {reply}"
+
+    def cards():
+        reply = home.app("/api/apps/inbox/summary", token=home.open_app("inbox"))
+        return [entry for entry in reply.json["notifications"]["entries"] if entry["kind"] == "carrier_www_refusal"]
+
+    def refused_again(when):
+        """A link opened now comes to Home's web gate, and the gate says no: Inbox has a new card that names the gateway.
+        Home asks for a new address only when it could not reach the publisher, so a person may have to try again."""
+        before, new = {card["id"] for card in cards()}, []
+
+        def tells():
+            open_a_link()
+            new[:] = [card for card in cards() if host in card["body"] and card["id"] not in before]
+            return new
+        home.until(tells, 120)
+        assert ticket() == old, f"Home asked a web gateway that its owner did not allow {when}"
+        assert new and "Open System > Models > Web access." in new[0]["body"], \
+            f"Home does not tell its owner about the gateway {when}: {cards()}"
+
+    old = out_of_date(home.node)
+    assert ticket() == old and not any(host in card["body"] for card in cards()), \
+        "the gateway was asked before anybody opened a link"
+    save_list(home, True, allowed)
+    refused_again("before the yes")
+
+    # What the gateway tells this test is what Home must have stored. It may give out a new ticket in between.
+    given = {public_gateway()[1]}
+
+    def refreshed():
+        open_a_link()
+        return ticket() != old
+    save_list(home, True, sorted([*allowed, host]))
+    learned = home.until(refreshed, 120)
+    given.add(public_gateway()[1])
+    assert learned, "the public gateway answers this test, but Home learns nothing from it after the owner's yes"
+    assert ticket() in given, "Home stored something else than the ticket that the publisher's gateway gives out"
+    padded = ticket().upper()
+    known = json.loads(base64.b32decode(padded + "=" * (-len(padded) % 8)))
+    assert {endpoint["id"] for endpoint in known["endpoints"]} == {home.node}, f"Home took a ticket for somebody else: {known}"
+
+    # Taken back: with the old ticket in place again, Home stays without the new one, although the gateway still answers.
+    save_list(home, True, allowed)
+    trusted = json.loads(place.read_text())
+    trusted["sources"][0]["connect_ticket"] = old
+    place.write_text(json.dumps(trusted))
+    refused_again("any more")
+    public_gateway()
+
+
 def web_access(case):
     """The half that says how Home was started: no setting and no address of this test, so Home has the real public ones."""
     stop_earlier(case)
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
-    home = case.home("public").install()
+    home = case.home("public")
+    # This Home looks for content that it does not have. A real kubo says so at once. The usual stand-in never answers,
+    # and the time in which Home asks the publisher would run out before.
+    home.kubo = "echo 'no kubo in this test' >&2; exit 1"
+    home.install()
     config = home.data / "config.toml"  # Marketplace shows other people's items only with protected content switched on
     config.write_text("protected_content = true\n" + config.read_text())
+    trust_the_publisher(home)
     home.start()
     home.enrol()
     open_apps(home)
@@ -534,9 +635,11 @@ def web_access(case):
         says_no(home, network, hosts[network])
     public_marketplace(home)
     public_balances(home, hosts)
+    real_gateway(home, [hosts["base-mainnet"]])
     return ("with the real public addresses Marketplace shows no item before the owner's yes and says why, a real item "
             "after Allow in a browser, and none once the yes is taken back; Bitcoin's real balance comes only while its "
-            "address is on the list, and Base goes on working without it")
+            "address is on the list, and Base goes on working without it; a content link makes Home ask the publisher's real "
+            "web gateway only while the owner allows it, and Inbox names it before")
 
 
 def own_servers(case):
@@ -600,15 +703,17 @@ def own_servers(case):
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
-    hosted = " over plain http; the encrypted model connection is set up on macOS only and was not tried here"
-    if sys.platform == "darwin":  # System sets up an online model on macOS only
+    mac = sys.platform == "darwin"  # System sets up an online model on macOS only
+    if mac:
         hosted_model(home, home.models, other)
-        hosted = " and an encrypted online model connection"
     updated_home_says_so_once(home)
     allow_from_marketplace(home, allowed)
+    if not mac:  # everything else was tried first, so a failure there is told and not hidden behind this
+        raise NotConnected("on Linux Home does not connect an online model yet, so nobody can show that the owner's list "
+                           "holds for it; all other steps of this half passed")
     return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and in a real browser the owner presses Allow in Marketplace, confirms with the passkey, and the item appears; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
-            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
+            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance and an encrypted online model connection")
 
 
 def ends_at_once(home, server, ask):
@@ -866,16 +971,22 @@ export!(Capsule);
 INBOX = "elastos://messaging/inbox/"
 PHOTO = "localhost://WebSpaces/Photos/holiday.png"  # an object that the message app asks to read
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
+BUS_V1_END = "2027-03-31"  # the first day on which apps for the first app interface, elastos:bus@v1, are refused
 STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
 
 
 class Messenger:
-    """The message app of one person, open in their Home."""
+    """The message app of one person, open in their Home. With its name, that person opened it among the apps that Home
+    shows. Without one, a developer started it by its content ID."""
 
-    def __init__(self, home, cid):
-        launched = home.launch(cid)
-        assert launched.status == 200, f"the message app does not start: {launched}"
-        self.home, self.app, self.count = home, launched.json["id"], 0
+    def __init__(self, home, cid, name=None):
+        if name:
+            app = home.open_from_launcher(name, cid)
+        else:
+            launched = home.launch(cid)
+            assert launched.status == 200, f"the message app does not start: {launched}"
+            app = launched.json["id"]
+        self.home, self.app, self.count = home, app, 0
         self.home.settle(self.app, ("#0 ready",))
 
     def type(self, command):
@@ -893,6 +1004,15 @@ class Messenger:
     def finish(self):
         mark = f"#{self.count} "
         return self.home.settle(self.app, (mark,)).split(mark, 1)[1].removesuffix("Command").strip()
+
+    def asks_in_words(self, verb, sentence):
+        """The app asks for a right of messaging, and Inbox tells its person in words what they are about to allow."""
+        self.start(f"ask|{verb}")
+        inbox = self.home.open_app("inbox")
+        shown = lambda: self.home.app("/api/apps/inbox/summary", token=inbox).text
+        assert self.home.until(lambda: "capability-approve-request:" in shown()), "the app's question is not in Inbox"
+        assert sentence in shown(), f"Inbox does not say what the person is about to allow: {sentence}"
+        return self.finish()
 
     def answered(self):
         """Whether the app has answered the last command."""
@@ -920,7 +1040,7 @@ def asleep(home):
 
 def reopened(messenger, cid):
     """The person opens the app again after it failed. It has to ask again for what it may do."""
-    new = Messenger(messenger.home, cid)
+    new = Messenger(messenger.home, cid, "people-chat")
     assert new.app != messenger.app, "Home opened the failed app again instead of a new one"
     assert new.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
     return new
@@ -931,9 +1051,13 @@ def people_home(case, name):
     with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "people")))
-    return case.home(name).install(
-        lambda home: (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n'))
+
+    def edit(home):
+        (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
+        people_app.lay_out(home)
+    home = case.home(name).install(edit)
+    people_app.record(home)
+    return home
 
 
 def join_homes(alice, bob):
@@ -955,37 +1079,19 @@ def join_homes(alice, bob):
     bob.enrol("Bob")
 
 
-def people(home):
-    reply = home.app("/api/apps/people/summary", token=home.open_app("people"))
-    assert reply.status == 200, f"People does not open: {reply}"
-    return reply.json
-
-
 def person(home):
-    """The name other people use to add this person: what People shows as "Your DID"."""
-    if not home.until(lambda: people(home).get("profile_id")):
-        raise NoResult("People never showed the person's own identity")
-    return people(home)["profile_id"]
+    """The name other people use to add this person: what People shows as "Your ID"."""
+    return people_app.People(home).own_id()
 
 
 def contacts_of(home):
-    return [row for row in people(home)["people"]["contacts"] if row["relationship"] == "connected"]
+    return people_app.connected(home)
 
 
 def become_contacts(alice, bob):
     """Alice adds Bob in People and Bob accepts in Inbox."""
-    asked = alice.app("/api/apps/people/contacts/request", {"profile_id": person(bob)}, token=alice.open_app("people"))
-    assert asked.status == 200, f"Alice cannot ask Bob to be a contact: {asked}"
-    inbox, found = bob.open_app("inbox"), []
-
-    def arrived():
-        found[:] = re.findall(r'"(contact-accept-request:[^"]+)"', bob.app("/api/apps/inbox/summary", token=inbox).text)
-        return found
-
-    if not bob.until(arrived):
-        raise NoResult("the contact request never reached Bob's Inbox")
-    accepted = bob.app("/api/apps/inbox/actions", {"action_id": found[0]}, token=inbox)
-    assert accepted.status == 200, f"Bob cannot accept the request: {accepted}"
+    people_app.People(alice).add(person(bob), "Request sent.")
+    people_app.accept(bob)
     for home in (alice, bob):
         if not home.until(lambda: contacts_of(home)):
             raise NoResult("the two people never became contacts")
@@ -993,7 +1099,12 @@ def become_contacts(alice, bob):
 
 def the_old_contract_brings_no_messages(home):
     """An app on the Bus v2 contract that also imports the messaging interface."""
-    _, plain = home.new_app("old-contract")
+    home.run("capsule", "init", "old-contract")
+    project = home.folder / "old-contract"
+    whole_interface(project)
+    (project / "src/lib.rs").write_text(WHOLE_APP)
+    home.build_app(project)
+    plain = project / "dist/bundle"
     imports = wasm(10, wasm_name("elastos:messaging/inbox@0.1.0") + b"\x03\x01")
     accepted, cid = home.install_app(variant(plain, "old-chat", program_of(plain) + imports), "old-chat")
     launched = home.launch(cid) if accepted else cid
@@ -1010,10 +1121,8 @@ def message_app(home, name="people-chat"):
     pins = {}
     for package in ("core@0.1", "ui@0.2", "messaging@0.1"):
         name = package.replace("@", "-")
-        (project / "wit" / name).mkdir()
-        wit = shutil.copyfile(ROOT / "elastos/wit/packages" / name / "package.wit", project / "wit" / name / "package.wit")
-        pins[f"elastos:{package}"] = sha(wit)
-    edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
+        pins[f"elastos:{package}"] = sha(project / "wit" / name / "package.wit")
+    edit_manifest(project, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
                   + [{"resource": PHOTO, "actions": ["read"]}])
     home.build_app(project)
     return project / "dist/bundle"
@@ -1035,13 +1144,16 @@ def program_of(bundle):
     return (bundle / json.loads((bundle / "capsule.json").read_text())["entrypoint"]).read_bytes()
 
 
-def install(home, bundle, name="people-chat"):
-    """Each Home signs with its own publisher's key, so it signs a copy without the record of another publisher."""
+def install(home, bundle, name="people-chat", add=False):
+    """Each Home signs with its own publisher's key, so it signs a copy without the record of another publisher. With
+    `add` its owner also adds the app to Home, so that Home shows it."""
     folder = home.folder / "to-sign" / name / "bundle"
     shutil.copytree(bundle, folder, ignore=shutil.ignore_patterns("record.json"))
     bundle = folder
     accepted, cid = home.install_app(bundle, name)
     assert accepted, f"the app is refused at install: {cid}"
+    if add:
+        home.add_app(bundle, cid)
     return cid
 
 
@@ -1075,6 +1187,98 @@ def messaging_must_be_pinned(home, bundle):
         f"refused, but not because of messaging: {why}"
 
 
+def a_general_call_is_refused(home, bundle):
+    """Apps reach a person through messages only. A general call to another computer is refused by its name, whichever way
+    an app asks for it: with the Bus v2 contract, beside the interfaces it pins, or as an interface it pins."""
+    call, kept = "elastos:carrier/call@0.1.0", json.loads((bundle / "capsule.json").read_text())["wit_interfaces"]
+    _, plain = home.new_app("old-call")
+    asks = wasm(10, wasm_name(call) + b"\x03\x01")
+    for name, app in (("bus2-call", variant(plain, "bus2-call", program_of(plain) + asks)),
+                      ("pinned-call", variant(bundle, "pinned-call", program_of(bundle) + asks))):
+        accepted, cid = home.install_app(app, name)
+        launched = home.launch(cid) if accepted else cid
+        assert not accepted or launched.status != 200, "an app that asks for a general call to another computer started"
+        assert re.search(rf'component import \\?"{re.escape(call)}\\?" is not allowed', str(launched)), \
+            f"refused, but not because of the call: {launched}"
+    pins = dict(kept, **{"elastos:carrier@0.1": "0" * 64})
+    accepted, why = home.install_app(variant(bundle, "named-call", wit_interfaces=pins), "named-call")
+    assert not accepted and "elastos:carrier@0.1" in str(why), f"an app may pin an interface that Home does not have: {why}"
+
+
+def another_day(home):
+    """A way to run the installed program as if it were another day: run(moment, *words) gives (exit code, output,
+    errors). The program itself and this computer's clock stay as they are; other_day.c says how."""
+    place, source = home.folder / "other-day", ROOT / "scripts/v3-acceptance/other_day.c"
+    place.mkdir()
+    mac = sys.platform == "darwin"
+    if not shutil.which("cc"):
+        raise Outside("tool", "this machine has no C compiler, so nobody could see what Home does on another day")
+    for name, options in (("moved", ["-dynamiclib"] if mac else []), ("show", ["-DSHOW"])):
+        built = subprocess.run(["cc", "-O1", *options, "-o", str(place / name), str(source)], capture_output=True, text=True)
+        if built.returncode:
+            raise NoResult(f"the helper for another day does not build: {built.stderr[-300:]}")
+
+    def on(moment, *program):
+        seconds = str(calendar.timegm(time.strptime(moment, "%Y-%m-%d %H:%M")) - int(time.time()))
+        settings = dict(home.env, OTHER_DAY=seconds, DYLD_INSERT_LIBRARIES=str(place / "moved")) if mac else home.env
+        start = [] if mac else [str(place / "moved"), seconds]
+        return subprocess.run([*start, *map(str, program)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              env=settings, cwd=home.folder, timeout=v3home.LIMIT)
+
+    def run(moment, *words):
+        heard = on(moment, place / "show").stdout.strip()
+        if not heard.isdigit() or time.strftime("%Y-%m-%d", time.gmtime(int(heard))) != moment.split()[0]:
+            raise NoResult(f"a program cannot be shown another day on this machine: {heard}")
+        home.tell()
+        program = home.installed()
+        done = on(moment, home.elastos, *words)
+        home.record(program, f"command {words[0]} on another day")
+        assert done.returncode >= 0 and "panicked at" not in done.stderr, \
+            f"`elastos {words[0]}` crashed: {v3home.said(done.stderr)}"
+        return done.returncode, done.stdout, done.stderr
+    return run
+
+
+def the_first_interface_has_an_end(home):
+    """Home names the day on which apps for elastos:bus@v1 end. They work until that day and not from it on, those that
+    are installed included."""
+    for page in ("CAPSULE_AUTHORING.md", "CAPSULE_MODEL.md"):
+        told = [part for part in (ROOT / "docs" / page).read_text().split("\n\n") if "BUS_V1_REMOVAL_DATE" in part]
+        assert told and all(set(re.findall(r"\d{4}-\d\d-\d\d", part)) == {BUS_V1_END} for part in told), \
+            f"docs/{page} does not name {BUS_V1_END} as the end of elastos:bus@v1"
+    notice = f"elastos:bus@v1 is deprecated and will be removed on {BUS_V1_END}. Use elastos:bus@2.0.0."
+    ended = f"elastos:bus@v1 was removed on {BUS_V1_END}. Use elastos:bus@2.0.0."
+    assert notice in home.run("init", "first-today"), "a developer who begins such an app is not told when it ends"
+    bundle = home.folder / "first-app/bundle"
+    shutil.copytree(ROOT / "elastos/tests/fixtures/components/asks-nothing/bundle", bundle)
+    accepted, cid = home.install_app(bundle, "asks-nothing")
+    assert accepted, f"an app for elastos:bus@v1 is refused before its end: {cid}"
+    code, out, err = home.command("run", "--bundle", cid)
+    assert code == 0 and notice in out + err, \
+        f"an app for elastos:bus@v1 does not run, or nobody is told when it ends: {v3home.said(err or out)}"
+
+    on = another_day(home)
+    signed, signature = home.sign(bundle)
+    steps = {"an installed app runs": ("run", "--bundle", cid),
+             "an app is installed": ("stage-bundle", bundle, "--signature", signature),
+             "an app is begun": ("init", "first-other-day")}
+    for what, words in steps.items():
+        code, out, err = on("2027-03-30 23:00", *words)
+        assert code == 0 and notice in out + err, \
+            f"not so on the last day of elastos:bus@v1, or without its notice: {what}: {v3home.said(err or out)}"
+    shutil.rmtree(home.folder / "first-other-day")
+    for moment in (f"{BUS_V1_END} 00:00", "2028-02-29 12:00"):
+        for what, words in steps.items():
+            code, out, err = on(moment, *words)
+            assert code != 0, f"{what} for elastos:bus@v1 on {moment}, although it ended on {BUS_V1_END}"
+            assert ended in out + err, \
+                f"on {moment} the refusal does not say that elastos:bus@v1 has ended: {v3home.said(err or out)}"
+        assert not (home.folder / "first-other-day").exists(), "a refused start of an app left a project behind"
+    code, out, err = on(f"{BUS_V1_END} 00:00", "capsule", "init", "next-interface")
+    assert code == 0 and BUS_V1_END not in out + err, \
+        f"the next app interface ended with the first one: {v3home.said(err or out)}"
+
+
 def messages_to_people(case):
     alice, bob = people_home(case, "alice"), people_home(case, "bob")
     join_homes(alice, bob)
@@ -1083,6 +1287,8 @@ def messages_to_people(case):
     bundle = message_app(alice)
     messaging_must_be_pinned(alice, bundle)
     the_old_contract_brings_no_messages(alice)
+    a_general_call_is_refused(alice, bundle)
+    the_first_interface_has_an_end(alice)
 
     socket_app = variant(bundle, "socket-chat", opens_a_connection(program_of(bundle)))
     accepted, cid = alice.install_app(socket_app, "socket-chat")
@@ -1090,23 +1296,25 @@ def messages_to_people(case):
     assert not accepted or launched.status != 200, "an app that opens its own connection started"
     assert "wasi:sockets/tcp@0.2.0" in str(launched), f"refused, but not because of the connection: {launched}"
 
-    chat = install(alice, bundle)
-    sender = Messenger(alice, chat)
-    program = install(bob, bundle)
+    chat = install(alice, bundle, add=True)
+    sender = Messenger(alice, chat, "people-chat")
+    program = install(bob, bundle, add=True)
     reply = sender.type(f"send|{bob_did}|too early")
     assert reply.startswith("refused|no-capability|"), f"the app sent a message before the owner allowed it: {reply}"
-    assert sender.type("ask|send") == "granted", "the owner allowed sending, but the app did not get it"
+    assert sender.asks_in_words("send", "wants to send messages to your contacts as you.") == "granted", \
+        "the owner allowed sending, but the app did not get it"
 
     # Bob's app is closed when Alice sends. He opens it afterwards.
     early = "while you were away " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{early}")
     assert reply.startswith("sent|"), f"a message to Bob, whose app is closed, was not sent: {reply}"
     early_id = reply[5:]
-    receiver = Messenger(bob, program)
+    receiver = Messenger(bob, program, "people-chat")
     reply = receiver.type("next")
     assert reply.startswith("refused|no-capability|"), f"the app read messages before the owner allowed it: {reply}"
     for messenger in (sender, receiver):
-        assert messenger.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
+        assert messenger.asks_in_words("next_event", "wants to read messages that your contacts send to your apps.") == "granted", \
+            "the owner allowed reading, but the app did not get it"
 
     got = receiver.type("next")
     assert got == f"received|{early_id}|{alice_did}|{early}", f"Bob's app did not get the message sent while it was closed: {got}"
@@ -1232,7 +1440,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|unreachable|"), f"a message to a computer that is off was not called unreachable: {reply}"
     bob.start(env=DIRECT)
     assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
-    receiver = Messenger(bob, program)
+    receiver = Messenger(bob, program, "people-chat")
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
     back = "you are back " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{back}")
@@ -1245,7 +1453,7 @@ def messages_to_people(case):
     bob.stop()
     bob.start(env=DIRECT)
     assert person(bob) == bob_did, "Bob is somebody else after his Home started again"
-    receiver = Messenger(bob, program)
+    receiver = Messenger(bob, program, "people-chat")
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading, but the app did not get it"
     back = "you were quick " + os.urandom(8).hex()
     reply = sender.type(f"send|{bob_did}|{back}")
@@ -1254,17 +1462,17 @@ def messages_to_people(case):
     assert got == f"received|{reply[5:]}|{alice_did}|{back}", f"Bob's app got something else after his Home started again: {got}"
 
     # Bob removes Alice, so Alice is no longer a verified person for Bob.
-    row = contacts_of(bob)[0]
-    removed = bob.app("/api/apps/people/contacts/remove", {"contact_id": row["contact_id"]}, token=bob.open_app("people"))
-    assert removed.status == 200, f"Bob cannot remove Alice: {removed}"
+    people_app.People(bob).remove("Alice")
     reply = sender.type(f"send|{bob_did}|after removal")
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; a computer that is off is unreachable, and the first message after it is on again arrives; an attachment the app may read arrives; every name that "
+    return ("an app that a person opened from Home's launcher sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; a computer that is off is unreachable, and the first message after it is on again arrives; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
-            "large, and an attachment the app may not read")
+            "large, and an attachment the app may not read; a general call to another computer, elastos:carrier/call, does not "
+            f"exist in this version and is refused by name; Home names {BUS_V1_END} as the end of elastos:bus@v1, such an app "
+            "runs until the day before, and from that day on it is neither begun, installed nor run")
 
 
 with Case("BUS-2", "WEB-1", "CARRIER-1") as case:
@@ -1277,6 +1485,6 @@ with Case("BUS-2", "WEB-1", "CARRIER-1") as case:
     with case.check("WEB-1/B") as proven:  # its second half, see HALVES in run.py
         proven(own_servers(case))
 
-    with case.check("CARRIER-1"):
-        raise NotConnected("a connection library can be signed and stored for the owner's review, but the installed "
-                           "program has no loader that starts one")
+    with case.check("CARRIER-1") as proven:
+        stop_earlier(case)
+        proven(connection_modules.prove(case))

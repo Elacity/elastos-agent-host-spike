@@ -1,5 +1,7 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { openHomeKeysForRecovery } from "./home-keys.js";
-import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
+import { isTopQuestion } from "./home-top-question.js";
+import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-4";
 import {
   clearHomeAuthorityToken,
   homeAuthorityToken,
@@ -8,7 +10,7 @@ import {
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 
 export { setHomeAuthorityToken };
-import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r9";
 // The passkey ceremony binds to the Home token presented at step-up begin. A
 // session refresh while the prompt is open rotates the current token, so the
 // card captures it before the ceremony and presents the captured token on the
@@ -21,10 +23,10 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
     action === "approve" && publisherTrustStepUpHomeToken
       ? { headers: { "x-elastos-home-token": publisherTrustStepUpHomeToken } }
       : {}),
-  stepUp: (operation, request) => {
+  stepUp: (operation, request, options) => {
     const homeToken = homeAuthorityToken;
     publisherTrustStepUpHomeToken = homeToken;
-    return requestPasskeyStepUp(homeToken, operation, request);
+    return requestPasskeyStepUp(homeToken, operation, request, options);
   },
   schedule: (callback, delay) => window.setInterval(callback, delay),
   unschedule: (timer) => window.clearInterval(timer),
@@ -61,6 +63,7 @@ const enrollmentCreate = document.querySelector("#home-enrollment-create");
 const enrollmentRecover = document.querySelector("#home-enrollment-recover");
 const enrollmentDismiss = document.querySelector("#home-enrollment-dismiss");
 const recoveryKitPanel = document.querySelector("#home-recovery-kit");
+const recoveryLockedNote = document.querySelector("#home-recovery-locked");
 const recoveryFile = document.querySelector("#home-recovery-file");
 const recoveryPassword = document.querySelector("#home-recovery-password");
 const recoveryPasswordLabel = document.querySelector("#home-recovery-password-label");
@@ -88,6 +91,47 @@ let unlockPresentation = "modal";
 let unlockCallback = null;
 let busy = false;
 let sessionRefreshInFlight = null;
+let sessionRefreshSeq = 0;
+let sessionRefreshAbort = null;
+let homeLockAbort = new AbortController();
+
+export function homeLockSignal() {
+  return homeLockAbort.signal;
+}
+
+export function abortHomeLock() {
+  homeLockAbort.abort();
+}
+
+export function renewHomeLockAbort() {
+  if (homeLockAbort.signal.aborted) {
+    homeLockAbort = new AbortController();
+  }
+}
+
+function throwIfLockAborted(signal) {
+  if (signal?.aborted) {
+    const error = new Error("Passkey verification was cancelled.");
+    error.name = "AbortError";
+    throw error;
+  }
+}
+
+// A question ends with the sheet that asked it, with the lock and with a
+// person switch.
+function questionSignal(signal) {
+  const ends = [signal, homeLockSignal(), elastosSheet.personSignal()].filter(Boolean);
+  const question = new AbortController();
+  const end = () => question.abort();
+  if (ends.some((one) => one.aborted)) end();
+  else for (const one of ends) one.addEventListener("abort", end, { once: true });
+  return question.signal;
+}
+
+export function abortHomeSessionRefresh() {
+  sessionRefreshAbort?.abort();
+}
+
 let unlockClockTimer = 0;
 let unlockLeaveTimer = 0;
 let unlockPersonLabel = "";
@@ -105,6 +149,10 @@ const walletSignin = createHomeWalletSignin({
   },
 });
 export function manageWalletSignin(options) { return walletSignin.start(options); }
+// Home calls this at a person switch and at the sign-in gate. Nobody can still
+// answer the last person's question, so every sheet closes, not only this one.
+export function closeWalletSignin() { elastosSheet.retireAll(); }
+export function cancelHomeWalletSignin() { return walletSignin.cancel(); }
 
 export function isHomeAuthError(error) {
   const status = Number(error && error.status);
@@ -172,7 +220,9 @@ export function hideHomeUnlock() {
   if (!unlockPanel) {
     return;
   }
-  void walletSignin.cancel();
+  if (!unlockPanel.hidden && !walletSignin.managing) {
+    void walletSignin.cancel();
+  }
   clearRecoverySelection();
   recoverySession = null;
   recoveryTerminalToken = "";
@@ -286,38 +336,53 @@ export function bindHomeUnlock({openTarget}={}) {
   });
 }
 
-export function refreshHomeSession({ signal } = {}) {
-  if (!sessionRefreshInFlight) {
-    const controller = signal ? null : new AbortController();
-    const deadline = controller ? window.setTimeout(() => {
-      const error = new Error("Home session refresh timed out.");
-      error.name = "TimeoutError";
-      controller.abort(error);
-    }, SESSION_REFRESH_TIMEOUT_MS) : null;
-    sessionRefreshInFlight = fetchJson("/api/auth/sessions/refresh", {
-      method: "POST",
-      signal: signal || controller.signal,
-    })
-      .then((response) => {
-        setHomeAuthorityToken(response?.home_token, response);
-        return response;
-      })
-      .catch((error) => {
-        if (isHomeAuthError(error)) {
-          clearHomeAuthorityToken();
-        }
-        throw error;
-      })
-      .finally(() => {
-        window.clearTimeout(deadline);
-        sessionRefreshInFlight = null;
-      });
+export function refreshHomeSession({ signal, fresh } = {}) {
+  if (!fresh && sessionRefreshInFlight) {
+    return sessionRefreshInFlight;
   }
+  if (fresh) {
+    sessionRefreshAbort?.abort();
+  }
+  const seq = ++sessionRefreshSeq;
+  const controller = signal ? null : new AbortController();
+  sessionRefreshAbort = controller;
+  const deadline = controller ? window.setTimeout(() => {
+    const error = new Error("Home session refresh timed out.");
+    error.name = "TimeoutError";
+    controller.abort(error);
+  }, SESSION_REFRESH_TIMEOUT_MS) : null;
+  sessionRefreshInFlight = fetchJson("/api/auth/sessions/refresh", {
+    method: "POST",
+    signal: signal || controller.signal,
+  })
+    .then((response) => {
+      if (seq !== sessionRefreshSeq) return response;
+      if (signal?.aborted || controller?.signal.aborted) {
+        const error = new Error("Home session refresh was cancelled.");
+        error.name = "AbortError";
+        throw error;
+      }
+      setHomeAuthorityToken(response?.home_token, response);
+      return response;
+    })
+    .catch((error) => {
+      if (seq === sessionRefreshSeq && isHomeAuthError(error)) {
+        clearHomeAuthorityToken();
+      }
+      throw error;
+    })
+    .finally(() => {
+      window.clearTimeout(deadline);
+      if (seq === sessionRefreshSeq) {
+        sessionRefreshInFlight = null;
+        sessionRefreshAbort = null;
+      }
+    });
   return sessionRefreshInFlight;
 }
 
 export async function signOutHome() {
-  stopHomeCliMintWatch();
+  elastosSheet.retireAll();
   try {
     const response = await fetch("/api/auth/sessions/sign-out", {
       method: "POST",
@@ -333,15 +398,18 @@ export async function signOutHome() {
   }
 }
 
+// A caller that owns no sheet still loses its passkey at a lock and a person switch.
 export async function requestPasskeyStepUp(appToken, operation, request, { signal } = {}) {
   if (!window.PublicKeyCredential) {
     throw new Error("Passkey verification is unavailable in this browser.");
   }
+  const lockSignal = questionSignal(signal);
+  throwIfLockAborted(lockSignal);
   let ceremonyId = "";
   try {
     const begin = await fetchJson("/api/auth/passkey-step-up/begin", {
       method: "POST",
-      signal,
+      signal: lockSignal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey-step-up.begin.request/v1",
         app_token: appToken,
@@ -349,6 +417,7 @@ export async function requestPasskeyStepUp(appToken, operation, request, { signa
         request,
       }),
     });
+    throwIfLockAborted(lockSignal);
     ceremonyId = readText(begin?.ceremony_id);
     if (
       begin?.schema !== "elastos.auth.passkey-step-up.begin.result/v1"
@@ -357,19 +426,24 @@ export async function requestPasskeyStepUp(appToken, operation, request, { signa
     ) {
       throw new Error("Passkey verification returned an invalid challenge.");
     }
-    const credential = await navigator.credentials.get({ ...toRequestOptions(begin.options), signal });
+    const credential = await navigator.credentials.get({
+      ...toRequestOptions(begin.options),
+      signal: lockSignal,
+    });
+    throwIfLockAborted(lockSignal);
     if (!credential) {
       throw new Error("Passkey verification was cancelled.");
     }
     const response = await fetchJson("/api/auth/passkey-step-up/complete", {
       method: "POST",
-      signal,
+      signal: lockSignal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey-step-up.complete.request/v1",
         ceremony_id: ceremonyId,
         response: serializeAssertionCredential(credential),
       }),
     });
+    throwIfLockAborted(lockSignal);
     const stepUpToken = readText(response?.step_up_token);
     if (
       response?.schema !== "elastos.auth.passkey-step-up.complete.result/v1"
@@ -405,8 +479,10 @@ const CLI_MINT_APPROVE_SCHEMA = "elastos.home.cli-mint.approve/v1";
 const CLI_MINT_APPROVE_RESULT = "elastos.home.cli-mint.approve.result/v1";
 const CLI_MINT_CANCEL_SCHEMA = "elastos.home.cli-mint.cancel/v1";
 let cliMintTimer = 0;
-let cliMintBusy = false;
 let cliMintBound = false;
+let cliMintGeneration = 0;
+// Ends on Escape, Cancel, a person switch and a lock.
+const cliMintWork = elastosSheet.run(() => stopHomeCliMintWatch());
 
 // The terminal prints this same code. It is the first eight hex characters of
 // the request id, in upper case, with a hyphen in the middle. It is not the secret.
@@ -424,6 +500,24 @@ function bindHomeCliMintPrompt() {
     approveHomeCliMintRequest().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
   });
   cliMintCancel.addEventListener("click", () => {
+    if (cliMintPrompt?.dataset.mode === "pick") {
+      cancelShownHomeCliMintPicker().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
+      return;
+    }
+    cancelShownHomeCliMint().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
+  });
+  window.addEventListener("keydown", (event) => {
+    if (!cliMintPrompt || cliMintPrompt.hidden || event?.key !== "Escape" || !isTopQuestion(cliMintPrompt)) {
+      return;
+    }
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    if (cliMintPrompt.dataset.mode === "pick") {
+      cancelShownHomeCliMintPicker().catch((error) => {
+        setCliMintStatus(cliMintFailure(error), "error");
+      });
+      return;
+    }
     cancelShownHomeCliMint().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
   });
 }
@@ -476,12 +570,14 @@ function showHomeCliMintPrompt(request) {
   if (cliMintCopy) {
     // Home writes the summary of a request that covers one change only.
     const change = readText(request.summary);
-    cliMintCopy.textContent = change
-      ? `Terminal request ${code} asks for one change: ${change} Use your passkey to allow only this. This permission lasts 5 minutes.`
-      : `Terminal request ${code} is waiting for permission to launch Home apps. Use your passkey to allow it. This permission lasts 5 minutes.`;
+    elastosSheet.fill(cliMintCopy, change
+      ? [`Terminal request ${code} asks for one change: `, { name: change },
+        " Use your passkey to allow only this. This permission lasts 5 minutes."]
+      : [`Terminal request ${code} is waiting for permission to launch Home apps. Use your passkey to allow it. This permission lasts 5 minutes.`]);
   }
   cliMintPrompt.hidden = false;
   cliMintPrompt.setAttribute("aria-hidden", "false");
+  cliMintCancel?.focus();
 }
 
 function showCliMintPicker(requests) {
@@ -519,9 +615,16 @@ function showCliMintPicker(requests) {
     }
     cliMintChoices.hidden = rows.length === 0;
   }
-  setCliMintActionsVisible(false);
+  if (cliMintApprove) cliMintApprove.hidden = true;
+  if (cliMintCancel) cliMintCancel.hidden = false;
   cliMintPrompt.hidden = false;
   cliMintPrompt.setAttribute("aria-hidden", "false");
+  const firstChoice = cliMintChoices?.firstChild;
+  if (firstChoice && typeof firstChoice.focus === "function") {
+    firstChoice.focus();
+  } else {
+    cliMintPrompt.focus?.();
+  }
 }
 
 function showWaitingRequests(pending, preferPicker) {
@@ -554,6 +657,9 @@ export function stopHomeCliMintWatch() {
   publisherTrustPrompt.stop();
   window.clearInterval(cliMintTimer);
   cliMintTimer = 0;
+  // Nothing is sent here: the next person must not answer for this one.
+  cliMintGeneration += 1;
+  cliMintWork.end();
   hideHomeCliMintPrompt();
 }
 
@@ -567,7 +673,8 @@ export function startHomeCliMintWatch() {
 }
 
 export async function refreshHomeCliMintPrompt() {
-  if (cliMintBusy || !cliMintPrompt) return;
+  if (cliMintWork.busy || !cliMintPrompt) return;
+  const generation = cliMintGeneration;
   let waiting;
   try {
     waiting = await fetchJson(CLI_MINT_WAITING, {
@@ -575,11 +682,12 @@ export async function refreshHomeCliMintPrompt() {
       body: JSON.stringify({ schema: CLI_MINT_WAITING_SCHEMA }),
     });
   } catch (error) {
-    if (isHomeAuthError(error)) {
+    if (generation === cliMintGeneration && isHomeAuthError(error)) {
       stopHomeCliMintWatch();
     }
     return;
   }
+  if (generation !== cliMintGeneration || cliMintWork.busy) return;
   if (waiting?.schema !== CLI_MINT_WAITING_RESULT || !Array.isArray(waiting.requests)) return;
   const pending = waiting.requests.filter((item) => item
     && item.status === "pending"
@@ -639,14 +747,23 @@ async function cancelCliMintRequest(requestId) {
   });
 }
 
-export async function cancelShownHomeCliMint() {
-  const requestId = readText(cliMintPrompt && cliMintPrompt.dataset.requestId);
-  if (!requestId || cliMintBusy || (cliMintPrompt && cliMintPrompt.dataset.mode === "pick")) return;
-  cliMintBusy = true;
+async function cancelShownHomeCliMintPicker() {
+  const choiceKey = readText(cliMintPrompt && cliMintPrompt.dataset.choiceKey);
+  const requestIds = choiceKey.split(",").map((value) => readText(value)).filter(Boolean);
+  if (!requestIds.length || !cliMintPrompt || cliMintPrompt.dataset.mode !== "pick") {
+    return;
+  }
+  if (cliMintWork.busy) return;
+  const current = cliMintWork.begin();
   try {
-    await cancelCliMintRequest(requestId);
+    for (const requestId of requestIds) {
+      if (!current.live()) return;
+      await cancelCliMintRequest(requestId);
+    }
+    if (!current.live()) return;
     hideHomeCliMintPrompt();
   } catch (error) {
+    if (!current.live()) return;
     const message = String(error && error.message || "");
     if (/already decided/.test(message)) {
       setCliMintStatus(
@@ -659,7 +776,34 @@ export async function cancelShownHomeCliMint() {
       setCliMintStatus("Home could not cancel this terminal request.", "error");
     }
   } finally {
-    cliMintBusy = false;
+    current.done();
+  }
+}
+
+export async function cancelShownHomeCliMint() {
+  const requestId = readText(cliMintPrompt && cliMintPrompt.dataset.requestId);
+  if (!requestId || (cliMintPrompt && cliMintPrompt.dataset.mode === "pick")) return;
+  cliMintGeneration += 1;
+  const current = cliMintWork.begin();
+  try {
+    await cancelCliMintRequest(requestId);
+    if (!current.live()) return;
+    hideHomeCliMintPrompt();
+  } catch (error) {
+    if (!current.live()) return;
+    const message = String(error && error.message || "");
+    if (/already decided/.test(message)) {
+      setCliMintStatus(
+        "Too late to cancel. If the terminal received the grant, sign out to revoke it.",
+        "error",
+      );
+    } else if (!Number(error && error.status) && error instanceof TypeError) {
+      setCliMintStatus("Home is not responding. Check that ElastOS is running, then try again.", "error");
+    } else {
+      setCliMintStatus("Home could not cancel this terminal request.", "error");
+    }
+  } finally {
+    current.done();
   }
 }
 
@@ -670,38 +814,46 @@ export async function approveHomeCliMintRequest() {
     throw new Error("Passkeys are not available in this browser.");
   }
   const requestId = readText(cliMintPrompt && cliMintPrompt.dataset.requestId);
-  if (!requestId || cliMintBusy || (cliMintPrompt && cliMintPrompt.dataset.mode === "pick")) return;
-  cliMintBusy = true;
+  if (!requestId || cliMintWork.busy || (cliMintPrompt && cliMintPrompt.dataset.mode === "pick")) return;
+  throwIfLockAborted(homeLockSignal());
+  // Escape sends its own cancel. After a lock or a person switch nothing may be sent.
+  const current = cliMintWork.begin();
   if (cliMintApprove) cliMintApprove.disabled = true;
-  if (cliMintCancel) cliMintCancel.disabled = true;
   let begun = false;
   try {
     const begin = await fetchJson(CLI_MINT_BEGIN, {
       method: "POST",
+      signal: current.signal,
       body: JSON.stringify({
         schema: CLI_MINT_BEGIN_SCHEMA,
         request_id: requestId,
       }),
     });
+    if (!current.live()) return;
     if (begin?.schema !== CLI_MINT_BEGIN_RESULT || !begin.options || begin.request_id !== requestId) {
       throw new Error("Home could not start the terminal approval.");
     }
     begun = true;
     let credential;
     try {
-      credential = await navigator.credentials.get(toRequestOptions(begin.options));
+      credential = await navigator.credentials.get({
+        ...toRequestOptions(begin.options),
+        signal: current.signal,
+      });
     } catch (error) {
       throw markCliMintBegun(error);
     }
+    if (!current.live()) return;
     if (!credential) {
       await cancelCliMintRequest(requestId).catch(() => {});
-      hideHomeCliMintPrompt();
+      if (current.live()) hideHomeCliMintPrompt();
       return;
     }
     let approved;
     try {
       approved = await fetchJson(CLI_MINT_APPROVE, {
         method: "POST",
+        signal: current.signal,
         body: JSON.stringify({
           schema: CLI_MINT_APPROVE_SCHEMA,
           request_id: requestId,
@@ -711,18 +863,21 @@ export async function approveHomeCliMintRequest() {
     } catch (error) {
       throw markCliMintBegun(error);
     }
+    if (!current.live()) return;
     if (approved?.schema !== CLI_MINT_APPROVE_RESULT || approved.status !== "approved" || approved.request_id !== requestId) {
       throw markCliMintBegun(new Error("Home did not approve the terminal."));
     }
     hideHomeCliMintPrompt();
   } catch (error) {
+    if (!current.live()) return;
     if (begun) {
       await cancelCliMintRequest(requestId).catch(() => {});
+      if (!current.live()) return;
     }
     setCliMintStatus(cliMintFailure(error), "error");
     throw error;
   } finally {
-    cliMintBusy = false;
+    current.done();
     if (cliMintApprove) cliMintApprove.disabled = false;
     if (cliMintCancel) cliMintCancel.disabled = false;
   }
@@ -733,18 +888,20 @@ export async function approveHomeCliMintRequest() {
 // Home bound both to the System launch that asked; the server accepts only an
 // owner (admin) and gives the new passkey that account. Errors are one plain
 // sentence.
-export async function addAccountPasskey(appToken) {
+export async function addAccountPasskey(appToken, { signal: given } = {}) {
   if (!window.PublicKeyCredential) {
     throw new Error("Passkeys are not available in this browser.");
   }
   let stage = "approve";
+  const signal = questionSignal(given);
   try {
     const stepUpToken = await requestPasskeyStepUp(appToken, "auth.passkey.add", {
       schema: "elastos.auth.passkey.add.intent/v1",
-    });
+    }, { signal });
     stage = "begin";
     const begin = await fetchJson("/api/auth/passkey/add/begin", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey.add.begin.request/v1",
         app_token: appToken,
@@ -759,13 +916,15 @@ export async function addAccountPasskey(appToken) {
       throw new Error("invalid passkey add challenge");
     }
     stage = "create";
-    const credential = await navigator.credentials.create(toCreationOptions(begin.options));
+    const credential = await navigator.credentials.create({ ...toCreationOptions(begin.options), signal });
     if (!credential) {
       throw Object.assign(new Error("Passkey creation was cancelled."), { name: "NotAllowedError" });
     }
+    signal.throwIfAborted();
     stage = "complete";
     const response = await fetchJson("/api/auth/passkey/add/complete", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         schema: "elastos.auth.passkey.add.complete.request/v1",
         app_token: appToken,
@@ -1013,7 +1172,9 @@ function renderEnrollmentChoice() {
     ? "Choose your Recovery Kit first. Home will then use a passkey to restore your signed Profile and its name."
     : "Create a passkey and Profile with the name people will see. The passkey can be saved on this computer, a phone or a security key.";
   const recoveringOwner = unlockMode === "recover_owner";
-  if (recoveryKitPanel) recoveryKitPanel.hidden = !(enrolling && purpose === "recover" || recoveringOwner);
+  const recovering = enrolling && purpose === "recover" || recoveringOwner;
+  if (recovering && recoveryKitPanel?.hidden) void noteLockedRecovery();
+  if (recoveryKitPanel) recoveryKitPanel.hidden = !recovering;
   if (recoveringOwner && unlockPrimary) unlockPrimary.textContent = recoveryKit ? "Continue with passkey" : "Choose Recovery Kit";
   if (recoveryFile) recoveryFile.disabled = busy;
   if (recoveryPassword) recoveryPassword.disabled = busy;
@@ -1025,6 +1186,21 @@ function renderEnrollmentChoice() {
   if (enrolling && pendingRegistration && unlockCopy) unlockCopy.textContent = purpose === "recover"
     ? "Choose your Recovery Kit again, then resume recovery with your passkey."
     : `Resume your saved Create setup for ${pendingRegistration.intent.public_name}.`;
+}
+
+// Recovery ends with the Home passphrase on a locked Home, after the new passkey
+// has replaced the old ones. The person reads that before they start, and only
+// an answer that Home is open takes the note away.
+async function noteLockedRecovery() {
+  const note = locked => {
+    if (!recoveryLockedNote) return;
+    recoveryLockedNote.hidden = locked === false;
+    recoveryLockedNote.textContent = (locked === true ? "This Home is locked. Recovery needs its Home passphrase too."
+      : "Home has not confirmed whether it is locked. If it is, recovery needs its Home passphrase too.")
+      + " If the passphrase is lost, stop here: move this Home's data folder aside, start a new Home and choose Recover account.";
+  };
+  note();
+  note((await fetchJson("/api/auth/home/lock-status", { cache: "no-store" }).catch(() => null))?.locked);
 }
 
 function clearRecoverySelection() {
@@ -1093,6 +1269,13 @@ export function recoveryImportIncompleteMessage(response) {
     : "The root was recovered. Profile or Wallet recovery still needs completion. Choose the same kit again to retry safely.";
 }
 
+// What this Home already had, so the kit did not replace it, or "".
+export function recoveryKeptMessage(response) {
+  const people = response?.people_identity_restore;
+  const kept = [people?.profile_kept && "Profile", people?.contact_store_kept && "contacts"].filter(Boolean);
+  return kept.length ? `Recovery finished. Home kept the ${kept.join(" and ")} already on it. Only what was missing came from the kit.` : "";
+}
+
 async function completeEnrollmentRecovery() {
   setUnlockStatus("Restoring your account and signed Profile.", "muted");
   const headers = { "x-elastos-home-token": recoverySession.home_token };
@@ -1145,6 +1328,16 @@ async function completeEnrollmentRecovery() {
   }
   recoverySession = null;
   recoveryTerminalToken = "";
+  const kept = recoveryKeptMessage(response);
+  if (kept && unlockPrimary) {
+    // The person reads this before Home opens. While busy, the button starts nothing else.
+    setUnlockStatus(kept, "success");
+    unlockPrimary.textContent = "Open Home";
+    unlockPrimary.disabled = false;
+    await new Promise((resolve) => { unlockPrimary.onclick = resolve; });
+    unlockPrimary.onclick = null;
+    unlockPrimary.disabled = true;
+  }
   await unlockComplete(refreshed, { enrollmentPurpose: "recover" });
 }
 

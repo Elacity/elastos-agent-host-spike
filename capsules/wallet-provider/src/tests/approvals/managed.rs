@@ -735,6 +735,39 @@ fn active_approval_limit_is_principal_scoped() {
     ));
 }
 
+/// However much sites ask for, the owner's own payment finds a place.
+#[test]
+fn requests_of_sites_leave_places_for_the_owners_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let owner = "person:local:site-requests-owner";
+    let (account_id, address) = managed_evm_account(&mut provider, owner);
+    let mut taken = 0;
+    for index in 0..MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL + 1 {
+        let message = format!("Request {index}");
+        let operation = personal_sign_operation(&account_id, &address, &message);
+        match invoke_wallet(&mut provider, owner, "browser", operation) {
+            Response::Ok { .. } => taken += 1,
+            Response::Error { code, .. } => assert_eq!(code, "approval_limit_reached"),
+        }
+    }
+    let payment = WalletProviderOperationV2::RequestApproval {
+        account_id,
+        chain_namespace: "eip155:20".into(),
+        intent: "transaction_intent".into(),
+        resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+        reason: "The owner's own payment".into(),
+        payload: transaction_intent_payload(&address),
+        expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+    };
+    let response = invoke_wallet(&mut provider, owner, "wallet", payment);
+    assert!(
+        matches!(response, Response::Ok { .. }),
+        "after {taken} requests of sites: {response:?}"
+    );
+    assert_eq!(taken, MAX_ACTIVE_SITE_REQUESTS_PER_PRINCIPAL);
+}
+
 #[test]
 fn pruning_caps_resolved_history_without_evicting_live_authority() {
     let dir = tempfile::tempdir().unwrap();

@@ -3,8 +3,10 @@ import test from "node:test";
 
 import { createLibraryActions } from "./actions.js";
 
-function createUploadHarness(t) {
+function createUploadHarness(t, { objects = [], listings = {}, answer = "" } = {}) {
   const timers = [];
+  const asked = [];
+  const ops = [];
   const previousWindow = globalThis.window;
   globalThis.window = {
     setTimeout(callback) {
@@ -18,6 +20,7 @@ function createUploadHarness(t) {
 
   const state = {
     currentUri: "localhost://Users/test/Documents",
+    objects,
     uploads: [],
   };
   const calls = [];
@@ -27,7 +30,16 @@ function createUploadHarness(t) {
   let refreshError = null;
   const actions = createLibraryActions({
     state,
+    askSameName: async (there) => {
+      asked.push(there.map((object) => object.name));
+      return answer;
+    },
     currentFolderReadOnly: () => readOnly,
+    async providerApi(op, payload) {
+      if (op === "list") return { objects: listings[payload.uri] || [] };
+      ops.push([op, payload]);
+      return {};
+    },
     renderUploads() {},
     setStatus(status) {
       statuses.push(status);
@@ -48,7 +60,9 @@ function createUploadHarness(t) {
   });
   return {
     actions,
+    asked,
     calls,
+    ops,
     state,
     statuses,
     timers,
@@ -217,4 +231,62 @@ test("Library retains an unconfirmed upload after all bytes were sent", async t 
   assert.equal(harness.state.uploads.length, 1);
   assert.equal(harness.state.uploads[0].confirmed, false);
   assert.equal(harness.state.uploads[0].status, "Upload not confirmed. Check the destination before retrying.");
+});
+
+const documents = "localhost://Users/test/Documents";
+const stored = (name, folder = documents) => ({
+  name, uri: `${folder}/${name}`, kind: "file", revision: `rev:${name}`, capabilities: ["trash"],
+});
+
+async function finishAll(harness, result) {
+  for (let index = 0; index < 10; index += 1) {
+    await nextTurn();
+    for (const call of harness.calls) call.resolve({});
+  }
+  await result;
+}
+
+test("An upload asks before it meets a file with the same name", async (t) => {
+  for (const [answer, wanted, trashed] of [
+    ["replace", ["scan.pdf", "new.pdf", "scan 2.pdf"], ["Scan.pdf"]],
+    ["both", ["scan 2.pdf", "new.pdf", "scan 3.pdf"], []],
+    ["", [], []],
+  ]) {
+    const harness = createUploadHarness(t, { objects: [stored("Scan.pdf"), stored("other.pdf")], answer });
+    // Two files with one name can come from one search result.
+    const files = [file("scan.pdf"), file("new.pdf"), file("scan.pdf")];
+    await finishAll(harness, harness.actions.uploadFiles(files));
+
+    assert.deepEqual(harness.asked, [["Scan.pdf"]], answer);
+    assert.deepEqual(harness.calls.map((call) => call.uri), wanted.map((name) => `${documents}/${name}`), answer);
+    assert.deepEqual(harness.state.uploads.map((upload) => upload.name), wanted, answer);
+    assert.deepEqual(
+      harness.ops,
+      trashed.map((name) => ["trash", { uri: `${documents}/${name}`, if_revision: `rev:${name}` }]),
+      answer,
+    );
+    if (!answer) assert.deepEqual(harness.statuses, ["Nothing was uploaded."]);
+  }
+});
+
+test("An upload that fails after a replace says where the old file is", async (t) => {
+  const harness = createUploadHarness(t, { objects: [stored("scan.pdf")], answer: "replace" });
+  const result = harness.actions.uploadFiles([file("scan.pdf")]);
+  await nextTurn();
+  const rejected = assert.rejects(result, /The disk is full/);
+  harness.calls[0].reject(new Error("The disk is full"));
+  await rejected;
+  assert.equal(harness.state.uploads[0].status, "Upload not confirmed. The old file is in Trash.");
+});
+
+test("A file dropped on a folder goes into that folder", async (t) => {
+  const album = `${documents}/Album`;
+  const harness = createUploadHarness(t, {
+    objects: [stored("photo.jpg")],
+    listings: { [album]: [stored("sea.jpg", album)] },
+    answer: "both",
+  });
+  await finishAll(harness, harness.actions.uploadFiles([file("photo.jpg"), file("sea.jpg")], album));
+  assert.deepEqual(harness.asked, [["sea.jpg"]]);
+  assert.deepEqual(harness.calls.map((call) => call.uri), [`${album}/photo.jpg`, `${album}/sea 2.jpg`]);
 });

@@ -221,6 +221,8 @@ function mergeRecords(kind, base, local, remote, conflicts) {
  * No provider operation is issued and no run/request identity is rewritten. */
 export function mergeWorkspaceDocuments(base = {}, local = {}, remote = {}) {
   const conflicts = [];
+  // Each window keeps the chat it has open.
+  if (own(local, "activeSessionId")) remote = { ...remote, activeSessionId: local.activeSessionId };
   const withoutRecords = doc => Object.fromEntries(Object.entries(doc).filter(([key]) => !["sessions", "projects"].includes(key)));
   const document = mergeValue(withoutRecords(base), withoutRecords(local), withoutRecords(remote), [], conflicts);
   const fieldConflicts = conflicts.slice();

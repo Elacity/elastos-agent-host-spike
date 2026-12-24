@@ -7,11 +7,12 @@ use elastos_runtime::provider::{ProviderInvocation, ProviderRegistry, ProviderTr
 use elastos_wallet_contract::{WalletProviderOperationV2::ListAccounts, *};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use AccessDenial::*;
 
+/// A Runtime keeps it, so it does not keep Home's providers.
 struct ElacityAccessGate {
-    registry: Arc<ProviderRegistry>,
+    registry: Weak<ProviderRegistry>,
     data_dir: PathBuf,
 }
 
@@ -31,6 +32,7 @@ pub(crate) async fn provider_access_gate(
 async fn local_gate(registry: Arc<ProviderRegistry>, data_dir: PathBuf) -> Arc<dyn AccessGate> {
     let ready = registry.sub_provider_schemes().await;
     if ready.iter().any(|s| s == "wallet") && ready.iter().any(|s| s == "chain") {
+        let registry = Arc::downgrade(&registry);
         Arc::new(ElacityAccessGate { registry, data_dir })
     } else {
         Arc::new(DenyAllAccessGate)
@@ -112,7 +114,8 @@ impl ElacityAccessGate {
             progress: None,
             transport: Default::default(),
         };
-        let data = success(self.registry.invoke_provider(call).await.ok()?)?;
+        let registry = self.registry.upgrade()?;
+        let data = success(registry.invoke_provider(call).await.ok()?)?;
         let answer: WalletProviderResponseV2 = serde_json::from_value(data).ok()?;
         answer.validate_for_request(&request).ok()?;
         match answer.result {
@@ -122,7 +125,8 @@ impl ElacityAccessGate {
     }
 
     async fn chain(&self, request: &Value) -> Option<Value> {
-        success(self.registry.send_raw("chain", request).await.ok()?)
+        let registry = self.registry.upgrade()?;
+        success(registry.send_raw("chain", request).await.ok()?)
     }
 
     async fn ownership(
@@ -137,12 +141,13 @@ impl ElacityAccessGate {
         let request = json!({"op":"resolve_protected_content_item_access","block":"latest",
             "request_id":id,"network":p.chain,"wallet":address,
             "ledger":p.contract,"token_id":token});
-        let reply = self.registry.send_raw("chain", &request).await;
+        let registry = self.registry.upgrade().ok_or_else(unconfirmed)?;
+        let reply = registry.send_raw("chain", &request).await;
         let reply = reply.map_err(|_| unconfirmed())?;
         if reply["code"] == "carrier_www_unavailable" {
             // The owner must allow an address first; the refusal names it.
             let text = reply["message"].as_str().map(str::to_owned);
-            return Err(text.map_or_else(unconfirmed, Unavailable));
+            return Err(text.map_or_else(unconfirmed, WebAccess));
         }
         let answer = success(reply).and_then(|r| owned(&r, &id, p, chain_id, token, address));
         answer.ok_or_else(unconfirmed)
@@ -290,6 +295,7 @@ pub(crate) mod managed {
         NoVerifiedWallet,
         UnsupportedChain(String),
         OwnershipDenied,
+        WebAccess(String),
         Unavailable(String),
     }
 
@@ -383,7 +389,7 @@ pub(crate) mod managed {
                         policy,
                         session,
                     };
-                    let gate = local_gate(registry, home).await;
+                    let gate = local_gate(registry.clone(), home).await;
                     let decision = match gate.check_access(&query).await {
                         Ok(g) => Decision::Grant(g.holder_did, g.block, g.checked_at),
                         Err(e) => Decision::Deny(e),
@@ -660,7 +666,7 @@ mod tests {
         let manager = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
         let pending = PendingRequestStore::new(manager.audit_log().clone());
         let home = dir.path().into();
-        rt.set_provider_registry(reg, manager.into(), pending.into(), home)
+        rt.set_provider_registry(reg.clone(), manager.into(), pending.into(), home)
             .await;
         let mut query = paid_query();
         let result = rt.access_gate.check(&query).await;
@@ -722,7 +728,8 @@ mod tests {
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
         let check_parent = async |p: Pair| {
             let home = managed::Gateway::for_child(child.path()).unwrap().0;
-            let gate = local_gate(registered_pair(&Arc::new(p), BOTH).await, home).await;
+            let registry = registered_pair(&Arc::new(p), BOTH).await;
+            let gate = local_gate(registry.clone(), home).await;
             gate.check_access(&paid_query()).await
         };
         assert_eq!(check_parent(pair()).await, Ok(expected_grant(parent_did)));
@@ -784,8 +791,35 @@ mod tests {
         assert_eq!(providers.calls.load(Ordering::SeqCst), 0);
 
         // The same providers would grant access if the child fell back to a local check.
-        let local = local_gate(registry, home.into()).await;
+        let local = local_gate(registry.clone(), home.into()).await;
         assert_eq!(local.check_access(&query).await.map(|g| g.block), Ok(9001));
+    }
+
+    /// The Runtime of an agent that did not end, or that a late request still
+    /// started, stays on record after the stop. Home ends all the same: neither
+    /// the Runtime, nor its apps' calls, nor its check of a paid app keeps the
+    /// providers.
+    #[tokio::test]
+    async fn a_runtime_with_apps_does_not_keep_the_providers() {
+        use elastos_compute::providers::ComponentProvider;
+        let home = home_with_profile();
+        let storage = elastos_storage::providers::LocalFSProvider::new(home.path().join("s"));
+        let rt = crate::runtime::Runtime::with_providers_and_component(
+            Arc::new(storage.await.unwrap()),
+            Vec::new(),
+            Some(Arc::new(ComponentProvider::new())),
+        );
+        let registry = registered_pair(&Arc::new(pair()), BOTH).await;
+        let manager = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
+        let pending = PendingRequestStore::new(manager.audit_log().clone());
+        let data = home.path().into();
+        rt.set_provider_registry(registry.clone(), manager.into(), pending.into(), data)
+            .await;
+        assert!(rt.access_gate.check(&paid_query()).await.is_ok());
+        let kept = Arc::downgrade(&registry);
+        drop(registry);
+        assert_eq!(kept.strong_count(), 0);
+        assert!(rt.access_gate.check(&paid_query()).await.is_err());
     }
 
     async fn registered_pair(pair: &Arc<Pair>, names: &[&str]) -> Arc<ProviderRegistry> {
@@ -820,7 +854,7 @@ mod tests {
         let control = start_gateway_local_control(home, registry.clone())
             .await
             .unwrap();
-        let gate = provider_access_gate(child_registry, child).await;
+        let gate = provider_access_gate(child_registry.clone(), child).await;
         let query = paid_query();
         let grant = gate.check_access(&query).await;
         registry.unregister_sub_provider("wallet").await.unwrap();
@@ -1106,7 +1140,7 @@ mod tests {
         let pair = Arc::new(providers);
         let registry = registered_pair(&pair, BOTH).await;
         let gate = crate::access_gate::InstalledGate::default();
-        gate.set(local_gate(registry, home.path().into()).await)
+        gate.set(local_gate(registry.clone(), home.path().into()).await)
             .await;
         let start = tokio::time::Instant::now();
         let answer = gate.check(&paid_query()).await;
@@ -1143,7 +1177,7 @@ mod tests {
 
     /// What the owner's web access list answers for an address not on it.
     fn not_allowed() -> AccessDenial {
-        Unavailable("allow chain.example".into())
+        WebAccess("allow chain.example".into())
     }
 
     fn outage() -> AccessDenial {

@@ -268,6 +268,45 @@ fn a_home_that_had_a_passphrase_never_goes_on_without_its_key() -> Result<()> {
     Ok(())
 }
 
+/// Newer rows push the ones about the passphrase out of the audit record, and
+/// there is no wallet key that could tell. The Home still knows. One that never
+/// had a passphrase starts as new.
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn a_passphrase_is_not_forgotten_with_the_audit_rows_about_it() -> Result<()> {
+    use crate::home_key_custody::{apps_locked, record_home_audit};
+    for had_passphrase in [false, true] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir)?;
+        if had_passphrase {
+            unlock_home(dir)?;
+            record_home_audit(dir, "auth.home.unlocked", None, "unlocked", "ok")?;
+            HomeKeyVault::lock(dir);
+            fs::remove_file(recovery_archive_key_path(dir)?.with_extension("key.enc"))?;
+        }
+        for _ in 0..crate::auth::AUDIT_RETENTION_LIMIT {
+            record_home_audit(dir, "auth.session.refreshed", None, "later", "ok")?;
+        }
+        let state = crate::auth::load_auth_state(dir)?;
+        let about = |row: &elastos_runtime::auth::RuntimeAuditEventV1| {
+            row.event_type.starts_with("auth.home.")
+        };
+        assert!(!state.audit.iter().any(about));
+        assert_eq!(key_lost(dir)?, had_passphrase);
+        assert_eq!(apps_locked(dir), had_passphrase);
+        match HomeKeyVault::inspect(dir) {
+            Ok(HomeKeyState::FreshUninitialized) => assert!(!had_passphrase),
+            Ok(_) => panic!("neither new nor refused"),
+            Err(error) => {
+                assert_eq!(error.to_string(), KEY_LOST);
+                assert!(had_passphrase);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "passphrase-unlock")]
 #[test]
 fn locked_unlock_refuses_missing_envelope_when_recovery_archives_exist() -> Result<()> {
@@ -420,6 +459,43 @@ fn an_older_home_starts_until_its_keys_are_wrapped() -> Result<()> {
     assert!(load_or_create_recovery_archive_key(dir)? == original);
     assert!(!plain.exists());
     HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+/// The update guide ends with moving the copy of the data folder away, or
+/// deleting it: a passphrase set later does not close what was copied before.
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn a_copy_from_before_the_passphrase_opens_without_it() -> Result<()> {
+    let place = tempfile::tempdir()?;
+    let [home, copy] = ["elastos", "elastos-2.0.2"].map(|name| place.path().join(name));
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    let person = "person:local:owner";
+    let protection = store_test_principal_root_protection(&home, person);
+    let root = &protection.localhost_root;
+    let uri = format!("{root}/Documents/private.txt");
+    let file = |dir: &Path| rooted_localhost_fs_path(dir, &uri).unwrap();
+    write_principal_root_object(&home, person, root, &uri, &file(&home), b"my file")?;
+    // An updated Home still has the key file that it had before.
+    let plain = recovery_archive_key_path(&home)?;
+    let key = HomeKeyVault::archive_key(&home)?;
+    HomeKeyVault::lock(&home);
+    fs::remove_file(plain.with_extension("key.enc"))?;
+    open_new_secret_file(&plain)?.write_all(key.as_ref())?;
+
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([&home, &copy])
+        .status()?;
+    assert!(copied.success());
+    unlock_home(&home)?;
+    HomeKeyVault::lock(&home);
+
+    let read = |dir: &Path| read_principal_root_object(dir, person, root, &uri, &file(dir));
+    assert!(read(&home).is_err());
+    assert!(!HomeKeyVault::is_unlocked(&copy));
+    assert_eq!(read(&copy)?, b"my file");
     Ok(())
 }
 

@@ -15,7 +15,12 @@ pub(crate) fn part(marker: &str) -> Vec<u8> {
 }
 
 /// `module` with a record that `key` signed over it and `pins`.
-fn recorded(mut module: Vec<u8>, name: &str, pins: &[(&str, &[u8])], key: &SigningKey) -> Vec<u8> {
+pub(crate) fn recorded(
+    mut module: Vec<u8>,
+    name: &str,
+    pins: &[(&str, &[u8])],
+    key: &SigningKey,
+) -> Vec<u8> {
     use ed25519_dalek::Signer;
     let pins: Vec<_> = pins
         .iter()
@@ -89,7 +94,7 @@ fn sign_folder(folder: &Path, key: &SigningKey) {
 }
 
 /// Copy `folder` into the store under `cid`, as an earlier install left it.
-fn plant(store: &Path, folder: &Path, cid: &str, key: &SigningKey) {
+pub(crate) fn plant(store: &Path, folder: &Path, cid: &str, key: &SigningKey) {
     let parsed = cid.parse().unwrap();
     let slot = bundle_slot(store, &parsed);
     fs::create_dir_all(slot.join("modules")).unwrap();

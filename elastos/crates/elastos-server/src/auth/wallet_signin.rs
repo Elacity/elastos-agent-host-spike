@@ -787,6 +787,16 @@ pub(crate) fn sessions(data: &Path, auth: &AuthState) -> anyhow::Result<Vec<Stor
         .cloned()
         .collect())
 }
+/// Whether this wallet sign-in ended by its time, and nobody took it back. One
+/// whose file cannot be read ends too, and nobody took that one back either.
+pub(crate) fn ran_out(data: &Path, session_id: &str, now: u64) -> bool {
+    let Ok(store) = read(data) else {
+        return session_id.starts_with("auth:wallet:");
+    };
+    store.sessions.iter().any(|s| {
+        s.grant.session_id == session_id && s.revoked_at.is_none() && s.grant.expires_at <= now
+    })
+}
 pub(crate) fn principal(data: &Path, id: &str) -> anyhow::Result<PrincipalRecord> {
     let (auth, store) = loaded(data)?;
     let m = live_method(&store, &auth, id).ok_or(Refused)?;
@@ -1289,7 +1299,21 @@ pub(crate) fn complete(
     actor: Option<&AuthSessionGrantV1>,
     approve: impl FnOnce(&Value) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
-    let result = mutate(data, |auth, store| {
+    complete_or_try(data, origin, input, actor, approve, false)
+}
+/// What `complete` would answer to this sign-in. Nothing of it is written.
+pub(crate) fn try_signin(data: &Path, origin: &str, input: &Complete) -> anyhow::Result<Value> {
+    complete_or_try(data, origin, input, None, |_| Err(Refused.into()), true)
+}
+fn complete_or_try(
+    data: &Path,
+    origin: &str,
+    input: &Complete,
+    actor: Option<&AuthSessionGrantV1>,
+    approve: impl FnOnce(&Value) -> anyhow::Result<()>,
+    only_try: bool,
+) -> anyhow::Result<Value> {
+    let change = |auth: &AuthState, store: &mut Store| {
         let p = pending(
             data,
             store,
@@ -1416,7 +1440,16 @@ pub(crate) fn complete(
         };
         reconcile(store, auth);
         Ok(result)
-    })?;
+    };
+    if only_try {
+        let mut tried = None;
+        let stopped = mutate(data, |auth, store| {
+            tried = Some(change(auth, store));
+            Err(Refused.into())
+        });
+        return tried.unwrap_or(stopped);
+    }
+    let result = mutate(data, change)?;
     if result.get("session_id").is_some() {
         let grant: AuthSessionGrantV1 = serde_json::from_value(result.clone())?;
         // The sidecar owns the committed grant. The auth owner signs its audit
@@ -1546,6 +1579,20 @@ pub(crate) fn update_session(
 ) -> anyhow::Result<()> {
     update_session_approved(data, id, grant, revoked_at, || Ok(()))
 }
+/// Ends a session inside a change of the sign-in file, whose lock is held. Says
+/// whether it had not ended yet.
+pub(super) fn end_session(data: &Path, id: &str, now: u64) -> anyhow::Result<bool> {
+    let mut store = read(data)?;
+    let mut sessions = store.sessions.iter_mut();
+    let Some(live) = sessions.find(|s| s.grant.session_id == id && s.revoked_at.is_none()) else {
+        return Ok(false);
+    };
+    live.revoked_at = Some(now);
+    write(data, &store)?;
+    crate::api::gateway::drop_frame_shells_served_to(&[id]);
+    Ok(true)
+}
+
 pub(crate) fn update_session_approved(
     data: &Path,
     id: &str,
@@ -3511,6 +3558,23 @@ pub(crate) mod tests {
             first
         );
         assert_eq!(read(f.data.path()).unwrap().sessions.len(), 1);
+        // A wallet sign-in that ran out was not taken back.
+        let grant = read(f.data.path()).unwrap().sessions[0].grant.clone();
+        let asked = [(grant.session_id, grant.grant_id)];
+        let look = |now| {
+            let answer =
+                super::super::reads::sign_ins(f.data.path(), &grant.principal_id, &asked, now);
+            answer.unwrap().1[0]
+        };
+        use super::super::reads::SignIn;
+        assert_eq!(look(now_ts()), SignIn::ActiveUntil(grant.expires_at));
+        let mut store = read(f.data.path()).unwrap();
+        store.sessions[0].grant.expires_at = now_ts();
+        write(f.data.path(), &store).unwrap();
+        assert_eq!(look(now_ts()), SignIn::Over);
+        store.sessions[0].revoked_at = Some(now_ts());
+        write(f.data.path(), &store).unwrap();
+        assert_eq!(look(now_ts()), SignIn::Gone);
         change(&f, "remove", &id);
         assert!(complete(f.data.path(), ORIGIN, &c, None, |_| Ok(())).is_err());
     }
@@ -4218,46 +4282,48 @@ pub(crate) mod tests {
         (f, session)
     }
 
-    #[test]
-    fn wallet_malformed_sidecar_fails_session_activity_checks() {
-        let (f, session) = corrupt_store_with_active_wallet_session();
-        for grant in [&session, &f.actor] {
-            let error =
-                is_auth_session_active(f.data.path(), &grant.session_id, now_ts()).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("failed to read the wallet sign-in store"),
-                "{error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn wallet_malformed_sidecar_fails_grant_lookups() {
-        let (f, session) = corrupt_store_with_active_wallet_session();
-        for grant in [&session, &f.actor] {
-            let error =
-                load_active_session_grant(f.data.path(), &grant.session_id, now_ts()).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("failed to read the wallet sign-in store"),
-                "{error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn wallet_malformed_sidecar_blocks_profile_confirmation_but_not_owner_setup_status() {
-        let (f, _) = corrupt_store_with_active_wallet_session();
-        let error = confirmed_initial_profile_name(f.data.path(), &f.actor).unwrap_err();
+    fn assert_wallet_store_refused<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+        let error = result.unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("failed to read the wallet sign-in store"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_fails_only_wallet_session_activity_checks() {
+        let (f, session) = corrupt_store_with_active_wallet_session();
+        let active = |id: &str| is_auth_session_active(f.data.path(), id, now_ts());
+        assert_wallet_store_refused(active(&session.session_id));
+        assert!(active(&f.actor.session_id).unwrap());
+        // Apps: what the passkey opened goes on, and the wallet sign-in is over.
+        use super::super::reads::{sign_ins, SignIn};
+        let asked = [&f.actor, &session].map(|g| (g.session_id.clone(), g.grant_id.clone()));
+        let looked = sign_ins(f.data.path(), &f.actor.principal_id, &asked, now_ts());
+        let goes_on = SignIn::ActiveUntil(f.actor.expires_at);
+        assert_eq!(looked.unwrap(), (true, vec![goes_on, SignIn::Over]));
+        // The passkey session still ends with its passkey.
+        revoke_passkey_binding(f.data.path(), &f.actor.proof_binding_id, now_ts()).unwrap();
+        assert!(!active(&f.actor.session_id).unwrap());
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_fails_only_wallet_grant_lookups() {
+        let (f, session) = corrupt_store_with_active_wallet_session();
+        let grant = |id: &str| load_active_session_grant(f.data.path(), id, now_ts());
+        assert_wallet_store_refused(grant(&session.session_id));
+        let kept = grant(&f.actor.session_id).unwrap();
+        assert_eq!(kept.grant_id, f.actor.grant_id);
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_blocks_profile_confirmation_only_for_wallets() {
+        let (f, session) = corrupt_store_with_active_wallet_session();
+        let confirmed = |grant| confirmed_initial_profile_name(f.data.path(), grant);
+        assert_wallet_store_refused(confirmed(&session));
+        assert_eq!(confirmed(&f.actor).unwrap(), None);
         assert!(!owner_setup_pending(f.data.path()).unwrap());
     }
 
@@ -4271,6 +4337,7 @@ pub(crate) mod tests {
         write_secret_bytes_atomic(&file, b"broken-json").unwrap();
         assert!(principal(f.data.path(), &id).is_err());
         assert!(load_active_session_grant(f.data.path(), &session.session_id, now_ts()).is_err());
+        assert!(load_active_session_grant(f.data.path(), &f.actor.session_id, now_ts()).is_ok());
         assert!(load_auth_state(f.data.path())
             .unwrap()
             .sessions

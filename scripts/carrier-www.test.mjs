@@ -108,8 +108,10 @@ test("Inbox renders the host refusal as information and Open System focuses the 
   const body = "The host provider.example is not allowed. Open System > Models > Web access.";
   const entry = { id: "refusal", kind: "carrier_www_refusal", source_app: "system", read: true,
     severity: "info", title: "Web access refused", body };
-  await vm.runInNewContext(source("inbox") + "\nstate.refreshInFlight", {
-    URLSearchParams, window: { location, parent: top, top, addEventListener() {}, setInterval() {} },
+  // The page loads the shared sheet helper before Inbox.
+  const sheet = readFileSync(new URL("../capsules/inbox/browser/yes-no-sheet.js", import.meta.url), "utf8");
+  await vm.runInNewContext(sheet + "\n" + source("inbox") + "\nstate.refreshInFlight", {
+    URLSearchParams, AbortController, window: { location, parent: top, top, addEventListener() {}, setInterval() {} },
     document: { documentElement: { dataset: {} }, getElementById: node, createElement: element,
       querySelectorAll: () => [], addEventListener() {} },
     fetch: async () => ({ ok: true, json: async () => ({ notifications: { entries: [entry] } }) }),

@@ -143,8 +143,30 @@ pub fn check_utf8_text(bytes: &[u8]) -> Result<&str, String> {
     Ok(text)
 }
 
+/// One call of a service that Home offers: an operation on a resource, with the
+/// right to it, and JSON both ways.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub grant: String,
+    pub resource: String,
+    pub operation: String,
+    /// A JSON object.
+    pub params: Vec<u8>,
+}
+
+/// A call that Home answers when there is something new, and how long the app
+/// lets some time pass before it: 0, or longer after Home gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct News {
+    pub after_ms: u64,
+    pub call: Call,
+}
+
+/// The most bytes of an answer that [`Bus::call`] takes.
+pub const ANSWER_MAX: usize = 512 * 1024;
+
 /// What a file the person handed over is read by. Its real name stays in Home.
-pub const SHARED_FILE: &str = "elastos://picker/selection";
+pub const SHARED_FILE: &str = "localhost://picker/selection";
 
 pub trait Bus {
     fn request_grant<'a>(
@@ -160,6 +182,11 @@ pub trait Bus {
         max_bytes: usize,
     ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a;
 
+    /// Call a service of Home. The answer is the service's own JSON. The call
+    /// holds nothing of the app, so it can go on beside other work: see
+    /// [`App::news`](crate::App::news).
+    fn call(&mut self, call: Call) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'static;
+
     fn present<'a>(
         &'a mut self,
         document: &'a Document,
@@ -173,9 +200,11 @@ pub trait Bus {
         input: &'a [u8],
     ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a;
 
+    /// Let some time pass. Like a call, it can go on beside other work.
+    fn sleep(&mut self, ms: u64) -> impl Future<Output = ()> + 'static;
+
     /// The app's own clock. It starts at 0 and moves only while the app sleeps,
-    /// so it is neither the time of day nor a way to measure work. This library
-    /// has no sleep yet, so the answer is 0.
+    /// so it is neither the time of day nor a way to measure work.
     fn now_ms(&self) -> u64;
     fn random_fill(&mut self, len: u32) -> Vec<u8>;
     fn runtime_info(&self) -> RuntimeInfo;

@@ -41,8 +41,11 @@ plan = json.load(open(here + "/tests.json"))
 log = here + "/starts.jsonl"
 args = sys.argv[1:]
 exact = "--exact" in args
-names = [a for a in args if not a.startswith("--")]
-chosen = [t for t in sorted(plan) if not names or any(t == n if exact else n in t for n in names)]
+skips = [args[at + 1] for at, a in enumerate(args) if a == "--skip"]
+names = [a for a in args if not a.startswith("--") and a not in skips]
+def asked(t, texts):
+    return any(t == text if exact else text in t for text in texts)
+chosen = [t for t in sorted(plan) if (not names or asked(t, names)) and not asked(t, skips)]
 earlier = [json.loads(line) for line in open(log)] if os.path.exists(log) else []
 with open(log, "a") as out:
     out.write(json.dumps({"args": args, "ran": chosen, "cwd": os.getcwd(), "mark": os.environ.get("MARK")}) + "\n")
@@ -779,6 +782,14 @@ fn b() { panic!("always") }
         self.assertEqual([start["ran"] for start in self.starts("one")], [["a"], ["a"]])
         # What the workflow's own check of such a step reads.
         self.assertRegex(done.stdout, r"(?m)^test result: ok\. 1 passed; 0 failed;")
+
+    def test_a_job_that_leaves_names_to_another_job(self):
+        self.program("one", {"a::x": ["fail", "ok"], "b::x": ["ok"]})
+        done = self.run_script(*ALL, "--", "--skip", "b::", "--skip", "c::")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        first, second = self.starts("one")
+        self.assertEqual((first["ran"], second["ran"]), (["a::x"], ["a::x"]))
+        self.assertEqual(second["args"], ["--skip", "b::", "--skip", "c::", "a::x", "--exact"])
 
     def test_a_documentation_test_is_not_repeated(self):
         self.program("one", {"a": ["fail", "ok"]})

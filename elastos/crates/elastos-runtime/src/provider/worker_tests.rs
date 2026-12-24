@@ -110,7 +110,13 @@ int main(int argc, char **argv) {
     struct stat st;
     for (int i = 3; i < 1024; i++) if (fstat(i, &st) == 0) fds++;
     struct rlimit core;
-    int limited = getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == 0 && core.rlim_max == 0;
+#ifdef __linux__
+    /* At 0 Linux still hands a crash to a crash program, at 1 it does not. */
+    rlim_t none = CORE_LIMIT;
+#else
+    rlim_t none = 0;
+#endif
+    int limited = getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == none && core.rlim_max == none;
     char cwd[1024];
     int root = getcwd(cwd, sizeof(cwd)) && cwd[0] == '/' && cwd[1] == 0;
 #ifdef __linux__
@@ -176,7 +182,14 @@ int main(int argc, char **argv) {
     return 0;
 }
 "#;
+    let mut most = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct we own.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut most) }, 0);
     let program = program
+        .replace("CORE_LIMIT", &most.rlim_max.min(1).to_string())
         .replace("KEY", &serde_json::to_string(&key).unwrap())
         .replace("OTHER", &serde_json::to_string(&foreign).unwrap());
     #[cfg(target_os = "macos")]

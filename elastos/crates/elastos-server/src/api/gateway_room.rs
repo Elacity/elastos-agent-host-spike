@@ -627,19 +627,45 @@ pub(super) async fn room_service_summary(State(state): State<GatewayState>) -> R
     }
 }
 
+fn hide_admin_chat_join_requests(summary: &mut GatewayRoomSummary) {
+    summary.pending_count = 0;
+    summary.latest_request_name = None;
+    summary.latest_request_device = None;
+    summary.pending_requests.clear();
+}
+
 pub(super) async fn chat_room_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
-    if require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID).is_err() {
-        return (
-            StatusCode::FORBIDDEN,
-            "chat_room_summary_requires_chat_launch",
-        )
-            .into_response();
-    }
+    let context =
+        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
+            Ok(context) => context,
+            Err(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "chat_room_summary_requires_chat_launch",
+                )
+                    .into_response();
+            }
+        };
     if state.collaboration_chat_product_port.is_none() {
-        return room_service_summary(State(state)).await;
+        if ensure_admin_context(&state.data_dir, &context).is_ok() {
+            return room_service_summary(State(state)).await;
+        }
+        let data_dir = state.data_dir.clone();
+        let summary_result =
+            tokio::task::spawn_blocking(move || load_room_summary_with_identity(&data_dir)).await;
+        return match summary_result {
+            Ok(Ok(mut summary)) => {
+                summary.transport = room_transport_view(&state);
+                let mut view = GatewayRoomSummary::from(summary);
+                hide_admin_chat_join_requests(&mut view);
+                Json(view).into_response()
+            }
+            Ok(Err(err)) => room_service_error_response(err),
+            Err(err) => room_service_join_error_response(err),
+        };
     }
     Json(serde_json::json!({
         "room_slug": crate::room_service::room_slug(),
@@ -856,14 +882,15 @@ pub(super) async fn chat_room_session_start(
                 &data_dir,
                 &context,
                 discovery_service.as_ref(),
-            )
-            .unwrap_or(None);
-            let read_snapshot = authority
-                .as_ref()
-                .and_then(|authority| authority.store.read_only_snapshot().ok());
-            let contact_snapshot = read_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.snapshot().ok());
+            )?;
+            let read_snapshot = match authority.as_ref() {
+                Some(authority) => Some(authority.store.read_only_snapshot()?),
+                None => None,
+            };
+            let contact_snapshot = match read_snapshot.as_ref() {
+                Some(snapshot) => Some(snapshot.snapshot()?),
+                None => None,
+            };
             let summary = crate::room_service::load_summary(&data_dir).ok();
             let local_identity = room_local_profile_identity(&data_dir, &context);
             let names = room_profile_attribution_names_from_snapshot(
@@ -879,7 +906,7 @@ pub(super) async fn chat_room_session_start(
                 read_snapshot.as_ref(),
                 presence_snapshot.as_ref(),
                 local_identity.as_ref().map(|(did, _)| did.as_str()),
-            ));
+            )?);
         }
         poll.transport = transport;
         Ok((output, poll, cards))
@@ -965,11 +992,14 @@ pub(super) async fn chat_room_request_deny(
     if state.collaboration_chat_product_port.is_some() {
         return configured_legacy_room_control_unsupported_response();
     }
-    if let Err(err) = require_home_launch_token(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-        return room_service_error_response(err);
-    }
+    let context =
+        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
+            Ok(context) => context,
+            Err(err) => return room_service_error_response(err),
+        };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
+        ensure_admin_context(&data_dir, &context)?;
         let outcome =
             crate::room_service::deny_request(&data_dir, &request_id, "Denied from Chat.")?;
         let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
@@ -993,11 +1023,14 @@ pub(super) async fn chat_room_guest_kick(
     if state.collaboration_chat_product_port.is_some() {
         return configured_legacy_room_control_unsupported_response();
     }
-    if let Err(err) = require_home_launch_token(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-        return room_service_error_response(err);
-    }
+    let context =
+        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
+            Ok(context) => context,
+            Err(err) => return room_service_error_response(err),
+        };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
+        ensure_admin_context(&data_dir, &context)?;
         let outcome = crate::room_service::revoke_guest_session_by_id(&data_dir, &session_id)?;
         let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
         let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
@@ -1040,7 +1073,7 @@ pub(super) async fn chat_room_access_policy_update(
     };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &profile)?;
+        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
         let output = crate::room_service::update_room_access_policy(
             &data_dir,
             crate::room_service::RoomAccessPolicyUpdateInput {
@@ -1103,7 +1136,7 @@ pub(super) async fn chat_room_member_invite(
     };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let _ = ensure_local_room_owner_or_actor(&data_dir, &profile)?;
+        let _ = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
         let snapshot = authority.store.snapshot()?;
         let invited_profile_did = snapshot
             .contacts()
@@ -1157,7 +1190,7 @@ pub(super) async fn chat_room_member_remove(
     };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &profile)?;
+        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
         let output = crate::room_service::remove_room_member(
             &data_dir,
             crate::room_service::RoomMemberRemoveInput {
@@ -1201,7 +1234,7 @@ pub(super) async fn chat_room_invite_revoke(
     };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &profile)?;
+        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
         let output =
             crate::room_service::revoke_room_invite(&data_dir, &actor_did, &body.invite_id)?;
         let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
@@ -1240,7 +1273,7 @@ pub(super) async fn chat_room_join_invite_create(
     };
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let _ = ensure_local_room_owner_or_actor(&data_dir, &profile)?;
+        let _ = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
         crate::room_service::export_room_join_invite(
             &data_dir,
             crate::room_service::RoomJoinInviteInput {
@@ -1450,13 +1483,16 @@ fn chat_room_session_grant(
     }
 }
 
+/// The first Admin who acts on a room without an owner becomes its owner.
 pub(super) fn ensure_local_room_owner_or_actor(
     data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
     profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<String> {
     let did = profile.document().profile_did.clone();
     let control = crate::room_service::load_room_control(data_dir)?;
     if control.owner_did.is_none() {
+        ensure_admin_context(data_dir, context)?;
         let _ = crate::room_service::seed_room_owner(
             data_dir,
             profile,
@@ -1609,13 +1645,13 @@ fn room_local_profile_identity(
 
 /// Collects the relationship facts behind Community profile cards from this
 /// principal's signed contact store.
-fn participant_card_directory(
+pub(super) fn participant_card_directory(
     read_snapshot: Option<
         &crate::collaboration_contact_store::CollaborationContactReadSnapshot<'_>,
     >,
     presence_snapshot: Option<&crate::collaboration_presence::CollaborationPresenceSnapshot>,
     local_profile_did: Option<&str>,
-) -> ParticipantCardDirectory {
+) -> anyhow::Result<ParticipantCardDirectory> {
     let mut directory = ParticipantCardDirectory {
         local_profile_did: local_profile_did.map(str::to_string),
         ..ParticipantCardDirectory::default()
@@ -1645,9 +1681,22 @@ fn participant_card_directory(
         }
     }
     if let Some(store) = read_snapshot {
+        let snapshot = store.snapshot()?;
+        drop_removed_presence(&mut directory.present, snapshot.removed());
         directory.relationships = gateway_home_system::contact_relationships(store, now);
     }
-    directory
+    Ok(directory)
+}
+
+/// A removed contact's later presence does not put them back in the
+/// Community participant list. A new contact request is a separate ask.
+fn drop_removed_presence(
+    present: &mut std::collections::HashMap<String, PresentMember>,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) {
+    for contact in removed {
+        present.remove(contact.remote_profile_did());
+    }
 }
 
 /// The signed Profile display names this Home holds for Community members,
@@ -2081,21 +2130,25 @@ pub(super) async fn room_service_poll(
             let profile = reader_profile
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Chat reader Profile is unavailable"))?;
-            let authority = discovery_service.as_ref().and_then(|service| {
-                gateway_home_system::configured_contact_authority_from_profile(
-                    &data_dir,
-                    context,
-                    service,
-                    profile.clone(),
-                )
-                .ok()
-            });
-            let read_snapshot = authority
-                .as_ref()
-                .and_then(|authority| authority.store.read_only_snapshot().ok());
-            let contact_snapshot = read_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.snapshot().ok());
+            let authority = match discovery_service.as_ref() {
+                Some(service) => Some(
+                    gateway_home_system::configured_contact_authority_from_profile(
+                        &data_dir,
+                        context,
+                        service,
+                        profile.clone(),
+                    )?,
+                ),
+                None => None,
+            };
+            let read_snapshot = match authority.as_ref() {
+                Some(authority) => Some(authority.store.read_only_snapshot()?),
+                None => None,
+            };
+            let contact_snapshot = match read_snapshot.as_ref() {
+                Some(snapshot) => Some(snapshot.snapshot()?),
+                None => None,
+            };
             let summary = crate::room_service::load_summary(&data_dir).ok();
             let local_identity = Some((
                 profile.document().profile_did.clone(),
@@ -2114,7 +2167,7 @@ pub(super) async fn room_service_poll(
                 read_snapshot.as_ref(),
                 presence_snapshot.as_ref(),
                 local_identity.as_ref().map(|(did, _)| did.as_str()),
-            ));
+            )?);
         }
         Ok::<_, anyhow::Error>((poll, cards))
     })
@@ -2772,6 +2825,7 @@ fn room_service_error_parts(err: &anyhow::Error) -> (StatusCode, Option<u64>, St
     {
         StatusCode::CONFLICT
     } else if text.contains("not an active member")
+        || text.contains("admin passkey required")
         || text.contains("not part of this conversation")
         || text.contains("cannot pair")
     {
@@ -2854,6 +2908,53 @@ mod stored_root_tests {
                 .unwrap_err()
                 .to_string(),
             "signed Profile is unavailable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod removed_presence_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_contact_keeps_the_name_recorded_at_removal() {
+        let mut present = std::collections::HashMap::new();
+        present.insert(
+            "did:key:zbob".to_string(),
+            PresentMember {
+                display_name: "Bob Renamed".to_string(),
+                last_seen_at: 10,
+            },
+        );
+        present.insert(
+            "did:key:zalice".to_string(),
+            PresentMember {
+                display_name: "Alice".to_string(),
+                last_seen_at: 11,
+            },
+        );
+        drop_removed_presence(
+            &mut present,
+            &[
+                crate::collaboration_contact_store::CollaborationRemovedContact::for_test(
+                    "did:key:zbob",
+                    "Bob",
+                ),
+            ],
+        );
+        assert!(!present.contains_key("did:key:zbob"));
+        assert_eq!(present["did:key:zalice"].display_name, "Alice");
+        assert_eq!(present["did:key:zalice"].last_seen_at, 11);
+        let source = include_str!("gateway_room.rs");
+        let start = source
+            .find("pub(super) fn participant_card_directory(")
+            .expect("participant_card_directory");
+        let end = source
+            .find("fn drop_removed_presence(")
+            .expect("drop_removed_presence");
+        assert!(
+            source[start..end].contains("drop_removed_presence("),
+            "Community cards drop a removed contact from the present list"
         );
     }
 }

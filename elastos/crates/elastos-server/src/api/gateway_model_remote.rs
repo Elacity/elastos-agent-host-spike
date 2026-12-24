@@ -666,6 +666,54 @@ pub(crate) async fn append_remote_offers(
     }
 }
 
+/// What a page's run operations need to reach the Home that runs them.
+#[derive(Clone)]
+pub(crate) struct RunRoute {
+    pub(crate) registry: Arc<ProviderRegistry>,
+    pub(crate) data_dir: std::path::PathBuf,
+    pub(crate) grants: Vec<ConsumerModelGrant>,
+    pub(crate) context: HomeLaunchTokenContext,
+    pub(crate) capsule_id: String,
+}
+
+impl RunRoute {
+    pub(crate) async fn send(
+        &self,
+        op: &str,
+        request: &Value,
+    ) -> Result<Option<Value>, RemoteRouteError> {
+        route_run_operation(
+            Arc::clone(&self.registry),
+            &self.data_dir,
+            &self.grants,
+            &self.context,
+            &self.capsule_id,
+            (op, request),
+            crate::auth::now_ts(),
+        )
+        .await
+    }
+
+    /// The record of an open run keeps this, so it does not hold the registry.
+    pub(crate) fn canceller(self) -> crate::model_runs::Cancel {
+        let registry = Arc::downgrade(&self.registry);
+        let route = Arc::new((self.data_dir, self.grants, self.context, self.capsule_id));
+        Arc::new(move |request| {
+            let (registry, route) = (registry.upgrade(), route.clone());
+            Box::pin(async move {
+                let (data_dir, grants, context, capsule_id) = &*route;
+                let (cancel, now) = (("runs_cancel", &request), crate::auth::now_ts());
+                route_run_operation(
+                    registry?, data_dir, grants, context, capsule_id, cancel, now,
+                )
+                .await
+                .ok()
+                .flatten()
+            })
+        })
+    }
+}
+
 /// Route one run operation through the grant that owns it. `Ok(None)` means
 /// the operation is local.
 pub(crate) async fn route_run_operation(

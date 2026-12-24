@@ -29,6 +29,12 @@ function fixture(t) {
   return root;
 }
 
+test("the Chat that Home ships calls an ID an ID", () => {
+  const shipped = readFileSync(new URL("../capsules/chat-room/browser/chat_room_ui_bg.wasm", import.meta.url), "latin1");
+  assert.ok(/[^D]ID copied\./.test(shipped), "Chat's sentences are not in the shipped file");
+  assert.deepEqual(shipped.match(/.{0,20}(?:[a-z] DID|DID [a-z]).{0,20}/g), null);
+});
+
 test("unchanged source and browser artifacts pass, with compiler hash controlling bindgen reuse", t => {
   const root = fixture(t);
   const first = readFileSync(join(root, STAMP));

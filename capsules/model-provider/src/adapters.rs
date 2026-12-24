@@ -3003,7 +3003,7 @@ const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended";
 const WWW_UNAVAILABLE_LINE: &[u8] = b": elastos-hosted-access carrier_www_unavailable";
 
 /// One sentence for a www refusal, before sending and mid-reply alike.
-const CARRIER_WWW_UNAVAILABLE_MESSAGE: &str = "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+const CARRIER_WWW_UNAVAILABLE_MESSAGE: &str = "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.";
 
 fn carrier_www_unavailable_fault() -> AdapterFault {
     AdapterFault {
@@ -5558,7 +5558,7 @@ mod tests {
         assert_eq!(error.message, CARRIER_WWW_UNAVAILABLE_MESSAGE);
         assert!(error
             .message
-            .ends_with("It can be turned back on in System > Models > Web access."));
+            .ends_with("The Home owner can allow it in System > Models > Web access."));
     }
 
     #[test]
@@ -5570,7 +5570,7 @@ mod tests {
         assert_eq!(fault.error.class, ErrorClass::AccessRefused);
         assert_eq!(
             fault.error.message,
-            "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access."
+            "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access."
         );
     }
 
@@ -5596,13 +5596,13 @@ mod tests {
             (
                 Some("refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable"),
                 "carrier_www_unavailable",
-                "It can be turned back on in System > Models > Web access.",
+                "The Home owner can allow it in System > Models > Web access.",
             ),
             (Some("refused"), "hosted_effect_refused", "Runtime refused"),
             (
                 Some("refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable"),
                 "carrier_www_unavailable",
-                "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.",
+                "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.",
             ),
             (
                 None,
@@ -5785,7 +5785,7 @@ mod tests {
         assert_eq!(fault.error.class, ErrorClass::AccessRefused);
         assert_eq!(
             fault.error.message,
-            "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access."
+            "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access."
         );
     }
 
@@ -5803,7 +5803,7 @@ mod tests {
         assert!(fault
             .error
             .message
-            .ends_with("It can be turned back on in System > Models > Web access."));
+            .ends_with("The Home owner can allow it in System > Models > Web access."));
     }
 
     #[test]

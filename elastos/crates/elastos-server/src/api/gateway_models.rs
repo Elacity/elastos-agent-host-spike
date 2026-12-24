@@ -86,7 +86,8 @@ pub struct RecoveryReadinessSummary {
 
 /// Recovery setup is required because no Recovery Kit was ever verified.
 pub const RECOVERY_READINESS_REASON_KIT_MISSING: &str = "recovery_kit_missing";
-/// Recovery setup is required because the verified kit does not cover the Profile.
+/// Recovery setup is required because the verified kit does not cover the Profile
+/// or every Wallet key.
 pub const RECOVERY_READINESS_REASON_KIT_OUTDATED: &str = "recovery_kit_outdated";
 
 impl RecoveryReadinessSummary {
@@ -257,6 +258,9 @@ struct HomeServicesSummary {
     available_remote_offers: Vec<HomeServiceOfferSummary>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_catalogs: BTreeMap<String, Vec<HomeServicesModelCatalogEntry>>,
+    /// The names of the contacts whose offers are listed, by contact id.
+    #[serde(skip)]
+    contact_names: BTreeMap<String, String>,
     grant_model: String,
     carrier_contract: String,
     capsule_contract: String,
@@ -275,6 +279,7 @@ impl Default for HomeServicesSummary {
             available_local_offers: Vec::new(),
             available_remote_offers: Vec::new(),
             model_catalogs: BTreeMap::new(),
+            contact_names: BTreeMap::new(),
             grant_model: "principal_scoped_provider_grant".to_string(),
             carrier_contract: "People discovers trusted offers; Carrier carries signed offer envelopes; providers enforce grants.".to_string(),
             capsule_contract: "capsule -> runtime capability -> provider grant -> service".to_string(),
@@ -416,6 +421,18 @@ struct WalletApprovalApproveRequest {
     step_up_token: Option<String>,
 }
 
+/// Approval by a built-in account, for exactly the review the person saw.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletManagedApproveRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+    #[serde(default)]
+    review_hash: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalletApprovalCompleteRequest {
@@ -497,6 +514,18 @@ struct WalletSendTransactionRequest {
     to: String,
     amount: String,
     step_up_token: String,
+    /// The hash that came with the payment Wallet showed.
+    #[serde(default)]
+    review_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletSendReviewRequest {
+    account_id: String,
+    chain_namespace: String,
+    to: String,
+    amount: String,
 }
 
 #[derive(Deserialize)]
@@ -680,14 +709,22 @@ struct SystemWalletApprovalSummary {
     connector_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review: Option<serde_json::Value>,
+    /// Home's hash of the stored payload that a built-in account would sign.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_hash: Option<String>,
     created_at: u64,
     expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     completed_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approved_at: Option<u64>,
+    /// A payment that was sent: the chain answered for it, or the outside
+    /// wallet that sends it reported it.
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction_hash: Option<String>,
+    /// A payment that Home signed and cannot confirm as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_transaction_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1022,6 +1059,10 @@ struct HomeLaunchResponse {
     launch_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capsule_id: Option<String>,
+    /// The running app this launch opened, by its own id. A document opening
+    /// starts a new one, so the page can tell its frame from the last one's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

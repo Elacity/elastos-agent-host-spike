@@ -649,6 +649,38 @@ fn open_refuses_a_foreign_label_without_reading_the_body() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
 }
 
+/// The update guide asks people to let the old app save its files again and to
+/// move none by hand: a protected file opens only in the place it was saved in.
+#[cfg(unix)]
+#[test]
+fn a_protected_file_moved_by_hand_opens_only_in_its_old_place() {
+    let fixture = Fixture::new("person:local:moved-by-hand");
+    let [(old_uri, old), (new_uri, new)] = [".AppData/my-notes/list.txt", "Documents/list.txt"]
+        .map(|relative| {
+            let uri = fixture.uri(relative);
+            let path = fixture.path(&uri);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            (uri, path)
+        });
+    let (dir, person) = (fixture.dir.path(), &fixture.principal_id);
+    let root = &fixture.localhost_root;
+    write_principal_root_object(dir, person, root, &old_uri, &old, b"my list").unwrap();
+
+    std::fs::rename(&old, &new).unwrap();
+    let refused = read_principal_root_object(dir, person, root, &new_uri, &new)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(
+            "Documents/list.txt is labelled for .AppData/my-notes/list.txt, so Home will not open it here"
+        ),
+        "{refused}"
+    );
+    std::fs::rename(&new, &old).unwrap();
+    let opened = read_principal_root_object(dir, person, root, &old_uri, &old).unwrap();
+    assert_eq!(opened, b"my list");
+}
+
 /// #450 L8: a FIFO swapped in for a protected object after the walk must not
 /// block the open, which runs while the caller holds its locks.
 #[cfg(unix)]

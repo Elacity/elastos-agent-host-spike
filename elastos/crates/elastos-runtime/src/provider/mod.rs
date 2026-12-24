@@ -25,6 +25,8 @@ mod checked_executable;
 pub mod child;
 pub mod dispatch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine_graphics;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod engine_owner;
 #[cfg(unix)]
 pub mod engine_plan;
@@ -88,20 +90,18 @@ pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 pub use chain_resolver::ChainHelper;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
+#[cfg(target_os = "macos")]
+pub use checked_executable::CheckedCopy;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
-pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,
     ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderProgress,
     ProviderRegistration, ProviderRegistry, ProviderStreamOptions, ProviderStreamRead,
-    ProviderStreamSession, ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse,
-    PUBLIC_IPFS_TARGET, RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
+    ProviderStreamSession, ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceEntry,
+    ResourceRequest, ResourceResponse, PUBLIC_IPFS_TARGET, RESERVED_RUNTIME_PROVIDER_TARGETS,
+    RESERVED_SCHEMES, RESERVED_SUB_NAMES, STAGED_CONTENT_PUBLISH_OP,
 };
-
-// Re-export for use by external provider implementations
-#[allow(unused_imports)]
-pub use registry::{ResourceEntry, ResourceRequest};
 
 #[cfg(unix)]
 pub mod host_executable;
