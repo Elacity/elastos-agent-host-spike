@@ -1365,8 +1365,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::Write;
     use std::sync::Mutex;
-    #[cfg(unix)]
-    use std::time::Instant;
 
     #[cfg(unix)]
     use elastos_common::collaboration_protocol::collaboration_message_envelope_sha256;
@@ -1527,6 +1525,7 @@ mod tests {
     #[cfg(unix)]
     struct FakeCarrier {
         requests: Mutex<Vec<serde_json::Value>>,
+        asked: tokio::sync::Notify,
         replies: Mutex<VecDeque<(Option<&'static str>, FakeReply)>>,
         pending_ops: Mutex<Vec<String>>,
         pending_message: Mutex<Option<String>>,
@@ -1537,6 +1536,7 @@ mod tests {
         fn new(replies: impl IntoIterator<Item = FakeReply>) -> Arc<Self> {
             Arc::new(Self {
                 requests: Mutex::new(Vec::new()),
+                asked: tokio::sync::Notify::new(),
                 replies: Mutex::new(replies.into_iter().map(|reply| (None, reply)).collect()),
                 pending_ops: Mutex::new(Vec::new()),
                 pending_message: Mutex::new(None),
@@ -1587,6 +1587,7 @@ mod tests {
             request: &serde_json::Value,
         ) -> Result<serde_json::Value, ProviderError> {
             self.requests.lock().unwrap().push(request.clone());
+            self.asked.notify_one();
             let blocked = {
                 let pending = self.pending_message.lock().unwrap();
                 request["op"] == "gossip_send"
@@ -1835,10 +1836,13 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// For a test whose clock is paused: it moves only while nobody works. So a
+    /// slow start does not use up the second, and no later cycle begins before
+    /// the test goes on.
     async fn wait_for_requests(carrier: &FakeCarrier, count: usize) {
         tokio::time::timeout(Duration::from_secs(1), async {
             while request_ops(carrier).len() < count {
-                tokio::task::yield_now().await;
+                carrier.asked.notified().await;
             }
         })
         .await
@@ -1991,7 +1995,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn configured_service_worker_direct_gateway_and_supervisor_share_one_core() {
         let (temp, _) = configured_root(true);
         let configuration =
@@ -2124,7 +2128,7 @@ mod tests {
                 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                carrier.asked.notified().await;
             }
         })
         .await
@@ -2821,7 +2825,7 @@ mod tests {
         );
     }
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn configured_default_room_requires_carrier_and_starts_one_joinable_worker() {
         let (missing_temp, _) = configured_root(true);
         let missing_configuration =
@@ -3025,7 +3029,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_history_does_not_block_live_gossip_and_shutdown_joins_it() {
         let (temp, _) = configured_root(true);
         let configuration =
@@ -3753,7 +3757,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn worker_shutdown_cancels_and_joins_a_pending_provider_call() {
         let (temp, _) = configured_root(true);
         let configuration =
@@ -3772,7 +3776,7 @@ mod tests {
         .unwrap()
         .unwrap();
         wait_for_requests(&carrier, 2).await;
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         service.shutdown().await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         let stopped_count = carrier.requests().len();
@@ -4965,7 +4969,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn community_core_startup_names_stages_and_zero_profiles_without_waiting_for_signin() {
         use tracing::instrument::WithSubscriber;
         #[derive(Clone)]
