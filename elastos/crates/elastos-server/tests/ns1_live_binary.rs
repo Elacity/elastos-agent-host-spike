@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 
 #[path = "fixtures/held_port.rs"]
 mod held_port;
+#[path = "fixtures/write_from_child.rs"]
+mod write_from_child;
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -35,12 +37,10 @@ fn data_dir_for(home: &Path) -> PathBuf {
 
 fn install_localhost_provider_fixture(data_dir: &Path) {
     use sha2::{Digest as _, Sha256};
-    use std::os::unix::fs::PermissionsExt as _;
     let bin = data_dir.join("bin/localhost-provider");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     let script = b"#!/bin/sh\nexit 0\n";
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_from_child::write_from_child(&bin, script, 0o755);
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(script)));
     let platform = elastos_server::setup::detect_platform();
     let manifest = json!({

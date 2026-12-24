@@ -198,8 +198,8 @@ mod tests {
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let root_path = fs::canonicalize(root.path()).unwrap();
             let runtime = root_path.join("runtime-under-test");
-            fs::copy(std::env::current_exe().unwrap(), &runtime).unwrap();
-            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+            let this = std::env::current_exe().unwrap();
+            crate::test_support::copy_program(&this, &runtime, 0o755);
             let data = isolated_data(&root_path);
             install_object_home(&data, &runtime);
             let saved = root_path.join("saved-archives");

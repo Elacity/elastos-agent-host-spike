@@ -2750,6 +2750,12 @@ pub(crate) mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(40));
     }
 
+    /// Starts a program that the writer under test has just put in place.
+    fn started_version(binary: &Path) -> std::process::Output {
+        retry_text_file_busy(|| std::process::Command::new(binary).arg("--version").output())
+            .unwrap()
+    }
+
     fn previous(id: ReleaseFile) -> Vec<u8> {
         if id == ReleaseFile::RuntimeBinary {
             b"#!/bin/sh\nprintf 'elastos 0.7.0\\n'\n".to_vec()
@@ -2818,10 +2824,7 @@ pub(crate) mod tests {
                     assert_eq!(fs::read(path).unwrap(), previous(id));
                 }
             }
-            let output = std::process::Command::new(&writer.binary)
-                .arg("--version")
-                .output()
-                .unwrap();
+            let output = started_version(&writer.binary);
             assert!(output.status.success());
             assert_eq!(output.stdout, b"elastos 0.7.0\n");
             assert_eq!(
@@ -4243,10 +4246,7 @@ pub(crate) mod tests {
         for (id, bytes) in next {
             assert_eq!(fs::read(&resumed.destinations[&id]).unwrap(), bytes);
         }
-        let version = std::process::Command::new(&fixture.binary)
-            .arg("--version")
-            .output()
-            .unwrap();
+        let version = started_version(&fixture.binary);
         assert!(version.status.success());
         assert_eq!(version.stdout, b"elastos 0.7.1\n");
         assert_eq!(

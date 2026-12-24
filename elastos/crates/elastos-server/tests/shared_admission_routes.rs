@@ -76,6 +76,9 @@ fn signed(key: &SigningKey, domain: &str, payload: &Value) -> Value {
 fn write(path: &Path, bytes: &[u8], mode: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(path);
+    if mode & 0o111 != 0 {
+        return app_worker::write_from_child(path, bytes, mode);
+    }
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }

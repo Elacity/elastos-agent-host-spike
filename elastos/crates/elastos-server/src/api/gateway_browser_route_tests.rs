@@ -11002,7 +11002,6 @@ async fn browser_open_repairs_helpers_after_viewer_load(
     adapter_id: Option<&str>,
 ) {
     use sha2::Digest as _;
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(data.join("config")).unwrap();
@@ -11038,8 +11037,7 @@ async fn browser_open_repairs_helpers_after_viewer_load(
         artifacts.insert(cid, bytes.to_vec());
         let path = data.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, bytes).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&path, bytes, 0o755);
     }
     std::fs::write(
         data.join("components.json"),

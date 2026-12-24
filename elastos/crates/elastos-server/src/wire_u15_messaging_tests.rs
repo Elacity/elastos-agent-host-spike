@@ -225,16 +225,13 @@ mod live_two_homes {
         let bin_dir = data_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let installed_localhost = bin_dir.join("localhost-provider");
-        std::fs::copy(localhost_bin, &installed_localhost).unwrap();
-        std::fs::set_permissions(&installed_localhost, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::test_support::copy_program(localhost_bin, &installed_localhost, 0o755);
         let localhost_bytes = std::fs::read(&installed_localhost).unwrap();
         let localhost_sha = format!("sha256:{}", hex::encode(Sha256::digest(&localhost_bytes)));
         // Home runs each app in this program, and only as the release names it.
         let installed_worker = bin_dir.join("elastos-component-worker");
-        std::fs::copy(find_binary("elastos-component-worker"), &installed_worker).unwrap();
-        std::fs::set_permissions(&installed_worker, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        let built_worker = find_binary("elastos-component-worker");
+        crate::test_support::copy_program(&built_worker, &installed_worker, 0o755);
         let worker_bytes = std::fs::read(&installed_worker).unwrap();
         let worker_sha = format!("sha256:{}", hex::encode(Sha256::digest(&worker_bytes)));
         let elastos_bytes = std::fs::read(elastos_bin).unwrap();

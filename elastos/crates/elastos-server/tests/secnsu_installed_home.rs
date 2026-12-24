@@ -195,8 +195,7 @@ fn install(dir: &Path) -> Result<()> {
         if name == WORKER {
             app_worker::install_binary(dir);
         } else {
-            fs::write(&path, &bytes)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            app_worker::write_from_child(&path, &bytes, 0o755);
         }
         let platform = elastos_server::setup::detect_platform();
         // A program is its own archive, so one CID names both.

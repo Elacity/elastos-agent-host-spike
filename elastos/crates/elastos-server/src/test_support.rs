@@ -2,10 +2,13 @@
 
 use std::path::Path;
 
-/// The integration tests use the same helper.
+/// The integration tests use the same two helpers.
 #[path = "../tests/fixtures/write_from_child.rs"]
 mod write_from_child;
 pub(crate) use write_from_child::write_from_child;
+#[path = "../tests/fixtures/copied_program.rs"]
+mod copied_program;
+pub(crate) use copied_program::copy_program;
 
 /// Both server test targets re-exec this entry to run the macOS child watcher.
 #[cfg(target_os = "macos")]

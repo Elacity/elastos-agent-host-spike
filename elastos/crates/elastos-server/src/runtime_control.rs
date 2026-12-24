@@ -3264,7 +3264,9 @@ mod tests {
 
     #[cfg(unix)]
     fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
-        let mut child = command.spawn().unwrap();
+        // The Home under test may have written this program a moment ago.
+        let mut child =
+            crate::install_transaction::retry_text_file_busy(|| command.spawn()).unwrap();
         let start = std::time::Instant::now();
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -3447,7 +3449,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         let admitted = crate::binaries::AdmittedProvider::admit_path(&child, name, &binary)
             .expect("object-provider admission")

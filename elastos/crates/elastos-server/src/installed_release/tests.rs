@@ -109,8 +109,7 @@ fn native_executable_fixture(
     let marker = fixture.data.join("ran");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = b"#!/bin/sh\nif [ $# -gt 0 ]; then printf ran > \"$1\"; else read -r _; printf '{\"status\":\"ok\"}\\n'; read -r _; printf '{\"status\":\"ok\"}\\n'; fi\n";
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&path, script, 0o755);
     fs::write(fixture.data.join("components.json"), serde_json::to_vec(&json!({
         "schema":"elastos.components/v1", "external":{(name):{
             "install_path":relative, "platforms":{(crate::setup::detect_platform()):{
@@ -298,8 +297,7 @@ fn native_provider_fixture(requires: Value) -> (Fixture, std::path::PathBuf, std
     manifest["requires"] = requires;
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
     fs::create_dir_all(&folder).unwrap();
-    fs::write(&binary, script).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&binary, script, 0o755);
     let manifest_path = folder.join("capsule.json");
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let archive = crate::setup::tests::pack_manifest(&manifest, &[]);
@@ -411,8 +409,7 @@ pub(crate) fn install_signed_localhost_provider(
     manifest["requires"] = json!([]);
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
     fs::create_dir_all(&folder).unwrap();
-    fs::write(&binary, V2_PROVIDER_SCRIPT).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&binary, V2_PROVIDER_SCRIPT, 0o755);
     fs::write(
         folder.join("capsule.json"),
         serde_json::to_vec(&manifest).unwrap(),
@@ -709,7 +706,7 @@ fn a_controller_opened_home_admits_native_providers_after_the_update_journal_cle
     // signed bytes, gives this process its own journal, and leaves the shared
     // test runtime as a single link.
     let linked = root.path().join("runtime-under-test");
-    fs::copy(&fixture.binary, &linked).unwrap();
+    crate::test_support::copy_program(&fixture.binary, &linked, 0o755);
     let linked = fs::canonicalize(&linked).unwrap();
     place_isolated_data_dir(root.path(), &fixture.data);
     let data = isolated_data_dir(root.path());
@@ -1211,8 +1208,7 @@ fn source_home(
     let data = fs::canonicalize(root.path()).unwrap();
     let path = data.join("bin/shell");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"#!/bin/sh\nprintf ran > \"$1\"\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&path, b"#!/bin/sh\nprintf ran > \"$1\"\n", 0o755);
     if let Some(config) = config {
         fs::write(data.join("config.toml"), config).unwrap();
     }
@@ -1415,8 +1411,7 @@ fn home_cli_start_fixture(executable: &[u8]) -> (Fixture, std::path::PathBuf) {
     ))
     .unwrap();
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    fs::write(&binary, executable).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_from_child(&binary, executable, 0o755);
     fs::write(
         bundle.join("capsule.json"),
         serde_json::to_vec(&manifest).unwrap(),

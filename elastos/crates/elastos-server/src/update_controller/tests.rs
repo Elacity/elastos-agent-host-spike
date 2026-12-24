@@ -4353,17 +4353,11 @@ fn fixture_clock_advances_once_for_the_matching_generation() {
     assert_eq!(clock.now() - started, Duration::from_secs(45));
 }
 
-/// A copy of this program that a test starts itself. `cp` writes it, for the
-/// reason that `write_from_child` names.
+/// A copy of this program that a test starts itself.
 pub(crate) fn copy_of_this_program(to: &Path) {
     let this = std::env::current_exe().unwrap();
-    let copied = std::process::Command::new("/bin/cp")
-        .arg(&this)
-        .arg(to)
-        .status()
-        .unwrap();
-    assert!(copied.success());
-    fs::set_permissions(to, fs::metadata(this).unwrap().permissions()).unwrap();
+    let mode = fs::metadata(&this).unwrap().permissions().mode();
+    crate::test_support::copy_program(&this, to, mode);
 }
 
 /// Wait for an OS/file condition without making elapsed real time the assertion.

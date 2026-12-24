@@ -1651,12 +1651,7 @@ JSON
         let node = data.join("bin/node");
         if !node.exists() {
             fs::create_dir_all(node.parent().unwrap()).unwrap();
-            fs::write(&node, b"#!/bin/sh\nexec node \"$@\"\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            crate::test_support::write_from_child(&node, b"#!/bin/sh\nexec node \"$@\"\n", 0o755);
         }
         let output = std::process::Command::new(
             repo_root().join("scripts/browser-vm-artifact-preflight.sh"),
@@ -2973,12 +2968,7 @@ JSON
         // parent. A real packaging path plants this Home's Node there.
         let node = temp.path().join("bin/node");
         fs::create_dir_all(node.parent().unwrap()).unwrap();
-        fs::write(&node, b"#!/bin/sh\nexec node \"$@\"\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_support::write_from_child(&node, b"#!/bin/sh\nexec node \"$@\"\n", 0o755);
         let run = || {
             std::process::Command::new("python3")
                 .arg(repo.join("scripts/package-browser-vm-image.py"))
