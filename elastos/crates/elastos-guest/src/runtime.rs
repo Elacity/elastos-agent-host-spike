@@ -1166,7 +1166,9 @@ mod tests {
 
             let mut master = std::fs::File::from_raw_fd(master_fd);
             let bridge_token = token_payload.clone();
-            let bridge = std::thread::spawn(move || -> Vec<String> {
+            // The answer is lost with the last copy of the master, so the test
+            // gets it back and keeps it until the client has read.
+            let bridge = std::thread::spawn(move || -> (Vec<String>, Option<std::fs::File>) {
                 let mut reader = std::io::BufReader::new(master.try_clone().unwrap());
                 let mut line = String::new();
                 let mut seen = Vec::new();
@@ -1211,10 +1213,10 @@ mod tests {
                         .unwrap();
                     master.write_all(b"\n").unwrap();
                     master.flush().unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    return (seen, Some(master));
                 }
 
-                seen
+                (seen, None)
             });
 
             let old_path = std::env::var("ELASTOS_CARRIER_PATH").ok();
@@ -1236,7 +1238,7 @@ mod tests {
                 std::env::remove_var("ELASTOS_CARRIER_PATH");
             }
 
-            let seen = bridge.join().unwrap();
+            let (seen, _master) = bridge.join().unwrap();
             assert!(
                 result.is_ok(),
                 "resource_invoke failed: {:?}; bridge saw: {:?}",
