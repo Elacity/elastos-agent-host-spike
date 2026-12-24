@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""scripts/repeat-failed-test.py with small stand-ins for Cargo, libtest programs and the behaviour suite."""
+"""scripts/repeat-failed-test.py with small stand-ins for Cargo, libtest programs and the behaviour suite,
+and once with the real Cargo."""
+import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -10,13 +13,24 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/repeat-failed-test.py"
 JOBS = ("test-behaviour", "lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
 
+
+def load():
+    """The script as a module, for its single functions."""
+    spec = importlib.util.spec_from_file_location("repeat_failed_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # A libtest program. Its folder holds tests.json, {name: [what each run does]}; the last
-# entry goes on for ever. Every start is written to starts.jsonl.
+# entry goes on for ever. Every start is written to starts.jsonl. "say:..." fails with that
+# text as the test's own output; "beside:..." passes, and a program it started writes the text.
 PROGRAM = r'''#!@PYTHON@
 import json, os, signal, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -43,13 +57,18 @@ for name in chosen:
         time.sleep(60)
     if does == "leave":
         os._exit(101)
+    if does.startswith("beside:"):
+        say(does[7:])
+        does = "ok"
     say("test %s ... %s" % (name, "ok" if does == "ok" else "FAILED"))
     if does != "ok":
         failed.append(name)
 if failed:
     say("\nfailures:\n")
     for name in failed:
-        say("---- %s stdout ----\nthread '%s' panicked at <src> | \"x\":\n\nassertion failed\n" % (name, name))
+        does = plan[name][min(sum(name in start["ran"] for start in earlier), len(plan[name]) - 1)]
+        say("---- %s stdout ----\n%s\n" % (name, does[4:] if does.startswith("say:") else
+            "thread '%s' panicked at <src> | \"x\":\n\nassertion failed" % name))
     if os.environ.get("CUT"):
         os._exit(101)
     say("\nfailures:\n" + "\n".join("    " + name for name in failed))
@@ -86,7 +105,9 @@ own = filters + args[cut + 1:]
 failed = []
 for name in sorted(os.listdir(here + "/programs")):
     program = "%s/programs/%s/%s-0a1b" % (here, name, name)
-    note("\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (%s)" % os.path.relpath(program))
+    source = "%s/programs/%s/source" % (here, name)
+    source = open(source).read() if os.path.exists(source) else "unittests src/lib.rs"
+    note("\x1b[1m\x1b[92m     Running\x1b[0m %s (%s)" % (source, os.path.relpath(program)))
     code = subprocess.call(runner + [program] + own, cwd="%s/packages/%s" % (here, name))
     if code:
         failed.append(name)
@@ -165,12 +186,19 @@ class RepeatFailedTestTest(unittest.TestCase):
         path.write_text(text.replace("@PYTHON@", sys.executable))
         path.chmod(0o755)
 
-    def program(self, name, tests):
+    def program(self, name, tests, source=None):
         folder = self.root / "programs" / name
         folder.mkdir(parents=True)
         (self.root / "packages" / name).mkdir(parents=True)
         self.put(folder / f"{name}-0a1b", PROGRAM)
         (folder / "tests.json").write_text(json.dumps(tests))
+        if source:
+            (folder / "source").write_text(source)
+
+    def forget(self):
+        """As a new job, with the same programs."""
+        for left in ("cargo.jsonl", "temp/repeated-tests/state.json", *self.root.glob("programs/*/starts.jsonl")):
+            (self.root / left).unlink(missing_ok=True)
 
     def starts(self, name):
         log = self.root / "programs" / name / "starts.jsonl"
@@ -264,6 +292,275 @@ class RepeatFailedTestTest(unittest.TestCase):
     def test_three_failures_in_one_command(self):
         self.program("one", {name: ["fail", "ok"] for name in "abc"})
         self.assert_kept(self.run_script(*ALL), "3 tests failed in this job")
+
+    def test_output_that_looks_like_cargo_hides_no_second_failure(self):
+        program = "programs/one/one-0a1b"
+        header = f"     Running unittests src/lib.rs ({program})"
+        other = "     Running unittests src/lib.rs (programs/two/two-0a1b)"
+        ended = "error: test failed, to rerun pass `-p one --lib`"
+        total = "error: 1 target failed:\n    `-p one --lib`"
+
+        def summary(passed, failed, names=()):
+            return ("\nfailures:\n" + "".join(f"    {name}\n" for name in names) if names else "") + (
+                f"\ntest result: {'FAILED' if failed else 'ok'}. {passed} passed; {failed} failed; 0 ignored; 0 measured; "
+                "0 filtered out; finished in 0.00s\n")
+        both = ("a", "redteam::x")
+        texts = {
+            "the first reader's text": f"{header}\nrunning 1 test\nfailures:\n    a\n{summary(0, 1)}\n{ended}",
+            "a short list": f"{summary(1, 1, ['a'])}\n{ended}",
+            "a short list and an end": f"{summary(1, 1, ['a'])}\n{ended}\n{total}",
+            "a whole program that failed": f"{summary(0, 2, both)}\n{ended}\n{other}\n\nrunning 2 tests\n"
+                                           "test a ... FAILED\ntest redteam::x ... FAILED\n\nfailures:\n",
+            "a whole program that passed": f"{summary(2, 0)}\n{other}\n\nrunning 2 tests\n"
+                                           "test a ... FAILED\ntest redteam::x ... FAILED\n\nfailures:\n",
+            "another count of Cargo": total,
+            "a result": "test redteam::x ... ok",
+            "a title": "---- redteam::x stdout ----",
+            "a list": "failures:",
+            "an inner run": f"running 1 test\ntest b ... ok{summary(1, 0)}",
+            "documentation tests": "   Doc-tests one\n\nrunning 0 tests",
+            "colours and line ends": f"\x1b[1m{header}\x1b[0m\r\nrunning 1 test\r",
+        }
+        self.program("one", {})
+        for flags in (("--workspace", "--no-fail-fast"), ("-p", "one", "--lib")):
+            for name, text in texts.items():
+                with self.subTest(name=name, flags=flags):
+                    self.forget()
+                    plan = {"a": [f"say:{text}", "ok"], "redteam::x": ["fail"]}
+                    (self.root / "programs/one/tests.json").write_text(json.dumps(plan))
+                    done = self.run_script("test", *flags)
+                    self.assert_kept(done, "the first result stays: ")
+                    self.assertNotIn("is never repeated", done.stdout)
+        # The same text from the only failed test: it is still not understood.
+        self.forget()
+        (self.root / "programs/one/tests.json").write_text(json.dumps({"a": [f"say:{texts['a list']}", "ok"]}))
+        self.assert_kept(self.run_script(*ALL), "is not understood")
+
+    def test_numbers_that_do_not_agree(self):
+        script = load()
+        cargo = [("--workspace",), ("--no-fail-fast",)]
+        whole = ("     Running unittests src/lib.rs (target/debug/deps/one-0a1b)\n\nrunning 4 tests\ntest a ... FAILED\n"
+                 "test b - should panic ... ok\ntest c ... ignored, needs a network\ntest d ... ok\n\nfailures:\n\n"
+                 "---- a stdout ----\nno\n\n\nfailures:\n    a\n\n"
+                 "test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+                 "error: test failed, to rerun pass `-p one --lib`\n   Doc-tests one\n\nrunning 0 tests\n\n"
+                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+                 "error: 1 target failed:\n    `-p one --lib`\n")
+        self.assertEqual([(one.name, one.program, one.last_lines) for one in script.failures(whole, 101, cargo)],
+                         [("a", "target/debug/deps/one-0a1b", ["no"])])
+        for old, new in (("running 4", "running 5"), ("2 passed", "3 passed"), ("1 failed;", "2 failed;"), ("1 ignored", "0 ignored"),
+                         ("0 measured", "1 measured"), ("test d ... ok\n", ""), ("test d ... ok", "test d ... FAILED"),
+                         ("test d ... ok", "test b ... ok"), ("test d ... ok", "test d ... that\nok"),
+                         ("    a\n", "    d\n"), ("    a\n", "    a\n    d\n"), ("---- a", "---- d"), ("\nno\n", "\n---- a stdout ----\n"),
+                         ("failures:\n\n----", "failures:\nwords\n----"),
+                         ("1 target failed", "2 targets failed"), ("    `-p one --lib`", "    `-p two --lib`"),
+                         ("\n   Doc-tests", "\nmore\n   Doc-tests"), ("error: test failed, to rerun pass `-p one --lib`\n", ""),
+                         ("     Running", "running 1 test\n     Running"), ("finished in 0.00s\n\nerror: 1", "finished in 0.00s\nmore\nerror: 1")):
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, whole)
+                with self.assertRaises(script.KeepResult):
+                    script.failures(whole.replace(old, new, 1), 101, cargo)
+        first = ("     Running unittests src/lib.rs (target/debug/deps/two-0a1b)\n\nrunning 0 tests\n\n"
+                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n")
+        total = "error: 1 target failed:\n    `-p one --lib`\n"
+        one, alone = [("-p", "one"), ("--lib",)], whole[:whole.index("   Doc-tests")]
+        self.assertEqual(len(script.failures(first + whole, 101, cargo)), 1)
+        self.assertEqual(len(script.failures(alone, 101, one)), 1)
+        for name, output, options in (("words after a program", first + "words\n" + whole, cargo), ("two counts of Cargo", whole + total, cargo),
+                                      ("a second program", first + alone, one), ("a count that Cargo does not write", alone + total, one)):
+            with self.subTest(name=name), self.assertRaises(script.KeepResult):
+                script.failures(output, 101, options)
+
+    def test_a_test_that_starts_its_own_program_again(self):
+        done = "\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n"
+        for beside in (f"\nrunning 1 test\ntest b ... ok{done}", "\nrunning 1 test\nsome words"):
+            with self.subTest(beside=beside):
+                self.forget()
+                shutil.rmtree(self.root / "programs", ignore_errors=True)
+                shutil.rmtree(self.root / "packages", ignore_errors=True)
+                self.program("one", {"a": ["fail", "ok"], "b": [f"beside:{beside}", "ok"]})
+                result = self.run_script(*ALL)
+                self.assertEqual(result.returncode, 0, result.stdout)
+        for beside in (f"\nrunning 1 test{done}", "test b ... ok", "running 2 tests", done, "words test c ... FAILED"):
+            with self.subTest(beside=beside):
+                self.forget()
+                for left in (self.summary, self.temp / "repeated-tests/repeated-tests.json"):
+                    left.unlink(missing_ok=True)
+                (self.root / "programs/one/tests.json").write_text(json.dumps({"a": ["fail", "ok"], "b": [f"beside:{beside}", "ok"]}))
+                self.assert_kept(self.run_script(*ALL), "the first result stays: ")
+
+    def test_the_repeat_ran_this_one_test_and_it_passed(self):
+        script = load()
+        failure = script.Failure("m::a", "one-0a1b", [])
+
+        def run(name="m::a", verdict="ok", started="1 test", counts=(1, 0, 0, 0)):
+            return (f"\nrunning {started}\ntest {name} ... {verdict}\n\ntest result: ok. {counts[0]} passed; {counts[1]} failed; "
+                    f"{counts[2]} ignored; {counts[3]} measured; 3 filtered out; finished in 0.00s\n\n")
+        none = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\n"
+        for name, output in (("alone", run()), ("beside empty runs", none + run() + none), ("that should panic", run("m::a - should panic")),
+                             ("with colours", run(verdict="\x1b[32mok\x1b[0m").replace("test result: ok", "test result: \x1b[32mok\x1b[0m")),
+                             ("with other line ends", run().replace("\n", "\r\n"))):
+            with self.subTest(passed=name):
+                self.assertIs(script.repeat_passed(0, output, failure), True)
+        for name, result, output in (
+                ("Cargo failed", 101, run()), ("the output is not complete", 0, None), ("no test ran", 0, none),
+                ("it was ignored", 0, run(verdict="ignored", counts=(0, 0, 1, 0))),
+                ("a summary that does not say passed", 0, run(counts=(0, 0, 1, 0))),
+                ("no summary", 0, run().split("\n\n")[0]),
+                ("two tests in the program", 0, run(started="2 tests")),
+                ("a second program that gave no summary", 0, run() + "\nrunning 3 tests\n"),
+                ("another test", 0, run("m::b")), ("a longer name", 0, run("m::a_b")), ("the end of the name", 0, run("a")),
+                ("the test twice", 0, run().replace("\n\n", "\ntest m::a ... ok\n\n", 1)),
+                ("two programs", 0, run() + run()), ("a summary of two", 0, run(counts=(2, 0, 0, 0)))):
+            with self.subTest(not_passed=name):
+                self.assertIs(script.repeat_passed(result, output, failure), False)
+
+    def limited(self, limit, args, cwd=None, env=None):
+        """The script with another limit for the output it keeps."""
+        start = ("import importlib.util, sys\nspec = importlib.util.spec_from_file_location('script', sys.argv[1])\n"
+                 "script = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(script)\n"
+                 "script.MOST_KEPT = int(sys.argv[2])\nsys.exit(script.main(sys.argv[3:]))")
+        return subprocess.run([sys.executable, "-I", "-c", start, str(SCRIPT), str(limit), *args], cwd=cwd or self.root, env=env or self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
+
+    def test_kept_output_has_a_limit(self):
+        self.assertLessEqual(load().MOST_KEPT, 64 << 20)
+        words = "x" * 200_000
+        self.program("one", {"a": [f"say:{words}", "ok"]})
+        done = self.limited(100_000, ["cargo", *ALL])
+        self.assert_kept(done, "too long to keep")
+        self.assertIn(words, done.stdout)  # It is still passed on.
+        self.forget()
+        done = self.limited(1_000_000, ["cargo", *ALL])
+        self.assertEqual(done.returncode, 0, done.stdout)
+        # The reports show the start of a long line.
+        self.assertLess(self.summary.stat().st_size, 2_000)
+
+    def test_a_report_is_written_whole(self):
+        script = load()
+        with mock.patch.dict(os.environ, self.env):
+            job = script.Job()
+            job.tests = [{"test": "a"}]
+            job.save(closed=False)
+            job.write_report()
+            before = {path: path.read_text() for path in (job.state, job.report)}
+            job.failed, job.tests = 2, [{"test": "b"}]
+            seen = []
+
+            def killed(new, path):
+                # What a kill at this moment leaves: the old text in its place and the whole new one beside it.
+                seen.append(path)
+                self.assertEqual(path.read_text(), before[path])
+                json.loads(Path(new).read_text())
+                self.assertEqual(Path(new).parent, path.parent)
+                raise KeyboardInterrupt
+            with mock.patch.object(script.os, "replace", killed):
+                for write in (lambda: job.save(closed=True), job.write_report):
+                    self.assertRaises(KeyboardInterrupt, write)
+            self.assertEqual(seen, [job.state, job.report])
+            self.assertEqual({path: path.read_text() for path in before}, before)
+            job.save(closed=True)
+            job.write_report()
+            again = script.Job()
+            self.assertEqual((again.failed, again.closed, again.tests), (2, True, [{"test": "b"}]))
+            self.assertEqual(sorted(path.name for path in job.state.parent.iterdir()), ["repeated-tests.json", "state.json"])
+
+    def test_never_by_the_program_or_the_file(self):
+        script = load()
+        folder = REPO / "elastos/crates"
+        for name in script.NEVER_PROGRAMS:
+            self.assertEqual(len(list(folder.glob(f"*/tests/{name}.rs"))), 1, name)
+        cases = [(name, f"tests/{name}.rs", "fail") for name in script.NEVER_PROGRAMS]
+        cases += [("other_closed_list", "tests/other_closed_list.rs", "fail"), ("plain", "tests/start_census.rs", "fail"),
+                  # The program's file is in the output of Cargo, the test's own in its panic.
+                  ("one", None, "say:thread 'a' panicked at crates/elastos-server/src/start_census_tests.rs:12:5:\nno")]
+        for name, source, does in cases:
+            with self.subTest(name=name):
+                self.forget()
+                shutil.rmtree(self.root / "programs", ignore_errors=True)
+                shutil.rmtree(self.root / "packages", ignore_errors=True)
+                self.program(name, {"row_1_manifest_resources": [does, "ok"]}, source)
+                self.assert_kept(self.run_script(*ALL), "row_1_manifest_resources is never repeated (")
+        # The name of the program counts without the file, and the file without the program.
+        found = script.Failure("a", "deps/pictures-0a1b", [], ("src/lib.rs",)), script.Failure("a", "deps/one-0a1b", [], ("tests/pictures.rs",))
+        for failure in found:
+            self.assertIn("one answer", script.CargoTests(None, []).never(failure))
+        self.assertIsNone(script.CargoTests(None, []).never(script.Failure("a", "deps/one-0a1b", [], ("tests/update_rollback.rs",))))
+
+    def test_a_pattern_can_name_more_than_one_program(self):
+        self.program("one", {"a": ["fail", "ok"]})
+        self.assert_kept(self.run_script("test", "-p", "o*", "--lib"), "others may not have run")
+        self.forget()
+        self.assert_kept(self.run_script("test", "-p", "one", "--test", "o?e"), "others may not have run")
+
+    def test_with_the_real_cargo(self):
+        """The words of the real Cargo and libtest, and its `runner` setting."""
+        project = self.root / "project"
+        (project / "src").mkdir(parents=True)
+        (project / "tests").mkdir()
+        shutil.copy(REPO / "rust-toolchain.toml", project)
+        (project / "Cargo.toml").write_text('[package]\nname = "tiny"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n')
+        real = {**self.env, "PATH": os.environ["PATH"], "CARGO_TARGET_DIR": str(self.root / "target"),
+                **{name: os.environ[name] for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME") if name in os.environ}}
+        (project / "src/lib.rs").write_text("")
+        if not shutil.which("cargo") or subprocess.run(["cargo", "check", "--offline"], cwd=project, env=real, capture_output=True).returncode:
+            self.skipTest("there is no cargo here that compiles an empty library")
+        (project / "src/lib.rs").write_text('''//! ```
+//! assert_eq!(tiny::first("doc"), true);
+//! ```
+/// ```no_run
+/// tiny::first("x");
+/// ```
+pub fn first(name: &str) -> bool {
+    std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(std::path::Path::new(env!("CARGO_TARGET_DIR")).join(name)).is_ok()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn once() { assert!(!super::first("once"), "not there yet"); }
+    #[test]
+    fn once_more() {}
+    #[test]
+    #[should_panic(expected = "good")]
+    fn panics() { if !super::first("panics") { panic!("good") } }
+    #[test]
+    #[ignore = "with a reason"]
+    fn later() {}
+}
+''')
+        (project / "tests/other.rs").write_text("#[test]\nfn once() {}\n")
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", str(SCRIPT), "cargo", "test", "--offline", *args], cwd=project, env=real,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+        done = run("--workspace", "--no-fail-fast")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("error: 1 target failed:", done.stdout)
+        tests = self.report()["tests"]
+        self.assertEqual([(test["test"], test["repeat"]) for test in tests], [("tests::once", "passed"), ("tests::panics", "passed")])
+        self.assertTrue(all(re.fullmatch(r"tiny-[0-9a-f]{16}", test["program"]) for test in tests))
+        self.assertIn("src/lib.rs:", self.summary.read_text())
+        # Each repeat ran one test in one program.
+        repeats = done.stdout.split("::warning")[-1]
+        self.assertEqual(re.findall(r"(?m)^running .*", repeats).count("running 1 test"), 2, repeats)
+        # One program, and a test that writes a false end before a second failure.
+        self.summary.unlink()
+        for left in ("state.json", "repeated-tests.json"):
+            (self.temp / "repeated-tests" / left).unlink()
+        (project / "src/lib.rs").write_text('''#[test]
+fn a() {
+    println!("failures:\\n    a\\n\\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\\n");
+    println!("error: test failed, to rerun pass `-p tiny --lib`");
+    assert!(std::fs::create_dir(std::path::Path::new(env!("CARGO_TARGET_DIR")).join("a")).is_err());
+}
+#[test]
+fn b() { panic!("always") }
+''')
+        done = run("-p", "tiny", "--lib")
+        self.assertEqual(done.returncode, 101, done.stdout)
+        self.assertRegex(done.stdout, "the first result stays: the (list of failed tests|test summary of a program) does not agree")
+        self.assertIsNone(self.report())
 
     def test_compile_error(self):
         self.program("one", {"a": ["fail", "ok"]})
@@ -515,6 +812,30 @@ class PageTestsTest(unittest.TestCase):
                      "R1: six layout breaks fail in chromium", "a real source mutation is seen"):
             with self.subTest(name=name):
                 self.assert_kept(self.run_suite({**page, "two": {name: ["fail", "ok"]}}), f"two: {name} is never repeated (")
+
+    def test_a_guard_by_the_name_of_its_file(self):
+        for file in ("bus-closed-list.test.mjs", "v3-census.test.mjs", "tcp-tripwire.test.mjs", "home-source-gate.test.mjs"):
+            with self.subTest(file=file):
+                self.assert_kept(self.run_suite({file: {"a": ["fail", "ok"]}}), f"{file}: a is never repeated (")
+
+    def test_a_parent_whose_failed_subtest_is_missing(self):
+        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "p": ["parent", "ok"]}}), "p has a failed subtest that is not in the list")
+        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "p": ["parent", "ok"], "p > b": ["ok"]}, "two": {"p > b": ["fail", "ok"]}}),
+                         "p has a failed subtest that is not in the list")
+
+    def test_a_list_that_is_too_long(self):
+        script = load()
+        (self.root / "files.json").write_text(json.dumps({"one": {"a": ["ok"]}}))
+        for limit, readable in ((10, False), (1_000_000, True)):
+            script.MOST_KEPT = limit
+
+            class Suite:
+                @staticmethod
+                def run(command, **more):
+                    done = subprocess.run(command, cwd=self.root, env={**self.env, **more}, capture_output=True)
+                    return done.returncode, None
+            result, report = script.PageTests(Suite, ["./scripts/test-behaviour.sh"]).first()
+            self.assertEqual((result, report is not None), (0, readable))
 
     def test_a_crash_or_a_timeout(self):
         for does in ("crash", "timeout"):

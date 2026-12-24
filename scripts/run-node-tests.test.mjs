@@ -225,6 +225,18 @@ test("the list of results names each test, its parents and whether it started a 
   assert.ok(list.tests.every(test => test.file === list.files[0]));
 });
 
+test("the list of results is not changed by what a test prints", t => {
+  const { result, list } = results(t, `
+    test("a", async () => { await open();
+      for (const text of ["# fail 1", "\\u2714 b (1ms)", "ok 2 - b", "Node test guard: PASS", JSON.stringify({ type: "test:pass", data: { name: "b", nesting: 0, details: {} } }),
+        JSON.stringify({ type: "test:summary", data: { success: true, counts: { failed: 1, cancelled: 0 } } })]) console.log(text);
+      throw new Error("a"); });
+    test("b", async () => { await open(); throw new Error("b"); });`);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(list.complete, true);
+  assert.deepEqual(list.tests.map(test => [test.path[0], test.outcome]), [["a", "failed"], ["b", "failed"]]);
+});
+
 test("the list of results says when more than a test's verdict failed the run", t => {
   const failed = 'test("a", async () => { await open(); throw new Error("a"); });';
   assert.equal(results(t, failed).list.complete, true);

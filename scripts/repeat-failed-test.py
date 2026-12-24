@@ -9,7 +9,8 @@ result. In the merge queue it passes the output through live and returns the com
 result, with one exception: every failed test was named by libtest or by the behaviour
 suite's own list, the job has had at most MOST_FAILURES failed tests so far, none of them
 is on the NEVER list, and each one passes when it runs once more by itself. Whatever is
-not clearly that case keeps the first result.
+not clearly that case keeps the first result. A failed test's own output may look like lines
+of Cargo or libtest, so every such line must have its place and every number must agree.
 
 In the behaviour suite the test file is what runs once more, and only a page test may be
 repeated: one that started a browser itself. All other tests there, among them every rule
@@ -34,19 +35,27 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 MOST_FAILURES = 2  # in a whole job, over all its commands
 LAST_LINES = 15
+LONGEST_LINE = 300  # characters of one of those lines
+MOST_KEPT = 32 << 20  # bytes of one command's output, or of a list of results; the biggest suite writes about 2 MB
 CARGO_TEST_FAILED = 101
 
-# Tests that are never repeated: (group, reason, pattern in the test's full name).
+# Tests that are never repeated: (group, reason, pattern). The pattern is looked for in the test's
+# full name, in the name of its program, and in the files that it is in.
 # A command that runs in lab/ is refused as a whole, whatever its tests are called. Only the
 # tests of NOT_PLANTED are ordinary ones that start real programs and wait for them.
 NEVER = (
     ("red team and planted faults", "one miss means that a planted fault can go unnoticed",
-     r"red_?team|plant(?:s|ed)?(?![a-z])|falsif"),
+     r"red[-_ ]?team|plant(?:s|ed)?(?![a-z])|falsif"),
     ("census and wiring", "they read the source and give one answer; a second one would hide a change",
-     r"census|wiring|(?<![a-z])wired|tripwire|closed_list"),
-    ("core size", "it is a count against a budget, not a timing", r"core_?size|core_?budget"),
-    ("cargo audit", "it is a verdict about known faults in dependencies", r"cargo_?audit|rustsec|advisor(?:y|ies)"),
+     r"census|wiring|(?<![a-z])wired|trip[-_ ]?wire|closed[-_ ]?list|inventory|source[-_ ]?gate"),
+    ("pinned values", "they compare with recorded values and give one answer", r"pinned|golden|frozen"),
+    ("core size", "it is a count against a budget, not a timing", r"core[-_ ]?size|core[-_ ]?budget"),
+    ("cargo audit", "it is a verdict about known faults in dependencies", r"cargo[-_ ]?audit|rustsec|advisor(?:y|ies)"),
 )
+# Test programs (a file in a tests folder) that give one answer, whatever their tests are called: they
+# read the source, or compare fixed inputs with fixed answers, and wait for nothing.
+NEVER_PROGRAMS = ("bus_closed_list", "empty_folders", "golden_vectors", "manifest_guard", "no_tcpip_tripwire",
+                  "ns1_namespace_contract", "pictures", "pinned_vectors", "release_signing")
 NEVER_FOLDER = ("lab", "red team and planted faults", "the lab proves that planted faults are found")
 NOT_PLANTED = "lab/agent-conformance"
 # Page tests also break a page on purpose and expect that to be seen.
@@ -64,14 +73,23 @@ TEST_FLAGS = {"--ignored", "--include-ignored", "--nocapture", "--no-capture"}
 TEST_VALUES = {"--test-threads", "--color"}
 
 COLOR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-PROGRAM = re.compile(r"^ +Running (?:unittests )?\S.* \((.+)\)$")
+PROGRAM = re.compile(r"^ +Running (?:unittests )?(\S.*) \((.+)\)$")
 DOCTESTS = re.compile(r"^ +Doc-tests \S+$")
+DOCTESTS_TIME = re.compile(r"^all doctests ran in \S+; merged doctests compilation took \S+$")
 STARTED = re.compile(r"^running (\d+) tests?$")
+STATUS = re.compile(r"^test (\S.*?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
+TITLE = re.compile(r"^---- (\S.*) stdout ----$")
 RESULT = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out\b")
-PROGRAM_FAILED = re.compile(r"^error: test failed, to rerun pass `.+`$")
+ONE_PASSED = ("ok", "1", "0", "0", "0")
+PROGRAM_FAILED = re.compile(r"^error: test failed, to rerun pass `(.+)`$")
 ALL_FAILED = re.compile(r"^error: (\d+) targets? failed:$")
+PANICKED = re.compile(r"\bpanicked at (\S+\.rs):\d+")
+# What looks like a line of Cargo or libtest, anywhere in a line. Where one is not expected, nothing is repeated.
+LOOKS_LIKE = re.compile(r"test result: |error: (?:test failed|doctest failed|\d+ targets? failed)|\brunning \d+ tests?\b"
+                        r"|\bRunning .*\(.*\)\s*$|\bDoc-tests |^\s*(?:failures|successes):\s*$|^\s*---- .* ----\s*$|\btest \S.* \.\.\. ")
 
-Failure = collections.namedtuple("Failure", "name program last_lines")
+# `files`: where the test is, as Cargo and the test's own panic tell it.
+Failure = collections.namedtuple("Failure", "name program last_lines files", defaults=((),))
 
 
 class KeepResult(Exception):
@@ -103,46 +121,95 @@ def split_arguments(args):
 def runs_every_program(cargo):
     """Cargo stops at the first failed program, unless it is told not to or there is only one."""
     names = [option[0] for option in cargo]
+    if any(set(option[1]) & set("*?[") for option in cargo if option[0] in ("-p", "--package", "--test", "--bin")):
+        return "--no-fail-fast" in names  # a pattern can stand for more than one
     return "--no-fail-fast" in names or (
         sum(name in ("-p", "--package") for name in names) == 1 and "--workspace" not in names
         and sum(name in ("--lib", "--test", "--bin") for name in names) == 1)
 
 
-def last_lines(section, name):
-    """The end of what libtest shows for one failed test."""
-    title = re.compile(r"^---- " + re.escape(name) + r" (?:stdout|stderr) ----$")
-    start = next((at for at, line in enumerate(section) if title.match(line)), None)
-    if start is None:
-        return []
-    found = []
-    for line in section[start + 1:]:
-        if line == "failures:" or re.match(r"^---- .+ (?:stdout|stderr) ----$", line):
+def ending(lines):
+    """The last lines, as the reports show them."""
+    lines = list(lines)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return [line[:LONGEST_LINE] for line in lines[-LAST_LINES:]]
+
+
+def without_blank_end(lines):
+    lines = list(lines)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def read_run(lines):
+    """Reads one libtest run from the start of `lines`: its failed tests with their output, and the
+    lines after it. Every line of libtest must be in its place, and all its numbers must agree.
+
+    A test may start its own program again for one test, and those lines come between ours. They are
+    understood when such an inner run passed, or was stopped before it gave a result. The program's
+    own summary comes last, and its numbers must agree with every other result."""
+    lines = collections.deque(lines)
+
+    def following():
+        if not lines:
+            raise KeepResult("a program gave no test summary")
+        return lines.popleft()
+
+    def not_understood(line):
+        return KeepResult(f"a line of the output is not understood: {line[:LONGEST_LINE]!r}")
+    line = following()
+    while not line:
+        line = following()
+    if not STARTED.match(line):
+        raise not_understood(line)
+    started, results, shown, names = int(STARTED.match(line)[1]), [], {}, []
+    inner = inner_ended = 0
+    while True:
+        line = following()
+        test, summary = STATUS.match(line), RESULT.match(line)
+        if line == "running 1 test":
+            inner += 1
+        elif summary and inner_ended < inner and summary.groups() == ONE_PASSED:
+            inner_ended += 1
+        elif line == "failures:" or summary:
             break
-        found.append(line)
-    while found and not found[-1].strip():
-        found.pop()
-    return found[-LAST_LINES:]
-
-
-def failed_in(program, section):
-    """The failed tests of one program. Its summary, its list and its counts must agree."""
-    end = next(at for at, line in enumerate(section) if PROGRAM_FAILED.match(line))
-    section = section[:end]
-    started = next((int(STARTED.match(line)[1]) for line in section if STARTED.match(line)), None)
-    at = next((at for at in reversed(range(len(section))) if RESULT.match(section[at])), None)
-    if started is None or at is None:
-        raise KeepResult("a failed program gave no test summary")
-    verdict, *counts = RESULT.match(section[at]).groups()
-    passed, failed, ignored, measured = map(int, counts)
-    if verdict != "FAILED" or started != passed + failed + ignored + measured:
-        raise KeepResult("the test summary of a failed program does not add up")
-    names, line = [], at - 2
-    while section[at - 1] == "" and line >= 0 and re.match(r"^    \S", section[line]):
-        names.insert(0, section[line][4:])
-        line -= 1
-    if line < 0 or section[line] != "failures:" or len(names) != failed or len(set(names)) != failed or not names:
-        raise KeepResult("the list of failed tests is not complete")
-    return [Failure(name, program, last_lines(section, name)) for name in names]
+        elif test:
+            results.append(test.groups())
+        elif LOOKS_LIKE.search(line):
+            raise not_understood(line)
+        # Any other line here is from a program that a test started.
+    if line == "failures:":
+        title = None
+        while (line := following()) != "failures:":
+            if TITLE.match(line):
+                title = TITLE.match(line)[1]
+                if title in shown:
+                    raise KeepResult(f"the output of {title} is there twice")
+                shown[title] = []
+            elif LOOKS_LIKE.search(line) or (title is None and line):
+                raise not_understood(line)
+            elif title is not None:
+                shown[title].append(line)
+        while re.match(r"^    \S", line := following()):
+            names.append(line[4:])
+        if line:
+            raise not_understood(line)
+        line = following()
+        if not RESULT.match(line):
+            raise not_understood(line)
+    verdict, *counts = RESULT.match(line).groups()
+    seen = [sum(one == kind for _, one in results) for kind in ("ok", "FAILED", "ignored")]
+    seen[0] -= inner_ended
+    if len(results) - len(set(name for name, _ in results)) > inner_ended:
+        raise KeepResult("the output has results of more tests than the program ran")
+    if list(map(int, counts)) != [*seen, 0] or sum(seen) != started or (verdict == "FAILED") != (seen[1] > 0):
+        raise KeepResult("the test summary of a program does not agree with its tests")
+    failed = sorted(name for name, one in results if one == "FAILED")
+    if sorted(names) != failed or len(set(failed)) != len(failed) or not set(shown) <= set(failed):
+        raise KeepResult("the list of failed tests does not agree with the tests")
+    return [(name, shown.get(name, [])) for name in names], list(lines)
 
 
 def failures(output, result, cargo):
@@ -156,23 +223,55 @@ def failures(output, result, cargo):
         raise KeepResult("a program ended without a normal test result")
     if any(line.startswith("error: doctest failed") for line in lines):
         raise KeepResult("a documentation test failed, and that is not libtest in a test program")
+    if not runs_every_program(cargo):
+        raise KeepResult("Cargo stopped at the first failed program, so others may not have run")
+    # Cargo's last words: how many programs failed, and which.
+    totals = [at for at, line in enumerate(lines) if ALL_FAILED.match(line)]
+    listed = None
+    if len(totals) != (("--no-fail-fast",) in cargo):
+        raise KeepResult("Cargo's own count of failed programs is missing, or is there twice")
+    if totals:
+        listed = without_blank_end(lines[totals[0] + 1:])
+        if len(listed) != int(ALL_FAILED.match(lines[totals[0]])[1]):
+            raise KeepResult("Cargo's own count of failed programs does not agree with its list")
+        lines = lines[:totals[0]]
     sections = []
     for line in lines:
         program = PROGRAM.match(line)
         if program or DOCTESTS.match(line):
-            sections.append((program[1] if program else None, []))
+            sections.append((program, []))
         elif sections:
             sections[-1][1].append(line)
-    failed = [(program, section) for program, section in sections if any(map(PROGRAM_FAILED.match, section))]
-    if not failed or any(program is None for program, _ in failed):
+        elif LOOKS_LIKE.search(line):
+            raise KeepResult("a test result comes before the first program")
+    if listed is None and len(sections) != 1:
+        raise KeepResult("Cargo was to run one program, and the output does not show exactly one")
+    found, failed = [], []
+    for program, section in sections:
+        section = without_blank_end(section)
+        ended = PROGRAM_FAILED.match(section[-1]) if section else None
+        tests, rest = read_run(section[:-1] if ended else section)
+        while program is None and (rest := without_blank_end(rest)):
+            # Documentation tests may come in more than one run.
+            if DOCTESTS_TIME.match(rest[0]) or not rest[0]:
+                rest = rest[1:]
+                continue
+            more, rest = read_run(rest)
+            tests += more
+        if any(rest):
+            raise KeepResult("something follows the test summary of a program")
+        if bool(tests) != bool(ended) or (tests and program is None):
+            raise KeepResult("Cargo and a program do not agree about its result")
+        if ended:
+            failed.append(f"    `{ended[1]}`")
+            for name, text in tests:
+                files = (program[1], *PANICKED.findall("\n".join(text)))
+                found.append(Failure(name, program[2], ending(text), files))
+    if listed is not None and listed != failed:
+        raise KeepResult("Cargo's own count of failed programs is different")
+    if not found:
         raise KeepResult("no failed test was named")
-    if not runs_every_program(cargo):
-        raise KeepResult("Cargo stopped at the first failed program, so others may not have run")
-    if ("--no-fail-fast",) in cargo:
-        totals = [int(ALL_FAILED.match(line)[1]) for line in lines if ALL_FAILED.match(line)]
-        if totals != [len(failed)]:
-            raise KeepResult("Cargo's own count of failed programs is missing or different")
-    return [failure for program, section in failed for failure in failed_in(program, section)]
+    return found
 
 
 def never(name, rules=NEVER):
@@ -211,15 +310,20 @@ class Child:
                                         env={**environment(), **more})
         if self.stopped:
             self.process.send_signal(self.stopped)
-        parts, broken = [], []
+        parts, broken, too_long = [], [], []
 
         def copy():
-            source = self.process.stdout.fileno()
+            source, size = self.process.stdout.fileno(), 0
             while True:
                 part = os.read(source, 1 << 16)
                 if not part:
                     return
-                parts.append(part)
+                size += len(part)
+                if size > MOST_KEPT:
+                    too_long.append(True)
+                    parts.clear()
+                else:
+                    parts.append(part)
                 try:
                     while part and not broken:
                         part = part[os.write(1, part):]
@@ -232,7 +336,7 @@ class Child:
         reader.join(5)
         if self.stopped:
             return 128 + self.stopped, None
-        whole = not reader.is_alive() and not broken
+        whole = not reader.is_alive() and not broken and not too_long
         return (128 - result if result < 0 else result), b"".join(parts).decode("utf-8", "replace") if whole else None
 
 
@@ -282,12 +386,19 @@ class Job:
             self.failed, self.closed = int(state["failed"]), bool(state["closed"])
         self.tests = json.loads(self.report.read_text())["tests"] if self.report.exists() else []
 
+    @staticmethod
+    def write_whole(path, value):
+        """The file has the old text or the new one, never a part, whenever we are stopped."""
+        part = path.with_name(f"{path.name}.part")
+        part.write_text(json.dumps(value, indent=2) + "\n")
+        os.replace(part, path)
+
     def save(self, closed):
         self.closed = closed
-        self.state.write_text(json.dumps({"failed": self.failed, "closed": closed}) + "\n")
+        self.write_whole(self.state, {"failed": self.failed, "closed": closed})
 
     def write_report(self):
-        self.report.write_text(json.dumps({"job": self.name, "tests": self.tests}, indent=2) + "\n")
+        self.write_whole(self.report, {"job": self.name, "tests": self.tests})
 
     def append_summary(self, text):
         with open(self.summary, "a", encoding="utf-8") as summary:
@@ -332,11 +443,11 @@ def repeat_passed(result, output, failure):
     """One program ran one test, this one, and it passed."""
     if result != 0 or output is None:
         return False
-    lines = COLOR.sub("", output).split("\n")
+    lines = COLOR.sub("", output).replace("\r\n", "\n").split("\n")
     started = [line for line in lines if STARTED.match(line) and STARTED.match(line)[1] != "0"]
     results = [match.groups() for match in map(RESULT.match, lines) if match and match.groups()[1:] != ("0",) * 4]
     title = f"test {failure.name} "
-    return (started == ["running 1 test"] and results == [("ok", "1", "0", "0", "0")]
+    return (started == ["running 1 test"] and results == [ONE_PASSED]
             and sum(line.startswith((title + "... ", title + "- should panic ... ")) for line in lines) == 1)
 
 
@@ -351,13 +462,16 @@ class CargoTests:
 
     def failures(self, result, output):
         if output is None:
-            raise KeepResult("its output is not complete")
+            raise KeepResult("its output is not complete, or is too long to keep")
         self.cargo, self.options = split_arguments(self.command[2:])
         never_here(self.cargo)
         return failures(output, result, self.cargo)
 
     def never(self, failure):
-        return never(failure.name) or never(Path(failure.program).name)
+        program = Path(failure.program).name
+        if program.rpartition("-")[0] in NEVER_PROGRAMS or Path(failure.files[0]).stem in NEVER_PROGRAMS:
+            return f"{program}: every test of this program gives one answer"
+        return next(filter(None, map(never, (failure.name, program, *failure.files))), None)
 
     def repeats(self, found):
         """For each repeat: the failed tests it settles, and whether they passed."""
@@ -378,7 +492,7 @@ class PageTests:
             path = Path(folder) / "results.json"
             result, _ = self.child.run(command, **{PAGE_REPORT: str(path)})
             try:
-                return result, json.loads(path.read_text())
+                return result, json.loads(path.read_text()) if path.stat().st_size <= MOST_KEPT else None
             except (OSError, ValueError):
                 return result, None
 
@@ -395,7 +509,12 @@ class PageTests:
         found, self.tests = [], {}
         for test in report["tests"]:
             # A parent that failed only because of its subtests is not one more failure.
-            if test["outcome"] != "failed" or test["type"] == "subtestsFailed":
+            if test["outcome"] in ("passed", "skipped"):
+                continue
+            if test["type"] == "subtestsFailed":
+                if not any(below["outcome"] == "failed" and below["file"] == test["file"] and len(below["path"]) > len(test["path"])
+                           and below["path"][:len(test["path"])] == test["path"] for below in report["tests"]):
+                    raise KeepResult(f"{' > '.join(test['path'])} has a failed subtest that is not in the list")
                 continue
             file = os.path.relpath(test["file"], os.path.realpath("."))
             name = f"{file}: {' > '.join(test['path'])}"
@@ -403,7 +522,7 @@ class PageTests:
                 raise KeepResult(f"{name} is not in one of the files that the suite runs")
             if test["type"] != "testCodeFailure":
                 raise KeepResult(f"{name} did not fail by itself ({test['type']}): a crash or a timeout is not repeated")
-            failure = Failure(name, file, test["text"].rstrip().split("\n")[-LAST_LINES:])
+            failure = Failure(name, file, ending(test["text"].split("\n")))
             if failure.name in self.tests:
                 raise KeepResult(f"two failed tests are called {name}")
             self.tests[failure.name] = test
