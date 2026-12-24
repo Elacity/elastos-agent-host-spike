@@ -1343,6 +1343,20 @@ async fn musl_release_helpers_start_under_the_fence() {
         !data.join("ElastOS/System").exists(),
         "the object proof starts with no ElastOS/System directory"
     );
+    // Home start recreates the file-backed roots, then Auth, then the helpers.
+    // Auth verification creates ElastOS/System/Auth. The object helper's
+    // roots are Users, UsersAI, and the Library index.
+    elastos_common::localhost::ensure_file_backed_roots(&data).unwrap();
+    assert!(
+        data.join("ElastOS").is_dir() && !data.join("ElastOS/System").exists(),
+        "file-backed roots recreate ElastOS and leave ElastOS/System unmade"
+    );
+    crate::gateway_cmd::verify_auth_audit_after_prepare(&data)
+        .unwrap_or_else(|err| panic!("auth checkpoint was not ready: {err:#}"));
+    assert!(
+        data.join("ElastOS/System").is_dir(),
+        "Home creates ElastOS/System before the object helper starts"
+    );
     eprintln!("musl helper fence: object");
     let object = spawn_confined_for_test(
         &heavy,
@@ -1361,7 +1375,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     .unwrap_or_else(|err| panic!("musl object init failed: {err}"));
     assert!(
         data.join("ElastOS/System").is_dir(),
-        "object start creates ElastOS/System when the Home has none"
+        "ElastOS/System stays in place when the object helper starts"
     );
     let principal = "person:local:ada";
     let record = crate::auth::store_test_human_principal(&data, principal);
