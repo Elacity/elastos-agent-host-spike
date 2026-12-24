@@ -548,7 +548,9 @@ async fn public_enable_refused_while_withdrawing() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+// The ticks and the wait share one clock, which stands still while the machine
+// is only slow.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn public_lock_acquisition_never_blocks_the_runtime() {
     let dir = safe_ancestor_tempdir();
     let data_dir = dir.path().join("data");
