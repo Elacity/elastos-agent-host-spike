@@ -2548,6 +2548,13 @@ def observe_delivery_warnings(path, interval, blocking):
             r'direct delivery is unconfirmed; Home will retry', log[interval["start"]:]))
 
 
+def home_asks_passphrase(build):
+    """Whether this build's Home asks for a passphrase. Only a released one from before it may not."""
+    asks = 'id="home-keys"' in (Path(build.repo) / "capsules/home/browser/index.html").read_text()
+    assert asks or Path(build.repo).resolve() != Path(__file__).resolve().parents[1], "this Home must ask for a passphrase"
+    return asks
+
+
 @message_termination()
 def two_home_messages(home_build, evidence, network="same-host", fixture_root=None, node_build=None, bundle_cid_bin=None):
     """Installed Community and Direct journey. Topology belongs to setup, not assertions.
@@ -2751,6 +2758,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
                 launch(name)
             prove(start)
             browser_environment = dict(os.environ)
+            browser_environment["ELASTOS_TWO_HOME_PASSPHRASE"] = "asked" if home_asks_passphrase(home_build) else "none"
             if topology:
                 browser_environment["ELASTOS_TWO_HOME_NAMESPACES"] = json.dumps([topology.names[name] for name in ("a", "b", "c")])
                 browser_environment["ELASTOS_TWO_HOME_FAILURE_CHECK"] = "1"

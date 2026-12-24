@@ -830,6 +830,8 @@ class TwoHomeReceiptTests(unittest.TestCase):
             base = Path(temporary).resolve()
             home, node_home = base/'homes', base/'node'
             (home/'data').mkdir(parents=True)
+            (home/'capsules/home/browser').mkdir(parents=True)
+            (home/'capsules/home/browser/index.html').write_text('<main></main>')
             (node_home/'data').mkdir(parents=True)
             build = JOURNEY['InstalledBuild']('home', home, home/'data', home, identity)
             node = JOURNEY['InstalledBuild']('node', node_home, node_home/'data', node_home, identity)
@@ -1035,6 +1037,26 @@ class TwoHomeReceiptTests(unittest.TestCase):
             self.assertTrue(receipt['fixture_removed'])
             self.assertEqual(receipt['failure']['phase'], 'two_home_messages')
             self.assertFalse(JOURNEY['two_home_receipt_valid'](receipt, self.identity()))
+
+    def test_only_a_released_home_may_ask_for_no_passphrase(self):
+        asks = JOURNEY['home_asks_passphrase']
+        build = lambda repo: mock.Mock(repo=repo)
+        self.assertTrue(asks(build(ROOT)))
+        with tempfile.TemporaryDirectory() as temporary:
+            page = Path(temporary)/'capsules/home/browser/index.html'
+            page.parent.mkdir(parents=True)
+            page.write_text('<main></main>')
+            self.assertFalse(asks(build(Path(temporary))))
+            # The same page in this checkout is refused.
+            with mock.patch.dict(asks.__globals__, {'__file__':str(Path(temporary)/'scripts/ci-installed-journeys.py')}):
+                with self.assertRaisesRegex(AssertionError, 'must ask for a passphrase'):
+                    asks(build(Path(temporary)))
+            page.unlink()
+            with self.assertRaises(FileNotFoundError):
+                asks(build(Path(temporary)))
+        journey = (ROOT/'scripts/ci-installed-two-home-journey.mjs').read_text()
+        self.assertEqual(journey.count("process.env.ELASTOS_TWO_HOME_PASSPHRASE !== 'none'"), 1)
+        self.assertEqual(journey.count('await homeReady('), 2)
 
     def test_work_deadline_interrupts_a_hung_phase_and_restores_the_timer(self):
         before = signal.getsignal(signal.SIGALRM)
