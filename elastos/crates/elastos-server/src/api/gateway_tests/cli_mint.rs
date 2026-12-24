@@ -2075,12 +2075,10 @@ async fn command_rejects_a_claim_for_a_different_request() {
 #[cfg(unix)]
 #[tokio::test]
 async fn command_names_home_when_nothing_is_listening() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
     let mut notice = Vec::new();
     let result = super::super::gateway_home_cli_mint::request_and_wait_observed_for_test(
-        &format!("http://{addr}"),
+        // No test and no connection is ever given port 1.
+        "http://127.0.0.1:1",
         std::time::Duration::from_millis(20),
         std::time::Duration::from_millis(200),
         &mut notice,

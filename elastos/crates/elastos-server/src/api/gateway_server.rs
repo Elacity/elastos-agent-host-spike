@@ -726,9 +726,66 @@ mod trusted_gateway_tests {
             .unwrap();
     }
 
-    fn unused_localhost_address() -> String {
-        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
-        format!("localhost:{}", listener.local_addr().unwrap().port())
+    /// Home's sockets on a port of their own. They are open from here on, so no
+    /// other test or program can take the port before the gateway serves it.
+    /// The second value holds the port beyond that, for the next gateway.
+    async fn own_gateway() -> (GatewayListeners, Vec<tokio::net::TcpSocket>) {
+        loop {
+            let (addr, held) = own_port();
+            match bind_gateway(&addr).await {
+                // Another program was quicker. It keeps that port.
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                bound => return (bound.unwrap(), held),
+            }
+        }
+    }
+
+    /// A port of "localhost" for a start that binds by itself. On Linux nobody
+    /// else is given the port while these sockets live. They do not listen, so
+    /// Home can, and a copy of them in a starting program keeps nothing busy.
+    /// Other systems allow one socket for each address: there the port is let go.
+    fn own_port() -> (String, Vec<tokio::net::TcpSocket>) {
+        use tokio::net::TcpSocket;
+        loop {
+            let v4 = TcpSocket::new_v4().unwrap();
+            v4.set_reuseaddr(true).unwrap();
+            v4.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = v4.local_addr().unwrap().port();
+            let v6 = TcpSocket::new_v6().and_then(|v6| {
+                v6.set_reuseaddr(true)?;
+                v6.bind(SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port))?;
+                Ok(v6)
+            });
+            let mut held = vec![v4];
+            match v6 {
+                Ok(v6) => held.push(v6),
+                Err(error) if ipv6_unavailable(&error) => {}
+                Err(_) => continue, // Only this half is taken.
+            }
+            if !cfg!(target_os = "linux") {
+                held.clear();
+            }
+            return (format!("localhost:{port}"), held);
+        }
+    }
+
+    /// Whether the gateway answers. Its sockets are open before its start is
+    /// over, so a connection alone does not say so.
+    #[cfg(unix)]
+    async fn answers<T>(addr: &str, server: &tokio::task::JoinHandle<T>) -> bool {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health = format!("http://{addr}/healthz");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !server.is_finished() {
+                if client.get(&health).send().await.is_ok() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
 
     #[cfg(unix)]
@@ -895,7 +952,7 @@ mod trusted_gateway_tests {
 
         for round in 1..=20 {
             let root = tempfile::tempdir().unwrap();
-            let addr = unused_localhost_address();
+            let (addr, _held) = own_port();
             let port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let (stop, _) = tokio::sync::watch::channel(());
@@ -1162,11 +1219,12 @@ mod trusted_gateway_tests {
     #[tokio::test]
     async fn browser_home_ready_serves_router_and_shutdown_releases_resources() {
         let temp = tempfile::tempdir().unwrap();
-        let addr = unused_localhost_address();
+        // The next gateway takes the same port, so it stays held until then.
+        let (bound, _held) = own_gateway().await;
+        let addr = bound.addr.clone();
         let (ready_tx, ready_rx) = oneshot::channel();
         *READY_URL.lock().unwrap() = Some(ready_tx);
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let data = temp.path().to_path_buf();
         let task_data = data.clone();
         // Match the real gateway caller's owned child guard. Even an open HTTP
@@ -1182,8 +1240,8 @@ mod trusted_gateway_tests {
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
             let _helper = helper;
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 Some(Arc::new(ProviderRegistry::new())),
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -1251,7 +1309,7 @@ mod trusted_gateway_tests {
             let owned_coords_path = crate::runtime_control::gateway_runtime_coord_path(&data);
             let owned_coords = std::fs::read(&owned_coords_path).unwrap();
             let duplicate = start_gateway_server_with_ready(
-                &unused_localhost_address(),
+                "127.0.0.1:0",
                 Some(Arc::new(ProviderRegistry::new())),
                 GatewayCollaborationContext::default(),
                 data.join("cache"),
@@ -1363,6 +1421,23 @@ mod trusted_gateway_tests {
                 Some(libc::ESRCH)
             );
         }
+        // On Linux a stopped Home listens in no copy of its socket. Elsewhere a
+        // program that another test starts keeps a copy until its own code runs:
+        // wait until that copy is gone too.
+        #[cfg(not(target_os = "linux"))]
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for address in tokio::net::lookup_host(&addr).await.unwrap() {
+                while let Err(error) = TcpListener::bind(address).await {
+                    if error.kind() != io::ErrorKind::AddrInUse {
+                        assert!(ipv6_unavailable(&error), "{error}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .expect("the stopped gateway still has its port");
         // Reusing both the address and data root proves listener/reconciler cleanup.
         start_gateway_server_with_shutdown(
             &addr,
@@ -1428,7 +1503,7 @@ mod trusted_gateway_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"invalid auth state").unwrap();
         let error = start_gateway_server_with_ready(
-            &unused_localhost_address(),
+            "127.0.0.1:0",
             None,
             GatewayCollaborationContext::default(),
             temp.path().join("cache"),
@@ -1467,13 +1542,12 @@ mod trusted_gateway_tests {
     async fn a_refused_second_gateway_keeps_a_dispatching_plan() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().to_path_buf();
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 Some(Arc::new(ProviderRegistry::new())),
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -1514,7 +1588,7 @@ mod trusted_gateway_tests {
         std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 
         let duplicate = start_gateway_server_with_ready(
-            &unused_localhost_address(),
+            "127.0.0.1:0",
             Some(Arc::new(ProviderRegistry::new())),
             GatewayCollaborationContext::default(),
             data.join("cache"),
@@ -1593,12 +1667,11 @@ mod trusted_gateway_tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         *LIVE_OWNER_READY.lock().unwrap() = Some(ready_tx);
         let (stop_tx, stop_rx) = oneshot::channel();
-        let addr = unused_localhost_address();
-        let task_addr = addr.clone();
+        let bound = own_gateway().await.0;
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 None,
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -1678,13 +1751,13 @@ mod trusted_gateway_tests {
         data: std::path::PathBuf,
         plan: &std::path::Path,
     ) -> (bool, String) {
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
+        let addr = bound.addr.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 None,
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -1696,18 +1769,7 @@ mod trusted_gateway_tests {
             )
             .await
         });
-        let mut listened = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                listened = true;
-                break;
-            }
-            if server.is_finished() || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        let listened = answers(&addr, &server).await;
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
         let status = stored["status"].as_str().unwrap().to_string();
@@ -1848,14 +1910,14 @@ mod trusted_gateway_tests {
             value["status"] = serde_json::json!(status);
             std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         }
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
+        let addr = bound.addr.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let data = temp.path().to_path_buf();
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 None,
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -1867,18 +1929,7 @@ mod trusted_gateway_tests {
             )
             .await
         });
-        let mut listened = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                listened = true;
-                break;
-            }
-            if server.is_finished() || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        let listened = answers(&addr, &server).await;
         let read_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let statuses = loop {
             let statuses: Vec<String> = ids
@@ -2001,11 +2052,11 @@ mod trusted_gateway_tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         *REFUSED_START_READY.lock().unwrap() = Some(ready_tx);
         let (stop_tx, stop_rx) = oneshot::channel();
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &addr,
+            serve_gateway(
+                bound,
                 None,
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -2069,7 +2120,7 @@ mod trusted_gateway_tests {
     #[tokio::test]
     async fn gateway_starts_local_control_when_provider_registry_is_none() {
         let temp = tempfile::tempdir().unwrap();
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
         let (ready_tx, ready_rx) = oneshot::channel();
         static CONTROL_READY: Mutex<Option<oneshot::Sender<String>>> = Mutex::new(None);
         fn control_ready(url: &str) {
@@ -2085,10 +2136,9 @@ mod trusted_gateway_tests {
         let (stop_tx, stop_rx) = oneshot::channel();
         let data = temp.path().to_path_buf();
         let task_data = data.clone();
-        let task_addr = addr.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 None,
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -2227,14 +2277,14 @@ mod trusted_gateway_tests {
         .unwrap();
         assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
         let (registry, locked) = shutdown_wallet(&data, fail).await;
-        let addr = unused_localhost_address();
+        let bound = own_gateway().await.0;
+        let addr = bound.addr.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (draining, started) = oneshot::channel();
-        let task_addr = addr.clone();
         let task_data = data.clone();
         let server = tokio::spawn(async move {
-            start_gateway_server_with_shutdown(
-                &task_addr,
+            serve_gateway(
+                bound,
                 Some(registry),
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -2247,17 +2297,11 @@ mod trusted_gateway_tests {
             )
             .await
         });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let mut stream = loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(&addr).await {
-                break stream;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "gateway did not listen on {addr}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        assert!(
+            answers(&addr, &server).await,
+            "gateway did not listen on {addr}"
+        );
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
         // The gateway drains an in-flight body for up to 2 s. The outer
         // 20 s join also covers provider shutdown and gateway cleanup.
         stream.write_all(format!("POST /api/auth/passkey/register/begin HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n").as_bytes()).await.unwrap();

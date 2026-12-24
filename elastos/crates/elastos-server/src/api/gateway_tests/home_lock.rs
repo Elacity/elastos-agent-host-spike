@@ -375,18 +375,16 @@ async fn gateway_shutdown_locks_the_home_vault() {
     let owner = passkey_authority(dir);
     assert!(crate::HomeKeyVault::is_unlocked(dir));
     std::fs::create_dir_all(dir.join("cache")).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let addr = format!("127.0.0.1:{port}");
+    // Home's socket is open from here on: nobody else can take its port.
+    let bound = super::super::gateway_server::bind_gateway("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = bound.addr.clone();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_addr = addr.clone();
     let task_data = dir.to_path_buf();
     let task = tokio::spawn(async move {
-        super::super::gateway_server::start_gateway_server_with_shutdown(
-            &task_addr,
+        super::super::gateway_server::serve_gateway(
+            bound,
             Some(std::sync::Arc::new(
                 elastos_runtime::provider::ProviderRegistry::new(),
             )),
