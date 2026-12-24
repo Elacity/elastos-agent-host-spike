@@ -245,19 +245,18 @@ struct Gateway {
 
 impl Gateway {
     async fn start(data: &Path) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("127.0.0.1:{port}");
+        // The test owns the socket before the gateway starts: no other process
+        // can take the port between a probe and the bind.
+        let listeners = crate::api::gateway::bind_gateway("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listeners.addr.clone();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let task_addr = addr.clone();
         let task_data = data.to_path_buf();
         std::fs::create_dir_all(task_data.join("cache")).unwrap();
-        let task = tokio::spawn(async move {
-            super::super::gateway_server::start_gateway_server_with_shutdown(
-                &task_addr,
+        let mut task = tokio::spawn(async move {
+            crate::api::gateway::serve_gateway(
+                listeners,
                 Some(Arc::new(elastos_runtime::provider::ProviderRegistry::new())),
                 super::super::gateway_server::GatewayCollaborationContext::default(),
                 task_data.join("cache"),
@@ -269,29 +268,25 @@ impl Gateway {
             )
             .await
         });
+        // The bound socket holds the request until the gateway serves it, so
+        // one request waits for the real event: the first answer, or the end of
+        // the gateway. The limit is the one the 200 probes had: 2 s each, 50 ms
+        // apart.
         let health_url = format!("http://{addr}/healthz");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let mut up = false;
-        for _ in 0..200 {
-            if task.is_finished() {
-                panic!("gateway exited before health: {:?}", task.await);
+        let answer = tokio::time::timeout(Duration::from_millis(200 * 2050), async {
+            tokio::select! {
+                // An ended gateway also resets the request; name the cause.
+                biased;
+                ended = &mut task => panic!("gateway exited before health: {ended:?}"),
+                answer = reqwest::Client::new().get(&health_url).send() => answer,
             }
-            if client
-                .get(&health_url)
-                .send()
-                .await
-                .ok()
-                .is_some_and(|response| response.status().is_success())
-            {
-                up = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(up, "did not answer {health_url}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not answer {health_url}"));
+        assert!(
+            answer.is_ok_and(|response| response.status().is_success()),
+            "did not answer {health_url}"
+        );
         if crate::agents::home_enabled(data) {
             let coords = wait_coords(data).await;
             Self {
