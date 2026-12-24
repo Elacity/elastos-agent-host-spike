@@ -4574,6 +4574,11 @@ async function checkSystemUpdate(page, passkey) {
     if (!status.ok || status.body?.locked !== true) return null;
     return browserApi(page, homeToken, "/api/apps/home/summary");
   };
+  // A page that answers has its load counted. A load can end this question as well: then
+  // the next page is asked. A page that is gone for good gives no answer.
+  const pageAnswers = () => page.evaluate(() => document.URL).catch((error) => {
+    if (/Execution context was destroyed|Cannot find context with specified id/.test(error.message)) return pageAnswers();
+  });
   const unlockAfterRestart = async () => {
     if (!passphrase) return false;
     // The page of a locked Home loads itself again, also while this looks at it, and
@@ -4582,7 +4587,7 @@ async function checkSystemUpdate(page, passkey) {
     do {
       loads = pageLoads;
       refused = await lockedHomeAnswer().catch(async (error) => {
-        await page.evaluate(() => document.URL); // The new page answers, so its load is counted.
+        await pageAnswers();
         if (loads === pageLoads) throw error;
       });
     } while (loads !== pageLoads);
