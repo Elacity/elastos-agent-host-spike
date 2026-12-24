@@ -635,6 +635,8 @@ async fn partial_terminal_passphrase_remains_interruptible() {
             ])
             .env("HOME_PASSPHRASE_PTY_CHILD", mode)
             .stdin(slave.try_clone().unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -663,7 +665,11 @@ async fn partial_terminal_passphrase_remains_interruptible() {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(child.wait().unwrap().success());
+        // Kept from the job's own output, where it stood before another test's result.
+        let output = child.wait_with_output().unwrap();
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains("Home passphrase: "), "{shown}");
         assert_eq!(settings(), initial);
     }
 }
