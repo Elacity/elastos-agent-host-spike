@@ -724,7 +724,19 @@ try {
     // pointer, away from the end and back: the thumb shows again and stays.
     await page.mouse.wheel(0, -40);
     await leftTheEnd();
-    await page.mouse.wheel(0, 80);
+    // The reply's last words can move the end away in between, further than one
+    // movement goes. Then the reader moves again. Each movement is left to end:
+    // the room follows again only when the reader has rested at the end.
+    for (let follows = false, limit = Date.now() + 5000; !follows;) {
+      await page.mouse.wheel(0, 400);
+      await standsStill();
+      const rested = await frame.waitForFunction(() => {
+        const scroller = document.querySelector("#agent-harness-stream");
+        if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 8) return "away";
+        return scroller.classList.contains("is-follow-bottom") && "follows";
+      }, null, { timeout: Math.max(1, limit - Date.now()) });
+      follows = await rested.jsonValue() === "follows";
+    }
     await backAtTheEnd();
   }, { sampleOnInput: true });
   await frame.evaluate(() => {
