@@ -1,6 +1,9 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{
+    fs::OpenOptions,
     future::Future,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -80,6 +83,13 @@ pub fn app_provider(home: &Path) -> ComponentProvider {
     Arc::new(Workers::new(home)).provider()
 }
 
+/// The provider a preview uses. An installed Home keeps the signed worker.
+/// A developer with no trusted source runs the worker that belongs to this
+/// program, and those bytes are the ones the start checks.
+pub fn preview_provider(home: &Path) -> ComponentProvider {
+    Arc::new(Workers::for_preview(home)).provider()
+}
+
 /// A program compiled from one app, as its worker handed it over.
 #[derive(Clone)]
 pub(super) struct Made {
@@ -102,6 +112,7 @@ pub(super) const KEPT_BYTES: usize = 64 * 1024 * 1024;
 /// those programs as plain bytes. It never loads or runs one.
 pub(super) struct Workers {
     home: PathBuf,
+    preview: bool,
     /// Each with the folder it was prepared for, or none yet after a press that
     /// came before the preparing.
     pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
@@ -111,6 +122,15 @@ impl Workers {
     pub fn new(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+            preview: false,
+            kept: Mutex::default(),
+        }
+    }
+
+    fn for_preview(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            preview: true,
             kept: Mutex::default(),
         }
     }
@@ -162,10 +182,17 @@ impl Workers {
 
     async fn worker(&self) -> std::result::Result<(CheckedExecutable, String), String> {
         let home = self.home.clone();
-        tokio::task::spawn_blocking(move || pinned_worker(&home))
-            .await
-            .map_err(|err| err.to_string())?
-            .map_err(|err| format!("{err:#}"))
+        let preview = self.preview;
+        tokio::task::spawn_blocking(move || {
+            if preview {
+                pinned_preview_worker(&home)
+            } else {
+                pinned_worker(&home)
+            }
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("{err:#}"))
     }
 
     /// The program made from this app by this worker. A prepared app takes it
@@ -354,6 +381,147 @@ pub(super) fn pinned_worker(home: &Path) -> Result<(CheckedExecutable, String)> 
     };
     let checked = CheckedExecutable::pinned(&path, &pin).map_err(anyhow::Error::msg)?;
     Ok((checked.with_home_data_dir(home), pin))
+}
+
+/// Installed native files are read up to this many bytes.
+const PREVIEW_WORKER_MAX_BYTES: u64 = 512 << 20;
+
+struct HeldPreviewWorker {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// Preview worker: an installed Home still uses [`pinned_worker`]. With no
+/// trusted source, the worker beside this program, or the copy in the data
+/// folder, is read once. The start runs a private copy of exactly those bytes,
+/// so a later write to the file does not reach the process.
+pub(super) fn pinned_preview_worker(home: &Path) -> Result<(CheckedExecutable, String)> {
+    if crate::setup::installed_release_source(home)?.is_some() {
+        return pinned_worker(home);
+    }
+    let installed = home.join("bin").join(WORKER);
+    let beside = worker_beside_program()?;
+    let held = match (beside, held_preview_worker(&installed)?) {
+        (Some(beside), Some(installed)) => {
+            ensure!(
+                beside.bytes == installed.bytes,
+                "the app worker beside this program differs from the copy in the data folder"
+            );
+            installed
+        }
+        (Some(beside), None) => beside,
+        (None, Some(installed)) => installed,
+        (None, None) => {
+            anyhow::bail!("{WORKER} is not beside this program and is not in the data folder")
+        }
+    };
+    let pin = format!("sha256:{}", digest_of(&held.bytes));
+    let checked = CheckedExecutable::pinned(&held.path, &pin).map_err(anyhow::Error::msg)?;
+    let checked = checked.with_home_data_dir(home).require_private_copy();
+    Ok((checked, pin))
+}
+
+fn worker_beside_program() -> Result<Option<HeldPreviewWorker>> {
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("this program's real path cannot be taken"))?;
+    let folder = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("this program has no folder"))?;
+    held_preview_worker(&folder.join(WORKER))
+}
+
+fn preview_owner_ok(uid: u32) -> bool {
+    uid == 0 || uid == unsafe { libc::geteuid() }
+}
+
+struct PreviewWorkerFacts {
+    is_file: bool,
+    nlink: u64,
+    uid: u32,
+    mode: u32,
+    len: u64,
+    folder_is_dir: bool,
+    folder_uid: u32,
+    folder_mode: u32,
+}
+
+fn admit_preview_worker(facts: &PreviewWorkerFacts) -> Result<()> {
+    ensure!(facts.is_file, "{WORKER} is not a regular file");
+    ensure!(facts.nlink == 1, "{WORKER} has more than one name");
+    ensure!(
+        preview_owner_ok(facts.uid),
+        "{WORKER} does not belong to this user or to root"
+    );
+    ensure!(facts.mode & 0o022 == 0, "{WORKER} can be written by others");
+    ensure!(
+        facts.mode & 0o7000 == 0,
+        "{WORKER} has a special permission bit"
+    );
+    ensure!(
+        facts.len <= PREVIEW_WORKER_MAX_BYTES,
+        "{WORKER} is larger than an installed file may be"
+    );
+    ensure!(
+        facts.folder_is_dir,
+        "the folder of {WORKER} is not a directory this preview can use"
+    );
+    ensure!(
+        preview_owner_ok(facts.folder_uid),
+        "the folder of {WORKER} does not belong to this user or to root"
+    );
+    ensure!(
+        facts.folder_mode & 0o022 == 0,
+        "the folder of {WORKER} can be written by others"
+    );
+    Ok(())
+}
+
+fn held_preview_worker(path: &Path) -> Result<Option<HeldPreviewWorker>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(listed) if !listed.file_type().is_file() => {
+            anyhow::bail!("{WORKER} is not a regular file")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("{WORKER} cannot be read"),
+    }
+    let folder = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("the folder of {WORKER} cannot be read"))?;
+    let folder_meta = std::fs::symlink_metadata(folder)
+        .map_err(|_| anyhow::anyhow!("the folder of {WORKER} cannot be read"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| anyhow::anyhow!("{WORKER} cannot be read"))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("{WORKER} cannot be read"))?;
+    admit_preview_worker(&PreviewWorkerFacts {
+        is_file: opened.file_type().is_file(),
+        nlink: opened.nlink(),
+        uid: opened.uid(),
+        mode: opened.mode(),
+        len: opened.len(),
+        folder_is_dir: folder_meta.file_type().is_dir(),
+        folder_uid: folder_meta.uid(),
+        folder_mode: folder_meta.mode(),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_WORKER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("{WORKER} cannot be read"))?;
+    ensure!(
+        bytes.len() as u64 <= PREVIEW_WORKER_MAX_BYTES,
+        "{WORKER} is larger than an installed file may be"
+    );
+    Ok(Some(HeldPreviewWorker {
+        path: path.to_path_buf(),
+        bytes,
+    }))
 }
 
 #[cfg(all(
@@ -697,4 +865,132 @@ pub(super) fn request(
         start_by: None,
     };
     Ok((run, start, control))
+}
+
+#[cfg(test)]
+mod preview_worker_admission_tests {
+    use super::{
+        admit_preview_worker, preview_owner_ok, PreviewWorkerFacts, PREVIEW_WORKER_MAX_BYTES,
+    };
+
+    fn ok() -> PreviewWorkerFacts {
+        let uid = unsafe { libc::geteuid() };
+        PreviewWorkerFacts {
+            is_file: true,
+            nlink: 1,
+            uid,
+            mode: 0o700,
+            len: 16,
+            folder_is_dir: true,
+            folder_uid: uid,
+            folder_mode: 0o700,
+        }
+    }
+
+    fn refuse(facts: PreviewWorkerFacts, sentence: &str) {
+        let err = admit_preview_worker(&facts).unwrap_err();
+        assert_eq!(err.to_string(), sentence);
+    }
+
+    #[test]
+    fn preview_worker_of_this_user_or_root_is_admitted() {
+        admit_preview_worker(&ok()).unwrap();
+        admit_preview_worker(&PreviewWorkerFacts {
+            is_file: true,
+            nlink: 1,
+            uid: 0,
+            mode: 0o755,
+            len: 16,
+            folder_is_dir: true,
+            folder_uid: 0,
+            folder_mode: 0o755,
+        })
+        .unwrap();
+        assert!(preview_owner_ok(0));
+        assert!(preview_owner_ok(unsafe { libc::geteuid() }));
+    }
+
+    #[test]
+    fn preview_worker_that_is_not_a_regular_file_is_refused() {
+        let mut facts = ok();
+        facts.is_file = false;
+        refuse(facts, "elastos-component-worker is not a regular file");
+    }
+
+    #[test]
+    fn preview_worker_with_more_than_one_name_is_refused() {
+        let mut facts = ok();
+        facts.nlink = 2;
+        refuse(facts, "elastos-component-worker has more than one name");
+    }
+
+    #[test]
+    fn preview_worker_of_another_user_is_refused() {
+        let mut facts = ok();
+        facts.uid += 1;
+        refuse(
+            facts,
+            "elastos-component-worker does not belong to this user or to root",
+        );
+    }
+
+    #[test]
+    fn preview_worker_writable_by_others_is_refused() {
+        let mut facts = ok();
+        facts.mode = 0o702;
+        refuse(facts, "elastos-component-worker can be written by others");
+        let mut facts = ok();
+        facts.mode = 0o720;
+        refuse(facts, "elastos-component-worker can be written by others");
+    }
+
+    #[test]
+    fn preview_worker_with_a_special_permission_bit_is_refused() {
+        let mut facts = ok();
+        facts.mode = 0o4700;
+        refuse(
+            facts,
+            "elastos-component-worker has a special permission bit",
+        );
+    }
+
+    #[test]
+    fn preview_worker_folder_that_is_a_link_is_refused() {
+        let mut facts = ok();
+        facts.folder_is_dir = false;
+        refuse(
+            facts,
+            "the folder of elastos-component-worker is not a directory this preview can use",
+        );
+    }
+
+    #[test]
+    fn preview_worker_larger_than_an_installed_file_is_refused() {
+        let mut facts = ok();
+        facts.len = PREVIEW_WORKER_MAX_BYTES + 1;
+        refuse(
+            facts,
+            "elastos-component-worker is larger than an installed file may be",
+        );
+    }
+
+    #[test]
+    fn preview_worker_folder_writable_by_others_is_refused() {
+        let mut facts = ok();
+        facts.folder_mode = 0o777;
+        refuse(
+            facts,
+            "the folder of elastos-component-worker can be written by others",
+        );
+    }
+
+    #[test]
+    fn preview_worker_folder_of_another_user_is_refused() {
+        let mut facts = ok();
+        facts.folder_uid += 1;
+        refuse(
+            facts,
+            "the folder of elastos-component-worker does not belong to this user or to root",
+        );
+    }
 }

@@ -37,6 +37,7 @@ pub fn worker_binary() -> &'static [u8] {
 pub fn install_binary(data: &Path) -> serde_json::Value {
     let worker = data.join("bin").join(WORKER);
     fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    fs::set_permissions(worker.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&worker, worker_binary()).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     use sha2::{Digest, Sha256};
