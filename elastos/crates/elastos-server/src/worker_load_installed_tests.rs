@@ -778,13 +778,19 @@ async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Res
     provider.stop(&app).await
 }
 
-/// A guest whose code makes a program many times its own size: each of its
-/// functions calls through a table, which needs several checks per call.
-fn wide_guest(functions: usize) -> Vec<u8> {
-    let calls = "i32.const 0 call_indirect (param i32) (result i32) ".repeat(400);
-    let one = format!("(func (param i32) (result i32) local.get 0 {calls})");
-    let wide = one.repeat(functions);
-    let wide = format!("(component (core module (table 1 funcref) {wide})");
+/// A guest with a program many times its own size: the program lists every
+/// place of a function table, 5 bytes each, and only the last one is used. That
+/// takes no compiling, so a slow computer makes it within the time of a start.
+fn wide_guest(tables: usize) -> Vec<u8> {
+    let places = 1024 * 1024;
+    let table = |n| {
+        format!(
+            "(table {places} funcref) (elem (table {n}) (i32.const {}) func 0)",
+            places - 1
+        )
+    };
+    let wide: String = (0..tables).map(table).collect();
+    let wide = format!("(component (core module (func) {wide})");
     let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
     wat::parse_str(text.replacen("(component", &wide, 1)).unwrap()
 }
@@ -796,13 +802,13 @@ fn wide_guest(functions: usize) -> Vec<u8> {
 async fn an_app_too_large_to_open_says_so() {
     let (_home, workers, provider) = workers().await;
     let limit = elastos_common::worker_load::MAX_LOAD_BYTES as usize;
-    open(&provider, wide_guest(300)).await.unwrap();
+    open(&provider, wide_guest(2)).await.unwrap();
     let fits = workers.kept.lock().unwrap()[0].1.program.len();
     assert!(limit / 3 < fits && fits < limit, "{fits}");
 
-    // Over three times as many functions as in the one that takes over a third
+    // Over three times as many tables as in the one that takes over a third
     // of the limit. If it were not over the limit, it would open and fail this.
-    let large = wide_guest(1000);
+    let large = wide_guest(7);
     let file = large.len();
     assert!(file < elastos_compute::providers::COMPONENT_MAX_BYTES);
     let refused = |error: elastos_common::ElastosError| {
@@ -931,29 +937,37 @@ async fn an_app_whose_compiler_died_opens_at_the_next_press() {
     if !crate::binaries::run_isolated(name) {
         return;
     }
-    let (_home, _workers, provider) = workers().await;
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let (_home, workers, provider) = workers().await;
     let provider = Arc::new(provider);
     let before = children();
+    assert!(take_worker_transfers().is_empty());
+    let held = worker_load_home::hold::next_compiler();
     let opening = tokio::spawn({
         let provider = provider.clone();
-        async move { open(&provider, parked_guest()).await }
+        async move { open(&provider, wide_guest(1)).await }
     });
-    let compiler = async {
-        loop {
-            if let Some(compiler) = children().difference(&before).next() {
-                break *compiler;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
     let within = std::time::Duration::from_secs(20);
-    let compiler = tokio::time::timeout(within, compiler).await.unwrap();
-    assert_eq!(unsafe { libc::kill(compiler as i32, libc::SIGKILL) }, 0);
+    let mut held = tokio::time::timeout(within, held).await.unwrap().unwrap();
+    // It has its order. It cannot end before Home reads the program, which is
+    // larger than any pipe (checked below).
+    let compiler = new_children(&before, 1);
+    assert_eq!(take_worker_transfers(), compiler);
+    assert_eq!(*held.exit.borrow(), None);
+    assert_eq!(unsafe { libc::kill(compiler[0] as i32, libc::SIGKILL) }, 0);
+    // Home still does nothing, so it was this signal that ended the compiler.
+    let ended = held.exit.wait_for(Option::is_some);
+    let ended = *tokio::time::timeout(within, ended).await.unwrap().unwrap();
+    assert_eq!(ended, Some(libc::SIGKILL));
+    drop(held);
     let error = opening.await.unwrap().unwrap_err().to_string();
     // The refusal says that the compiler died, so it was the first process.
     assert!(error.contains("app_not_prepared"), "{error}");
     assert!(error.contains("compiles this app stopped"), "{error}");
-    open(&provider, parked_guest()).await.unwrap();
+    assert!(workers.kept.lock().unwrap().is_empty());
+    open(&provider, wide_guest(1)).await.unwrap();
+    let size = workers.kept.lock().unwrap()[0].1.program.len();
+    assert!(size > 4 * 1024 * 1024, "{size}");
     assert_eq!(children(), before);
 }
 
