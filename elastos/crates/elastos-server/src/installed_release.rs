@@ -723,11 +723,11 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
 /// not on ARM. There the Runtime's program, which Home reads for each app page it
 /// checks, took ten times as long.
 pub(crate) fn program_sha256(program: &mut impl Read) -> std::io::Result<String> {
-    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
-    let mut digest = match suite {
-        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider.start(),
-        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider.start(),
+    let sha256 = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
+        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider,
+        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider,
     };
+    let mut digest = sha256.start();
     let mut buffer = [0; 64 * 1024];
     loop {
         let read = program.read(&mut buffer)?;
