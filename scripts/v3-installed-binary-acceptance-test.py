@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "v3-acceptance"
+own_port = runpy.run_path(str(HERE / "fixture_port.py"))["own_port"]
 # A test that installs a stand-in program: these tests are about the runner, not about the product.
 USE = """import os, shutil, subprocess, sys, time
 from pathlib import Path
@@ -79,9 +81,9 @@ class PortTest(unittest.TestCase):
             return real(family, *rest, **named)
 
         with real() as held:
-            held.bind(("127.0.0.1", 0))
+            port = own_port()  # also after the end of `held` nobody else is given it
+            held.bind(("127.0.0.1", port))
             held.listen()
-            port = held.getsockname()[1]
             with mock.patch.object(socket, "socket", only_ipv4):
                 self.assertFalse(v3home.port_is_free(port))
         with mock.patch.object(socket, "socket", only_ipv4):
@@ -827,9 +829,7 @@ esac
     def start(self, code, start="home"):
         """One path test with Homes of the stand-in program: (state, how they were started, the private file, table)."""
         (self.root / "elastos").write_text(PROGRAM.replace("{python}", sys.executable))
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = own_port()
         source = self.root / "tree/elastos/crates/elastos-server/src/update_controller.rs"
         if not source.exists():
             source.parent.mkdir(parents=True)

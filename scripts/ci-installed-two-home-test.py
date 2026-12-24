@@ -13,12 +13,29 @@ import subprocess
 import sys
 import time
 import signal
+import socket
 import tempfile
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
+
+
+class GraceClock:
+    """Real time that stands still until `seen` answers yes, in the first wait on it."""
+    def __init__(self, seen):
+        self.seen, self.held = seen, 0
+
+    def monotonic(self):
+        return time.monotonic() - self.held
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+        began = time.monotonic()
+        while not self.seen():
+            time.sleep(.01)
+        self.held += time.monotonic() - began
 
 
 def preserved_file_snapshot(path):
@@ -1052,6 +1069,19 @@ class TwoHomeReceiptTests(unittest.TestCase):
         self.assertEqual(counts[0], counts[1])
         self.assertLessEqual(counts[0], 4)
 
+    def test_a_port_of_a_journey_stays_its_own(self):
+        ports = JOURNEY['PORTS']['own_port'].__globals__
+        numbers = {kind:JOURNEY['free_port'](kind) for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)}
+        for kind, number in numbers.items():
+            self.assertLess(number, 32768, 'the system gives higher numbers to any program')
+            for _start in range(2):  # Home takes it, stops, and takes it again
+                with socket.socket(socket.AF_INET, kind) as home:
+                    home.bind(('127.0.0.1', number))
+            with mock.patch.dict(ports, {'NUMBERS':range(number, number+1)}):
+                for asked in numbers:
+                    with self.assertRaisesRegex(RuntimeError, 'is taken'):
+                        JOURNEY['free_port'](asked)
+
     def test_sigkill_fallback_stops_a_detached_browser_after_node_exits(self):
         stop = JOURNEY['stop_message_processes']
         with tempfile.TemporaryDirectory() as temporary:
@@ -1060,7 +1090,8 @@ class TwoHomeReceiptTests(unittest.TestCase):
             termfile = Path(temporary).resolve()/'term-observed'
             detached_code = ('import os,signal,sys,time; from pathlib import Path; '
                              'signal.signal(signal.SIGTERM,lambda *_: Path(sys.argv[3]).write_text("TERM")); '
-                             'Path(sys.argv[2]).write_text(str(os.getpid())); time.sleep(60)')
+                             'ready=Path(sys.argv[2]); written=ready.with_suffix(".new"); '
+                             'written.write_text(str(os.getpid())); os.replace(written,ready); time.sleep(60)')
             parent_code = ('import subprocess,sys,time; from pathlib import Path\n'
                            'subprocess.Popen([sys.executable,"-c",sys.argv[2],sys.argv[3],sys.argv[1],sys.argv[4]],start_new_session=True)\n'
                            'while not Path(sys.argv[1]).exists(): time.sleep(.01)')
@@ -1070,7 +1101,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 parent.wait(timeout=5)
                 detached = int(pidfile.read_text())
                 # Node has already exited; the fixture marker identifies Chromium.
-                with JOURNEY['message_timeout'](10):
+                # The grace ends when the browser has seen TERM, not by the clock.
+                with JOURNEY['message_timeout'](10), \
+                        mock.patch.dict(stop.__globals__, {'time':GraceClock(termfile.exists)}):
                     stop(parent, {}, marker, grace=.2, killed=2)
                 self.assertTrue(termfile.exists(), 'detached browser received TERM and required KILL')
                 rows = JOURNEY['process_rows']()

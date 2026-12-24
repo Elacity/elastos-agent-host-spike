@@ -5140,9 +5140,8 @@ def cli_run(config, output, local_rehearsal=None):
         binaries = {target: relative for target, relative in holder_mapping.items() if "/ipfs-repo/" not in target}
         cli_copy(root, manifest, binaries, holder)
         need(not holder_config.exists(), "holder fixture must leave transport configuration to the observer")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            carrier_port = probe.getsockname()[1]
+        own_port = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"]
+        carrier_port = own_port(socket.SOCK_DGRAM)
         holder_config_text = ('carrier_bind_addr = "127.0.0.1:' + str(carrier_port) + '"\n'
                               'gateway_public_publisher_bootstrap = true\n')
         holder_config.write_text(holder_config_text)
@@ -5158,9 +5157,7 @@ def cli_run(config, output, local_rehearsal=None):
         holder_did = cli_json(output / "holder-identity.stdout")["did"]
         holder_node_id = cli_holder_node_id(holder_did)
         need(holder_did != manifest["signer_did"], "holder and signer identities coincide")
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = own_port()
         installer_bootstrap = CliBootstrap(root, manifest)
         cli_install_holder_signed_release(holder, root, manifest)
         phase("old")

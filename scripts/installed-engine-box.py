@@ -1073,9 +1073,7 @@ def b64(data):
 
 class Home:
     def __init__(self, data, environment, log, wrapper=()):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+        self.port = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"]()
         self.origin, self.cookies, self.token = f"http://localhost:{self.port}", {}, None
         self.data, self.environment, self.log, self.wrapper = data, environment, log, wrapper
         self.child = None
