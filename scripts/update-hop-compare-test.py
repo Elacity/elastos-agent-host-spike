@@ -2876,6 +2876,39 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_private_json(path)
                     self.assertEqual(checked.call_count, min(changes + 1, 3))
 
+    def test_a_replaced_record_is_read_as_soon_as_its_name_leads_to_the_new_file(self):
+        directory = self.root / "update-controller"
+        directory.mkdir()
+        path, replacement = directory / "status.json", directory / "next.tmp"
+        self.write_private(path, {"version": 1})
+        self.write_private(replacement, {"version": 2})
+        retired = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, retired)
+        replacement.replace(path)
+        old, real_open, real_lstat = os.fstat(retired), os.open, os.lstat
+        self.assertEqual(old.st_nlink, 0)
+        # What Linux does for a moment after a rename: the name still leads to the retired file.
+        for moment in (1, 5, None):
+            looks = []
+
+            def over():
+                return moment is not None and len(looks) >= moment
+
+            def look(name):
+                looks.append(name)
+                return real_lstat(name) if over() else old
+
+            clock = iter(range(1000)) if moment is None else None
+            with self.subTest(moment=moment), patch.object(observer.os, "lstat", side_effect=look), \
+                    patch.object(observer.os, "open", side_effect=lambda *args: real_open(*args) if over() else os.dup(retired)) as opened, \
+                    patch.object(observer.time, "monotonic", side_effect=clock.__next__ if clock else observer.time.monotonic):
+                if moment is None:
+                    with self.assertRaisesRegex(ValueError, "ownership"):
+                        observer.cli_private_json(path)
+                else:
+                    self.assertEqual(observer.cli_private_json(path), {"version": 2})
+                self.assertEqual(opened.call_count, 3 if moment is None else 2)
+
     def test_controller_replaces_status_between_open_and_fstat(self):
         directory = self.root / "update-controller"
         directory.mkdir()
