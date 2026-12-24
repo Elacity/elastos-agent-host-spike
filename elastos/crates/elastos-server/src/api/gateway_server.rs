@@ -122,6 +122,35 @@ pub(crate) struct GatewayListeners {
     listeners: Vec<TcpListener>,
 }
 
+/// Home's open ports. A program that starts at this moment holds a copy of each
+/// open socket until it runs its own code, and Linux keeps a port in use while
+/// any copy listens. So Home stops the listening itself, in every copy: its
+/// next start gets the port at once. Dropped after Home's own copy.
+#[cfg(unix)]
+struct OpenPorts(Vec<std::os::fd::OwnedFd>);
+
+#[cfg(unix)]
+impl OpenPorts {
+    fn of(listeners: &[TcpListener]) -> io::Result<Self> {
+        use std::os::fd::AsFd as _;
+        let copies = listeners
+            .iter()
+            .map(|open| open.as_fd().try_clone_to_owned());
+        copies.collect::<io::Result<_>>().map(Self)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenPorts {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        for port in &self.0 {
+            // SAFETY: `port` is an open socket for as long as `self` lives.
+            unsafe { libc::shutdown(port.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+    }
+}
+
 // Another Home can claim the port between the browser probe and this bind.
 async fn bind_direct_gateway(
     addr: &str,
@@ -232,6 +261,8 @@ pub(crate) async fn serve_gateway(
     on_ready: Option<fn(&str)>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let open_ports = OpenPorts::of(&listeners)?;
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let local_control_registry = provider_registry.clone();
@@ -398,7 +429,14 @@ pub(crate) async fn serve_gateway(
             println!("\nShutting down gateway...");
             // Bound stream draining, then cancel the owned HTTP connections.
             connections.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
-            (&mut server).await
+            // The server is asked first: it takes who already waits, then closes.
+            #[cfg(unix)]
+            let server = async {
+                futures_util::future::join(&mut server, async { drop(open_ports) }).await.0
+            };
+            #[cfg(not(unix))]
+            let server = &mut server;
+            server.await
         }
     };
     #[cfg(unix)]
@@ -769,6 +807,31 @@ mod trusted_gateway_tests {
                 .unwrap();
             }
         }
+    }
+
+    /// A program that another part of Home starts can hold a copy of the
+    /// listener for a moment. A Home that has stopped listens in no copy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stopped_home_frees_its_port_while_another_program_holds_a_copy() {
+        use std::os::fd::AsFd as _;
+        let root = tempfile::tempdir().unwrap();
+        let bound = bind_gateway("127.0.0.1:0").await.unwrap();
+        let address = bound.listeners[0].local_addr().unwrap();
+        let copy = bound.listeners[0].as_fd().try_clone_to_owned().unwrap();
+        serve_gateway(
+            bound,
+            None,
+            GatewayCollaborationContext::default(),
+            root.path().join("cache"),
+            root.path().to_owned(),
+            None,
+            assert_home_health(address),
+        )
+        .await
+        .unwrap();
+        std::net::TcpListener::bind(address).unwrap();
+        drop(copy);
     }
 
     #[tokio::test(start_paused = true)]

@@ -3988,8 +3988,44 @@ mod claim_lifecycle_tests {
         assert_eq!(handles.len(), 1000);
     }
 
+    /// What a test needs to start gateways and to take their port again.
+    struct OwnGateway {
+        addr: String,
+        _claim: std::net::TcpListener,
+        _turn: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl OwnGateway {
+        /// One gateway runs in a process: the next one that starts takes over
+        /// the repair signal, and the one before it stops. So the tests that
+        /// start one take turns.
+        ///
+        /// Nobody else takes `addr` while the test gives it up and takes it
+        /// again. The system hands out no port this low by itself, and the
+        /// listener on the port below keeps other test programs off.
+        async fn new() -> Self {
+            static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _turn = TURN.lock().await;
+            let (addr, _claim) = (20_000..28_000u16)
+                .step_by(2)
+                .find_map(|port| {
+                    let claim = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+                    let addr = format!("127.0.0.1:{}", port + 1);
+                    let free = std::net::TcpStream::connect(&addr).is_err();
+                    free.then_some((addr, claim))
+                })
+                .expect("a pair of free ports");
+            Self {
+                addr,
+                _claim,
+                _turn,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_gateway_starts_reuse_one_listener_and_queued_stop_drains_it() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4002,7 +4038,7 @@ mod claim_lifecycle_tests {
                 cache_dir: None,
             })
         };
-        let first = start("127.0.0.1:0".into());
+        let first = start(own.addr.clone());
         // A second bind would return addr_in_use, even though this supervisor
         // already owns the gateway it should return.
         let second = start(busy.local_addr().unwrap().to_string());
@@ -4032,9 +4068,11 @@ mod claim_lifecycle_tests {
 
     #[tokio::test]
     async fn gateway_restart_waits_for_a_cancelled_stop_to_finish_draining() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
-        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        let addr = sup.start_gateway(&own.addr, None).await.unwrap();
+        assert_eq!(addr, own.addr);
         // On this current-thread runtime the spawned server cannot drain until
         // we yield. Cancel the stop after it signals but before it can join.
         {
@@ -4057,9 +4095,11 @@ mod claim_lifecycle_tests {
 
     #[tokio::test]
     async fn dropping_gateway_stop_sender_drains_the_listener() {
+        let own = OwnGateway::new().await;
         let home = tempfile::tempdir().unwrap();
         let sup = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
-        let addr = sup.start_gateway("127.0.0.1:0", None).await.unwrap();
+        let addr = sup.start_gateway(&own.addr, None).await.unwrap();
+        assert_eq!(addr, own.addr);
         let running = sup.gateway.write().await.take().unwrap();
         drop(running.stop);
         // Allow 20 s for startup and cleanup, including the 2 s HTTP drain.
