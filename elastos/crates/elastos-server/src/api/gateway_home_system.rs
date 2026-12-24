@@ -8113,6 +8113,25 @@ fn write_home_state_object_resolved(
     crate::auth::write_principal_root_object_resolved(data_dir, resolved, object_uri, path, bytes)
 }
 
+/// A page that closes, or that got no answer in time, sends its next save while
+/// the last may still arrive. The page writes into each part which browser
+/// changed it and when; only two changes of one browser are compared.
+fn is_earlier_home_change(
+    sent: &Option<serde_json::Value>,
+    kept: &Option<serde_json::Value>,
+) -> bool {
+    let (Some(sent), Some(kept)) = (sent, kept) else {
+        return false;
+    };
+    let (sent, kept) = (&sent["saved"], &kept["saved"]);
+    sent["by"].is_string()
+        && sent["by"] == kept["by"]
+        && sent["at"]
+            .as_u64()
+            .zip(kept["at"].as_u64())
+            .is_some_and(|(sent, kept)| sent < kept)
+}
+
 fn home_save_browser_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -8122,10 +8141,14 @@ fn home_save_browser_state(
     gateway_assistant_workspace_v2::preserve_legacy_home_agent(data_dir, context, &mut input)?;
     let mut state = home_browser_state(data_dir, context)?;
     if let Some(layout) = input.layout {
-        state.layout = layout;
+        if !is_earlier_home_change(&layout, &state.layout) {
+            state.layout = layout;
+        }
     }
     if let Some(session) = input.session {
-        state.session = session;
+        if !is_earlier_home_change(&session, &state.session) {
+            state.session = session;
+        }
     }
     if let Some(recent_targets) = input.recent_targets {
         state.recent_targets = sanitize_recent_targets(recent_targets);
@@ -8720,7 +8743,9 @@ fn sanitize_home_session_targets(
             .is_some_and(|target| known_targets.contains(target))
     });
     if windows.is_empty() && !retains_agent {
-        return None;
+        // The change that closed the last window is still the later one.
+        let saved = session.get("saved")?;
+        return Some(serde_json::json!({ "windows": [], "saved": saved }));
     }
     Some(session)
 }

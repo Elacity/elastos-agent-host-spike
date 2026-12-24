@@ -354,6 +354,7 @@ function syncHomeBrowserState(summary) {
   const state = summary && summary.browser_state && typeof summary.browser_state === "object"
     ? summary.browser_state
     : {};
+  followHomeState(state);
   shellState.homeBrowserState = {
     principalId: normalizeText(state.principal_id),
     layout: state.layout && typeof state.layout === "object" ? state.layout : null,
@@ -362,12 +363,22 @@ function syncHomeBrowserState(summary) {
   };
 }
 
-// Home keeps the last save that reaches it, and two saves on their way can
-// arrive in either order. So one save travels at a time. What changes meanwhile
-// waits, the newest of each part, and follows in one save.
+// One save travels at a time. What changes meanwhile waits, the newest of each
+// part, and follows in one save. A page that closes, or that got no answer in
+// time, sends the next save while the last may still arrive. So the layout and
+// the session say which browser changed them and when, and Home does not put an
+// earlier change of a browser over a later one.
 const HOME_STATE_SAVE_LIMIT_MS = 30_000;
 let homeStateSaves = 0;
 let homeStateWaiting = null;
+let homeStateBrowser = "";
+let homeStateChangedAt = 0;
+
+// A computer's clock can be set back. A new change still counts as later than
+// what Home keeps.
+function followHomeState(state) {
+  homeStateChangedAt = Math.max(homeStateChangedAt, state?.layout?.saved?.at || 0, state?.session?.saved?.at || 0);
+}
 
 function saveHomeBrowserState(patch) {
   const { principalId } = shellState.homeBrowserState;
@@ -376,7 +387,13 @@ function saveHomeBrowserState(patch) {
   }
   const parts = homeStateWaiting?.principalId === principalId ? homeStateWaiting.parts : {};
   // The layout changes in place, so each part waits as it is now.
-  homeStateWaiting = { principalId, parts: { ...parts, ...JSON.parse(JSON.stringify(patch || {})) } };
+  const change = JSON.parse(JSON.stringify(patch || {}));
+  homeStateBrowser ||= shellState.browserContextId || `page:${Math.random()}`;
+  homeStateChangedAt = Math.max(Date.now(), homeStateChangedAt + 1);
+  for (const part of [change.layout, change.session]) {
+    if (part) part.saved = { by: homeStateBrowser, at: homeStateChangedAt };
+  }
+  homeStateWaiting = { principalId, parts: { ...parts, ...change } };
   if (homeStateSaves === 0) {
     sendWaitingHomeState();
   }
@@ -397,7 +414,7 @@ export function sendWaitingHomeState() {
     keepalive: body.length < 60_000,
     body,
     signal: AbortSignal.timeout(HOME_STATE_SAVE_LIMIT_MS),
-  }).catch((error) => {
+  }).then(followHomeState).catch((error) => {
     console.warn("home state save failed", error);
   }).finally(() => {
     homeStateSaves -= 1;
