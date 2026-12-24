@@ -303,6 +303,8 @@ struct HomeBrowserStateSummary {
     session: Option<serde_json::Value>,
     #[serde(default)]
     recent_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recent_change: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

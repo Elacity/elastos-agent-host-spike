@@ -8151,7 +8151,15 @@ fn home_save_browser_state(
         }
     }
     if let Some(recent_targets) = input.recent_targets {
-        state.recent_targets = sanitize_recent_targets(recent_targets);
+        // The list names its change in an entry of its own, which is no target.
+        let change = recent_targets
+            .iter()
+            .filter_map(|entry| serde_json::from_str::<serde_json::Value>(entry).ok())
+            .find(|entry| entry["saved"].is_object());
+        if !is_earlier_home_change(&change, &state.recent_change) {
+            state.recent_targets = sanitize_recent_targets(recent_targets);
+            state.recent_change = change;
+        }
     }
     sanitize_home_browser_state_targets(data_dir, &mut state);
     let bytes = serde_json::to_vec_pretty(&state)?;
