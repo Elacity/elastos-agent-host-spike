@@ -220,6 +220,61 @@ async fn stop_ends_a_guest_that_waits_for_an_answer() {
     );
 }
 
+/// What Home has asked its worker by the time it wakes the app's open calls.
+struct Refused {
+    stop: Mutex<oneshot::Receiver<tokio::time::Instant>>,
+    asked: OnceLock<bool>,
+}
+
+impl std::task::Wake for Refused {
+    fn wake(self: Arc<Self>) {
+        let asked = self.stop.lock().unwrap().try_recv().is_ok();
+        let _ = self.asked.set(asked);
+    }
+}
+
+/// Home sends the stop before it refuses the calls the app has open. An app
+/// that ends on such a refusal then has a worker that knows of the stop.
+#[tokio::test]
+async fn home_asks_for_a_stop_before_it_refuses_the_open_calls() {
+    let slot = Arc::new(Mutex::new(None));
+    let taken = slot.clone();
+    let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
+        let taken = taken.clone();
+        Box::pin(async move {
+            let start: WorkerStart = Box::new(move |job| {
+                Box::pin(async move {
+                    let (end, ended) = oneshot::channel();
+                    *taken.lock().unwrap() = Some((job.stop, end));
+                    let _ = job.ready.send(());
+                    ended.await.unwrap();
+                    Ok(Outcome::Stopped)
+                })
+            });
+            Ok(start)
+        })
+    }));
+    let app = started(&provider, true, b"app".to_vec()).await;
+    let _run = within(provider.start_resident(&app)).await.unwrap();
+    let (stop, end) = slot.lock().unwrap().take().unwrap();
+    let refused = Arc::new(Refused {
+        stop: Mutex::new(stop),
+        asked: OnceLock::new(),
+    });
+    let wake = provider.instances.read().await[&app.id].wake.clone();
+    let mut open_call = std::pin::pin!(wake.notified());
+    let waker = std::task::Waker::from(refused.clone());
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(open_call.as_mut().poll(&mut context).is_pending());
+
+    let worker = async { end.send(()).unwrap() };
+    within(async { tokio::join!(biased; provider.stop(&app), worker) })
+        .await
+        .0
+        .unwrap();
+    assert_eq!(refused.asked.get(), Some(&true), "refused before the stop");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_v1_guest_uses_home_across_the_two_ends() {
     for sealed in [false, true] {

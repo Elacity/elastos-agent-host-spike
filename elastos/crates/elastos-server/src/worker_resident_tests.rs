@@ -3,7 +3,9 @@ use super::*;
 use elastos_common::worker_load::app::{pack, Ask, FromWorker};
 use elastos_common::worker_load::{read_frame, Event, Loaded, MadeFor, Outcome};
 use elastos_compute::providers::bus2_ui::Block;
-use elastos_compute::providers::{ComponentProvider, DriverCause, WorkerJob, WorkerStart};
+use elastos_compute::providers::{
+    ActivationOutcome, ComponentProvider, DriverCause, WorkerJob, WorkerStart,
+};
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -508,4 +510,82 @@ async fn a_broken_pipe_keeps_the_reason_and_the_partial_frame_check() {
     exit.send_replace(Some(0));
     let ending = resident.ended().await.to_string();
     assert!(ending.contains("app message cut off by Ended"), "{ending}");
+}
+
+/// Home is asked to stop the app while it answers one of its calls, and refuses
+/// that call. The worker reads the stop and never the refusal, so the app ends
+/// as stopped and not on an error of its own. A worker that is gone by then is
+/// still read to its end.
+#[tokio::test(start_paused = true)]
+async fn a_call_refused_by_a_stop_does_not_reach_the_app_ahead_of_it() {
+    for gone in [false, true] {
+        let Driven {
+            provider,
+            app,
+            mut peer,
+            exit,
+            ..
+        } = driven().await;
+        let provider = Arc::new(provider);
+        let (home, called) = (Arc::downgrade(&provider), app.clone());
+        let left = exit.clone();
+        provider.set_bus_hostcall_async(Arc::new(move |_, _, _| {
+            let (home, called, left) = (home.clone(), called.clone(), left.clone());
+            Box::pin(async move {
+                // The stop is asked for at its first step. It then waits for the end.
+                let home = home.upgrade().unwrap();
+                let mut stop = Box::pin(async move { home.stop(&called).await });
+                assert!(futures_util::poll!(stop.as_mut()).is_pending());
+                tokio::spawn(stop);
+                if gone {
+                    left.send_replace(Some(0));
+                }
+                Ok(r#"{"id":1,"response":{"type":"resource_result","result":{}}}"#.into())
+            })
+        }));
+        let start = provider.start_resident(&app);
+        tokio::pin!(start);
+        let loaded = tokio::select! {
+            _ = &mut start => panic!("ready before GuestReady"),
+            loaded = ready(&mut peer) => loaded,
+        };
+        let mut resident = start.await.unwrap();
+        let file = "localhost://Users/self/open.md";
+        provider
+            .testing_hold_grant(&app.id, "g", file, "read")
+            .await;
+        let ask = Ask::Invoke {
+            resource: file.into(),
+            operation: "read".into(),
+            grant: Some("g".into()),
+            streamed: false,
+        };
+        let ask = FromWorker::<Block>::Ask { id: 1, ask };
+        let few = br#"{"max_bytes":16}"#;
+        write_app(&mut peer, &pack(&ask, few).unwrap()).await;
+        let mut bytes = Vec::new();
+        if gone {
+            write_app(&mut peer, &ending_reason()).await;
+            loaded
+                .write_event(&mut bytes, 3, Event::Ended(Outcome::Trapped))
+                .unwrap();
+        } else {
+            let first = read_body(&mut peer).await;
+            let first = String::from_utf8_lossy(&first);
+            assert!(first.contains(r#""stop""#), "ahead of the stop: {first}");
+            loaded
+                .write_event(&mut bytes, 3, Event::Ended(Outcome::Stopped))
+                .unwrap();
+        }
+        peer.write_all(&bytes).await.unwrap();
+        peer.shutdown().await.unwrap();
+        exit.send_replace(Some(0));
+        let ending = resident.ended().await;
+        if gone {
+            let ending = ending.to_string();
+            assert!(ending.contains("the app ended: fuel ran out"), "{ending}");
+        } else {
+            assert!(matches!(ending, ActivationOutcome::Stopped), "{ending}");
+        }
+    }
 }
