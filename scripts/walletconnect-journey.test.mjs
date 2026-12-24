@@ -162,7 +162,9 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     await walletFrame.evaluate(()=>{window.setTimeout=window.r14NativeTimeout;});
     await invoke('connect');
     await wallet.locator('.connection-qr').waitFor({timeout:20000});
-    await page.evaluate(()=>{inbox.style.display='block';inbox.contentWindow.location.reload();});
+    // Until the new page is there, a press still lands in the old one.
+    const inboxFrame=page.frames().find(frame=>frame.url().includes('/apps/inbox/'));
+    await Promise.all([inboxFrame.waitForNavigation({waitUntil:'load'}),page.evaluate(()=>{inbox.style.display='block';inbox.contentWindow.location.reload();})]);
     const turnOff=inbox.locator('#entry-detail').getByRole('button',{name:'Turn off internet access',exact:true});await turnOff.click();
     const dialog=inbox.locator('#walletconnect-internet-confirm');await dialog.waitFor();
     assert.equal(await dialog.locator(':focus').textContent(),'Cancel');
