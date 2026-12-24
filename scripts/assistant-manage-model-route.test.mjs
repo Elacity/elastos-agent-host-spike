@@ -80,7 +80,10 @@ async function fixture() {
         let raw = ''; for await (const chunk of req) raw += chunk;
         const input = raw ? JSON.parse(raw) : {};
         switch (url.pathname) {
-          case '/api/auth/sessions/refresh': return json({ home_token: 'fixture-home-token' });
+          // As Runtime answers: a refresh without its person and session counts as another person,
+          // and Home then drops a window that is just opening.
+          case '/api/auth/sessions/refresh': return json({ home_token: 'fixture-home-token', principal_id: summary.authority.principal_id,
+            session_id: summary.authority.session_id, proof_binding_id: summary.authority.proof_binding_id });
           case '/api/apps/home/summary': return json(summary);
           case '/api/apps/home/runtime/ensure': return json({ running: true });
           case '/api/apps/home/events': return json({ schema: 'elastos.home.events/v1', cursor: 'fixture', events: [], retry_after_ms: 60000 });

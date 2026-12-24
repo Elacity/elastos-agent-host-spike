@@ -219,7 +219,10 @@ async function handleApi(req, res, url) {
     res.end();
     return true;
   }
-  if (url.pathname === "/api/auth/sessions/refresh") return json(req, res, 200, { home_token: "fixture-home-authority" }), true;
+  // As Runtime answers: a refresh without its person and session counts as another person,
+  // and Home then drops a window that is just opening.
+  if (url.pathname === "/api/auth/sessions/refresh") return json(req, res, 200, { home_token: "fixture-home-authority",
+    principal_id: principalId, session_id: "fixture-session", proof_binding_id: "fixture-proof-binding" }), true;
   if (url.pathname === "/api/apps/home/summary") return json(req, res, 200, homeSummary()), true;
   if (url.pathname === "/api/apps/home/runtime/ensure") return json(req, res, 200, { ready: true }), true;
   if (url.pathname === "/api/apps/home/events") return json(req, res, 200, { events: [], cursor: "" }), true;
