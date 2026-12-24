@@ -24,7 +24,7 @@ impl KeyTasks {
     /// Whether a change was handed to a worker, which then runs it even
     /// when its request goes away.
     #[cfg(all(test, feature = "passphrase-unlock"))]
-    pub(crate) fn admitted(&self) -> bool {
+    pub(crate) fn admitted_for_test(&self) -> bool {
         self.0.receiver_count() > 0
     }
 
@@ -59,7 +59,7 @@ impl KeyTasks {
 /// share the slots of the key calculation, so `slots` holds both at first:
 /// before the change has one, letting go would only cancel it.
 #[cfg(all(test, feature = "passphrase-unlock"))]
-pub(crate) async fn detach<T: std::fmt::Debug>(
+pub(crate) async fn detach_for_test<T: std::fmt::Debug>(
     request: impl std::future::Future<Output = T>,
     slots: tokio::sync::SemaphorePermit<'_>,
     admitted: impl Fn() -> bool,

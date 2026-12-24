@@ -1478,7 +1478,7 @@ mod tests {
             let blocker =
                 tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
             HANDED_OVER.set(false);
-            crate::api::home_lock_gateway::detach(app.oneshot(request), slots, || {
+            crate::api::home_lock_gateway::detach_for_test(app.oneshot(request), slots, || {
                 HANDED_OVER.get()
             })
             .await;

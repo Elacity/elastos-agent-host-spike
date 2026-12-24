@@ -1000,8 +1000,10 @@ fn shutdown_waits_for_a_detached_unlock_before_the_final_lock() {
             .unwrap();
         let (release, held) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || held.blocking_recv().unwrap());
-        crate::api::home_lock_gateway::detach(app.oneshot(request), slots, || tasks.admitted())
-            .await;
+        crate::api::home_lock_gateway::detach_for_test(app.oneshot(request), slots, || {
+            tasks.admitted_for_test()
+        })
+        .await;
         let mut shutdown = Box::pin(tasks.lock_on_shutdown(dir, None));
         let finished_early = futures_util::poll!(&mut shutdown).is_ready();
         release.send(()).unwrap();
