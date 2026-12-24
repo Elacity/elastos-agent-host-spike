@@ -12444,23 +12444,34 @@ async fn the_home_page_opens_while_the_update_that_started_home_ends() {
             .try_recv()
             .expect("the update did not end inside the check");
 
-        // The page asks between two of the updater's last steps.
-        for ready in [false, true] {
-            let (home, writer, generation) = home_whose_update_has_not_ended();
-            writer.record_undecided(&generation, pid).unwrap();
+        // The page asks between two of the updater's last steps. A Home that went
+        // back to the version before has only one record to end with.
+        for (went_back, ready) in [(false, false), (false, true), (true, true)] {
+            let (home, writer, mut generation) = home_whose_update_has_not_ended();
+            if went_back {
+                writer.restore_for_restart().unwrap();
+                generation = writer.claim_start(true).unwrap().generation;
+                writer
+                    .record_started(&generation, pid, "fixture start".into())
+                    .unwrap();
+                std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+            } else {
+                writer.record_undecided(&generation, pid).unwrap();
+            }
             if ready {
                 writer.record_ready(&generation, pid).unwrap();
             }
+            let case = format!("{route}, went_back={went_back}, ready={ready}");
             let page = page_of(&home.data, route);
             tokio::pin!(page);
             let early = tokio::time::timeout(Duration::from_millis(300), &mut page).await;
-            assert!(early.is_err(), "{route}, ready={ready}: {early:?}");
+            assert!(early.is_err(), "{case}: {early:?}");
             if !ready {
                 writer.record_ready(&generation, pid).unwrap();
             }
             writer.finish_restart().unwrap();
             let page = tokio::time::timeout(Duration::from_secs(30), page).await;
-            assert_eq!(page.unwrap(), opened, "{route}, ready={ready}");
+            assert_eq!(page.unwrap(), opened, "{case}");
         }
     }
 
