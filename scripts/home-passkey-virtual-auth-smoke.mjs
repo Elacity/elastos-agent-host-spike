@@ -4575,19 +4575,22 @@ async function checkSystemUpdate(page, passkey) {
     return browserApi(page, homeToken, "/api/apps/home/summary");
   };
   // A page that answers has its load counted. A load can end this question as well: then
-  // the next page is asked. A page that is gone for good gives no answer.
-  const pageAnswers = () => page.evaluate(() => document.URL).catch((error) => {
-    if (/Execution context was destroyed|Cannot find context with specified id/.test(error.message)) return pageAnswers();
+  // the next page is asked, up to the given time. A page that is gone for good gives no answer.
+  const pageAnswers = (until) => page.evaluate(() => document.URL).catch((error) => {
+    if (performance.now() < until
+      && /Execution context was destroyed|Cannot find context with specified id/.test(error.message)) return pageAnswers(until);
   });
   const unlockAfterRestart = async () => {
     if (!passphrase) return false;
     // The page of a locked Home loads itself again, also while this looks at it, and
     // shows no question while it loads. Only a look at one page from end to end counts.
+    const until = performance.now() + 60_000;
     let refused, loads;
     do {
+      assert(performance.now() < until, "the page of a locked Home loaded itself again and again for 60s");
       loads = pageLoads;
       refused = await lockedHomeAnswer().catch(async (error) => {
-        await pageAnswers();
+        await pageAnswers(until);
         if (loads === pageLoads) throw error;
       });
     } while (loads !== pageLoads);
