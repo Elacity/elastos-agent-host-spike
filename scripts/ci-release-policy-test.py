@@ -1792,7 +1792,8 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(second[:6], first[:6])
         self.assertEqual([title(step) for step in second[11:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
-                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
+                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential",
+                          "save the list of repeated tests"])
         allow = second[6]
         self.assertEqual(field(allow, "if"), "runner.environment == 'github-hosted'")
         self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
