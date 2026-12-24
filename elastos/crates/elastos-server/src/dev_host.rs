@@ -93,7 +93,7 @@ impl Drop for StagedFiles {
 /// this program.
 fn preview_workers(home: &std::path::Path) -> ComponentProvider {
     #[cfg(all(unix, not(test)))]
-    return crate::worker_load_home::app_provider(home);
+    return crate::worker_load_home::preview_provider(home);
     #[cfg(any(not(unix), test))]
     {
         let _ = home;

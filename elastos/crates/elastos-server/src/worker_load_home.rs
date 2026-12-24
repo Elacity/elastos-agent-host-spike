@@ -80,6 +80,13 @@ pub fn app_provider(home: &Path) -> ComponentProvider {
     Arc::new(Workers::new(home)).provider()
 }
 
+/// The provider a preview uses. An installed Home keeps the signed worker.
+/// A developer with no trusted source runs the worker that belongs to this
+/// program, and those bytes are the ones the start checks.
+pub fn preview_provider(home: &Path) -> ComponentProvider {
+    Arc::new(Workers::for_preview(home)).provider()
+}
+
 /// A program compiled from one app, as its worker handed it over.
 #[derive(Clone)]
 pub(super) struct Made {
@@ -102,6 +109,7 @@ pub(super) const KEPT_BYTES: usize = 64 * 1024 * 1024;
 /// those programs as plain bytes. It never loads or runs one.
 pub(super) struct Workers {
     home: PathBuf,
+    preview: bool,
     /// Each with the folder it was prepared for, or none yet after a press that
     /// came before the preparing.
     pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
@@ -111,6 +119,15 @@ impl Workers {
     pub fn new(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+            preview: false,
+            kept: Mutex::default(),
+        }
+    }
+
+    fn for_preview(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            preview: true,
             kept: Mutex::default(),
         }
     }
@@ -162,10 +179,17 @@ impl Workers {
 
     async fn worker(&self) -> std::result::Result<(CheckedExecutable, String), String> {
         let home = self.home.clone();
-        tokio::task::spawn_blocking(move || pinned_worker(&home))
-            .await
-            .map_err(|err| err.to_string())?
-            .map_err(|err| format!("{err:#}"))
+        let preview = self.preview;
+        tokio::task::spawn_blocking(move || {
+            if preview {
+                pinned_preview_worker(&home)
+            } else {
+                pinned_worker(&home)
+            }
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("{err:#}"))
     }
 
     /// The program made from this app by this worker. A prepared app takes it
@@ -354,6 +378,57 @@ pub(super) fn pinned_worker(home: &Path) -> Result<(CheckedExecutable, String)> 
     };
     let checked = CheckedExecutable::pinned(&path, &pin).map_err(anyhow::Error::msg)?;
     Ok((checked.with_home_data_dir(home), pin))
+}
+
+/// Preview worker: an installed Home still uses [`pinned_worker`]. With no
+/// trusted source, the worker beside this program, or the copy in the data
+/// folder, is pinned to its own bytes and checked again at the start.
+fn pinned_preview_worker(home: &Path) -> Result<(CheckedExecutable, String)> {
+    if crate::setup::installed_release_source(home)?.is_some() {
+        return pinned_worker(home);
+    }
+    let installed = home.join("bin").join(WORKER);
+    let beside = worker_beside_program()?;
+    let path = match (beside.as_deref(), installed_worker(&installed)?) {
+        (Some(beside), Some(installed)) => {
+            let beside_bytes = worker_bytes(beside)?;
+            let installed_bytes = worker_bytes(installed)?;
+            ensure!(
+                beside_bytes == installed_bytes,
+                "the app worker beside this program differs from the copy in the data folder"
+            );
+            installed.to_path_buf()
+        }
+        (Some(beside), None) => beside.to_path_buf(),
+        (None, Some(installed)) => installed.to_path_buf(),
+        (None, None) => {
+            anyhow::bail!("{WORKER} is not beside this program and is not in the data folder")
+        }
+    };
+    let pin = format!("sha256:{}", digest_of(&worker_bytes(&path)?));
+    let checked = CheckedExecutable::pinned(&path, &pin).map_err(anyhow::Error::msg)?;
+    Ok((checked.with_home_data_dir(home), pin))
+}
+
+fn worker_beside_program() -> Result<Option<PathBuf>> {
+    let exe = std::env::current_exe()?;
+    let folder = exe.parent().context("this program has no folder")?;
+    let path = folder.join(WORKER);
+    Ok(installed_worker(&path)?.map(Path::to_path_buf))
+}
+
+fn installed_worker(path: &Path) -> Result<Option<&Path>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(path)),
+        Ok(_) => anyhow::bail!("{WORKER} is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn worker_bytes(path: &Path) -> Result<Vec<u8>> {
+    installed_worker(path)?;
+    Ok(std::fs::read(path)?)
 }
 
 #[cfg(all(

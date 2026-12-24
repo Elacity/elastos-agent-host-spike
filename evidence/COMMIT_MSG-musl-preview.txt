@@ -1,0 +1,8 @@
+A preview starts the app worker from the program a developer runs.
+
+Since 003846f14, merge b5ba29e40 made `elastos capsule dev` start each app in the installed worker through `app_provider`, and `pinned_worker` then asks `installed_component_digest` for a trusted source or `dev_mode = true`. The musl journey copies `elastos` alone into an empty HOME, with the worker only in the data folder and no setup, while glibc, ARM64 and Mac `test-elastos` write `dev_mode = true`, the library preview tests still run the app in-process, and installed path-11 already has a signed Home, so those runs never meet this check.
+
+A preview with no trusted source now pins the worker beside this program, or the copy in the data folder, to those bytes, and the start still checks them. An installed Home keeps the signed worker pin. The app still runs in its own confined process.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>

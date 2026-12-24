@@ -1175,7 +1175,7 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     (
         "elastos-server/src/dev_host.rs",
         "preview_workers",
-        "app_provider",
+        "preview_provider",
         1,
         "builds the provider; its Runtime admits each start",
     ),
@@ -1258,6 +1258,13 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "elastos-server/src/worker_load_home.rs",
+        "pinned_preview_worker",
+        "pinned_worker",
+        1,
+        "an installed Home keeps the signed worker pin",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
         "pinned_worker",
         "installed_component_digest",
         1,
@@ -1333,6 +1340,7 @@ const COMPILER_NAMES: &[&str] = &[
     "compile_ahead",
     "in_workers",
     "app_provider",
+    "preview_provider",
     "pinned_worker",
     "installed_component_digest",
     "run_app",
