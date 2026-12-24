@@ -120,7 +120,14 @@ impl Developer {
     }
 
     fn refuse_preview(&self, elastos: &Path, reason: &str) {
-        let output = self.preview_command(elastos).output().unwrap();
+        let mut child = self
+            .preview_command(elastos)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait(&mut child);
+        let output = child.wait_with_output().unwrap();
         assert!(!output.status.success(), "{}", text(&output));
         assert!(output.stdout.is_empty(), "{}", text(&output));
         assert!(text(&output).contains(reason), "{}", text(&output));
