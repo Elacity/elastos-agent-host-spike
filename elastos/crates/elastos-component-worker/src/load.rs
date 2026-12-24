@@ -226,11 +226,6 @@ impl PipeReader<'_> {
     }
 
     fn wait_readable(&self) -> io::Result<()> {
-        let mut pipe = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
         let timeout = match self.deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -242,13 +237,24 @@ impl PipeReader<'_> {
             }
             None => -1,
         };
-        // Poll reports hangup too. The next read decides between bytes and EOF.
-        if unsafe { libc::poll(&mut pipe, 1, timeout) } == -1 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        Ok(())
+        input_waits(timeout).map(drop)
+    }
+}
+
+/// Whether stdin has bytes, its end or an error to read, within `timeout`
+/// milliseconds. The next read decides which. After a signal, look again.
+fn input_waits(timeout: libc::c_int) -> io::Result<bool> {
+    let mut pipe = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut pipe, 1, timeout) } {
+        0 => Ok(false),
+        -1 => match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::Interrupted => Ok(true),
+            error => Err(error),
+        },
+        _ => Ok(true),
     }
 }

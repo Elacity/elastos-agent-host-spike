@@ -866,34 +866,42 @@ where
     (read_loaded(channel).await, seq + 1)
 }
 
-/// The test app's program, compiled by a confined worker of its own, and what
-/// that worker says it was made from.
-async fn compiled_app() -> (Vec<u8>, serde_json::Value) {
+/// An app's program, compiled by a confined worker of its own, and what that
+/// worker says it was made from.
+async fn compiled_app(bus: u64, app: &[u8]) -> (Vec<u8>, serde_json::Value) {
     use elastos_common::worker_load::app::{pack, unpack};
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
     let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
-    let app = v2_bytes("app");
-    let source = pack(&json!({"parts": []}), &app).unwrap();
+    let source = pack(&json!({"parts": []}), app).unwrap();
     let (mut order, seq) = load_all(&mut channel, &source).await;
     order["op"] = json!("compile");
     order["seq"] = json!(seq);
-    order["bus"] = json!(2);
+    order["bus"] = json!(bus);
     write_load(&mut channel, order).await;
     let program = read_message(&mut channel).await;
     channel.shutdown().await.unwrap();
     assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
     let (answer, _): (serde_json::Value, _) = unpack(program.clone()).unwrap();
     let made = answer["made"].clone();
-    assert_eq!(made["app"], hex::encode(Sha256::digest(&app)));
+    assert_eq!(made["app"], hex::encode(Sha256::digest(app)));
     (program, made)
 }
 
-/// Runs the test app from its compiled program, as Home does. Returns the
-/// number of the next order.
-async fn run_app<C>(channel: &mut C, program: &[u8], made: &serde_json::Value) -> u64
+fn start_message() -> serde_json::Value {
+    serde_json::json!({"start": {"principal": "person", "capsule": "app", "session": "live",
+        "device": null, "cid": null, "sealed": false, "creators": []}})
+}
+
+/// Runs an app from its compiled program, as Home does. Returns that Run.
+async fn run_app<C>(
+    channel: &mut C,
+    bus: u64,
+    program: &[u8],
+    made: &serde_json::Value,
+) -> serde_json::Value
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -901,12 +909,12 @@ where
     let (mut run, seq) = load_all(channel, program).await;
     run["op"] = json!("run");
     run["seq"] = json!(seq);
-    run["bus"] = json!(2);
+    run["bus"] = json!(bus);
     run["calls"] = json!(true);
     run["app"] = made["app"].clone();
     run["engine"] = made["engine"].clone();
-    write_load(channel, run).await;
-    seq + 1
+    write_load(channel, run.clone()).await;
+    run
 }
 
 /// The worker of an app does not compile, and it loads no program but the one
@@ -915,11 +923,9 @@ where
 async fn an_apps_worker_refuses_anything_but_its_own_program() {
     use serde_json::json;
     use tokio::io::AsyncReadExt;
-    let (program, made) = compiled_app().await;
+    let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     let other = json!({"app": "0".repeat(64), "engine": made["engine"]});
     let engine = json!({"app": made["app"], "engine": "0".repeat(16)});
-    let start = json!({"start": {"principal": "person", "capsule": "app", "session": "live",
-        "device": null, "cid": null, "sealed": false, "creators": []}});
     for (bytes, made, runs) in [
         (&program, &made, true),
         (&program, &other, false),
@@ -928,8 +934,8 @@ async fn an_apps_worker_refuses_anything_but_its_own_program() {
     ] {
         let (_data, worker) = confined_worker(Path::new(WORKER)).await;
         let mut channel = worker.into_worker_channel().unwrap();
-        run_app(&mut channel, bytes, made).await;
-        send_app(&mut channel, &start).await;
+        run_app(&mut channel, 2, bytes, made).await;
+        send_app(&mut channel, &start_message()).await;
         if runs {
             assert_eq!(read_loaded(&mut channel).await["op"], "guest_ready");
             continue;
@@ -991,15 +997,10 @@ async fn confined_v2_app_calls_home() {
     let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
-    let (program, made) = compiled_app().await;
+    let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     let run = async {
-        let stop = run_app(&mut channel, &program, &made).await;
-        send_app(
-            &mut channel,
-            &json!({"start": {"principal": "person", "capsule": "app", "session": "live",
-                "device": null, "cid": null, "sealed": false, "creators": []}}),
-        )
-        .await;
+        let run = run_app(&mut channel, 2, &program, &made).await;
+        send_app(&mut channel, &start_message()).await;
         let mut ready = read_loaded(&mut channel).await;
         assert_eq!(ready["op"], "guest_ready");
 
@@ -1031,7 +1032,7 @@ async fn confined_v2_app_calls_home() {
         )
         .await;
         ready["op"] = json!("stop");
-        ready["seq"] = json!(stop);
+        ready["seq"] = json!(run["seq"].as_u64().unwrap() + 1);
         write_load(&mut channel, ready).await;
         let end = read_loaded(&mut channel).await;
         assert_eq!(end["op"], "ended");
@@ -1049,7 +1050,7 @@ async fn confined_v2_app_calls_home() {
 #[tokio::test]
 async fn an_app_without_its_start_message_never_runs() {
     use serde_json::json;
-    let (program, made) = compiled_app().await;
+    let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     for first in [
         json!({"event": "opened"}),
         json!({"revoked_all": {}}),
@@ -1057,7 +1058,7 @@ async fn an_app_without_its_start_message_never_runs() {
     ] {
         let (mut child, input, output) = ready_worker().await;
         let mut channel = tokio::io::join(output, input);
-        run_app(&mut channel, &program, &made).await;
+        run_app(&mut channel, 2, &program, &made).await;
         send_app(&mut channel, &first).await;
         let mut left = Vec::new();
         let read = tokio::io::AsyncReadExt::read_to_end(&mut channel, &mut left);
@@ -1065,6 +1066,50 @@ async fn an_app_without_its_start_message_never_runs() {
         tokio::time::timeout(bound, read).await.unwrap().unwrap();
         assert!(left.is_empty(), "the worker went on after {first}");
         assert!(!child.wait().await.unwrap().success());
+    }
+}
+
+/// The app ends while its worker has not yet read everything that Home sent
+/// before. A record in there, or the loss of the pipe, ends the worker.
+#[tokio::test]
+async fn an_apps_end_does_not_pass_what_home_sent_before_it() {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    // It asks Home for one right, waits for the answer and ends.
+    let app = include_str!("../../../tests/fixtures/components/v1-asks-a-right.wat");
+    let (program, made) = compiled_app(1, &wat::parse_str(app).unwrap()).await;
+    for last in ["second Run", "lost pipe"] {
+        let (mut child, mut input, mut output) = ready_worker().await;
+        let ends = async {
+            let mut channel = tokio::io::join(&mut output, &mut input);
+            let run = run_app(&mut channel, 1, &program, &made).await;
+            send_app(&mut channel, &start_message()).await;
+            assert_eq!(read_loaded(&mut channel).await["op"], "guest_ready");
+            assert_eq!(read_app(&mut channel).await["ask"]["id"], 1);
+            let kept = at_once(&child, async {
+                let refused = json!({"refused": {"why": "denied", "message": "no"}});
+                let answer = json!({"answer": {"id": 1, "answer": refused}});
+                send_app(&mut input, &answer).await;
+                // Harmless, and slower to read than the app is to end. An empty
+                // pipe holds them all.
+                for _ in 0..450 {
+                    send_app(&mut input, &json!({"revoked_all": {}})).await;
+                }
+                if last == "lost pipe" {
+                    let _no_start = STARTS.write().await;
+                    drop(input);
+                    return None;
+                }
+                write_load(&mut input, run).await;
+                Some(input)
+            })
+            .await;
+            assert!(!child.wait().await.unwrap().success(), "{last}");
+            assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{last}");
+            drop(kept);
+        };
+        let bound = Duration::from_secs(7);
+        tokio::time::timeout(bound, ends).await.expect(last);
     }
 }
 
@@ -1153,7 +1198,8 @@ async fn worker_v2_lifecycle() {
 #[tokio::test]
 async fn worker_loses_pipe_while_home_lives() {
     use tokio::io::AsyncReadExt;
-    for (case, stops) in [("eof", false), ("stop_eof", true)] {
+    // The first guest never ends by itself, and at once after a Stop.
+    for (case, stops) in [("eof", false), ("eof", true), ("stop_eof", true)] {
         let (mut child, mut input, mut output) = ready_worker().await;
         exchange(&mut input, &mut output, 2, case).await;
         let guest = v2_bytes(case);
