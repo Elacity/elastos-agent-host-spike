@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use super::*;
-use iroh::Watcher as _;
 
 #[derive(Clone)]
 struct RecordedDirectCarrierCall {
@@ -1520,12 +1519,7 @@ async fn durable_pending_restarts_with_the_exact_envelope_and_settles_once() {
     )
     .await
     .unwrap();
-    pair._node_a
-        .memory_lookup
-        .add_endpoint_info(restarted_b.endpoint.watch_addr().get());
-    restarted_b
-        .memory_lookup
-        .add_endpoint_info(pair._node_a.endpoint.watch_addr().get());
+    crate::collaboration_discovery_runtime::tests::introduce(&pair._node_a, &restarted_b).await;
     // The restarted pair needs a moment to dial; a slow runner needs longer
     // than a fixed pause. Each retry resends the same durable envelope, so a
     // transport-only failure never creates a second message (asserted below).
