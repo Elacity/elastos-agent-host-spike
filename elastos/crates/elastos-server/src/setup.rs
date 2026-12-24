@@ -7121,6 +7121,8 @@ fn report_inputs_changed(error: &anyhow::Error) {
 /// page's check can find changed inputs, or a record that admits no start. The
 /// page that asked is gone by then and cannot ask again, so Home does: each pass
 /// is a whole check of what is there now, and any other refusal ends it.
+/// Something else can change the inputs too, such as an app that is installed
+/// now. That page waits in the same way, as an empty page would help nobody.
 #[cfg(unix)]
 pub(crate) async fn check_page_until_update_ends<T, F>(
     data_dir: &Path,
@@ -7130,7 +7132,9 @@ where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
     use crate::install_transaction::UpdateEnding;
-    use crate::update_controller::{page_wait_deadline, wait_until_update_ends};
+    use crate::update_controller::{
+        page_wait_deadline, wait_until_update_ends, SIGNED_ARCHIVE_REPAIR_POLL,
+    };
 
     let mut deadline = None;
     loop {
@@ -7141,6 +7145,9 @@ where
         let deadline = *deadline.get_or_insert_with(page_wait_deadline);
         if error.is::<UpdateEnding>() {
             wait_until_update_ends(data_dir, deadline).await;
+        } else {
+            // Only a pause: pages can open while an update still runs.
+            tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
         }
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("Home did not serve an app page: {error}. Reload the page.");

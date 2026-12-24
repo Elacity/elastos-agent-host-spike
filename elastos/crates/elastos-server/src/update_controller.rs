@@ -1249,8 +1249,9 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
     }
 }
 
-/// How often a controller-opened Home looks for the update journal to clear.
-const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
+/// How often a controller-opened Home looks for the update journal to clear, and
+/// the pause before it checks a page again.
+pub(crate) const SIGNED_ARCHIVE_REPAIR_POLL: Duration = Duration::from_millis(50);
 
 /// A browser document waits this long for archive repair, then reads once.
 #[cfg(unix)]
