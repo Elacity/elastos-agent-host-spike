@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -81,6 +82,7 @@ fn stop_target_worker_is_not_the_release_worker() {
 pub(crate) fn install_worker(data: &Path, bytes: &[u8]) {
     let path = format!("bin/{WORKER}");
     fs::create_dir_all(data.join("bin")).unwrap();
+    fs::set_permissions(data.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
     crate::test_support::write_from_child(&data.join(&path), bytes, 0o700);
     let platform = crate::setup::detect_platform();
     let mut template: Value =
@@ -1558,4 +1560,74 @@ async fn a_worker_without_its_signed_record_is_not_started() {
     for refusal in ask().await {
         assert!(refusal.contains("update required"), "{refusal}");
     }
+}
+
+/// An installed Home keeps the signed worker. A changed copy is refused by
+/// that pin, even when a preview asks for the worker.
+#[test]
+fn preview_on_an_installed_home_keeps_the_signed_worker() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    install_worker(&data, worker_binary());
+    assert!(crate::setup::installed_release_source(&data)
+        .unwrap()
+        .is_some());
+    let signed_pin = match worker_load_home::pinned_preview_worker(&data) {
+        Ok((_, pin)) => pin,
+        Err(err) => panic!("an installed Home refused its signed worker: {err:#}"),
+    };
+    let worker = data.join("bin").join(WORKER);
+    fs::write(&worker, b"changed worker bytes").unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let (checked, pin) = match worker_load_home::pinned_preview_worker(&data) {
+        Ok(held) => held,
+        Err(err) => panic!("an installed Home left the signed pin: {err:#}"),
+    };
+    assert_eq!(pin, signed_pin);
+    let self_pin = format!("sha256:{:x}", Sha256::digest(b"changed worker bytes"));
+    assert_ne!(pin, self_pin);
+    let said = match checked.verify_at_spawn() {
+        Ok(_) => panic!("an installed Home ran a changed worker"),
+        Err(why) => why,
+    };
+    assert!(
+        said.contains("differs from verified release checksum"),
+        "{said}"
+    );
+}
+
+/// The bytes that were read are the bytes that run: a file changed before the
+/// start is refused, and one changed after the check does not reach the start.
+#[test]
+fn preview_runs_exactly_the_worker_bytes_it_read() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let folder = data.join("bin");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = folder.join(WORKER);
+    fs::write(&worker, b"the worker that was read").unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let Ok((checked, _)) = worker_load_home::pinned_preview_worker(&data) else {
+        panic!("a safe worker was refused");
+    };
+
+    fs::write(&worker, b"another worker").unwrap();
+    let Err(said) = checked.verify_at_spawn() else {
+        panic!("a preview ran a changed worker");
+    };
+    assert!(
+        said.contains("differs from verified release checksum"),
+        "{said}"
+    );
+
+    fs::write(&worker, b"the worker that was read").unwrap();
+    let Ok(held) = checked.verify_at_spawn() else {
+        panic!("the worker that was read was refused");
+    };
+    fs::write(&worker, b"another worker").unwrap();
+    assert_eq!(
+        fs::read(held.exec_path()).unwrap(),
+        b"the worker that was read"
+    );
 }

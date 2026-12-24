@@ -96,6 +96,37 @@ impl Developer {
         self.path(data)
     }
 
+    fn program_copy(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = self.path("program");
+        fs::create_dir(&program).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let elastos = program.join("elastos");
+        fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
+        fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
+        elastos
+    }
+
+    fn preview_command(&self, elastos: &Path) -> Command {
+        let mut command = Command::new(elastos);
+        command
+            .args(["capsule", "dev", "--no-open", "--json"])
+            .current_dir(self.path("app"))
+            .env("HOME", self.path("home"))
+            .env("XDG_DATA_HOME", self.path("home/data"))
+            .env("TMPDIR", self.path("tmp"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn refuse_preview(&self, elastos: &Path, reason: &str) {
+        let output = self.preview_command(elastos).output().unwrap();
+        assert!(!output.status.success(), "{}", text(&output));
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+        assert!(text(&output).contains(reason), "{}", text(&output));
+        assert_empty(&self.path("tmp"));
+    }
+
     fn assert_refused(&self, reason: &str) {
         let mut child = self
             .command(&["dev", "--no-open", "--json"])
@@ -219,8 +250,6 @@ fn preview_refuses_unsigned_changed_and_foreign_apps() {
 
 #[test]
 fn preview_starts_with_an_empty_data_folder_and_no_trusted_source() {
-    use std::os::unix::fs::PermissionsExt;
-
     let developer = Developer::without_trusted_source();
     let data = developer.data_dir();
     assert!(!data.join("config.toml").exists());
@@ -228,21 +257,10 @@ fn preview_starts_with_an_empty_data_folder_and_no_trusted_source() {
     let signed = developer.sign();
     // The journey copies `elastos` alone. The worker is only the copy in the
     // data folder, and this program has no worker beside it.
-    let program = developer.path("program");
-    fs::create_dir(&program).unwrap();
-    let elastos = program.join("elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
-    fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(!program.join(app_worker::WORKER).exists());
-    let mut command = Command::new(&elastos);
-    command
-        .args(["capsule", "dev", "--no-open", "--json"])
-        .current_dir(developer.path("app"))
-        .env("HOME", developer.path("home"))
-        .env("XDG_DATA_HOME", developer.path("home/data"))
-        .env("TMPDIR", developer.path("tmp"))
-        .stdin(Stdio::null());
-    let mut child = command
+    let elastos = developer.program_copy();
+    assert!(!elastos.parent().unwrap().join(app_worker::WORKER).exists());
+    let mut child = developer
+        .preview_command(&elastos)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -269,77 +287,35 @@ fn preview_refuses_a_worker_whose_bytes_differ() {
 
     let developer = Developer::without_trusted_source();
     developer.sign();
-    let program = developer.path("program");
-    fs::create_dir(&program).unwrap();
-    let elastos = program.join("elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
-    fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
-    let worker = program.join(app_worker::WORKER);
+    let elastos = developer.program_copy();
+    let worker = elastos.parent().unwrap().join(app_worker::WORKER);
     fs::write(&worker, app_worker::worker_binary()).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
     fs::write(&installed, b"not the worker of this program").unwrap();
     fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let mut command = Command::new(&elastos);
-    command
-        .args(["capsule", "dev", "--no-open", "--json"])
-        .current_dir(developer.path("app"))
-        .env("HOME", developer.path("home"))
-        .env("XDG_DATA_HOME", developer.path("home/data"))
-        .env("TMPDIR", developer.path("tmp"))
-        .stdin(Stdio::null());
-    let output = command.output().unwrap();
-    assert!(!output.status.success(), "{}", text(&output));
-    assert!(output.stdout.is_empty(), "{}", text(&output));
-    assert!(
-        text(&output).contains(
-            "the app worker beside this program differs from the copy in the data folder"
-        ),
-        "{}",
-        text(&output)
+    developer.refuse_preview(
+        &elastos,
+        "the app worker beside this program differs from the copy in the data folder",
     );
-    assert_empty(&developer.path("tmp"));
 }
 
 #[test]
 fn preview_refuses_when_the_worker_is_missing() {
-    use std::os::unix::fs::PermissionsExt;
-
     let developer = Developer::without_trusted_source();
     developer.sign();
     fs::remove_file(developer.data_dir().join("bin").join(app_worker::WORKER)).unwrap();
-    let program = developer.path("program");
-    fs::create_dir(&program).unwrap();
-    let elastos = program.join("elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
-    fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(!program.join(app_worker::WORKER).exists());
-
-    let mut command = Command::new(&elastos);
-    command
-        .args(["capsule", "dev", "--no-open", "--json"])
-        .current_dir(developer.path("app"))
-        .env("HOME", developer.path("home"))
-        .env("XDG_DATA_HOME", developer.path("home/data"))
-        .env("TMPDIR", developer.path("tmp"))
-        .stdin(Stdio::null());
-    let output = command.output().unwrap();
-    assert!(!output.status.success(), "{}", text(&output));
-    assert!(output.stdout.is_empty(), "{}", text(&output));
-    assert!(
-        text(&output).contains(
-            "elastos-component-worker is not beside this program and is not in the data folder"
-        ),
-        "{}",
-        text(&output)
+    let elastos = developer.program_copy();
+    assert!(!elastos.parent().unwrap().join(app_worker::WORKER).exists());
+    developer.refuse_preview(
+        &elastos,
+        "elastos-component-worker is not beside this program and is not in the data folder",
     );
-    assert_empty(&developer.path("tmp"));
 }
 
 #[test]
 fn preview_refuses_a_worker_that_is_not_a_regular_file() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     let developer = Developer::without_trusted_source();
     developer.sign();
@@ -347,27 +323,145 @@ fn preview_refuses_a_worker_that_is_not_a_regular_file() {
     let real = developer.path("real-worker");
     fs::rename(&installed, &real).unwrap();
     symlink(&real, &installed).unwrap();
-    let program = developer.path("program");
-    fs::create_dir(&program).unwrap();
-    let elastos = program.join("elastos");
-    fs::copy(env!("CARGO_BIN_EXE_elastos"), &elastos).unwrap();
-    fs::set_permissions(&elastos, fs::Permissions::from_mode(0o700)).unwrap();
+    let elastos = developer.program_copy();
+    developer.refuse_preview(&elastos, "elastos-component-worker is not a regular file");
+}
 
-    let mut command = Command::new(&elastos);
-    command
-        .args(["capsule", "dev", "--no-open", "--json"])
-        .current_dir(developer.path("app"))
-        .env("HOME", developer.path("home"))
-        .env("XDG_DATA_HOME", developer.path("home/data"))
-        .env("TMPDIR", developer.path("tmp"))
-        .stdin(Stdio::null());
-    let output = command.output().unwrap();
-    assert!(!output.status.success(), "{}", text(&output));
-    assert!(output.stdout.is_empty(), "{}", text(&output));
-    assert!(
-        text(&output).contains("elastos-component-worker is not a regular file"),
-        "{}",
-        text(&output)
+fn start_preview(developer: &Developer, elastos: &Path) {
+    let signed = developer.sign();
+    let mut child = developer
+        .preview_command(elastos)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    if line.is_empty() {
+        wait(&mut child);
+        let output = child.wait_with_output().unwrap();
+        panic!("{}", text(&output));
+    }
+    let said: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(said["bundle_cid"], signed["cid"]);
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    wait(&mut child);
+    assert!(child.wait().unwrap().success());
+}
+
+fn place_beside_worker(elastos: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let worker = elastos.parent().unwrap().join(app_worker::WORKER);
+    fs::write(&worker, app_worker::worker_binary()).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    worker
+}
+
+#[test]
+fn preview_starts_with_the_worker_only_beside_this_program() {
+    let developer = Developer::without_trusted_source();
+    fs::remove_file(developer.data_dir().join("bin").join(app_worker::WORKER)).unwrap();
+    let elastos = developer.program_copy();
+    place_beside_worker(&elastos);
+    start_preview(&developer, &elastos);
+}
+
+#[test]
+fn preview_finds_the_worker_beside_the_real_program_path() {
+    use std::os::unix::fs::symlink;
+
+    let developer = Developer::without_trusted_source();
+    fs::remove_file(developer.data_dir().join("bin").join(app_worker::WORKER)).unwrap();
+    let elastos = developer.program_copy();
+    place_beside_worker(&elastos);
+    let link_dir = developer.path("link");
+    fs::create_dir(&link_dir).unwrap();
+    let linked = link_dir.join("elastos");
+    symlink(&elastos, &linked).unwrap();
+    start_preview(&developer, &linked);
+}
+
+#[test]
+fn preview_refuses_a_worker_beside_this_program_that_is_a_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    fs::remove_file(developer.data_dir().join("bin").join(app_worker::WORKER)).unwrap();
+    let elastos = developer.program_copy();
+    let real = developer.path("real-worker");
+    fs::write(&real, app_worker::worker_binary()).unwrap();
+    symlink(&real, elastos.parent().unwrap().join(app_worker::WORKER)).unwrap();
+    developer.refuse_preview(&elastos, "elastos-component-worker is not a regular file");
+}
+
+#[test]
+fn preview_refuses_a_worker_with_more_than_one_name() {
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
+    fs::hard_link(&installed, developer.path("worker-link")).unwrap();
+    developer.refuse_preview(&elastos, "elastos-component-worker has more than one name");
+}
+
+#[test]
+fn preview_refuses_a_worker_that_others_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o722)).unwrap();
+    developer.refuse_preview(
+        &elastos,
+        "elastos-component-worker can be written by others",
     );
-    assert_empty(&developer.path("tmp"));
+}
+
+#[test]
+fn preview_refuses_a_worker_whose_folder_others_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let folder = developer.data_dir().join("bin");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+    developer.refuse_preview(
+        &elastos,
+        "the folder of elastos-component-worker can be written by others",
+    );
+}
+
+#[test]
+fn preview_refuses_a_worker_larger_than_an_installed_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
+    let file = fs::File::create(&installed).unwrap();
+    file.set_len((512 << 20) + 1).unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+    developer.refuse_preview(
+        &elastos,
+        "elastos-component-worker is larger than an installed file may be",
+    );
+}
+
+#[test]
+fn preview_refuses_a_worker_that_is_a_named_pipe() {
+    let developer = Developer::without_trusted_source();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let installed = developer.data_dir().join("bin").join(app_worker::WORKER);
+    fs::remove_file(&installed).unwrap();
+    let path = std::ffi::CString::new(installed.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    developer.refuse_preview(&elastos, "elastos-component-worker is not a regular file");
 }
