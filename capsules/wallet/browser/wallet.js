@@ -32,12 +32,12 @@ import {
 } from "./wallet-format.js?v=wallet-20260819f";
 import { createWalletFlows } from "./wallet-flows.js?v=wallet-restore-2";
 import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20260711b";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20260523a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261115b";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261224a";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261224a";
 import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20260711b";
 import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261222a";
 import { bindWebAccess } from "./wallet-web-access.js?v=wallet-20261222a";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-restore-2";
+import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261224a";
 import {
   accountCard,
   copyButton,
@@ -45,8 +45,10 @@ import {
   createWalletRender,
   emptyHero,
   setBusy,
+  showChildren,
   textNode,
-} from "./wallet-render.js?v=wallet-20260819f";
+  updateInPlace,
+} from "./wallet-render.js?v=wallet-20261224a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -88,6 +90,8 @@ const homeClipboard = createHomeClipboardClient({
 });
 homeClipboard.start();
 let currentAccounts = [];
+// The cards on the page, by address group. A refresh updates them in place.
+let accountCards = new Map();
 let currentInventory = { principal_id: "", entries: [], apps_available: false, unavailable: false };
 let walletAccountLoadGeneration = 0;
 let walletEntryToOpen = readQueryParam("wallet_entry");
@@ -735,6 +739,7 @@ function viewAccountForGroup(group) {
   const priceAvailable = assets.some((asset) => asset.priceAvailable);
   return {
     ...primary,
+    group_key: group.key,
     account_id: primary.account_id,
     account_ids: group.records.map((account) => account.account_id),
     account_records: group.records,
@@ -966,23 +971,31 @@ function accountMatchesDefault(account, defaultAccount) {
 }
 
 function renderAccounts(accounts) {
-  accountsNode.replaceChildren();
   stateNode.textContent = `${accounts.length} address${accounts.length === 1 ? "" : "es"}`;
   if (accountActionsNode) {
     accountActionsNode.hidden = false;
   }
   if (accounts.length === 0) {
-    accountsNode.append(emptyHero());
+    accountCards = new Map();
+    accountsNode.replaceChildren(emptyHero());
     return;
   }
   const displayedAccountId = selectedOrDefaultAccount(accounts)?.account_id || "";
+  const cards = new Map();
   for (const account of accounts) {
-    accountsNode.append(accountCard(account, displayedAccountId, {
+    const card = accountCard(account, displayedAccountId, {
       privacyMode: getPrivacyMode(),
       prices: currentPrices,
       displayCurrency: getDisplayCurrency(),
-    }));
+    });
+    const shown = accountCards.get(account.group_key);
+    if (shown) {
+      updateInPlace(shown, card);
+    }
+    cards.set(account.group_key, shown || card);
   }
+  accountCards = cards;
+  showChildren(accountsNode, [...cards.values()]);
 }
 
 function renderSettingsWallets(accounts) {

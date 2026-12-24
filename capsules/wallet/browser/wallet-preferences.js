@@ -16,9 +16,10 @@ import {
 import {
   actionButton,
   methodMark,
+  showChildren,
   walletDisplayMark,
   textNode,
-} from "./wallet-render.js?v=wallet-20260720k";
+} from "./wallet-render.js?v=wallet-20261224a";
 import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 
@@ -148,13 +149,7 @@ export function createWalletPreferences({
       return methodGroup(method, items, accounts, useInventory);
     });
     for (const leftover of existing.values()) leftover.remove();
-    replaceChildrenIfChanged(methodsNode, nextGroups);
-  }
-
-  function replaceChildrenIfChanged(parent, next) {
-    const current = [...parent.children];
-    if (current.length === next.length && current.every((node, index) => node === next[index])) return;
-    parent.replaceChildren(...next);
+    showChildren(methodsNode, nextGroups);
   }
 
   function inventoryAddressEquals(namespace, left, right) {
@@ -330,7 +325,7 @@ export function createWalletPreferences({
       }
     }
     for (const row of unused) row.remove();
-    replaceChildrenIfChanged(group, head ? [head, ...nextRows] : nextRows);
+    showChildren(group, head ? [head, ...nextRows] : nextRows);
   }
 
   function inventoryRowSignature(entry, payment) {
