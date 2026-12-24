@@ -529,10 +529,15 @@ async fn a_call_refused_by_a_stop_does_not_reach_the_app_ahead_of_it() {
         let provider = Arc::new(provider);
         let (home, called) = (Arc::downgrade(&provider), app.clone());
         let left = exit.clone();
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let answer = answered.clone();
         provider.set_bus_hostcall_async(Arc::new(move |_, _, _| {
             let (home, called, left) = (home.clone(), called.clone(), left.clone());
+            let answer = answer.clone();
             Box::pin(async move {
                 // The stop is asked for at its first step. It then waits for the end.
+                // The driver looked for a stop before it ran this call, so it has
+                // the answer in hand before it sees the stop.
                 let home = home.upgrade().unwrap();
                 let mut stop = Box::pin(async move { home.stop(&called).await });
                 assert!(futures_util::poll!(stop.as_mut()).is_pending());
@@ -540,6 +545,7 @@ async fn a_call_refused_by_a_stop_does_not_reach_the_app_ahead_of_it() {
                 if gone {
                     left.send_replace(Some(0));
                 }
+                answer.notify_one();
                 Ok(r#"{"id":1,"response":{"type":"resource_result","result":{}}}"#.into())
             })
         }));
@@ -563,6 +569,8 @@ async fn a_call_refused_by_a_stop_does_not_reach_the_app_ahead_of_it() {
         let ask = FromWorker::<Block>::Ask { id: 1, ask };
         let few = br#"{"max_bytes":16}"#;
         write_app(&mut peer, &pack(&ask, few).unwrap()).await;
+        let asked = tokio::time::timeout(SECOND, answered.notified()).await;
+        assert!(asked.is_ok(), "the call was not answered");
         let mut bytes = Vec::new();
         if gone {
             write_app(&mut peer, &ending_reason()).await;
