@@ -223,6 +223,7 @@ for(const engine of ['chromium','webkit'])for(const phase of ['idle','ownership'
  }
  if(phase==='ownership'||phase==='signature'){
   if(event!=='removed')await r.peer.answer('sign').catch(()=>{});
+  if(event==='update')await until(()=>phase==='ownership'?r.fixture.state.verified>before.verified:r.fixture.state.completed>before.completed,'Home records the answer for the unchanged selection');
   await pause(150);const after=event==='update'?{verified:before.verified+(phase==='ownership'?1:0),completed:before.completed+(phase==='signature'?1:0)}:before;assert.deepEqual({verified:r.fixture.state.verified,completed:r.fixture.state.completed},after,'only an answer for an unchanged selection can complete');
  }
  assert.deepEqual(r.errors,[]);
@@ -430,7 +431,9 @@ for(const engine of ['chromium','webkit'])for(const cleanupFails of [false,true]
 });
 for(const engine of ['chromium','webkit'])test(`Send remains bound to its visible request ID in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.link();await r.approval('current');const before=r.fixture.state.calls.filter(row=>row.path.endsWith('/approve')).length;
- await r.frame.locator('[data-action=send-request]').evaluate(button=>button.dataset.walletRequestSign='stale-other-request');await r.click('send-request');await pause(200);
+ // Every redraw writes the right ID back, so the press itself finds the stale one.
+ await r.frame.evaluate(()=>document.addEventListener('click',event=>{const button=event.target.closest('[data-action=send-request]');button.dataset.walletRequestSign='stale-other-request';window.staleSendPressed=true;},{capture:true,once:true}));
+ await r.click('send-request');assert.equal(await r.frame.evaluate(()=>window.staleSendPressed),true);await pause(200);
  assert.equal(r.fixture.state.calls.filter(row=>row.path.endsWith('/approve')).length,before,'a stale control cannot send the current different request');assert.equal(r.fixture.state.completed,0);await r.frame.locator('[data-action=send-request]').evaluate(button=>button.dataset.walletRequestSign='current');await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.deepEqual(r.errors,[]);
 });
 for(const engine of ['chromium','webkit'])test(`a confirmed signature survives a failed following summary read in ${engine}`,windowTestOptions(engine,60000),async t=>{
