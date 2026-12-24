@@ -382,7 +382,7 @@ pub use gateway_server::start_gateway_server;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
 pub use gateway_server::GatewayCollaborationContext;
 pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
-pub(crate) use gateway_server::{asking_again, port_retry_wait, PORT_TRIES};
+pub(crate) use gateway_server::{port_retry_wait, PORT_TRIES};
 #[cfg(unix)]
 pub(crate) use gateway_server::{bind_gateway, serve_gateway};
 use gateway_site::*;

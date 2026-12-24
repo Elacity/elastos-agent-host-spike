@@ -185,7 +185,7 @@ pub(crate) fn port_retry_wait() -> std::time::Duration {
     std::time::Duration::from_micros(5_000 + u64::from(rand::random::<u16>() / 2))
 }
 
-pub(crate) async fn asking_again<T, F: std::future::Future<Output = io::Result<T>>>(
+async fn asking_again<T, F: std::future::Future<Output = io::Result<T>>>(
     mut bind: impl FnMut() -> F,
 ) -> io::Result<T> {
     for _ in 1..PORT_TRIES {
