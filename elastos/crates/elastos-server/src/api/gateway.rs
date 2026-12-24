@@ -382,9 +382,9 @@ pub use gateway_server::start_gateway_server;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
 pub use gateway_server::GatewayCollaborationContext;
 pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
-pub(crate) use gateway_server::{port_retry_wait, PORT_TRIES};
 #[cfg(unix)]
 pub(crate) use gateway_server::{bind_gateway, serve_gateway};
+pub(crate) use gateway_server::{port_retry_wait, PORT_TRIES};
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;
