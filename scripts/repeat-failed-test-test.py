@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/repeat-failed-test.py with small stand-ins for Cargo, libtest programs and the behaviour suite,
-and once with the real Cargo."""
+"""scripts/repeat-failed-test.py with small stand-ins for Cargo and libtest programs, and once with the real Cargo."""
 import importlib.util
 import json
 import os
@@ -17,7 +16,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/repeat-failed-test.py"
-JOBS = ("test-behaviour", "lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
+JOBS = ("lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
 
 
 def load():
@@ -127,48 +126,6 @@ sys.exit(int(os.environ.get("CARGO_ENDS", 101)) if failed else 0)
 '''
 ALL = ("test", "--workspace", "--no-fail-fast")
 
-# The behaviour suite: files.json is {file: {test: [what each run does]}}. "text" fails
-# without a browser. The real supervisor is tested in scripts/run-node-tests.test.mjs.
-SUITE = r'''#!@PYTHON@
-import json, os, signal, sys, time
-root = os.getcwd()
-plan = json.load(open(root + "/files.json"))
-args = sys.argv[1:]
-assert not args or (args[0] == "file" and len(args) == 2), args
-files = args[1:] or sorted(plan)
-log = root + "/starts.jsonl"
-earlier = [json.loads(line) for line in open(log)] if os.path.exists(log) else []
-with open(log, "a") as out:
-    out.write(json.dumps({"files": files, "mark": os.environ.get("MARK")}) + "\n")
-tests, code, complete = [], 0, not os.environ.get("CUT")
-kinds = {"fail": "testCodeFailure", "text": "testCodeFailure", "timeout": "testTimeoutFailure", "crash": "uncaughtException",
-         "parent": "subtestsFailed"}
-for file in files:
-    before = sum(file in start["files"] for start in earlier)
-    for name, runs in plan[file].items():
-        does = runs[min(before, len(runs) - 1)]
-        if does == "kill":
-            os.kill(os.getpid(), signal.SIGKILL)
-        if does == "hang":
-            time.sleep(60)
-        if does == "gone":
-            continue
-        outcome = {"ok": "passed", "skip": "skipped"}.get(does, "failed")
-        print(name, outcome, flush=True)
-        test = {"file": os.path.realpath(os.environ.get("OTHER_FILE") or file), "path": name.split(" > "), "line": 1, "column": 1,
-                "outcome": outcome, "browser": does != "text"}
-        if outcome == "failed":
-            code = 1
-            test.update(type=kinds[does], text="Error: <not> there\n    at x")
-        tests.append(test)
-report = os.environ.get("NODE_TEST_GUARD_REPORT")
-if report and not os.environ.get("NO_LIST"):
-    with open(report, "w") as out:
-        out.write("{" if os.environ.get("BAD_LIST") else json.dumps(
-            {"complete": complete, "files": [os.path.realpath(file) for file in files], "tests": tests}))
-sys.exit(int(os.environ.get("SUITE_ENDS", code)))
-'''
-
 
 class RepeatFailedTestTest(unittest.TestCase):
     def setUp(self):
@@ -204,7 +161,13 @@ class RepeatFailedTestTest(unittest.TestCase):
         log = self.root / "programs" / name / "starts.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def sources(self):
+        """The Rust source of every stand-in test, which the script looks for."""
+        names = {name.rpartition("::")[2] for plan in self.root.glob("programs/*/tests.json") for name in json.loads(plan.read_text())}
+        (self.root / "tests.rs").write_text("".join(f"#[test]\nfn {name}() {{}}\n\n" for name in sorted(names)))
+
     def command(self, args):
+        self.sources()
         return [sys.executable, "-I", str(SCRIPT), "cargo", *args]
 
     def run_script(self, *args, cwd=None, **env):
@@ -391,7 +354,7 @@ class RepeatFailedTestTest(unittest.TestCase):
 
     def test_the_repeat_ran_this_one_test_and_it_passed(self):
         script = load()
-        failure = script.Failure("m::a", "one-0a1b", [])
+        failure = script.Failure("m::a", "one-0a1b", [], ())
 
         def run(name="m::a", verdict="ok", started="1 test", counts=(1, 0, 0, 0)):
             return (f"\nrunning {started}\ntest {name} ... {verdict}\n\ntest result: ok. {counts[0]} passed; {counts[1]} failed; "
@@ -415,12 +378,13 @@ class RepeatFailedTestTest(unittest.TestCase):
             with self.subTest(not_passed=name):
                 self.assertIs(script.repeat_passed(result, output, failure), False)
 
-    def limited(self, limit, args, cwd=None, env=None):
+    def limited(self, limit, args):
         """The script with another limit for the output it keeps."""
+        self.sources()
         start = ("import importlib.util, sys\nspec = importlib.util.spec_from_file_location('script', sys.argv[1])\n"
                  "script = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(script)\n"
                  "script.MOST_KEPT = int(sys.argv[2])\nsys.exit(script.main(sys.argv[3:]))")
-        return subprocess.run([sys.executable, "-I", "-c", start, str(SCRIPT), str(limit), *args], cwd=cwd or self.root, env=env or self.env,
+        return subprocess.run([sys.executable, "-I", "-c", start, str(SCRIPT), str(limit), *args], cwd=self.root, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
 
     def test_kept_output_has_a_limit(self):
@@ -484,8 +448,49 @@ class RepeatFailedTestTest(unittest.TestCase):
         # The name of the program counts without the file, and the file without the program.
         found = script.Failure("a", "deps/pictures-0a1b", [], ("src/lib.rs",)), script.Failure("a", "deps/one-0a1b", [], ("tests/pictures.rs",))
         for failure in found:
-            self.assertIn("one answer", script.CargoTests(None, []).never(failure))
-        self.assertIsNone(script.CargoTests(None, []).never(script.Failure("a", "deps/one-0a1b", [], ("tests/update_rollback.rs",))))
+            self.assertIn("one answer", script.never_failure(failure, []))
+        cargo = [("--manifest-path", str(REPO / "elastos/Cargo.toml"))]
+        self.assertIsNone(script.never_failure(script.Failure("the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy",
+                                                              "deps/one-0a1b", [], ("tests/update_rollback.rs",)), cargo))
+
+    def test_a_rust_test_that_plants_a_fault_under_a_plain_name(self):
+        self.program("one", {"tests::the_guard_works": ["fail", "ok"]})
+        source = self.root / "src/deep/guard.rs"
+        source.parent.mkdir(parents=True)
+        command = self.command(ALL)
+        (self.root / "tests.rs").unlink()
+
+        def run(text):
+            self.forget()
+            for left in (self.summary, self.temp / "repeated-tests/repeated-tests.json"):
+                left.unlink(missing_ok=True)
+            source.write_bytes(text if isinstance(text, bytes) else text.encode())
+            return subprocess.run(command, cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
+        plain = "/// A sentence.\n#[test]\nfn the_guard_works() {\n    assert!(guard());\n}\n"
+        other = "\n#[tokio::test]\nasync fn another() {\n    let mutant = 1;\n}\n"
+        # Another test's fault, before or after it, is not this test's.
+        self.assertEqual(run(other + "\n" + plain + other).returncode, 0)
+        for name, text in (
+                ("in its text", plain.replace("guard()", "refuses(planted_key())")), ("in its comment", plain.replace("A sentence", "Falsifier: x")),
+                ("a note about it", plain.replace("A sentence", "Catches: x")), ("in a helper beside it", plain + "\nfn sabotage() {}\n"), ("another word", plain.replace("guard()", "guard(MUTATED)")),
+                ("a second test of this name", plain + "\nmod more {\n    #[test]\n    fn the_guard_works() { oracle() }\n}\n")):
+            with self.subTest(name=name):
+                self.assert_kept(run(text), "tests::the_guard_works is never repeated (red team and planted faults: its source says ")
+        self.assert_kept(run(plain.replace("guard()", 'include_str!("lib.rs").is_empty()')), "a rule about the source")
+        self.assert_kept(run(other), "its source was not found")
+        self.assert_kept(run(plain.encode() + b"\xff"), "its source cannot be read")
+        # Build output and other people's packages are not the source.
+        source.unlink()
+        (self.root / "target").mkdir()
+        source = self.root / "target/guard.rs"
+        self.assert_kept(run(plain), "its source was not found")
+
+    def test_rust_tests_that_plant_a_fault(self):
+        script = load()
+        for name in ("operations_table_row_check_refuses_each_bad_table", "a_short_marker_fingerprint_is_forged"):
+            folder = REPO / ("capsules/wallet-provider" if "table" in name else "elastos")
+            self.assertIsNone(script.never(name))
+            self.assertIn("planted faults: its source says", script.planted_rust(name, folder))
 
     def test_a_pattern_can_name_more_than_one_program(self):
         self.program("one", {"a": ["fail", "ok"]})
@@ -721,155 +726,9 @@ fn b() { panic!("always") }
         self.assert_kept(self.run_script(*ALL), "could not be reported")
 
     def test_only_cargo_test_is_accepted(self):
-        for args in (["true"], ["cargo", "build"], ["cargo"], [],
-                     ["./scripts/test-behaviour.sh", "inputs"], ["scripts/other.sh"]):
+        for args in (["true"], ["cargo", "build"], ["cargo"], [], ["./scripts/test-behaviour.sh"]):
             done = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], env=self.env, capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stdout), (2, ""), args)
-
-
-class PageTestsTest(unittest.TestCase):
-    """The same rule for the behaviour suite: the file of a failed page test runs once more."""
-
-    def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name).resolve()
-        (self.root / "scripts").mkdir()
-        (self.root / "temp").mkdir()
-        self.summary = self.root / "summary.md"
-        suite = self.root / "scripts/test-behaviour.sh"
-        suite.write_text(SUITE.replace("@PYTHON@", sys.executable))
-        suite.chmod(0o755)
-        self.env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": "merge_group", "GITHUB_JOB": "a-job", "MARK": "kept",
-                    "GITHUB_STEP_SUMMARY": str(self.summary), "RUNNER_TEMP": str(self.root / "temp")}
-        self.command = [sys.executable, "-I", str(SCRIPT), "./scripts/test-behaviour.sh"]
-
-    def run_suite(self, plan, **env):
-        for left in ("starts.jsonl", "temp/repeated-tests/state.json"):
-            (self.root / left).unlink(missing_ok=True)
-        (self.root / "files.json").write_text(json.dumps(plan))
-        return subprocess.run(self.command, cwd=self.root, env={**self.env, **env},
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=50)
-
-    def starts(self):
-        return [json.loads(line)["files"] for line in (self.root / "starts.jsonl").read_text().splitlines()]
-
-    def report(self):
-        path = self.root / "temp/repeated-tests/repeated-tests.json"
-        return json.loads(path.read_text()) if path.exists() else None
-
-    def assert_kept(self, done, why, result=1):
-        self.assertEqual(done.returncode, result, done.stdout)
-        self.assertEqual(len(self.starts()), 1)
-        self.assertIn("the first result stays: ", done.stdout)
-        self.assertIn(why, done.stdout)
-        self.assertNotIn("::warning", done.stdout)
-        self.assertFalse(self.summary.exists())
-        self.assertIsNone(self.report())
-
-    def test_only_the_failed_file_runs_again_and_is_named(self):
-        name = "a pre-send failure can be reviewed again without reconnecting in chromium"
-        done = self.run_suite({"one.test.mjs": {"a": ["ok"]}, "two.test.mjs": {name: ["fail", "ok"], "b": ["ok"]}})
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.starts(), [["one.test.mjs", "two.test.mjs"], ["two.test.mjs"]])
-        self.assertIn(f"::warning title=Repeated test::two.test.mjs: {name} failed in a-job ", done.stdout)
-        self.assertLess(done.stdout.index("::warning"), done.stdout.rindex(f"{name} passed"))
-        summary = self.summary.read_text()
-        self.assertIn(f"<tr><td>a-job</td><td><code>two.test.mjs: {name}</code></td><td><pre>Error: &lt;not&gt; there&#10;", summary)
-        self.assertIn("the repeat passed", summary)
-        self.assertEqual(self.report(), {"job": "a-job", "tests": [
-            {"test": f"two.test.mjs: {name}", "program": "two.test.mjs", "repeat": "passed", "command": "./scripts/test-behaviour.sh"}]})
-
-    def test_a_second_failure_fails(self):
-        done = self.run_suite({"one": {"a": ["fail"]}, "two": {"b": ["fail", "ok"]}})
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertEqual(self.starts(), [["one", "two"], ["one"]])
-        self.assertEqual([test["repeat"] for test in self.report()["tests"]], ["failed", "not finished"])
-
-    def test_the_repeat_must_pass_the_same_test(self):
-        for again in ("skip", "gone"):
-            with self.subTest(again=again):
-                self.assertEqual(self.run_suite({"one": {"a": ["fail", again], "b": ["ok"]}}).returncode, 1)
-                self.assertEqual(len(self.starts()), 2)
-        # Another test that fails in the repeat is a failure too.
-        self.assertEqual(self.run_suite({"one": {"a": ["fail", "ok"], "b": ["ok", "fail"]}}).returncode, 1)
-
-    def test_two_failures_in_one_file_are_one_repeat(self):
-        done = self.run_suite({"one": {"a": ["fail", "ok"], "p > b": ["fail", "ok"], "p": ["parent", "ok"]}})
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.starts(), [["one"], ["one"]])
-        self.assertEqual([(test["test"], test["repeat"]) for test in self.report()["tests"]],
-                         [("one: a", "passed"), ("one: p > b", "passed")])
-
-    def test_three_failures(self):
-        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "b": ["fail", "ok"]}, "two": {"c": ["fail", "ok"]}}),
-                         "3 tests failed in this job")
-
-    def test_rules_about_the_text_and_planted_faults(self):
-        page = {"one": {"a": ["fail", "ok"]}}
-        self.assert_kept(self.run_suite({**page, "two": {"the shipped words are current": ["text", "ok"]}}), "is never repeated (not a page test")
-        for name in ("each wired v3 row names a call on the cited source line", "the launch census is complete",
-                     "R1: six layout breaks fail in chromium", "a real source mutation is seen"):
-            with self.subTest(name=name):
-                self.assert_kept(self.run_suite({**page, "two": {name: ["fail", "ok"]}}), f"two: {name} is never repeated (")
-
-    def test_a_guard_by_the_name_of_its_file(self):
-        for file in ("bus-closed-list.test.mjs", "v3-census.test.mjs", "tcp-tripwire.test.mjs", "home-source-gate.test.mjs"):
-            with self.subTest(file=file):
-                self.assert_kept(self.run_suite({file: {"a": ["fail", "ok"]}}), f"{file}: a is never repeated (")
-
-    def test_a_parent_whose_failed_subtest_is_missing(self):
-        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "p": ["parent", "ok"]}}), "p has a failed subtest that is not in the list")
-        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"], "p": ["parent", "ok"], "p > b": ["ok"]}, "two": {"p > b": ["fail", "ok"]}}),
-                         "p has a failed subtest that is not in the list")
-
-    def test_a_list_that_is_too_long(self):
-        script = load()
-        (self.root / "files.json").write_text(json.dumps({"one": {"a": ["ok"]}}))
-        for limit, readable in ((10, False), (1_000_000, True)):
-            script.MOST_KEPT = limit
-
-            class Suite:
-                @staticmethod
-                def run(command, **more):
-                    done = subprocess.run(command, cwd=self.root, env={**self.env, **more}, capture_output=True)
-                    return done.returncode, None
-            result, report = script.PageTests(Suite, ["./scripts/test-behaviour.sh"]).first()
-            self.assertEqual((result, report is not None), (0, readable))
-
-    def test_a_crash_or_a_timeout(self):
-        for does in ("crash", "timeout"):
-            with self.subTest(does=does):
-                self.assert_kept(self.run_suite({"one": {"a": [does, "ok"]}}), "a crash or a timeout is not repeated")
-        self.assert_kept(self.run_suite({"one": {"a": ["kill", "ok"]}}), "ended with 137", 137)
-        self.assert_kept(self.run_suite({"one": {"a": ["fail", "ok"]}}, SUITE_ENDS="124"), "ended with 124", 124)
-
-    def test_a_list_that_cannot_be_used(self):
-        plan = {"one": {"a": ["fail", "ok"]}}
-        for env, why in (({"NO_LIST": "1"}, "no readable list"), ({"BAD_LIST": "1"}, "no readable list"), ({"CUT": "1"}, "cut off"),
-                         ({"OTHER_FILE": "helper"}, "not in one of the files"), ({"GITHUB_STEP_SUMMARY": ""}, "needed to report")):
-            with self.subTest(env=env):
-                self.assert_kept(self.run_suite(plan, **env), why)
-        self.assert_kept(self.run_suite({"one": {"a": ["ok"]}}, SUITE_ENDS="1"), "no failed test was named")
-
-    def test_a_stopped_run_repeats_nothing(self):
-        (self.root / "files.json").write_text(json.dumps({"one": {"a": ["fail", "ok"], "b": ["hang"]}}))
-        process = subprocess.Popen(self.command, cwd=self.root, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 30
-        while not (self.root / "starts.jsonl").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(30), 128 + signal.SIGTERM)
-        self.assertEqual(len(self.starts()), 1)
-        self.assertIsNone(self.report())
-
-    def test_any_other_event_only_starts_the_suite(self):
-        for event in ("pull_request", "push", "schedule", "workflow_dispatch", ""):
-            with self.subTest(event=event):
-                done = self.run_suite({"one": {"a": ["fail", "ok"]}}, GITHUB_EVENT_NAME=event)
-                self.assertEqual((done.returncode, done.stdout), (1, "a failed\n"))
-                self.assertEqual(self.starts(), [["one"]])
-                self.assertEqual(list((self.root / "temp").iterdir()), [])
 
 
 class WorkflowTest(unittest.TestCase):
