@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { appendFileSync, existsSync, readdirSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { basename, join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
-import { assertJourneyEqual, engineControlFailureLine, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
+import { assertJourneyEqual, engineControlFailureLine, journeyFailurePlace, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
 import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 import { installedHomePassphrase, openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, openInstalledHomeKeys, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
@@ -743,11 +743,11 @@ try {
   journeyFailed = true;
   results[stage] = "failed";
   disk.at_failure = observeDisk();
-  const failure = publicJourneyFailure(error, stage, subcheck);
+  const failure = { ...publicJourneyFailure(error, stage, subcheck), ...journeyFailurePlace(error) };
   recordJourneyFailure(process.env.HOME, join(data, "journey-browser.private.log"), error);
   writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({ results, disk, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}), ...failure }, null, 2));
   await page?.screenshot({ path: join(evidence, "home-failure.png"), fullPage: true }).catch(() => {});
-  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}${failure.engine_control_reason ? ` reason=${failure.engine_control_reason}` : ""}`);
+  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}${failure.engine_control_reason ? ` reason=${failure.engine_control_reason}` : ""}${failure.failure_at ? ` at=${failure.failure_at.join("<")}` : ""}`);
 } finally {
   stopModelTimings?.();
   try { await closeBrowser(); }
@@ -763,7 +763,7 @@ try {
       const path = join(evidence, "home-journey.json");
       const receipt = JSON.parse(readFileSync(path, "utf8"));
       receipt.results.process_cleanup = "failed";
-      if (!journeyFailed) Object.assign(receipt, publicJourneyFailure(error, stage, subcheck));
+      if (!journeyFailed) Object.assign(receipt, publicJourneyFailure(error, stage, subcheck), journeyFailurePlace(error));
       writeFileSync(path, JSON.stringify(receipt, null, 2));
     } catch { /* A missing receipt cannot satisfy the installed proof. */ }
     if (!journeyFailed) throw new Error("Installed Home journey failed: stage=journey code=journey_failed");
