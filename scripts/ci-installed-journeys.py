@@ -193,6 +193,15 @@ def redacted_path(path):
     return "<path>/" + name if found and found[1].lower() in KEPT_PATH_SUFFIXES else "<path>"
 
 
+# Last lines of the two-Home browser journey kept for a failed mixed-version
+# arrangement. The fixture log is removed with the Homes, so the receipt holds
+# this bounded, redacted tail. 20 lines, 4096 bytes read from the end, 480
+# characters per line.
+BROWSER_LOG_TAIL_LINES = 20
+BROWSER_LOG_TAIL_BYTES = 4096
+BROWSER_LOG_TAIL_LINE_CHARS = 480
+
+
 def redact(text, roots=()):
     """Remove local paths, home folders and token-like values from text that
     leaves the runner (receipts and CI log lines)."""
@@ -212,6 +221,28 @@ def redact(text, roots=()):
     for pattern, replacement in REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def browser_log_tail(path, roots=()):
+    """Last lines of the browser journey log, bounded and redacted."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        if not path.is_file():
+            return []
+        with path.open("rb") as source:
+            if size > BROWSER_LOG_TAIL_BYTES:
+                source.seek(-BROWSER_LOG_TAIL_BYTES, os.SEEK_END)
+            data = source.read(BROWSER_LOG_TAIL_BYTES)
+            if size > BROWSER_LOG_TAIL_BYTES:
+                # The seek can land mid-line, after the leading slash of a path
+                # or after a secret key. Drop that cut first line before redaction.
+                _, sep, data = data.partition(b"\n")
+                data = data if sep else b""
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()[-BROWSER_LOG_TAIL_LINES:]
+    return [redact(line, roots)[:BROWSER_LOG_TAIL_LINE_CHARS] for line in lines]
 
 
 # Repair control answers name only these reasons. Paths and process details stay private.
@@ -2778,6 +2809,9 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         record["failure"] = observer_failure("two_home_messages", error, [str(root), str(home_build.home), str(node_build.home)])
         raise
     finally:
+        if browser is not None:
+            record["browser_log_tail"] = browser_log_tail(
+                root / "browser.private.log", [str(root), str(home_build.home), str(node_build.home)])
         record["process_cleanup"] = cleanup
         try:
             finish_message_fixture(root, data, evidence, record, children, fixtures, stop, browser, browser_processes, started)

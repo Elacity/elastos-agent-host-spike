@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Receipt guards for the installed two-Home journey; no Runtime or browser mocks."""
+"""Receipt guards for the installed two-Home journey."""
+import base64
 import contextlib
 import copy
 import io
@@ -537,7 +538,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         JOURNEY['carrier_ticket'](owner)
 
-    def drive(self, outcome):
+    def drive(self, outcome, stdout=None):
         """Run the mixed-version driver over a stand-in journey that saves a valid receipt unless ``outcome`` interferes."""
         driver = runpy.run_path(str(ROOT/'scripts/gossip-mixed-version-journey.py'))
         journey = driver['JOURNEY']
@@ -557,13 +558,15 @@ class TwoHomeReceiptTests(unittest.TestCase):
             arguments = [argument for build in identities for part in ('home', 'data', 'repo')
                          for argument in (f'--{build}-{part}', str(root/build/part))]
             raised = None
+            output = io.StringIO() if stdout is None else stdout
             with mock.patch.dict(journey, {'two_home_messages':stand_in, 'installed_build':lambda name, *paths:
-                    journey['InstalledBuild'](name, *paths, identities[name])}), contextlib.redirect_stdout(io.StringIO()):
+                    journey['InstalledBuild'](name, *paths, identities[name])}), contextlib.redirect_stdout(output):
                 try:
                     driver['main']([*arguments, '--evidence', str(root/'evidence'), '--fixture-root', str(root/'fixtures')])
                 except BaseException as error:
                     raised = error
-            return raised, json.loads((root/'evidence/mixed-version-journey.json').read_text()), calls
+            result = raised, json.loads((root/'evidence/mixed-version-journey.json').read_text()), calls
+            return result if stdout is None else (*result, output.getvalue())
 
     def test_mixed_version_driver_runs_every_pairing_into_its_own_evidence_and_fixture(self):
         raised, receipt, calls = self.drive(lambda *_: None)
@@ -581,8 +584,8 @@ class TwoHomeReceiptTests(unittest.TestCase):
             self.assertEqual(row['journey']['transitions'], self.transitions())
 
     def test_mixed_version_driver_fails_on_a_failed_cleanup_an_unproven_receipt_or_a_leftover_fixture(self):
-        def deadline(index, receipt, _root, journey):
-            if index == 1:
+        def deadline(index, receipt, fixture_root, journey):
+            if fixture_root.name in (self.CONTROL, self.CONTROL+'-second'):
                 receipt.update(failure={'phase':'two_home_messages'})
                 return journey['MessageDeadline']('two-Home phase deadline')
         def failed_cleanup(index, receipt, _root, _journey):
@@ -606,7 +609,8 @@ class TwoHomeReceiptTests(unittest.TestCase):
             with self.subTest(outcome=outcome.__name__):
                 raised, receipt, calls = self.drive(outcome)
                 self.assertEqual(raised.code, 1)
-                self.assertEqual(len(calls), 4, 'the other arrangements stay observable')
+                self.assertEqual(len(calls), 5 if outcome is deadline else 4,
+                                 'the other arrangements stay observable')
                 self.assertEqual((receipt['status'], receipt['fixture_root_removed']), ('failed', removed))
                 self.assertEqual([row['arrangement'] for row in receipt['arrangements'] if row['status'] != 'passed'], failed)
 
@@ -625,6 +629,260 @@ class TwoHomeReceiptTests(unittest.TestCase):
             signal.signal(signal.SIGTERM, previous)
         self.assertEqual((type(raised).__name__, ignored, len(calls)), ('MessageTermination', [], 2))
         self.assertEqual((receipt['status'], len(receipt['arrangements'])), ('failed', 1))
+
+    CONTROL = 'node-released-homes-released'
+    CANDIDATES = ('node-released-homes-candidate', 'node-candidate-homes-released',
+                  'node-candidate-homes-candidate')
+
+    def test_mixed_version_decision_table_covers_every_control_and_candidate_result(self):
+        decide = runpy.run_path(str(ROOT/'scripts/gossip-mixed-version-journey.py'))['mixed_version_decision']
+        passed, failed = 'passed', 'failed'
+        for control in (passed, failed):
+            for candidates in ((a, b, c) for a in (passed, failed) for b in (passed, failed) for c in (passed, failed)):
+                retry_needed = control == failed and all(status == passed for status in candidates)
+                if not retry_needed:
+                    status, retry, note = decide(control, candidates)
+                    self.assertEqual(retry, False, (control, candidates))
+                    self.assertEqual(status, passed if control == passed and all(
+                        item == passed for item in candidates) else failed, (control, candidates))
+                    self.assertIsNone(note, (control, candidates))
+                    continue
+                status, retry, note = decide(control, candidates)
+                self.assertEqual((status, retry, note), (failed, True, None), (control, candidates))
+                self.assertEqual(decide(control, candidates, passed),
+                                 (passed, True, 'the control needed a second run'))
+                self.assertEqual(decide(control, candidates, failed),
+                                 (failed, True, 'the released version alone fails here'))
+
+    def fail_named(self, names, mutate=None):
+        names = set(names)
+        def outcome(_index, receipt, fixture_root, journey):
+            if fixture_root.name not in names:
+                return None
+            receipt.update(status='failed', failure={'phase':'two_home_messages',
+                                                     'message':'installed two-Home browser journey failed'})
+            if mutate:
+                mutate(receipt, fixture_root)
+            return RuntimeError('installed two-Home browser journey failed')
+        return outcome
+
+    def test_mixed_version_driver_retries_the_control_once_with_fresh_homes_when_candidates_passed(self):
+        output = io.StringIO()
+        raised, receipt, calls, text = self.drive(
+            self.fail_named([self.CONTROL]), stdout=output)
+        self.assertEqual(raised.code, 0)
+        self.assertEqual([call[2] for call in calls],
+                         [self.CONTROL, *self.CANDIDATES, self.CONTROL+'-second'])
+        self.assertEqual(calls[-1][:2], ('released', 'released'))
+        self.assertNotEqual(calls[-1][2], calls[0][2])
+        self.assertNotEqual(calls[-1][3], calls[0][3])
+        self.assertEqual(receipt['status'], 'passed')
+        self.assertEqual(receipt['arrangements'][0]['status'], 'failed')
+        self.assertEqual(receipt['control_second_run']['status'], 'passed')
+        self.assertIn('the control needed a second run', text)
+
+    def test_mixed_version_driver_fails_when_the_released_control_fails_twice(self):
+        output = io.StringIO()
+        raised, receipt, calls, text = self.drive(
+            self.fail_named([self.CONTROL, self.CONTROL+'-second']), stdout=output)
+        self.assertEqual(raised.code, 1)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['control_second_run']['status'], 'failed')
+        self.assertIn('the released version alone fails here', text)
+
+    def test_mixed_version_driver_never_repeats_or_excuses_an_arrangement_with_the_candidate(self):
+        for failed in self.CANDIDATES:
+            with self.subTest(failed=failed):
+                output = io.StringIO()
+                raised, receipt, calls, text = self.drive(self.fail_named([failed]), stdout=output)
+                self.assertEqual(raised.code, 1)
+                self.assertEqual(len(calls), 4, 'a candidate arrangement is never repeated')
+                self.assertEqual(receipt['status'], 'failed')
+                self.assertNotIn('control_second_run', receipt)
+                self.assertNotIn('the control needed a second run', text)
+                self.assertNotIn('the released version alone fails here', text)
+        output = io.StringIO()
+        raised, receipt, calls, text = self.drive(
+            self.fail_named([self.CONTROL, self.CANDIDATES[0]]), stdout=output)
+        self.assertEqual((raised.code, len(calls), receipt['status']), (1, 4, 'failed'))
+        self.assertNotIn('the released version alone fails here', text)
+
+    def test_mixed_version_driver_prints_the_failed_journey_reason_without_private_data(self):
+        secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+        home = '/Users/ci-person/secret-home'
+        def mutate(receipt, _fixture_root):
+            receipt['browser_failure'] = 'Community restart_b from a at b deadline'
+            receipt['browser_log_tail'] = [
+                'Error: Community restart_b from a at b deadline '+secret,
+                'path '+home+'/runtime.private.log',
+                '{"stage":"exchange_restart_b","status":"failed"}']
+            receipt['transitions']['restart_b']['community'] = []
+            receipt['transitions']['restart_b'].pop('direct', None)
+            receipt['transitions']['restart_b'].pop('reverse', None)
+        output = io.StringIO()
+        raised, _receipt, _calls, text = self.drive(
+            self.fail_named([self.CANDIDATES[2]], mutate), stdout=output)
+        self.assertEqual(raised.code, 1)
+        self.assertIn('installed two-Home browser journey failed', text)
+        self.assertIn('Community restart_b from a at b deadline', text)
+        self.assertIn('{"stage":"exchange_restart_b","status":"failed"}', text)
+        self.assertIn('restart_b: Home b did not read the Community post from Home a', text)
+        self.assertIn('restart_b: Home b did not receive the direct message from Home a', text)
+        self.assertIn('restart_b: Home a did not receive the direct answer from Home b', text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn(home, text)
+
+    def test_browser_log_tail_keeps_the_last_lines_within_its_bound_and_redacts_private_text(self):
+        tail = JOURNEY['browser_log_tail']
+        limit_lines = JOURNEY['BROWSER_LOG_TAIL_LINES']
+        limit_bytes = JOURNEY['BROWSER_LOG_TAIL_BYTES']
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            log = root/'browser.private.log'
+            lines = [f'line {index}' for index in range(limit_lines+1)]
+            log.write_text('\n'.join(lines)+'\n')
+            kept = tail(log, [str(root)])
+            self.assertEqual(kept, lines[-limit_lines:])
+            self.assertEqual(len(kept), limit_lines)
+            log.write_bytes(b'x'*(limit_bytes+1))
+            kept = tail(log, [str(root)])
+            self.assertLessEqual(sum(len(line) for line in kept), limit_bytes)
+            secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+            home = str(root/'secret-home')
+            log.write_text(f'attach {secret} from {home}/runtime.private.log\n')
+            kept = tail(log, [str(root)])
+            self.assertEqual(len(kept), 1)
+            self.assertNotIn(secret, kept[0])
+            self.assertNotIn(home, kept[0])
+            self.assertEqual(tail(root/'missing.private.log', [str(root)]), [])
+            # A seek of the last 4096 bytes can land after the leading slash of a
+            # private path. That cut first line is thrown away before redaction.
+            reason = 'Error: Community restart_b from a at b deadline'
+            cut = 'Users/ci-person/secret-home/runtime.private.log'
+            rest = (reason + '\n' + f'attach {secret} from {home}/runtime.private.log\n'
+                    + '{"stage":"exchange_restart_b","status":"failed"}\n')
+            window = (cut + '\n' + rest).encode()
+            self.assertLess(len(window), limit_bytes)
+            window = window + b'kept line after the cut\n'
+            window = window + b'x' * (limit_bytes - len(window))
+            log.write_bytes(b'earlier line\n/' + window)
+            kept = tail(log, [str(root)])
+            joined = '\n'.join(kept)
+            self.assertEqual(kept[0], reason)
+            self.assertNotIn(cut, joined)
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(home, joined)
+            self.assertIn(reason, joined)
+            self.assertIn('exchange_restart_b', joined)
+            self.assertIn('kept line after the cut', joined)
+            ordinary = 'Home a: ready for Community posts'
+            log.write_text(ordinary + '\n')
+            self.assertEqual(tail(log, [str(root)]), [ordinary])
+
+    def test_two_home_messages_saves_the_redacted_browser_log_tail_when_the_browser_fails(self):
+        function = JOURNEY['two_home_messages']
+        identity = self.identity()
+        secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+        reason = 'Error: Community restart_b from a at b deadline'
+        limit_bytes = JOURNEY['BROWSER_LOG_TAIL_BYTES']
+
+        def ticket(owner, topology=None, name=None):
+            payload = json.dumps({'endpoints': [{'id': 'ab'*32, 'addrs': [{'Ip': owner.carrier}]}]}).encode()
+            return base64.b32encode(payload).decode().rstrip('=').lower()
+
+        def fresh(home, data, destination, include_engine=True):
+            destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+            copied = destination / data.relative_to(home)
+            (copied / 'bin').mkdir(parents=True)
+            (copied / 'bin/elastos').write_bytes(b'fixture')
+            (copied / 'config.toml').write_text('dev_mode = true\n')
+            return copied
+
+        real_run = JOURNEY['subprocess'].run
+        real_popen = JOURNEY['subprocess'].Popen
+
+        def configure(command, *arguments, **options):
+            if isinstance(command, (list, tuple)) and len(command) > 1 and command[1] == 'collaboration-config':
+                if '--output' in command:
+                    Path(command[command.index('--output') + 1]).write_text('{}\n')
+                return mock.Mock(returncode=0)
+            return real_run(command, *arguments, **options)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            home, node_home = base/'homes', base/'node'
+            (home/'data').mkdir(parents=True)
+            (node_home/'data').mkdir(parents=True)
+            build = JOURNEY['InstalledBuild']('home', home, home/'data', home, identity)
+            node = JOURNEY['InstalledBuild']('node', node_home, node_home/'data', node_home, identity)
+            evidence, root = base/'evidence', base/'fixture'
+            cut = 'Users/ci-person/secret-home/runtime.private.log'
+            rest = (reason + '\n'
+                    + f'attach {secret} from {root}/browser.private.log\n'
+                    + f'path {home}/runtime.private.log\n'
+                    + f'path {node_home}/runtime.private.log\n'
+                    + '{"stage":"exchange_restart_b","status":"failed"}\n')
+            window = (cut + '\n' + rest).encode()
+            self.assertLess(len(window), limit_bytes)
+            window = window + b'x' * (limit_bytes - len(window))
+            log_bytes = b'earlier line\n/' + window
+            next_pid = [100]
+
+            def launch_or_fail(command, *arguments, **kwargs):
+                child = mock.Mock()
+                if command and command[0] == 'node':
+                    log = kwargs.get('stdout')
+                    log.write(log_bytes)
+                    log.flush()
+                    Path(command[4]).joinpath('two-home-ui.json').write_text('{}\n')
+                    child.poll.return_value = 1
+                    child.returncode = 1
+                    child.pid = 4242
+                    return child
+                if command and len(command) > 1 and command[1] == 'gateway':
+                    next_pid[0] += 1
+                    child.poll.return_value = None
+                    child.returncode = None
+                    child.pid = next_pid[0]
+                    return child
+                return real_popen(command, *arguments, **kwargs)
+
+            with mock.patch.dict(JOURNEY['fresh_fixture'].__globals__, {
+                    'require_disk_space': lambda *_args, **_kw: {},
+                    'fresh_fixture': fresh,
+                    'installed_message_identity': lambda *_args, **_kw: identity,
+                    'sign_fixture_install': lambda *_args, **_kw: None,
+                    'wait_healthy': lambda *_args, **_kw: None,
+                    'carrier_ticket': ticket,
+                    'cleanup_runtime': lambda *_args, **_kw: {'status': 'passed'},
+                    'stop_message_processes': lambda *_args, **_kw: None,
+                    'digest': lambda *_args, **_kw: 'a'*64}), \
+                    mock.patch.object(JOURNEY['subprocess'], 'Popen', side_effect=launch_or_fail), \
+                    mock.patch.object(JOURNEY['subprocess'], 'run', side_effect=configure):
+                with self.assertRaisesRegex(AssertionError, 'installed two-Home browser journey failed'):
+                    function(build, evidence, fixture_root=root, node_build=node)
+            self.assertFalse(root.exists())
+            receipt = json.loads((evidence/'installed-journeys.json').read_text())
+            tail = receipt['browser_log_tail']
+            joined = '\n'.join(tail)
+            self.assertTrue(tail)
+            self.assertEqual(tail[0], reason)
+            self.assertIn(reason, joined)
+            self.assertIn('exchange_restart_b', joined)
+            self.assertNotIn(secret, joined)
+            self.assertNotIn(str(root), joined)
+            self.assertNotIn(str(home), joined)
+            self.assertNotIn(str(node_home), joined)
+            self.assertNotIn(cut, joined)
+            self.assertEqual(receipt['failure']['message'], 'installed two-Home browser journey failed')
+
+    def test_two_home_messages_keeps_the_browser_log_tail_on_the_receipt(self):
+        source = (ROOT/'scripts/ci-installed-journeys.py').read_text()
+        needle = 'record["browser_log_tail"] = browser_log_tail('
+        self.assertEqual(source.count(needle), 1)
+        self.assertNotIn(needle, source.replace(needle, '', 1),
+                         'the search word still fires after the wiring line is removed')
 
     def test_network_arrangement_and_each_observed_ticket_must_match_configuration(self):
         check = JOURNEY['two_home_receipt_valid']
