@@ -332,8 +332,7 @@ jobs:
       - name: core-size tests
         run: python3 -I scripts/core-size-test.py
       # Counting, the base comparison, an unknown CORE_BUDGET_MODE and every refusal fail here (exit 2),
-      # so the next step fails only on the budget verdict: the one failure cancel-on-failure lets the
-      # run finish past.
+      # so the next step fails only on the budget verdict.
       - name: measure the core
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -3729,39 +3728,44 @@ jobs:
           raise SystemExit(1 if failed else 0)
           PY
 
-  # A pull request run stops at its first failed job, source-gate included, so
-  # the Linux journeys do not run on for 30+ minutes after a decisive failure. Pushes,
-  # merge queues and dispatches keep running every job to the end. This job
-  # runs no repository code and is the only one that may cancel the run.
+  # A pull request run stops at once when source-gate or one of its two parts fails:
+  # what runs beside them is worthless then. Any other red job lets the rest finish, so
+  # "Re-run failed jobs" repeats only that job and what waits for it; required is red
+  # either way. In a merge queue this job does not run: every job runs to its end, and a
+  # red required drops the group. Pushes and dispatches also run every job to the end.
+  # This job runs no repository code and is the only one that may cancel the run.
   cancel-on-failure:
     name: cancel-on-failure
     runs-on: ubuntu-24.04
-    # Keep 70m for dependencies and queueing above the 140m ARM64 job.
+    # A ceiling for queueing, 70m above the 140m ARM64 job; the watch ends with the gate.
     timeout-minutes: 210
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write
     steps:
-      - name: cancel this run after the first failed job
+      - name: cancel this run when source-gate or one of its two parts fails
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          done_polls=0
-          # Jobs that wait on needs appear late; two quiet polls confirm the end.
-          while (( done_polls < 2 )); do
+          quiet_polls=0
+          # The watch ends when all three have ended. If a listing lacks one of them, two
+          # polls with no unfinished job end it: jobs that wait on needs appear late.
+          while (( quiet_polls < 2 )); do
             sleep 20
-            # cargo-audit reports RustSec advisories in its own red job but does not cancel the rest: base has open advisories, and cancelling on it killed every PR run within a minute.
-            # A core-size job whose only failed step is its budget verdict does not cancel either: that is settled by changing CORE-BUDGET or moving code, and the review wants the test results. Its counter tests, refusals, checkout and timeouts still cancel.
-            # required then fails because that verdict failed. The other jobs have already finished, so cancelling on required does nothing useful.
+            # Failed gate jobs, ended gate jobs, and unfinished jobs of the whole run but this one.
             counts="$(gh api "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq \
-              '[.jobs[] | select(.name != "cancel-on-failure" and .name != "cargo-audit" and .name != "required") | select(.name != "core-size" or .conclusion != "failure" or ([.steps[]? | select(.conclusion == "failure") | .name] != ["core size against elastos/CORE-BUDGET"]))] | "\(map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \(map(select(.status != "completed")) | length)"')" || continue
-            read -r failed pending <<< "$counts"
+              '[.jobs[] | select(.name == "source-gate" or .name == "release-proofs" or .name == "production-callers")] as $gate | "\($gate | map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \($gate | map(select(.status == "completed")) | length) \([.jobs[] | select(.name != "cancel-on-failure" and .status != "completed")] | length)"')" || continue
+            read -r failed ended pending <<< "$counts"
             if (( failed > 0 )); then
-              echo "A job failed; cancelling the rest of this pull request run."
+              echo "source-gate, release-proofs or production-callers failed; cancelling the rest of this pull request run."
               gh api -X POST "$run/cancel"
               exit
             fi
-            if (( pending == 0 )); then done_polls=$((done_polls + 1)); else done_polls=0; fi
+            if (( ended == 3 )); then
+              echo "source-gate and its two parts have ended without a failure; the other jobs run to their end."
+              exit 0
+            fi
+            if (( pending == 0 )); then quiet_polls=$((quiet_polls + 1)); else quiet_polls=0; fi
           done
