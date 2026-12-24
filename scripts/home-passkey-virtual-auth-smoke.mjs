@@ -4566,8 +4566,9 @@ async function checkSystemUpdate(page, passkey) {
   // What a locked Home answers when asked for its apps. Null: it is not locked.
   const lockedHomeAnswer = async () => {
     await page.waitForLoadState("domcontentloaded");
-    // A page from before the update has no such question.
-    if (!await page.locator("#home-keys").count()) return null;
+    // A page from before the update has no such question. A load that ends this one must end the
+    // look: a locator's count() then says 0, as for such a page, before the load is counted.
+    if (!await page.evaluate(() => document.querySelector("#home-keys") !== null)) return null;
     const { ok, homeToken } = await refreshCurrentHomeToken(page);
     if (!ok || !homeToken) return null;
     const status = await browserApi(page, homeToken, "/api/auth/home/lock-status");
