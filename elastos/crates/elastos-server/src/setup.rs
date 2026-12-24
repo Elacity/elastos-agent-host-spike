@@ -16325,7 +16325,7 @@ pub(crate) mod tests {
             return;
         }
         for mask in ["077", "022", "002"] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "setup::tests::support_archive_rollback_restores_bytes_and_private_modes",
@@ -16333,11 +16333,14 @@ pub(crate) mod tests {
                     "--test-threads=1",
                 ])
                 .env(CHILD_MASK, mask)
-                .status()
+                .output()
                 .unwrap();
+            // In the output of the whole run its lines would fall between other results.
             assert!(
-                status.success(),
-                "support archive child failed for mask {mask}"
+                child.status.success(),
+                "support archive child failed for mask {mask}:\n{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
             );
         }
     }
