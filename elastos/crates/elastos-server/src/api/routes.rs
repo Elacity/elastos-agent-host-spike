@@ -5983,12 +5983,13 @@ pub(crate) mod tests {
         // The registry is held: the stop's read of the entry waits first in
         // line, and A's end, which records last, waits behind it.
         let registry = home.runtime.hold_capsule_registry_for_test().await;
-        let stopper = {
+        let mut stopper = {
             let runtime = home.runtime.clone();
             let id = run.id.clone();
-            tokio::spawn(async move { runtime.stop_capsule_by_id(&id).await.unwrap() })
+            Box::pin(async move { runtime.stop_capsule_by_id(&id).await.unwrap() })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(futures_util::poll!(&mut stopper).is_pending());
+        let stopper = tokio::spawn(stopper);
         let grants = grant_requests_of(
             home.runtime.clone(),
             home.pending_store.clone(),
@@ -7109,12 +7110,13 @@ pub(crate) mod tests {
         // The registry is held: the stop's read of the entry waits first in
         // line, and A's end, which records last, waits behind it.
         let registry = home.runtime.hold_capsule_registry_for_test().await;
-        let stopper = tokio::spawn(stop_capsule(
+        let mut stopper = Box::pin(stop_capsule(
             Extension(home.runtime.clone()),
             Path(run.id.clone()),
             axum::body::Bytes::from_static(br#"{"reason":"racing the trap"}"#),
         ));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(futures_util::poll!(&mut stopper).is_pending());
+        let stopper = tokio::spawn(stopper);
         let grants = grant_requests_of(
             home.runtime.clone(),
             home.pending_store.clone(),

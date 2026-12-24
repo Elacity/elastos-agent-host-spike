@@ -2106,6 +2106,12 @@ async fn owner_inbox_end_keeps_competing_decision_from_cancelling_without_commit
         app.clone()
             .oneshot(inbox_action_request(inbox_token.clone(), &end_action)),
     );
+    // The first answer is saved before the other one comes.
+    waits_at(&mut end, || {
+        let saved = crate::api::model_provider_egress_decision::inbox_history(dir.path());
+        serde_json::to_value(saved.unwrap()).unwrap()[0]["status"] == "ended"
+    })
+    .await;
     if let Ok(response) = tokio::time::timeout(std::time::Duration::from_millis(50), &mut end).await
     {
         let (status, body) = status_json(response.unwrap()).await;
@@ -2124,6 +2130,24 @@ async fn owner_inbox_end_keeps_competing_decision_from_cancelling_without_commit
     let history = crate::api::model_provider_egress_decision::inbox_history(dir.path()).unwrap();
     let history = serde_json::to_value(history).unwrap();
     assert_eq!(history[0]["status"], "ended");
+}
+
+/// Runs `action` until it waits at the place that `there` shows. It may not
+/// answer before. How long the way there takes is the machine's affair.
+async fn waits_at<F>(action: &mut F, there: impl Fn() -> bool)
+where
+    F: std::future::Future + Unpin,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !there() {
+            tokio::select! {
+                _ = &mut *action => panic!("the action answered before it had to wait"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the action never came to the place where it has to wait");
 }
 
 #[cfg(unix)]
@@ -2261,6 +2285,7 @@ async fn owner_end_failed_save_preserves_admission_and_saved_connection() {
                 "a failed save preserves the admitted send"
             );
         } else {
+            waits_at(&mut action, || ended.has_changed().unwrap()).await;
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(50), &mut action)
                     .await
@@ -2424,6 +2449,13 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
             } else {
                 None
             };
+            let mut ended = crate::api::hosted_egress_admission::admission_gate(
+                dir.path(),
+                "validation:openrouter",
+            )
+            .changed
+            .subscribe();
+            ended.borrow_and_update();
             let mut action = Box::pin(app.oneshot(inbox_action_request(
                 token,
                 &format!("model-egress-end:{id}"),
@@ -2436,6 +2468,7 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
                 assert!(!response.status().is_success());
                 assert_eq!(history()[0]["status"], "approved");
             } else {
+                waits_at(&mut action, || ended.has_changed().unwrap()).await;
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(50), &mut action)
                         .await
@@ -2541,6 +2574,13 @@ async fn owner_end_cancels_system_validation_while_setup_is_held() {
             ))
             .unwrap();
         let mut validation = Box::pin(app.clone().oneshot(validate));
+        waits_at(&mut validation, || {
+            gate.lock.try_write().is_err()
+                && super::super::gateway_home_system_ai_provider::hosted_setup_gate(dir.path())
+                    .try_lock_owned()
+                    .is_err()
+        })
+        .await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut validation)
                 .await
