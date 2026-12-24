@@ -3019,6 +3019,15 @@ class CliFixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds its bound"):
                 observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
             reply.read.assert_called_once_with(3)
+            # The failure names the request that Home left without an answer.
+            for late in (TimeoutError("timed out"), observer.urllib.error.URLError(TimeoutError("timed out"))):
+                opener.return_value.open.side_effect = late
+                with self.assertRaisesRegex(ValueError, "^Home did not answer /home/ within 2 s$"):
+                    observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
+            opener.return_value.open.side_effect = ConnectionRefusedError("refused")
+            with self.assertRaises(ConnectionRefusedError):
+                observer.cli_home_response("http://127.0.0.1:8090/home/", 2)
+            self.assertEqual({call.kwargs["timeout"] for call in opener.return_value.open.call_args_list}, {2})
         path = self.root / "private-home-record"
         path.write_bytes(b'{"pid":1,"pid":2}')
         path.chmod(0o600)
