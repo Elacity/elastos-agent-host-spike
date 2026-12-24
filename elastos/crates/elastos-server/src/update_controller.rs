@@ -3038,16 +3038,7 @@ fn controller_file_digest(path: &Path) -> Result<Option<String>> {
             && metadata.mode() & 0o7777 == 0o700,
         "Retained controller file is unsafe."
     );
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        digest.update(&buffer[..length]);
-    }
-    Ok(Some(hex::encode(digest.finalize())))
+    Ok(Some(crate::installed_release::program_sha256(&mut file)?))
 }
 
 #[cfg(windows)]
