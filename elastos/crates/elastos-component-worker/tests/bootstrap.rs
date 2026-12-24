@@ -39,6 +39,7 @@ async fn checked_worker_reaches_ready_without_provider_init() {
         base_path: "planted-private-config".into(),
         ..Default::default()
     };
+    let _start = STARTS.read().await;
     let worker = ProviderBridge::spawn_path_allow(
         "elastos-component-worker",
         &authority,
@@ -64,6 +65,7 @@ async fn checked_worker_replacement_is_refused() {
         "reason":"replacement plant", "capabilities":[], "audit_events":[], "rights":[]
     }))
     .unwrap();
+    let _start = STARTS.read().await;
     assert!(ProviderBridge::spawn_path_allow(
         "elastos-component-worker",
         &authority,
@@ -75,7 +77,13 @@ async fn checked_worker_replacement_is_refused() {
     .is_err());
 }
 
-fn spawn_fixture(command: &mut tokio::process::Command) -> tokio::process::Child {
+/// Read while a child starts: until it runs its own program it holds a copy of
+/// every pipe of this process. Written while a test closes the end of a pipe
+/// whose loss it is about. The other side sees that with the last copy.
+static STARTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn spawn_fixture(command: &mut tokio::process::Command) -> tokio::process::Child {
+    let _start = STARTS.read().await;
     // Test-only: macOS sets FD_CLOEXEC after pipe(), so a child spawned
     // concurrently in that gap can inherit another test's pipe ends; that
     // sibling then never sees end-of-file on its stdin. Serializing only the
@@ -133,7 +141,8 @@ async fn ready_binary(
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()),
-    );
+    )
+    .await;
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     input
@@ -270,6 +279,7 @@ async fn confined_worker(
         "reason":"isolated worker load", "capabilities":[], "audit_events":[], "rights":[]
     }))
     .unwrap();
+    let _start = STARTS.read().await;
     let worker = ProviderBridge::spawn_path_allow(
         "elastos-component-worker",
         &authority,
@@ -1079,7 +1089,9 @@ async fn confined_v2_lifecycle() {
         // dropped. Close the real pipe once Loaded is in, then send Run.
         if case == "broken_pipe" {
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                let no_start = STARTS.write().await;
                 loaded_then(&mut channel, 2, case, |channel| channel.close_stdout()).await;
+                drop(no_start);
                 let status = *exit.wait_for(Option::is_some).await.unwrap();
                 assert_ne!(status, Some(0), "{case} exit {status:?}");
             })
@@ -1153,6 +1165,7 @@ async fn worker_loses_pipe_while_home_lives() {
             if stops {
                 write_load(&mut input, stop).await;
             }
+            let _no_start = STARTS.write().await;
             drop(input);
         })
         .await;
@@ -1254,7 +1267,8 @@ async fn kill_home(test: &str) {
                 .env("TMPDIR", data.path())
                 .env(CASE, case)
                 .stdout(std::process::Stdio::piped()),
-        );
+        )
+        .await;
         let mut lines = BufReader::new(home.stdout.take().unwrap()).lines();
         let pid: libc::pid_t = timeout(Duration::from_secs(10), async {
             loop {
