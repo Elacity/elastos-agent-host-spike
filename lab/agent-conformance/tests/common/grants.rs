@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path};
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, &'static str>;
 type HttpResult<T> = std::result::Result<T, Cow<'static, str>>;
+
+/// The request was sent, and its bound ended before the Runtime's answer was here.
+const UNANSWERED: &str = "fixture HTTP response exceeded its bound";
 
 pub struct Fixture {
     deny_reason: String,
@@ -784,8 +787,22 @@ impl Controller {
         Ok(())
     }
 
+    /// One look at the pending list between two others. A look that the Runtime
+    /// did not answer in time says nothing about the list, so the caller looks
+    /// again. The bound over the whole run still ends a Runtime that stays silent.
+    fn look_at_pending(&self) -> Result<Option<Value>> {
+        match self.shell_json("GET", "/api/capability/pending", &Value::Null) {
+            Err(reason) if reason == UNANSWERED => Ok(None),
+            answer => answer
+                .map(Some)
+                .map_err(|reason| self.report_http_error(reason)),
+        }
+    }
+
     pub fn poll(&mut self, running: &mut RunningInstances<'_>) -> Result<()> {
-        let response = self.pending()?;
+        let Some(response) = self.look_at_pending()? else {
+            return Ok(());
+        };
         let pending = response["requests"]
             .as_array()
             .ok_or("pending response requires a request list")?;
@@ -1970,14 +1987,17 @@ fn http(
         let remaining = bound
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())
-            .ok_or("fixture HTTP response exceeded its bound")?;
+            .ok_or(UNANSWERED)?;
         stream
             .set_read_timeout(Some(remaining))
             .map_err(|_| "could not bound fixture read")?;
         let mut chunk = [0; 4096];
         let size = stream
             .read(&mut chunk)
-            .map_err(|_| "fixture response read failed")?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => UNANSWERED,
+                _ => "fixture response read failed",
+            })?;
         if size == 0 {
             break;
         }
@@ -2057,6 +2077,8 @@ fn response_json(bytes: &[u8]) -> HttpResult<FixtureResponse> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn fixture() -> Fixture {
         Fixture::parse(r#"{"deny_reason":"fixture denial","grants":[{"resource":"localhost://Public/test/one","action":"read","reason":"test read","duration":"once"}]}"#).unwrap()
@@ -2469,14 +2491,17 @@ mod tests {
         .into_bytes()
     }
 
-    fn serve_frames(frames: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<()>) {
+    /// Answers until every frame is sent, or until `over` says that no more requests come.
+    fn serve_frames(
+        frames: Vec<Vec<u8>>,
+        over: Arc<AtomicBool>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
             let started = Instant::now();
             let mut index = 0;
-            let mut last = Instant::now();
             while index < frames.len() && started.elapsed() < Duration::from_secs(3) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -2489,10 +2514,9 @@ mod tests {
                         let _ = stream.write_all(&frames[index]);
                         let _ = stream.shutdown(std::net::Shutdown::Write);
                         index += 1;
-                        last = Instant::now();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if index > 0 && last.elapsed() > Duration::from_millis(200) {
+                        if over.load(Ordering::Acquire) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -2505,8 +2529,10 @@ mod tests {
     }
 
     fn with_frames(frames: Vec<Vec<u8>>, check: impl FnOnce(u16)) {
-        let (port, handle) = serve_frames(frames);
+        let over = Arc::new(AtomicBool::new(false));
+        let (port, handle) = serve_frames(frames, over.clone());
         check(port);
+        over.store(true, Ordering::Release);
         handle.join().expect("scripted fixture response");
     }
 
@@ -3183,6 +3209,31 @@ mod tests {
         let result = controller.poll(&mut running);
         server.join().unwrap();
         result
+    }
+
+    #[test]
+    fn an_unanswered_look_at_the_pending_list_is_taken_again() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let controller = idle_controller(port);
+        // The system accepts the connection, and nobody answers on it.
+        assert_eq!(controller.look_at_pending(), Ok(None));
+        drop(listener.accept().unwrap());
+        let refused = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 8192]);
+        });
+        assert!(
+            controller.look_at_pending().is_err(),
+            "an ended connection is no silence"
+        );
+        refused.join().unwrap();
+        let (port, server) = serve_pending(Vec::new());
+        assert_eq!(
+            idle_controller(port).look_at_pending(),
+            Ok(Some(json!({"requests": []})))
+        );
+        server.join().unwrap();
     }
 
     #[test]
