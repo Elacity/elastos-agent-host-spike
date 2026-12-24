@@ -17,7 +17,7 @@ pub struct Operator<'a> {
 /// numbers lie below the ones that Linux (from 32768) and macOS (from 49152)
 /// give out by themselves. The bound UDP socket of the same number shows other
 /// runs on this machine that it is taken; scripts/fixture_port.py does the same.
-fn own_port() -> std::io::Result<(u16, UdpSocket)> {
+pub fn own_port() -> std::io::Result<(u16, UdpSocket)> {
     const FIRST: u16 = 20000;
     const COUNT: u16 = 32768 - FIRST;
     // The system's own choice is only the place where the search begins.
@@ -175,21 +175,4 @@ fn health_is_ok(port: u16) -> bool {
         }
         Err(_) => false,
     }
-}
-
-#[test]
-fn an_operators_port_stays_its_own() {
-    let (port, taken) = own_port().unwrap();
-    assert!(
-        port < 32768,
-        "the system gives higher numbers to any program"
-    );
-    // The Runtime takes it, stops, and takes it again. Another run sees that it is taken.
-    for _ in 0..2 {
-        drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
-        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
-    }
-    let (next, _) = own_port().unwrap();
-    assert_ne!(next, port);
-    drop(taken);
 }

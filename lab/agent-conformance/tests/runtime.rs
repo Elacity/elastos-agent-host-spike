@@ -549,3 +549,20 @@ fn cleanup_root_selection_finds_other_groups() {
     first.finish().unwrap();
     second.finish().unwrap();
 }
+
+#[test]
+fn an_operators_port_stays_its_own() {
+    let (port, taken) = common::operator::own_port().unwrap();
+    assert!(
+        port < 32768,
+        "the system gives higher numbers to any program"
+    );
+    // The Runtime takes it, stops, and takes it again. Another run sees that it is taken.
+    for _ in 0..2 {
+        drop(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap());
+        assert!(std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+    let (next, _) = common::operator::own_port().unwrap();
+    assert_ne!(next, port);
+    drop(taken);
+}
