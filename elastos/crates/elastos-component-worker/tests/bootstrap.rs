@@ -996,10 +996,11 @@ async fn read_message(channel: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<
 #[tokio::test]
 async fn confined_v2_app_calls_home() {
     use serde_json::json;
+    // Compiled first: a worker waits five seconds for its load and then ends.
+    let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
-    let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     let run = async {
         let run = run_app(&mut channel, 2, &program, &made).await;
         send_app(&mut channel, &start_message()).await;
