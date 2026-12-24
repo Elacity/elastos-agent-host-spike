@@ -94,7 +94,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1445` | Yes |
 | UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:405` | Yes |
-| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2211` | Yes |
+| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2212` | Yes |
 | UPG-1 restores the previous release after a failed candidate start | wired `auto_rollback_failed_generation` at `elastos/crates/elastos-server/src/update.rs:2189` | Yes for controller-managed updates |
 | CC-1 scaffolds a Bus v2 project | wired `init_bus2_capsule_in` at `elastos/crates/elastos-server/src/init_cmd.rs:8` | Yes |
 | CC-2 builds a clean bundle and computes its CID | wired `assemble_clean_bundle` at `elastos/crates/elastos-server/src/build_cmd.rs:291` | Yes. Host path check at `build_cmd.rs:413`. |
