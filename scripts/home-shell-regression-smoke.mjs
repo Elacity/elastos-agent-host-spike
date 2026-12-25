@@ -646,10 +646,6 @@ assert(
   shellCore.shellState.shellLayoutState.taskbar,
 );
 
-const peopleStyle = readFileSync(
-  new URL("../capsules/people/browser/style.css", import.meta.url),
-  "utf8",
-);
 const chatStyle = readFileSync(
   new URL("../capsules/chat-room/browser/style.css", import.meta.url),
   "utf8",
@@ -658,7 +654,7 @@ const inboxSource = readFileSync(
   new URL("../capsules/inbox/browser/index.html", import.meta.url),
   "utf8",
 );
-const collaborationChromeSources = [peopleStyle, chatStyle, inboxSource].join("\n");
+const collaborationChromeSources = [chatStyle, inboxSource].join("\n");
 const browserStyle = readFileSync(
   new URL("../capsules/browser/browser/style.css", import.meta.url),
   "utf8",
@@ -1008,7 +1004,7 @@ assert(
     ["hosted_route_decision", "external-http-request:model-egress-1", "model-egress-approve:model-egress-1", "Hosted model access request"],
     ["capability_request", "capability-request:1", "capability-approve-request:1", "Capability request"],
     ["inspect_action_request", "inspect-action-request:1", "inspect-approve-request:1", "Runtime action request"],
-    ["external_http_request", "external-http-request:price-1", "wallet-price-http-approve:price-1", "Internet access request"],
+    ["external_http_request", "external-http-request:price-1", "wallet-price-http-approve:price-1", "Web access request"],
     ["contact_request", "contact-request:1", "contact-accept-request:1", "Contact request"],
     ["room_access_request", "room-access-request:1", "room-approve-request:1", "Room access request"],
     ["service_access_request", "service-access-request:1", "service-approve-request:1", "Service access request"],
@@ -1046,10 +1042,6 @@ assert(
   }
 }
 
-assert(
-  peopleStyle.includes("padding: var(--window-chrome-safe-top, 52px) 12px 16px;"),
-  "People unified-sidebar must reserve the Home safe-top inset in its sidebar column",
-);
 assert(
   !chatStyle.includes("window-chrome-safe-top"),
   "Chat still reserves host titlebar space inside the capsule",
@@ -1228,6 +1220,14 @@ const restored = shellWindows.normalizeRestorableSession(summary, {
     { target: "missing-target" },
   ],
 });
+
+const updatedSession = shellWindows.normalizeRestorableSession(
+  { ...summary, targets: summary.targets.map((target) => (
+    target.target === "people" ? { ...target, route: "", attach_kind: "component" } : target)) },
+  { root_shell: "home-gui", windows: [{ target: "people", active: true, x: 10, y: 10 }, { target: "inbox", x: 30, y: 30 }] },
+);
+assert(updatedSession.length === 1 && updatedSession[0].target === "inbox",
+  "a window that People had before the update came back over Home", updatedSession);
 
 const restoredWithHomeAgent = shellWindows.normalizeRestorableSession(
   {
@@ -2326,8 +2326,7 @@ assert(ownedAssistant.window_policy === "single", "canonical Assistant declares 
 console.log("[home-shell-regression] single-window consumers: 6 PASS");
 const hybridContentQueries = {
   "chat-room": { conversation_id: "conversation:fixture-one" },
-  // Documents is a typed frame, covered by documents_launch_reads_selected_text_and_refuses_other_file.
-  "archive-manager": { objectUri: "localhost://fixture/Documents/one.zip" },
+  // Documents and Archive are typed frames without a window of the desktop.
   "gba-emulator": { objectUri: "localhost://fixture/Documents/one.gba" },
 };
 const hybridTargets = ["browser", "library", ...Object.keys(hybridContentQueries)].map((target) => {
@@ -2485,12 +2484,12 @@ shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
 await shellWindows.attachAuthorizedTarget({
   target: "library", title: "Library", attach_kind: "iframe", launch_status: "launched",
-  route: "/apps/library/?mode=archive-open&returnTarget=archive-manager#home_token=archive-picker",
+  route: "/apps/library/?mode=attach&returnTarget=browser#home_token=attach-picker",
 });
 await openHybrid("library");
 assert(shellCore.shellState.windows.size === 2,
   "Library default Open reused the only picker instead of creating browse");
-console.log("[home-shell-regression] hybrid consumers: 5 PASS");
+console.log("[home-shell-regression] hybrid consumers: 4 PASS");
 for (const mode of ["attach", "archive-open", "archive-create"]) {
   await shellWindows.attachAuthorizedTarget({
     target: "library", title: "Library", attach_kind: "iframe", launch_status: "launched",
@@ -2657,9 +2656,9 @@ for (const action of ["open-desktop-object", "open-desktop-object-new-window"]) 
 // Own File menus share the same bounded policy-derived blank-window command.
 shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
-await openHybrid("archive-manager");
+await openHybrid("gba-emulator");
 const menuEntry = [...shellCore.shellState.windows.values()][0];
-const menuTarget = hybridTargets.find((target) => target.target === "archive-manager");
+const menuTarget = hybridTargets.find((target) => target.target === "gba-emulator");
 const renderedMenus = () => document.querySelector("#toolbar-menubar").children;
 const renderedRows = () => renderedMenus().flatMap((menu) => menu.children[1].children);
 const blankRows = () => renderedRows().filter((row) => row.textContent === "New Window");
@@ -2690,7 +2689,7 @@ for (const policy of ["single", "multiple", undefined]) {
   ] }]);
   assert(blankRows().length === (policy ? 0 : 1), `${policy || "absent"}: reserved blank command visibility drifted`);
   assert(renderedRows().some((row) => row.textContent === "Open selected"), "Capsule-owned selected command was removed");
-  assert(shellWindows.supportsMenuNewWindow("archive-manager") === !policy, "Policy generic command support disagrees with menu");
+  assert(shellWindows.supportsMenuNewWindow("gba-emulator") === !policy, "Policy generic command support disagrees with menu");
 }
 menuTarget.window_policy = "hybrid";
 
@@ -2730,7 +2729,7 @@ const inventory = readdirSync(new URL("../capsules/", import.meta.url)).flatMap(
   return existsSync(path) ? [JSON.parse(readFileSync(path, "utf8"))] : [];
 });
 assert(inventory.length === 39, "Update the exact capsule role/policy inventory when membership changes");
-for (const [policy, count] of [["single", 12], ["hybrid", 6], ["multiple", 2]]) {
+for (const [policy, count] of [["single", 13], ["hybrid", 5], ["multiple", 2]]) {
   assert(inventory.filter((manifest) => manifest.window_policy === policy).length === count, `${policy} inventory drift`);
 }
 for (const [role, count] of [["provider", 14], ["content", 2], ["shell", 2]]) {
@@ -2778,14 +2777,13 @@ const navigationHost = vm.createContext({ window: hostWindow, URL, URLSearchPara
 });
 vm.runInContext(["hasExactMessageKeys", "homeLaunchTokenFromRoute", "homeMessageContext", "postToActiveShell", "relayHomeNavigation"]
   .map((name) => navigationFunction(hostSource, name)).join("\n"), navigationHost);
-// Four consumers share this exact transport. Each owns two independent windows;
+// Three consumers share this exact transport. Each owns two independent windows;
 // only the real settled selection in the first may change its restore selector.
 shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
 const consumerEntries = new Map();
 const startingQueries = {
   library: { uri: "localhost://Users/fixture/Documents/A" },
-  "archive-manager": { objectUri: "localhost://Users/fixture/Documents/A.zip" },
   "gba-emulator": { capsule: "gba-ucity" },
   "chat-room": { conversation_id: "direct:sha256:conversation-a" },
 };
@@ -2864,14 +2862,14 @@ await openHybrid("library", { query: { mode: "attach", returnTarget: "chat-room"
 const pickerEntry = [...shellCore.shellState.windows.values()].at(-1);
 assert(!shellWindows.probeHomeNavigation(pickerEntry), "Picker acquired a restore hint channel");
 const consumerSnapshot = shellWindows.snapshotBrowserSession();
-assert(consumerSnapshot.windows.length === 8, "Picker entered persistent restore state");
+assert(consumerSnapshot.windows.length === 6, "Picker entered persistent restore state");
 const launchStart = restoredBrowserLaunches.length;
 shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
 shellCore.shellState.homeBrowserState.session = { ...consumerSnapshot, browser_context_id: shellCore.shellState.browserContextId };
 await shellWindows.restoreShellSession();
 const freshConsumers = [...shellCore.shellState.windows.values()];
-assert(freshConsumers.length === 8 && restoredBrowserLaunches.length === launchStart + 8,
+assert(freshConsumers.length === 6 && restoredBrowserLaunches.length === launchStart + 6,
   "Consumer windows must restore independently through fresh Runtime launches");
 assert(freshConsumers.every(entry => !oldConsumerTokens.includes(new URL(entry.node.querySelector(".window-frame").dataset.route, window.location.href).hash)),
   "A consumer reused its prior launch authority");

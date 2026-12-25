@@ -62,7 +62,9 @@ from this document after a local history reconstruction.
 - Profile updates use a bounded signed revision chain. Replays are idempotent;
   rollback, conflict, gaps, wrong Profile, and unauthorized signers fail.
 - Bilateral removal uses a signed pair-scoped revocation. Both sides retain an
-  honest visible state and readable history under Chat's declared policy.
+  honest visible state and readable history under Chat's declared policy. It
+  also ends the requests its signer sent before it, on both sides, so an answer
+  to one of them does not make the pair contacts again.
 - Recovery carries the Profile authority and signed contact store. A restored
   Profile keeps its Profile DID and authorizes the new endpoint through the
   normal signed update path.
@@ -174,3 +176,7 @@ For the complete fixture-owned product proof, use
 `scripts/home-two-runtime-acceptance.mjs` with fresh fixture configuration. Do
 not run it against normal localhost or the public seed unless the task
 explicitly authorizes those installations and data roots.
+
+The People steps of that script still use the web page that People was. Path 17
+of `scripts/v3-acceptance` adds, accepts, renames and removes a contact in the
+installed People app, also across a restart and in Home's page in a browser.

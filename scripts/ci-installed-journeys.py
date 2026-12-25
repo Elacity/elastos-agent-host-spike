@@ -1232,6 +1232,20 @@ class FiniteRuntime:
         return record
 
 
+def finite_actions_valid(actions, crash_rounds):
+    """The one order of stages. The journey says how many turns its crash check began.
+    An earlier one had ended by itself, before or after its engine was looked up; the
+    last one was running when its engine was crashed."""
+    before = ["engine_running", "engine_stopped", "engine_running", "idle_stopped", "engine_running"]
+    crash = ["engine_running", "crash_engine", "engine_stopped"]
+    if type(crash_rounds) is not int or not 1 <= crash_rounds <= 3:
+        return False
+    orders = [before]
+    for _ in range(crash_rounds - 1):
+        orders = [order + ended for order in orders for ended in (crash[:1], crash)]
+    return actions in [order + crash + ["engine_running"] for order in orders]
+
+
 def finite_receipt_valid(row, gib):
     """One acceptance predicate for the uploaded finite-memory receipts."""
     if not isinstance(row, dict) or type(gib) is not int or gib not in (1, 4):
@@ -1298,9 +1312,7 @@ def finite_receipt_valid(row, gib):
     return (all(row.get("results", {}).get(name) == "passed" for name in
                 ("model_busy", "model_stop", "model_stop_recovery", "model_idle_release", "model_idle_recovery",
                  "model_engine_crash", "model_crash_recovery", "finite_home_recovery"))
-            and [value.get("action") for value in finite.get("actions", [])] ==
-                ["engine_running", "engine_stopped", "engine_running", "idle_stopped", "engine_running",
-                 "engine_running", "crash_engine", "engine_stopped", "engine_running"])
+            and finite_actions_valid([value.get("action") for value in actions], row.get("crash_rounds")))
 
 
 def digest(path):
@@ -1447,7 +1459,8 @@ def process_counts(rows):
             for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
 
 
-def cleanup_runtime(child, data, allow_group=True):
+def cleanup_runtime(child, data, allow_group=True, ended=0):
+    """Stop the Home and see how it stopped. `ended` is the exit code to expect."""
     try:
         known = owned_processes(process_rows(), child.pid, data)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1469,13 +1482,21 @@ def cleanup_runtime(child, data, allow_group=True):
             except ProcessLookupError:
                 pass
     signal_runtime_group(signal.SIGTERM)
+    # A Home that only ends by force did not stop when it was asked to. Home has
+    # the same 15 seconds for itself and then kills its own group, so the wait can
+    # end first: the exit code tells.
+    outcome = {"status": "passed", "forced": False}
     try:
-        child.wait(timeout=15)
+        code = child.wait(timeout=15)
+        if code != ended:
+            outcome = {"status": "failed", "forced": code == -signal.SIGKILL,
+                       "reason": f"Home did not end cleanly: exit code {code}"}
     except subprocess.TimeoutExpired:
+        outcome = {"status": "failed", "forced": True, "reason": "Home did not end by itself within 15 seconds"}
         signal_runtime_group(signal.SIGKILL)
         child.wait(timeout=5)
     if known is None:
-        return {"status": "failed", "reason": "process census unavailable", "before": before}
+        return {**outcome, "status": "failed", "reason": "process census unavailable", "before": before}
 
     def survivors():
         rows = process_rows()
@@ -1502,8 +1523,9 @@ def cleanup_runtime(child, data, allow_group=True):
         while remaining and time.monotonic() < deadline:
             time.sleep(.1)
             remaining = survivors()
-    return {"status": "passed" if not remaining else "failed",
-            "before": before, "after": process_counts(remaining)}
+    if remaining:
+        outcome["status"] = "failed"
+    return {**outcome, "before": before, "after": process_counts(remaining)}
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -1674,6 +1696,10 @@ class RepairRuntime:
         # The journey reader waits 25 s, so this inner deadline stays shorter.
         deadline = time.monotonic() + 20
         changed = False
+        # Only the engine of this turn may count for the Stop that follows.
+        for fd in self.engine_fds.values():
+            os.close(fd)
+        self.engine_fds = {}
         while time.monotonic() < deadline and not self.stop.is_set():
             rows = owned_processes(process_rows(), self.pid, self.data)
             if any(row["role"] == "guard" for row in rows.values()):
@@ -1781,7 +1807,7 @@ class RepairRuntime:
         # Popen is the direct reap owner. Only this installed Runtime is killed.
         self.child.kill()
         self.child.wait(timeout=5)
-        cleanup = cleanup_runtime(self.child, self.data)
+        cleanup = cleanup_runtime(self.child, self.data, ended=-signal.SIGKILL)
         if cleanup["status"] != "passed":
             raise RuntimeError("repair journey interrupted Home cleanup failed")
         fd = os.open(weights, os.O_RDONLY | os.O_NOFOLLOW)
@@ -1819,10 +1845,12 @@ class RepairRuntime:
                     continue
                 if (not isinstance(request, dict) or set(request) != {"id", "action"}
                         or type(request["id"]) is not int or request["id"] != previous + 1
-                        or len(self.record["actions"]) >= 4):
+                        or len(self.record["actions"]) >= 5):
                     raise RuntimeError("repair journey control binding differs")
-                action = request["action"]
-                if action not in ("engine_running", "engine_stopped", "restart_get") or action in self.record["actions"]:
+                action, before = request["action"], self.record["actions"]
+                # Each turn begun for Stop looks up its own engine, three at most.
+                again = action == "engine_running" and before in (["engine_running"], ["engine_running"] * 2)
+                if action not in ("engine_running", "engine_stopped", "restart_get") or action in before and not again:
                     raise RuntimeError("repair journey control action differs")
                 phase = "stage_" + action
                 response = getattr(self, action)()
@@ -2014,12 +2042,11 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                 box = BOX["BoxObserver"](child, data, record["installed_engine"]["executable_sha256"].removeprefix("sha256:"),
                                          provider_sha, roles=(BOX["ENGINE"],) if finite else (BOX["ENGINE"], BOX["PROVIDER"]),
                                          done=done)
-                if not finite and not repair:
-                    ui_environment = dict(environment, CI_ENGINE_BOX_DONE=str(done))
+                ui_environment = dict(environment, CI_ENGINE_BOX_DONE=str(done))
             try:
                 with observer, box or nullcontext():
                     if finite:
-                        browser_owner = subprocess.Popen(command, env=environment)
+                        browser_owner = subprocess.Popen(command, env=ui_environment)
                         finite.outside.append(browser_owner.pid)
                         try:
                             deadline = time.monotonic() + 1500
@@ -2049,6 +2076,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             subprocess.run([*command, "--home-only"], env=environment, check=True)
         ui = json.loads((evidence / "home-journey.json").read_text())
         record["results"].update(ui["results"])
+        if memory_gib == 4:
+            record["crash_rounds"] = ui.get("crash_rounds")
         if repair:
             fixture = json.loads((evidence / "package.json").read_text())
             record["model_repair"] = {**ui["model_repair"], **repair_runtime.record,
@@ -2113,6 +2142,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             record["process_cleanup"]["holder"] = holder_cleanup
             if holder_cleanup["status"] != "passed":
                 record["process_cleanup"]["status"] = "failed"
+                if "reason" in holder_cleanup:
+                    record["process_cleanup"].setdefault("reason", "package holder: " + holder_cleanup["reason"])
         record["results"]["process_cleanup"] = record["process_cleanup"]["status"]
         record["disk_after"] = disk_observation(data)
         record["results"]["disk_reserve"] = ("passed" if record["disk_after"]["available_bytes"] >= DISK_RESERVE_BYTES else "failed")
@@ -2135,7 +2166,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
 
     if record["process_cleanup"]["status"] != "passed":
-        raise RuntimeError("installed journey left owned processes running")
+        raise RuntimeError(record["process_cleanup"].get("reason", "installed journey left owned processes running"))
     if not model and record["results"]["engine_absent_refusal"] != "passed":
         raise RuntimeError("installed engine-absence refusal proof is incomplete")
     if carrier and record["results"]["carrier_get"] != "passed":
@@ -2202,7 +2233,7 @@ def installed_message_identity(data, repo=None):
     capsules = data / "receipts/source-home-capsules.json"
     assert receipt["source_home_capsule_metadata_receipt_sha256"] == "sha256:" + digest(capsules)
     manifest = json.loads((data / "components.json").read_text())
-    for name in ("home", "home-gui", "people", "inbox", "chat-room"):
+    for name in ("home", "home-gui", "inbox", "chat-room"):
         entry = manifest["capsules"][name]
         installed = data / "capsules" / name
         assert "sha256:" + digest(installed / entry["entrypoint"]) == entry["entrypoint_sha256"]
@@ -2858,7 +2889,8 @@ def certificate_spki_sha256(certificate):
     return hashlib.sha256(der).hexdigest()
 
 
-MESSAGE_CAPSULES = ("home", "home-gui", "people", "inbox", "chat-room", "system")
+# People is left out: it runs in an app worker, which this small Home does not have. Path 17 of the acceptance tests uses it.
+MESSAGE_CAPSULES = ("home", "home-gui", "inbox", "chat-room", "system")
 
 
 def stage_runtime_input(source, destination):
@@ -2970,7 +3002,7 @@ def two_home_message_matrix(arguments, platform=sys.platform):
                     print(json.dumps({key: record.get(key) for key in (
                         "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                         "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
-                        "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "browser_failure",
+                        "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "stage", "browser_failure",
                         "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
                     if result.returncode == 0:
                         assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"

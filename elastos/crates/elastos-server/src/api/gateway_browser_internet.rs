@@ -15,6 +15,8 @@ pub(super) const CONSENT_TEXT: &str =
 const RECORD: &str = "browser-internet.json";
 const TOKEN: &str = "browser-internet-token.json";
 const REQUEST_TTL: u64 = 1800;
+/// Stands where a record names the person who turned Browser off, when nobody did.
+const ENDED: &str = "";
 const SHARED_OFF: &str = "browser-internet-turn-off:shared";
 const SHARED_OFF_RETRY: &str = "browser-internet-turn-off:shared-retry";
 
@@ -88,6 +90,8 @@ impl InternetOwner {
 struct Instance {
     principal_id: String,
     session_id: String,
+    grant_id: String,
+    proof_binding_id: Option<String>,
     cancel: watch::Sender<bool>,
     copies: Arc<watch::Sender<usize>>,
 }
@@ -132,7 +136,6 @@ impl BrowserInternetService {
 #[derive(Clone)]
 pub(super) struct BrowserInternetEffect {
     pub(super) fence: DispatchFence,
-    #[cfg(unix)]
     pub(super) cancelled: watch::Receiver<bool>,
     #[cfg(unix)]
     copies: Arc<watch::Sender<usize>>,
@@ -283,6 +286,12 @@ pub(super) fn revoked(data: &FsPath) -> bool {
 fn save(data: &FsPath, record: &Consent) -> anyhow::Result<()> {
     crate::auth::atomic_write(&data.join(RECORD), &serde_json::to_vec(record)?)
 }
+fn save_token(data: &FsPath, token: &CapabilityToken) -> anyhow::Result<()> {
+    crate::auth::atomic_write(
+        &data.join(TOKEN),
+        &serde_json::to_vec(&token.to_base64().map_err(anyhow::Error::msg)?)?,
+    )
+}
 fn requested() -> Consent {
     let at = now_ts();
     Consent::Requested {
@@ -412,10 +421,7 @@ pub(super) async fn answer(
         TokenConstraints::default(),
         None,
     );
-    crate::auth::atomic_write(
-        &state.data_dir.join(TOKEN),
-        &serde_json::to_vec(&capability.to_base64().map_err(anyhow::Error::msg)?)?,
-    )?;
+    save_token(&state.data_dir, &capability)?;
     let granted = Consent::Granted {
         request_id: Some(id.into()),
         token_id: capability.id().to_string(),
@@ -430,7 +436,7 @@ pub(super) async fn answer(
     Ok("Browser can open websites. Allowed with your passkey.".into())
 }
 
-pub(super) fn notification(
+pub(super) async fn notification(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> Option<HomeNotificationEntrySummary> {
@@ -514,9 +520,21 @@ pub(super) fn notification(
                 ..Default::default()
             });
         }
-        Consent::Granted { at, token_id, .. } => (
+        Consent::Granted {
+            at,
+            token_id,
+            owner,
+            ..
+        } => (
             *at,
-            "Browser can open websites. Allowed with your passkey.",
+            // Inbox adds the date of the answer to the last sentence.
+            match check_for_words(state, token_id, owner).await {
+                Ok(()) => "Browser can open websites. Allowed with your passkey.",
+                Err(error) if error.is::<crate::saved_permission::UpdateFinishing>() => {
+                    "Browser opens websites again when the update finishes. Allowed with your passkey."
+                }
+                Err(_) => "Browser cannot open websites, because this permission ended. Turn it off, then allow it again. Allowed with your passkey.",
+            },
             format!("browser-internet-turn-off:{token_id}"),
         ),
         Consent::Refused { at, .. } => (
@@ -524,7 +542,11 @@ pub(super) fn notification(
             "Browser cannot open websites. Not allowed.",
             "browser-internet-request".into(),
         ),
-        Consent::Revoked { at, token_id, .. } => {
+        Consent::Revoked {
+            at,
+            token_id,
+            by_principal_id,
+        } => {
             let action_id = if state
                 .browser_internet
                 .activity
@@ -538,7 +560,12 @@ pub(super) fn notification(
             } else {
                 "browser-internet-request".into()
             };
-            (*at, "Browser cannot open websites. Turned off.", action_id)
+            let body = if by_principal_id == ENDED {
+                "Browser cannot open websites. The permission ended."
+            } else {
+                "Browser cannot open websites. Turned off."
+            };
+            (*at, body, action_id)
         }
     };
     Some(decision(at, body, action_id))
@@ -565,6 +592,64 @@ fn decision(at: u64, body: &str, action_id: String) -> HomeNotificationEntrySumm
         }),
         ..Default::default()
     }
+}
+
+/// What the words say about a given permission. It makes the checks of `effect`, saves nothing
+/// and records nothing; `effect` decides about access.
+async fn check_for_words(
+    state: &GatewayState,
+    token_id: &str,
+    owner: &InternetOwner,
+) -> anyhow::Result<()> {
+    owner.validate(&state.data_dir)?;
+    let manager = state.browser_internet.capability_manager()?;
+    let encoded: String = read_json(&state.data_dir.join(TOKEN))?
+        .ok_or_else(|| anyhow::anyhow!("Browser internet capability is missing"))?;
+    let token = CapabilityToken::from_base64(&encoded).map_err(anyhow::Error::msg)?;
+    // A token of the earlier form is renewed whatever id the record has.
+    anyhow::ensure!(
+        token.version() == 1 || token.id().to_string() == token_id,
+        "Browser internet grant has changed"
+    );
+    crate::saved_permission::check_for_words(
+        &state.data_dir,
+        &manager,
+        &token,
+        &owner.principal_id,
+        Action::Execute,
+        &ResourceId::new(RESOURCE),
+    )
+    .await
+}
+
+/// A current token for the saved permission, when it has the earlier form and its owner may
+/// still give it. The two files can disagree after a stop between them, so the ids are not
+/// compared here: the token itself names the person and what it allows.
+async fn renew(
+    state: &GatewayState,
+    owner: &InternetOwner,
+) -> anyhow::Result<Option<CapabilityToken>> {
+    let Some(manager) = state.browser_internet.manager.as_ref() else {
+        return Ok(None);
+    };
+    let Ok(Some(encoded)) = read_json::<String>(&state.data_dir.join(TOKEN)) else {
+        return Ok(None);
+    };
+    let Ok(token) = CapabilityToken::from_base64(&encoded) else {
+        return Ok(None);
+    };
+    if owner.validate(&state.data_dir).is_err() {
+        return Ok(None);
+    }
+    Ok(crate::saved_permission::renew(
+        &state.data_dir,
+        manager,
+        &token,
+        &owner.principal_id,
+        Action::Execute,
+        &ResourceId::new(RESOURCE),
+    )
+    .await?)
 }
 
 pub(super) async fn effect_for_authority(
@@ -604,11 +689,26 @@ pub(super) async fn effect(
         record = Some(pending);
     }
     let Some(Consent::Granted {
-        token_id, owner, ..
+        request_id,
+        mut token_id,
+        owner,
+        at,
     }) = record
     else {
         anyhow::bail!("Browser internet permission is required");
     };
+    if let Some(renewed) = renew(state, &owner).await? {
+        token_id = renewed.id().to_string();
+        let record = Consent::Granted {
+            request_id,
+            token_id: token_id.clone(),
+            owner: owner.clone(),
+            at,
+        };
+        // The record first: until the token follows, the next read renews again.
+        save(&state.data_dir, &record)?;
+        save_token(&state.data_dir, &renewed)?;
+    }
     let checked = async {
         owner.validate(&state.data_dir)?;
         let manager = state
@@ -638,13 +738,7 @@ pub(super) async fn effect(
     let (manager, token) = match checked {
         Ok(valid) => valid,
         Err(error) => {
-            stop_browser(
-                state,
-                &mut activity,
-                Some(&token_id),
-                Some(&owner.principal_id),
-            )
-            .await?;
+            stop_browser(state, &mut activity, Some(&token_id), Some(ENDED)).await?;
             return Err(error);
         }
     };
@@ -691,9 +785,14 @@ pub(super) async fn effect(
     }
     let live = live.as_mut().unwrap();
     live.instances.retain(|_, instance| {
-        let active =
-            crate::auth::load_active_session_grant(&state.data_dir, &instance.session_id, now_ts())
-                .is_ok();
+        let active = crate::api::gateway::ensure_live_session_grant(
+            &state.data_dir,
+            &instance.session_id,
+            &instance.principal_id,
+            &instance.grant_id,
+            instance.proof_binding_id.as_deref(),
+        )
+        .is_ok();
         if !active {
             instance.cancel.send_replace(true);
         }
@@ -715,6 +814,8 @@ pub(super) async fn effect(
         .or_insert_with(|| Instance {
             principal_id: context.principal_id().to_string(),
             session_id: context.session_id.clone(),
+            grant_id: context.grant_id().to_string(),
+            proof_binding_id: context.proof_binding_id().map(ToString::to_string),
             cancel: watch::channel(false).0,
             copies: Arc::new(watch::channel(0).0),
         });
@@ -726,11 +827,11 @@ pub(super) async fn effect(
     );
     let cancelled = instance.cancel.subscribe();
     let stopped = cancelled.clone();
-    #[cfg(windows)]
-    let _ = cancelled;
     let data = state.data_dir.clone();
     let session = context.session_id.clone();
     let principal = context.principal_id().to_string();
+    let grant_id = context.grant_id().to_string();
+    let proof = context.proof_binding_id().map(ToString::to_string);
     let path = ended_path(&data, launch);
     let fence = live.fence.narrow(move || {
         if *stopped.borrow()
@@ -740,20 +841,62 @@ pub(super) async fn effect(
         {
             return Err("This Browser instance has ended".into());
         }
-        let grant = crate::auth::load_active_session_grant(&data, &session, now_ts())
-            .map_err(|e| e.to_string())?;
-        if grant.principal_id != principal {
-            return Err("Browser session has changed".into());
-        }
+        crate::api::gateway::ensure_live_session_grant(
+            &data,
+            &session,
+            &principal,
+            &grant_id,
+            proof.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     });
     Ok(BrowserInternetEffect {
         fence,
-        #[cfg(unix)]
         cancelled,
         #[cfg(unix)]
         copies: instance.copies.clone(),
     })
+}
+
+pub(crate) async fn cancel_session_instances(state: &GatewayState, session_id: &str) {
+    cancel_matching_instances(state, None, Some(session_id), false).await;
+}
+
+pub(crate) async fn cancel_principal_instances(state: &GatewayState, principal_id: &str) {
+    cancel_matching_instances(state, Some(principal_id), None, false).await;
+}
+
+pub(crate) async fn cancel_ended_principal_instances(state: &GatewayState, principal_id: &str) {
+    cancel_matching_instances(state, Some(principal_id), None, true).await;
+}
+
+async fn cancel_matching_instances(
+    state: &GatewayState,
+    principal_id: Option<&str>,
+    session_id: Option<&str>,
+    ended_only: bool,
+) {
+    let activity = state.browser_internet.activity.lock().await;
+    let Some(live) = activity.live.as_ref() else {
+        return;
+    };
+    for instance in live.instances.values() {
+        if principal_id.is_none_or(|principal| instance.principal_id == principal)
+            && session_id.is_none_or(|session| instance.session_id == session)
+            && (!ended_only
+                || crate::api::gateway::ensure_live_session_grant(
+                    &state.data_dir,
+                    &instance.session_id,
+                    &instance.principal_id,
+                    &instance.grant_id,
+                    instance.proof_binding_id.as_deref(),
+                )
+                .is_err())
+        {
+            instance.cancel.send_replace(true);
+        }
+    }
 }
 
 pub(super) async fn end_instance(state: &GatewayState, launch: &str) -> anyhow::Result<()> {

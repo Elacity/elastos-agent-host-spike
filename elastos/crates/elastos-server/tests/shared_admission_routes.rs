@@ -894,11 +894,20 @@ fn an_approved_publishers_app_is_held_to_the_same_checks() {
     };
 
     let part = write_app("offered-part", "guest-part", json!([]));
-    refused(
-        stage(&part, &maker),
-        "stage, before the owner approved the publisher",
-        &["bundle_signature_not_accepted"],
-    );
+    // Home would ask its owner about this publisher. No Home runs here, so the
+    // command says so and stores nothing.
+    let asks_home = |app: &(PathBuf, String), key: &SigningKey, route: &str| {
+        let answer = stage(app, key);
+        let log = answer.1.clone();
+        refused(answer, route, &["Error: Start Home first."]);
+        let stored = home.data.join("capsules/by-cid").join(&app.1);
+        assert!(!stored.exists(), "{route} was stored");
+        log
+    };
+    let route = "stage, before the owner approved the publisher";
+    let log = asks_home(&part, &maker, route);
+    let line = format!("bundle {}: signature not accepted", part.1);
+    assert!(log.contains(&line), "{log}");
     let config = home.data.join("config.toml");
     let before = fs::read_to_string(&config).unwrap();
     let approved = format!(
@@ -934,13 +943,11 @@ fn an_approved_publishers_app_is_held_to_the_same_checks() {
         "stage, a name of the release",
         &["bundle_not_release_row"],
     );
-    refused(
-        stage(
-            &write_app("unlisted", "unlisted", json!([])),
-            &home.stranger,
-        ),
+    let unlisted = write_app("unlisted", "unlisted", json!([]));
+    asks_home(
+        &unlisted,
+        &home.stranger,
         "stage, a trusted key outside the release",
-        &["bundle_not_release_row"],
     );
     // An approval covers apps. A provider stays with the release.
     let provider = home.root().join("offered-provider");

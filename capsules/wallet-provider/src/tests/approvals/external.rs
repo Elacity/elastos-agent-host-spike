@@ -724,3 +724,276 @@ fn wallet_refusal_resolves_only_its_approved_handoff_and_is_terminal() {
         Response::Error { .. }
     ));
 }
+
+/// Removing an outside wallet ends its open requests: nothing that waited for a
+/// yes, and nothing already handed to the wallet, can still complete. Another
+/// account's request stays.
+#[test]
+fn removing_an_account_ends_its_waiting_and_approved_requests() {
+    for connector in ["wallet-metamask", "wallet-walletconnect", "wallet-unisat"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(dir.path());
+        let principal_id = "person:local:alice";
+        let key = SigningKey::from_bytes((&[8u8; 32]).into()).unwrap();
+        let other_key = SigningKey::from_bytes((&[9u8; 32]).into()).unwrap();
+        let request = |provider: &mut WalletProvider, key: &SigningKey, message: &str| {
+            let address = test_address(key);
+            let account_id = format!("wallet:eip155:20:{address}");
+            invoke_wallet(
+                provider,
+                principal_id,
+                connector,
+                WalletProviderOperationV2::LinkVerifiedAccount {
+                    proof_binding_id: format!("proof:eip155:20:{address}"),
+                    chain_namespace: "eip155:20".into(),
+                    address: address.clone(),
+                    proof_type: "siwe".into(),
+                    label: None,
+                    provider_id: None,
+                    wallet_peer_name: None,
+                },
+            );
+            match invoke_wallet(
+                provider,
+                principal_id,
+                "browser",
+                WalletProviderOperationV2::RequestApproval {
+                    account_id: account_id.clone(),
+                    chain_namespace: "eip155:20".into(),
+                    intent: "browser_personal_sign".into(),
+                    resource: "elastos://browser/wallet/personal_sign".into(),
+                    reason: "Sign message for site".into(),
+                    payload: browser_personal_sign_payload(&account_id, &address, message),
+                    expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+                },
+            ) {
+                Response::Ok { data: Some(data) } => data["approval_request"].clone(),
+                other => panic!("expected approval request, got {other:?}"),
+            }
+        };
+        let waiting = request(&mut provider, &key, "waiting");
+        let approved = request(&mut provider, &key, "approved");
+        let kept = request(&mut provider, &other_key, "kept");
+        let hand_off = |provider: &mut WalletProvider, request: &Value| {
+            invoke_wallet(
+                provider,
+                principal_id,
+                connector,
+                WalletProviderOperationV2::ApproveConnectorHandoff {
+                    request_id: request["request_id"].as_str().unwrap().into(),
+                    reason: "Looks correct".into(),
+                },
+            )
+        };
+        assert!(matches!(
+            hand_off(&mut provider, &approved),
+            Response::Ok { .. }
+        ));
+        let removed = invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet",
+            WalletProviderOperationV2::RevokeAccount {
+                account_id: approved["account_id"].as_str().unwrap().into(),
+            },
+        );
+        assert!(matches!(removed, Response::Ok { .. }), "{removed:?}");
+
+        // The same answers hold after the provider starts again.
+        for start in 0..2 {
+            if start == 1 {
+                provider = init_provider(dir.path());
+            }
+            assert!(
+                matches!(hand_off(&mut provider, &waiting), Response::Error { .. }),
+                "{connector}: a waiting request ended with its account"
+            );
+            let completed = invoke_wallet(
+                &mut provider,
+                principal_id,
+                connector,
+                WalletProviderOperationV2::CompleteConnectorHandoff {
+                    request_id: approved["request_id"].as_str().unwrap().into(),
+                    payload_hash: approved["payload_hash"].as_str().unwrap().into(),
+                    signature: Some(sign_message(&key, "approved")),
+                    signature_type: Some("personal_sign".into()),
+                    public_key: None,
+                    signer: approved["address"].as_str().unwrap().into(),
+                    transaction_hash: None,
+                },
+            );
+            assert!(
+                matches!(completed, Response::Error { ref message, .. } if message.contains("must be approved")),
+                "{connector}: an approved request ended with its account: {completed:?}"
+            );
+        }
+        assert!(matches!(
+            hand_off(&mut provider, &kept),
+            Response::Ok { .. }
+        ));
+    }
+}
+
+/// A store from before accounts ended their requests can hold an open request
+/// of a removed account. It ends when the provider starts, and stays ended.
+#[test]
+fn a_request_of_an_account_removed_earlier_ends_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+    let address = "0x3333333333333333333333333333333333333333";
+    let account_id = format!("wallet:eip155:20:{address}");
+    invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet-walletconnect",
+        WalletProviderOperationV2::LinkVerifiedAccount {
+            proof_binding_id: format!("proof:eip155:20:{address}"),
+            chain_namespace: "eip155:20".into(),
+            address: address.into(),
+            proof_type: "siwe".into(),
+            label: None,
+            provider_id: None,
+            wallet_peer_name: None,
+        },
+    );
+    let requested = invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::RequestApproval {
+            account_id,
+            chain_namespace: "eip155:20".into(),
+            intent: "transaction_intent".into(),
+            resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+            reason: "Send EVM transaction".into(),
+            payload: transaction_intent_payload(address),
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    );
+    assert!(matches!(requested, Response::Ok { .. }), "{requested:?}");
+    // The older provider marked the account only.
+    let waiting = provider.store.approval_requests[0].clone();
+    let mut approved = waiting.clone();
+    approved.request_id = "request:approved".into();
+    approved.status = ApprovalStatus::Approved;
+    approved.approved_at = Some(now_ts());
+    let mut finished = waiting.clone();
+    finished.request_id = "request:finished".into();
+    finished.status = ApprovalStatus::Rejected;
+    finished.rejection_reason = Some("Rejected in Wallet".into());
+    provider
+        .store
+        .approval_requests
+        .extend([approved, finished]);
+    provider.store.accounts[0].revoked_at = Some(now_ts());
+    provider.save().unwrap();
+    drop(provider);
+
+    for _ in 0..2 {
+        let provider = init_provider(dir.path());
+        let reason = |id: &str| {
+            let request = provider
+                .store
+                .approval_requests
+                .iter()
+                .find(|request| request.request_id == id)
+                .unwrap();
+            assert_eq!(request.status, ApprovalStatus::Rejected, "{id}");
+            request.rejection_reason.clone().unwrap()
+        };
+        assert_eq!(reason(&waiting.request_id), "Wallet account was removed");
+        assert_eq!(
+            reason("request:approved"),
+            elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
+        );
+        assert_eq!(reason("request:finished"), "Rejected in Wallet");
+    }
+}
+
+/// A send that the phone may already have made keeps its place for a late
+/// receipt when its account is removed, and stays dismissed.
+#[test]
+fn removing_an_account_dismisses_its_approved_walletconnect_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+    let connector = "wallet-walletconnect";
+    let address = "0x3333333333333333333333333333333333333333";
+    let account_id = format!("wallet:eip155:20:{address}");
+    invoke_wallet(
+        &mut provider,
+        principal_id,
+        connector,
+        WalletProviderOperationV2::LinkVerifiedAccount {
+            proof_binding_id: format!("proof:eip155:20:{address}"),
+            chain_namespace: "eip155:20".into(),
+            address: address.into(),
+            proof_type: "siwe".into(),
+            label: None,
+            provider_id: None,
+            wallet_peer_name: None,
+        },
+    );
+    let request = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "system",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account_id.clone(),
+            chain_namespace: "eip155:20".into(),
+            intent: "transaction_intent".into(),
+            resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+            reason: "Send EVM transaction".into(),
+            payload: transaction_intent_payload(address),
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => data["approval_request"].clone(),
+        other => panic!("expected approval request, got {other:?}"),
+    };
+    let request_id = request["request_id"].as_str().unwrap().to_string();
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            connector,
+            WalletProviderOperationV2::ApproveConnectorHandoff {
+                request_id: request_id.clone(),
+                reason: "Approved transaction".into(),
+            },
+        ),
+        Response::Ok { .. }
+    ));
+    invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::RevokeAccount { account_id },
+    );
+    let ended = provider.store.approval_requests[0].clone();
+    assert_eq!(ended.status, ApprovalStatus::Rejected);
+    assert_eq!(
+        ended.rejection_reason.as_deref(),
+        Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON)
+    );
+    match invoke_wallet(
+        &mut provider,
+        principal_id,
+        connector,
+        WalletProviderOperationV2::CompleteConnectorHandoff {
+            request_id,
+            payload_hash: request["payload_hash"].as_str().unwrap().into(),
+            signature: None,
+            signature_type: None,
+            public_key: None,
+            signer: address.into(),
+            transaction_hash: Some(format!("0x{}", "a".repeat(64))),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            assert_eq!(data["approval_request"]["status"], "rejected");
+        }
+        other => panic!("expected the late receipt, got {other:?}"),
+    }
+}

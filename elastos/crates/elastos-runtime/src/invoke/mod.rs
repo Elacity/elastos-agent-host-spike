@@ -5,10 +5,12 @@
 //! transport-agnostic; Carrier, browser gateway, and local provider calls use
 //! the plan, not separate policy guesses.
 
+use elastos_common::ProviderAuthority;
+#[cfg(test)]
 use elastos_common::{
     AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, CapsuleAffordanceDescriptor,
-    ProviderAuthority,
 };
+#[cfg(test)]
 use serde_json::Value;
 
 use crate::capability::Action;
@@ -23,6 +25,7 @@ pub enum InvokeError {
 }
 
 /// Preview for an affordance method.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationPlan {
     pub capability_action: Action,
@@ -39,6 +42,7 @@ pub struct ProviderOperationPlan {
 }
 
 /// Map declared affordance risk to the minimum capability action.
+#[cfg(test)]
 pub fn required_action(risk: &AffordanceRisk) -> Action {
     match risk {
         AffordanceRisk::Read => Action::Read,
@@ -51,6 +55,7 @@ pub fn required_action(risk: &AffordanceRisk) -> Action {
 }
 
 /// Minimal JSON-schema check: top-level `type` plus `required` object fields.
+#[cfg(test)]
 pub fn validate_input(input_schema: Option<&Value>, args: &Value) -> Result<(), InvokeError> {
     let Some(schema) = input_schema else {
         return Ok(());
@@ -89,6 +94,7 @@ pub fn validate_input(input_schema: Option<&Value>, args: &Value) -> Result<(), 
 }
 
 /// Plan an affordance call from its metadata and proposed arguments.
+#[cfg(test)]
 pub fn plan(
     affordance: &CapsuleAffordanceDescriptor,
     args: &Value,

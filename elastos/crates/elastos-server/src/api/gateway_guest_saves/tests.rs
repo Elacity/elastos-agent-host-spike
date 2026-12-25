@@ -58,10 +58,6 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/chat-room/upload/:upload_id/finish",
     "POST /api/apps/chat-room/upload/start",
     "PUT /api/apps/home-agent/workspace",
-    "POST /api/apps/home-cli/terminal/sessions",
-    "POST /api/apps/home-cli/terminal/sessions/:session_id/close",
-    "POST /api/apps/home-cli/terminal/sessions/:session_id/intent",
-    "POST /api/apps/home-cli/terminal/sessions/:session_id/resize",
     "POST /api/apps/home/active-shell",
     "POST /api/apps/home/appearance/preferences",
     "POST /api/apps/home/launch/resident",
@@ -88,7 +84,6 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/people/discovery/refresh",
     "POST /api/apps/people/discovery/requests",
     "POST /api/apps/people/profile",
-    "POST /api/apps/services/offers",
     "POST /api/apps/system/access/guest-registration",
     "POST /api/apps/system/agents/activate",
     "POST /api/apps/system/agents/create",
@@ -112,10 +107,11 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/approval-lens/revoke",
     "POST /api/apps/system/community",
     "POST /api/apps/system/community/presence",
+    "POST /api/apps/system/connection",
+    "POST /api/apps/system/connection/remove",
     "POST /api/apps/system/summary",
     "POST /api/apps/system/update-background",
     "POST /api/apps/system/update-channel",
-    "POST /api/apps/system/wallet/approvals/:request_id/approve",
     "POST /api/apps/system/wallet/approvals/:request_id/reject",
     "POST /api/apps/system/wallet/default",
     "POST /api/apps/system/wallet/managed",
@@ -136,6 +132,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/wallet/wallet/managed",
     "POST /api/apps/wallet/wallet/managed-approvals/:request_id/approve",
     "POST /api/apps/wallet/wallet/send",
+    "POST /api/apps/wallet/wallet/send/review",
     "POST /api/auth/home/lock",
     "POST /api/auth/home/unlock",
     "POST /api/auth/home/wrap-keys",
@@ -177,7 +174,6 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "PUT /api/provider/object/upload/:upload_id/chunk",
     "POST /api/provider/object/upload/:upload_id/finish",
     "POST /api/provider/object/upload/start",
-    "POST /api/viewers/:viewer/library-object",
     "PUT /api/viewers/:viewer/storage/:capsule/:scope/:name",
     "DELETE crate::custody_surface::ROUTE_LOCAL_NODE",
     "POST crate::custody_surface::ROUTE_LOCAL_NODE",
@@ -403,14 +399,48 @@ async fn a_visitor_is_refused_on_every_route_that_saves() {
             others.push(format!("{route}: {answer}"));
         }
     }
-    // Two groups meet an older refusal first: the web terminal, and the front
-    // door of the key routes, which wants the owner's own page.
-    others.retain(|answer| {
-        !answer.contains(": 403 Forbidden Web terminal requires")
-            && !answer.starts_with("POST /api/auth/home/")
-    });
+    // One group meets an older refusal first: the front door of the key
+    // routes, which wants the owner's own page.
+    others.retain(|answer| !answer.starts_with("POST /api/auth/home/"));
     assert_eq!(others, Vec::<String>::new());
     assert_eq!(files(home.path()), before, "a refused save left something");
+}
+
+/// Sharing has no route. Home answers the app itself, by the same rule: a
+/// visitor can look and changes nothing.
+#[tokio::test]
+async fn a_visitor_sees_sharing_and_changes_nothing() {
+    let home = Home::new();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("model-provider"), "").unwrap();
+    crate::host_trust::seed_for_test(home.path(), true);
+    let ask = async |role: Role, operation: &str, request: serde_json::Value| {
+        let person = home.token(role, "library");
+        let person = super::super::gateway_home_token::require_carried_home_launch_token(
+            home.path(),
+            &person,
+            &["library"],
+        )
+        .unwrap()
+        .context;
+        let call = super::super::SharingCall::read(operation, &request).unwrap();
+        let registry = Arc::default();
+        super::super::answer_sharing(home.path(), &person, None, registry, &call).await
+    };
+    let share = serde_json::json!({
+        "offer_id": "local:provider:model", "section": "mine", "selected": true
+    });
+    let looked = ask(Role::Guest, "list", serde_json::json!({})).await;
+    assert_eq!(looked["data"]["mine"][0]["shared"], false, "{looked}");
+    let refused = ask(Role::Guest, "change", share.clone()).await;
+    assert_eq!(refused["code"], "not_allowed", "{refused}");
+    assert_eq!(refused["message"], "Guests cannot save on this Home.");
+    let looked = ask(Role::Guest, "list", serde_json::json!({})).await;
+    assert_eq!(looked["data"]["mine"][0]["shared"], false, "{looked}");
+    // The rule is about visitors. Somebody who lives here shares.
+    let shared = ask(Role::Admin, "change", share).await;
+    assert_eq!(shared["status"], "ok", "{shared}");
 }
 
 #[tokio::test]
@@ -530,6 +560,46 @@ async fn community_records_no_reader_who_is_a_visitor() {
         );
         assert_eq!(home.state.community_reads(&reader).is_some(), asked);
         assert_eq!(home.state.keeps_reads(&reader), asked);
+    }
+}
+
+/// People asks Home without a route, so the list above does not hold here.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_visitor_looks_at_people_and_changes_nothing() {
+    use crate::api::people_app::{answer, PeopleCall};
+    let home = Home::new();
+    for (visitors, role, refused) in [
+        (true, Role::Guest, true),
+        (true, Role::Admin, false),
+        (false, Role::Guest, false),
+    ] {
+        crate::host_trust::seed_for_test(home.path(), visitors);
+        home.sign_in(role);
+        let person = HomeLaunchTokenContext::for_test(
+            Home::id(role),
+            "auth:people",
+            None,
+            "grant:people",
+            crate::auth::PrincipalKind::Human,
+        );
+        for (operation, params) in [
+            ("profile", serde_json::json!({ "name": "New" })),
+            ("public", serde_json::json!({ "enabled": true })),
+            ("refresh", serde_json::json!({})),
+            ("request", serde_json::json!({ "visible": "ad:a" })),
+            ("add", serde_json::json!({ "id": "did:key:z6MkBo" })),
+            ("remove", serde_json::json!({ "contact": "contact:a" })),
+            ("summary", serde_json::json!({})),
+        ] {
+            let call = PeopleCall::read(operation, params).unwrap();
+            let now = std::time::Instant::now();
+            let told = answer(&home.state, &person, &call, now, || false, || true).await;
+            let refused = refused && operation != "summary";
+            assert_eq!(told["message"] == REFUSED, refused, "{operation}: {told}");
+            assert_eq!(told["code"] == "denied", refused, "{operation}: {told}");
+            assert!(operation != "summary" || told["status"] == "ok", "{told}");
+        }
     }
 }
 

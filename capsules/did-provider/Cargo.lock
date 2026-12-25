@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-common"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "base64",
  "errno",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

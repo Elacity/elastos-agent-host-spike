@@ -395,6 +395,7 @@ function eventFixture() {
     shellState: state, launchedAppContexts: new Map(), OPAQUE_FRAME_TARGET: "*",
     homeEventsReconnectAttempts: 0, homeEventsReconnectInFlight: null, homeEventsReconnectController: null,
     homeEventsChannelActive: true, homeEventsChannelGeneration: 0, homeEventsPollController: null,
+    homeHostLocked: false,
     homeSummarySignedIn: value => value?.authority?.signed_in === true,
     homeSummaryHasProofBoundSession: () => true,
     refreshHomeSession: async () => { sessions++; },

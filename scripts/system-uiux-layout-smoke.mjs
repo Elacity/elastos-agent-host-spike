@@ -321,7 +321,7 @@ async function assertScenario(page, width, height, screenshotPath) {
     await ensureSidebarVisible(frame);
   }
 
-  const tabs = ["account", "personalization", "shell", "security", "models", "agents", "about"];
+  const tabs = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
   const sidebarTabs = await frame.evaluate(() =>
     [...document.querySelectorAll(".settings-sidebar-item")].map((node) => node.dataset.settings));
   assert(sidebarTabs.join() === tabs.join(), "System sidebar tabs changed", { sidebarTabs });
@@ -410,6 +410,15 @@ async function assertScenario(page, width, height, screenshotPath) {
     "System device DID row is not visible",
     didMetrics,
   );
+
+  for (const selector of ["#connection-choice", "[data-connection=save]", "[data-connection=remove]", "[data-connection=problem]"]) {
+    await frame.locator(`#connection ${selector}`).waitFor({ state: "visible" });
+    await scrollControlIntoView(frame, `#connection ${selector}`);
+    const metrics = await readControlMetrics(frame, `#connection ${selector}`);
+    assertRectWithinViewport(`System connection ${selector}`, metrics.target, metrics);
+    assertRectWithinRect(`System connection ${selector}`, metrics.target, metrics.content, metrics);
+  }
+  await frame.locator("#connection").screenshot({ path: screenshotPath.replace(/\.png$/, "-connection.png") });
 
   await frame.evaluate(() => {
     const content = document.querySelector(".settings-content-container");

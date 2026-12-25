@@ -73,7 +73,7 @@ Requests containing `_runtime_invocation`, `_runtime_transfer`,
 
 ## Source and proof
 
-- Pure scope rules:
+- Pure scope rules, built only for tests because no shipped part asks them:
   [inspect/mod.rs](../elastos/crates/elastos-runtime/src/inspect/mod.rs)
 - Projection, planning, and dispatch:
   [inspect_provider](../elastos/crates/elastos-server/src/inspect_provider/)

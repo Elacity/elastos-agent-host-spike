@@ -295,13 +295,13 @@ impl std::fmt::Display for ProfileContactRequestRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidProfileId => {
-                formatter.write_str("That isn't a DID. A DID starts with did:key:z.")
+                formatter.write_str("That isn't a person's ID. Ask them to copy it in People.")
             }
             Self::OwnDeviceId => {
-                formatter.write_str("That's this Home's device DID. Use the DID shown in People.")
+                formatter.write_str("That's the ID of this device. Use the ID shown in People.")
             }
             Self::OtherHomeDeviceId => formatter
-                .write_str("That's a Home's device DID. Use the DID shown in their People."),
+                .write_str("That's the ID of their device. Use the ID shown in their People."),
             Self::TooManyWaiting => write!(
                 formatter,
                 "You have {} requests waiting. Wait for answers before sending more.",
@@ -2227,17 +2227,10 @@ impl CollaborationDiscoveryService {
                         anyhow::bail!("contact request already has a different terminal decision");
                     }
                 }
-                None => {
-                    let request = store
-                        .pending_incoming_request(request_hash, now)?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("discovery request is not waiting for a decision")
-                        })?;
-                    let receipt = self
-                        .authority
-                        .prepare_contact_decision_receipt(&request, profile, decision, now)?;
-                    store.record_contact_decision_receipt(&receipt, now)?;
-                }
+                None => store.decide_incoming_contact_request(request_hash, now, |request| {
+                    self.authority
+                        .prepare_contact_decision_receipt(request, profile, decision, now)
+                })?,
             }
         }
         Ok(())
@@ -6832,7 +6825,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 err.to_string(),
-                "That's a Home's device DID. Use the DID shown in their People."
+                "That's the ID of their device. Use the ID shown in their People."
             );
         }
         let now = current_timestamp();

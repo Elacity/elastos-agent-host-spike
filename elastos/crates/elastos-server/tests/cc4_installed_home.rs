@@ -1129,7 +1129,9 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     install_ok(&origin, dir, &root).await?;
     launch_ok(&origin, dir, "tasks-app", &root).await?;
     let replay = fs::read(&head)?;
-    lab.revoke(&next)?;
+    // The catalog lists only the newest version, and this one is older.
+    let older = ["--reason", "Withdrawn", "--unlisted"];
+    lab.publisher(&[&["catalog", "revoke", &next][..], &older].concat())?;
     lab.refresh(5)?;
     let stopped = |rows: Vec<Value>| {
         rows.iter()
@@ -1434,6 +1436,16 @@ async fn gateway_restart_ends_a_revoked_bundle_left_by_an_earlier_gateway() -> R
     .await
     .context("waiting for managed Home to accept connections")??;
     ensure!(coords.pid == runtime.child.id() && coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME);
+    // The first gateway recorded it as its own. A new one ends no other Runtime.
+    let records = dir.join("gateway-owned-runtimes/earlier");
+    fs::create_dir_all(&records)?;
+    let record = records.join(format!("{}.json", coords.pid));
+    let started = elastos_common::process_identity::process_identity(coords.pid)?;
+    fs::write(
+        &record,
+        json!({"pid": coords.pid, "process_start": started, "coords_path": path}).to_string(),
+    )?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
     let shell = attach_to_runtime(&coords).await?.shell_token;
     let grant = owner_token(dir, &format!("bundle:{}", lab.cid))?;
     let started: Value = elastos_server::tls_provider::reqwest_client_builder()

@@ -61,9 +61,11 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
         })
         // Supported Linux owners can find Browser before granting host access.
         .filter(|manifest| manifest.name != "browser" || crate::setup::browser_available(platform))
-        // Hidden Services and an unconfigured WalletConnect are absent here as
-        // in the launcher and Wallet.
-        .filter(|manifest| capsule_is_offered(data_dir, &manifest.name))
+        // An unconfigured WalletConnect is absent here as in Wallet. Sharing is
+        // a part of System and no app to get.
+        .filter(|manifest| {
+            manifest.name != SHARING_APP && capsule_is_offered(data_dir, &manifest.name)
+        })
         .map(|manifest| {
             let mut summary = catalog_capsule_summary(
                 manifest,
@@ -79,16 +81,6 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             summary
         })
         .collect::<Vec<_>>();
-    // The browser terminal only starts in developer mode, so the Terminal
-    // Home view is offered only when it can start.
-    if !home_terminal_policy_allows(data_dir) {
-        for capsule in capsules
-            .iter_mut()
-            .filter(|capsule| capsule.name == HOME_CLI_SHELL_ID)
-        {
-            capsule.launchable = false;
-        }
-    }
     // Archive opens archives from Library only, so Marketplace offers no Open.
     for capsule in capsules
         .iter_mut()
@@ -154,20 +146,24 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             // or replace a built-in target with an installed bundle.
             let mut names = BTreeMap::new();
             for row in capsules.iter().chain(&apps) {
-                *names.entry(row.name.clone()).or_insert(0) += 1;
+                *names.entry(row.name.to_ascii_lowercase()).or_insert(0) += 1;
             }
             for row in &mut apps {
                 // A start refuses Home's own names, so do not offer one here.
-                if names[&row.name] > 1
-                    || launch_targets.contains_key(&row.name)
+                let builtin = |target: &String| target.eq_ignore_ascii_case(&row.name);
+                if names[&row.name.to_ascii_lowercase()] > 1
+                    || launch_targets.keys().any(builtin)
                     || crate::runtime::reserved_resident_name(&row.name)
                 {
                     row.launchable = false;
                     row.launch_target = None;
-                    if row.revoked != Some(true) {
-                        row.description =
+                    if matches!(row.closed_because(), None | Some("app_has_homes_name")) {
+                        row.description = if row.has_homes_own_name() {
+                            "One of Home's own apps has this name, so this app does not open. Remove it, and ask its publisher for it under another name."
+                        } else {
                             "Another app on this Home has the same name, so this one cannot open."
-                                .into();
+                        }
+                        .into();
                     }
                 }
             }
@@ -303,6 +299,24 @@ pub(in crate::api::gateway) fn capsule_interface_registry_summary_from_catalog(
     }
 }
 
+impl CapsuleSummary {
+    /// Why an installed app does not open, when its publisher or its name is the reason.
+    /// The words for a person are in the description.
+    pub(in crate::api::gateway) fn closed_because(&self) -> Option<&'static str> {
+        match (self.launchable, self.revoked, self.publisher_approved) {
+            (false, Some(true), _) => Some("bundle_revoked"),
+            (false, _, Some(false)) => Some("publisher_not_approved"),
+            (false, ..) if self.has_homes_own_name() => Some("app_has_homes_name"),
+            _ => None,
+        }
+    }
+
+    /// An installed app with a name that Home keeps for its own apps.
+    fn has_homes_own_name(&self) -> bool {
+        self.active_cid.is_some() && crate::runtime::reserved_resident_name(&self.name)
+    }
+}
+
 // Installed apps have no name-based launch target or release component.
 fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSummary>> {
     let apps = crate::app_install::list_installed_apps(data_dir)?;
@@ -311,7 +325,14 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     let revocations = crate::bundle_revocation::load_revocations(&dir)?;
+    #[cfg(unix)]
+    let trust = crate::runtime::home_verifier(&dir).map_err(|error| anyhow::anyhow!("{error}"))?;
+    #[cfg(unix)]
+    let accepted = |did: &str| crate::runtime::accepts_signer(&trust, did);
+    #[cfg(not(unix))]
     let approved = crate::runtime::read_trusted_publishers_bounded(&dir);
+    #[cfg(not(unix))]
+    let accepted = |did: &str| approved.iter().any(|one| one.did == did);
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
         let mut row = catalog_capsule_summary(
@@ -322,9 +343,14 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         );
         let notice = revocations.get(&(app.publisher_did.clone(), app.active_cid.clone()));
         let revoked = notice.is_some();
-        row.launchable = !revoked;
+        let trusted = accepted(&app.publisher_did);
+        row.launchable = !revoked && trusted;
         if let Some((withdrawal, _)) = notice {
             row.description = format!("Revoked by publisher: {}", withdrawal.reason);
+        } else if !trusted {
+            row.description =
+                "You no longer approve this app's publisher. Approve the publisher again to open it."
+                    .into();
         } else {
             row.launch_target = Some(app.app_name);
             row.route = Some(String::new());
@@ -342,7 +368,7 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         row.cid = Some(app.active_cid);
         let key = crate::crypto::decode_did_key(&app.publisher_did)?;
         row.publisher_key = Some(crate::publisher_key::fingerprint(&key));
-        row.publisher_approved = Some(approved.iter().any(|one| one.did == app.publisher_did));
+        row.publisher_approved = Some(trusted);
         row.publisher_did = Some(app.publisher_did);
         row.source = "installed-app".into();
         row.cid_state = "staged".into();

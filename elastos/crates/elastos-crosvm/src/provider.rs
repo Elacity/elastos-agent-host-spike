@@ -17,7 +17,12 @@ use crate::rootfs::RootfsManager;
 use crate::vm::RunningVm;
 
 /// crosvm compute provider for running MicroVM capsules
+/// Says whether this kernel of the Home may start a machine.
+pub type KernelCheck = fn(&Path) -> std::result::Result<(), String>;
+
 pub struct CrosvmProvider {
+    kernel_check: KernelCheck,
+
     /// Configuration
     config: CrosvmConfig,
 
@@ -29,8 +34,9 @@ pub struct CrosvmProvider {
 }
 
 impl CrosvmProvider {
-    /// Create a new crosvm provider
-    pub fn new(config: CrosvmConfig) -> Result<Self> {
+    /// Create a new crosvm provider. It asks `kernel_check` at each load of a
+    /// machine that starts with the kernel of the Home.
+    pub fn new(config: CrosvmConfig, kernel_check: KernelCheck) -> Result<Self> {
         config
             .validate()
             .map_err(|e| ElastosError::Compute(e.to_string()))?;
@@ -38,15 +44,11 @@ impl CrosvmProvider {
         let rootfs_manager = RootfsManager::new(&config.rootfs_cache_dir);
 
         Ok(Self {
+            kernel_check,
             config,
             vms: Arc::new(RwLock::new(HashMap::new())),
             rootfs_manager,
         })
-    }
-
-    /// Create a provider with default config (will fail if crosvm not installed)
-    pub fn with_defaults() -> Result<Self> {
-        Self::new(CrosvmConfig::default())
     }
 
     /// Initialize the provider (create directories, etc.)
@@ -93,6 +95,12 @@ impl ComputeProvider for CrosvmProvider {
                 "Kernel not found: {}",
                 vm_config.kernel_path.display()
             )));
+        }
+
+        // An app's own kernel is one of its checked files.
+        if vm_config.kernel_path == self.config.kernel_path {
+            (self.kernel_check)(&vm_config.kernel_path)
+                .map_err(|why| ElastosError::Compute(format!("guest kernel refused: {why}")))?;
         }
 
         let id = CapsuleId::new(format!("microvm-{}", uuid::Uuid::new_v4()));
@@ -283,5 +291,82 @@ mod tests {
         assert!(matches!(CapsuleType::MicroVM, CapsuleType::MicroVM));
         assert!(!matches!(CapsuleType::Wasm, CapsuleType::MicroVM));
         assert!(!matches!(CapsuleType::Oci, CapsuleType::MicroVM));
+    }
+
+    /// Every load asks about the kernel of the Home. An app with a kernel of
+    /// its own among its files is not asked about that one.
+    #[tokio::test]
+    async fn a_machine_loads_only_with_an_admitted_kernel() {
+        let home = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = home.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"ext4 virtio_blk virtio_pci").unwrap();
+            path
+        };
+        let app = home.path().join("app");
+        file("app/rootfs.ext4");
+        file("app/boot/vmlinux");
+        let mut config = CrosvmConfig::new()
+            .with_crosvm_bin(file("bin/crosvm"))
+            .with_kernel_path(file("bin/vmlinux"))
+            .with_rootfs_cache_dir(home.path().join("cache"));
+        config.socket_dir = home.path().join("sockets");
+        let refused: KernelCheck = |kernel| {
+            assert!(kernel.ends_with("bin/vmlinux"));
+            Err("it is not in the signed release".into())
+        };
+        for (own, check, loads) in [
+            (None, refused, false),
+            (None, (|_| Ok(())) as KernelCheck, true),
+            (Some("boot/vmlinux"), refused, true),
+        ] {
+            let provider = CrosvmProvider::new(config.clone(), check).unwrap();
+            provider.init().await.unwrap();
+            let manifest = CapsuleManifest {
+                schema: elastos_common::SCHEMA_V1.into(),
+                version: "0.1.0".into(),
+                name: "machine".into(),
+                description: None,
+                author: None,
+                role: elastos_common::CapsuleRole::App,
+                capsule_type: elastos_common::CapsuleType::MicroVM,
+                runtime_abi: None,
+                bus_contract: None,
+                wit_world_sha256: None,
+                wit_interfaces: Default::default(),
+                execution: None,
+                projections: Vec::new(),
+                window_policy: None,
+                model_content: None,
+                entrypoint: "rootfs.ext4".into(),
+                requires: Vec::new(),
+                provides: None,
+                authority: None,
+                agent: None,
+                asks: Vec::new(),
+                access: None,
+                capabilities: Vec::new(),
+                interfaces: Vec::new(),
+                resources: Default::default(),
+                permissions: Default::default(),
+                microvm: Some(elastos_common::MicroVmConfig {
+                    kernel: own.map(str::to_owned),
+                    ..Default::default()
+                }),
+                providers: None,
+                icon: None,
+                viewer: None,
+                signature: None,
+            };
+            let loaded = provider.load(&app, manifest).await;
+            assert_eq!(loaded.is_ok(), loads, "{own:?}");
+            if let Err(error) = loaded {
+                assert!(
+                    error.to_string().contains("guest kernel refused"),
+                    "{error}"
+                );
+            }
+        }
     }
 }

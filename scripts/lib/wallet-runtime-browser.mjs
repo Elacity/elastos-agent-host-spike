@@ -50,6 +50,11 @@ export async function runtimeView(t, app, state = {}) {
       if (request.headers()["x-elastos-home-token"] !== "fixture-token") return json({error:"missing fixture launch"}, 403);
       const input = request.postDataJSON();
       calls.push({ path: url.pathname, method: request.method(), input });
+      // A test may answer a route itself: an { body, status }, or "lost" when no answer arrives.
+      const answer = await state.answer?.(`${request.method()} ${url.pathname}`, input);
+      if (answer === "lost") return route.abort("failed");
+      // Home refuses in plain words.
+      if (answer) return typeof answer.body === "string" ? plain(answer.body, answer.status) : json(answer.body, answer.status);
       if (url.pathname === "/api/apps/inbox/summary" && state.conflictSeen && state.summaryFailureAfterConflict) return route.abort("failed");
       if (url.pathname === "/api/apps/inbox/summary") {
         const snapshot = { notifications: { entries: structuredClone(state.entries), attention_count: state.entries.filter(e => e.severity === "attention").length, unread_count: state.entries.filter(e => !e.read).length } };

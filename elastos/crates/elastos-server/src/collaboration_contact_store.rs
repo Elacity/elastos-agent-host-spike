@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::Context;
 use elastos_common::collaboration_protocol::{
     canonical_signed_collaboration_message_bytes, collaboration_message_envelope_sha256,
+    CollaborationMessage,
 };
 use elastos_common::localhost::rooted_localhost_fs_path;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,41 @@ pub(crate) struct CollaborationRemovedContact {
 }
 
 impl CollaborationRemovedContact {
+    #[cfg(test)]
+    pub(crate) fn for_test(remote_profile_did: &str, display_name: &str) -> Self {
+        Self {
+            remote_profile_did: remote_profile_did.to_string(),
+            remote_presence_device_did: String::new(),
+            display_name: display_name.to_string(),
+            handle: None,
+            conversation_id: String::new(),
+            removed_at: 0,
+            removed_by_local: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_handle(
+        remote_profile_did: &str,
+        display_name: &str,
+        handle: &str,
+    ) -> Self {
+        let mut removed = Self::for_test(remote_profile_did, display_name);
+        removed.handle = Some(handle.to_string());
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_conversation(
+        remote_profile_did: &str,
+        display_name: &str,
+        conversation_id: &str,
+    ) -> Self {
+        let mut removed = Self::for_test(remote_profile_did, display_name);
+        removed.conversation_id = conversation_id.to_string();
+        removed
+    }
+
     pub(crate) fn remote_profile_did(&self) -> &str {
         &self.remote_profile_did
     }
@@ -479,13 +515,8 @@ impl SettledFiles {
 struct AcceptedChain {
     request_hash: String,
     network_id: String,
-    request_created_at: u64,
     requester: VerifiedCollaborationProfileDocument,
     recipient: VerifiedCollaborationProfileDocument,
-    /// The signed event that carried the recipient's Profile: the Discovery
-    /// advertisement, or the request itself for a chain addressed by DID.
-    recipient_event_created_at: u64,
-    recipient_event_hash: String,
     decided_at: u64,
     /// The chain is in the v1 file.
     v1: bool,
@@ -497,11 +528,27 @@ struct RemotePresentation {
     remote_presence_device_did: String,
     display_name: String,
     handle: Option<String>,
+    profile_order: ProfileOrder,
     decided_at: u64,
-    profile_revision: u64,
-    profile_envelope_hash: String,
-    event_created_at: u64,
-    event_envelope_hash: String,
+    request_hash: String,
+}
+
+impl RemotePresentation {
+    /// Which of one person's accepted Profiles stands: the newest, then the
+    /// one accepted last.
+    fn order(&self) -> (ProfileOrder, u64, &str) {
+        (self.profile_order, self.decided_at, &self.request_hash)
+    }
+}
+
+/// What makes one signed Profile newer than another of the same person: the
+/// later signed update, then the revision. The revision alone does not tell,
+/// because a Recovery Kit goes on from the revision it was saved with.
+type ProfileOrder = (u64, u64);
+
+fn profile_order(profile: &VerifiedCollaborationProfileDocument) -> ProfileOrder {
+    let document = profile.document();
+    (document.updated_at, document.revision)
 }
 
 /// One freshly verified protected read for a single presentation response.
@@ -645,6 +692,13 @@ impl CollaborationContactReadSnapshot<'_> {
         {
             return Ok(Some(contact.remote_display_name().to_string()));
         }
+        if let Some(removed) = snapshot
+            .removed()
+            .iter()
+            .find(|removed| removed.remote_profile_did() == remote_profile_did)
+        {
+            return Ok(Some(removed.display_name().to_string()));
+        }
         if let Some(request) = self
             .pending_incoming_requests()?
             .into_iter()
@@ -659,13 +713,6 @@ impl CollaborationContactReadSnapshot<'_> {
             .and_then(|request| request.display_name)
         {
             return Ok(Some(name));
-        }
-        if let Some(removed) = snapshot
-            .removed()
-            .iter()
-            .find(|removed| removed.remote_profile_did() == remote_profile_did)
-        {
-            return Ok(Some(removed.display_name().to_string()));
         }
         Ok(self
             .declined_relationships()?
@@ -1083,7 +1130,26 @@ impl CollaborationContactStore {
         self.read_only_snapshot()?.pending_incoming_requests()
     }
 
-    pub(crate) fn pending_incoming_request(
+    /// Records this Profile's own answer to a Discovery request. The answer
+    /// is refused when the request ended while it was being signed, so nobody
+    /// is told that an answer nobody kept was given.
+    pub(crate) fn decide_incoming_contact_request(
+        &self,
+        request_hash: &str,
+        now: u64,
+        sign: impl FnOnce(&VerifiedCollaborationContactRequest) -> anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let written = self
+            .pending_incoming_request(request_hash, now)?
+            .map(|request| self.record_contact_decision_receipt(&sign(&request)?, now))
+            .transpose()?;
+        if written != Some(ContactStoreWrite::Recorded) {
+            anyhow::bail!("discovery request is not waiting for a decision");
+        }
+        Ok(())
+    }
+
+    fn pending_incoming_request(
         &self,
         request_hash: &str,
         now: u64,
@@ -1426,6 +1492,10 @@ impl CollaborationContactStore {
             if loaded
                 .revoked_request_hashes
                 .contains(request.message().envelope_sha256())
+                || ended_by_removal(
+                    &loaded.removed_contacts,
+                    &request.message().envelope().payload,
+                )
             {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
@@ -1462,11 +1532,16 @@ impl CollaborationContactStore {
             {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
-            let request = loaded
+            // An answer to a request this Home no longer holds (it expired, or
+            // a removal ended it) changes nothing, and the answers after it in
+            // the mailbox still count.
+            let Some(request) = loaded
                 .requests
                 .get(&raw_receipt.payload.request_envelope_sha256)
-                .ok_or_else(|| anyhow::anyhow!("decided discovery request is missing"))?
-                .clone();
+                .cloned()
+            else {
+                return Ok((ContactStoreWrite::Replayed, false));
+            };
             let advertisement = loaded
                 .advertisements
                 .get(request.advertisement_envelope_sha256())
@@ -1495,7 +1570,8 @@ impl CollaborationContactStore {
             // A fresh acceptance reopens a removed relationship: the removed
             // record retires and the pair is a contact again. Re-adding needs
             // no special verb — a new request through Inbox is the path, and
-            // this is where its acceptance lands.
+            // this is where its acceptance lands. A request the remover sent
+            // before the removal is not held any more (`ended_by_removal`).
             let mut reopened = false;
             if inserted && accepted && loaded.removed_contacts.remove(&counterpart).is_some() {
                 let profile = self.profile.clone();
@@ -1582,6 +1658,9 @@ impl CollaborationContactStore {
             if profile_did == self.local_profile_did {
                 anyhow::bail!("local profile is not an accepted contact head");
             }
+            if loaded.removed_contacts.contains_key(&profile_did) {
+                anyhow::bail!("profile chain belongs to a removed contact");
+            }
             let (known_revision, known_canonical) =
                 current_profile_presentation(loaded, &self.local_profile_did)?
                     .remove(&profile_did)
@@ -1637,7 +1716,8 @@ impl CollaborationContactStore {
     /// and the exact envelope becomes the durable artifact the sync loop
     /// retries until the peer's device acknowledges it. The signed request and
     /// decision chains stay — removal ends the relationship without deleting
-    /// its history, and the retained head keeps naming it.
+    /// its history, and the retained head keeps naming it. Requests this
+    /// Profile sent them before and that still wait end (`ended_by_removal`).
     pub(crate) fn record_local_contact_revocation(
         &self,
         envelope_bytes: &[u8],
@@ -2012,16 +2092,22 @@ impl CollaborationContactStore {
     /// earlier build, or by alpha.25 after an Undo), the settled files are
     /// written back under the store locks before anyone acts on them, so no
     /// later writer meets the pair. A caller already holding the locks loads
-    /// through `load_state_locked`.
+    /// through `load_state_locked`. No reader sees a request that a removal
+    /// ended, also when an earlier build left it in the files; the next write
+    /// takes it out of them. At time 0 nothing else is pruned.
     fn load_state(&self) -> anyhow::Result<Option<LoadedState>> {
-        match self.read_state()? {
-            None => Ok(None),
-            Some((loaded, settled)) if !settled.any() => Ok(Some(loaded)),
+        let mut loaded = match self.read_state()? {
+            None => None,
+            Some((loaded, settled)) if !settled.any() => Some(loaded),
             Some(_) => {
                 let _locks = self.lock_store()?;
-                self.load_state_locked()
+                self.load_state_locked()?
             }
+        };
+        if let Some(loaded) = loaded.as_mut() {
+            self.prune_unaccepted_expired(loaded, 0)?;
         }
+        Ok(loaded)
     }
 
     /// Under both store locks: both files, verified, with the ones the read
@@ -2677,7 +2763,11 @@ impl CollaborationContactStore {
                 || loaded
                     .requests
                     .get(&hash)
-                    .map(|request| request.message().envelope().payload.expires_at > now)
+                    .map(|request| {
+                        let payload = &request.message().envelope().payload;
+                        payload.expires_at > now
+                            && !ended_by_removal(&loaded.removed_contacts, payload)
+                    })
                     .unwrap_or(true)
         });
 
@@ -2725,7 +2815,8 @@ impl CollaborationContactStore {
         Ok(true)
     }
 
-    /// Requests by DID leave the sibling file when they expire undecided.
+    /// Requests by DID leave the sibling file when they expire undecided or a
+    /// removal ends them.
     /// Accepted chains stay forever (a removal must trace to one). A declined
     /// chain stays while its cool-down runs, and the newest per person stays
     /// so People can still say "Declined"; older ones go.
@@ -2758,7 +2849,11 @@ impl CollaborationContactStore {
             .iter()
             .filter(
                 |(request_hash, request)| match loaded.profile_decisions.get(*request_hash) {
-                    None => request.message().envelope().payload.expires_at <= now,
+                    None => {
+                        let payload = &request.message().envelope().payload;
+                        payload.expires_at <= now
+                            || ended_by_removal(&loaded.removed_contacts, payload)
+                    }
                     Some((receipt, _)) => {
                         let payload = &receipt.envelope().payload;
                         payload.decision == CollaborationContactDecision::Declined
@@ -2861,7 +2956,12 @@ impl CollaborationContactStore {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
             let requester = request.requester_profile_did();
-            if declined_within_cool_down(loaded, requester, &self.local_profile_did, now) {
+            if declined_within_cool_down(loaded, requester, &self.local_profile_did, now)
+                || ended_by_removal(
+                    &loaded.removed_contacts,
+                    &request.message().envelope().payload,
+                )
+            {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
             let already_waiting = loaded
@@ -3366,11 +3466,8 @@ fn accepted_chains(loaded: &LoadedState) -> anyhow::Result<Vec<AcceptedChain>> {
         chains.push(AcceptedChain {
             request_hash: request_hash.clone(),
             network_id: request_payload.network_id.clone(),
-            request_created_at: request_payload.created_at,
             requester: request.profile().clone(),
             recipient: advertisement.profile().clone(),
-            recipient_event_created_at: advertisement.message().envelope().payload.created_at,
-            recipient_event_hash: advertisement.message().envelope_sha256().to_string(),
             decided_at: decision.envelope().payload.decided_at,
             v1: true,
         });
@@ -3387,11 +3484,8 @@ fn accepted_chains(loaded: &LoadedState) -> anyhow::Result<Vec<AcceptedChain>> {
         chains.push(AcceptedChain {
             request_hash: request_hash.clone(),
             network_id: request_payload.network_id.clone(),
-            request_created_at: request_payload.created_at,
             requester: request.profile().clone(),
             recipient: recipient.clone(),
-            recipient_event_created_at: request_payload.created_at,
-            recipient_event_hash: request_hash.clone(),
             decided_at: decision.envelope().payload.decided_at,
             v1: false,
         });
@@ -3416,33 +3510,35 @@ impl AcceptedChain {
 }
 
 /// Revision and canonical signed bytes currently known for each accepted
-/// contact, taking the retained head when it is ahead of the discovery chain.
+/// contact, taking the retained head when it is newer than the accepted chain.
 fn current_profile_presentation(
     loaded: &LoadedState,
     local_profile_did: &str,
 ) -> anyhow::Result<HashMap<String, (u64, String)>> {
-    let mut current: HashMap<String, (u64, String)> = HashMap::new();
-    for chain in accepted_chains(loaded)? {
-        let remote = remote_presentation(&chain, local_profile_did)?;
-        let signed =
-            serde_json::to_string(chain.remote_profile(local_profile_did)?.signed_envelope())?;
-        let entry = current
-            .entry(remote.remote_profile_did.clone())
-            .or_insert_with(|| (remote.profile_revision, signed.clone()));
-        if remote.profile_revision > entry.0 {
-            *entry = (remote.profile_revision, signed);
+    let chains = accepted_chains(loaded)?;
+    let mut newest: HashMap<String, (RemotePresentation, &VerifiedCollaborationProfileDocument)> =
+        HashMap::new();
+    for chain in &chains {
+        let remote = remote_presentation(chain, local_profile_did)?;
+        if newest
+            .get(&remote.remote_profile_did)
+            .is_none_or(|(known, _)| remote.order() > known.order())
+        {
+            let profile = chain.remote_profile(local_profile_did)?;
+            newest.insert(remote.remote_profile_did.clone(), (remote, profile));
         }
     }
-    for (profile_did, (verified, _)) in &loaded.accepted_profile_heads {
-        let Some(entry) = current.get_mut(profile_did) else {
-            continue;
-        };
-        let revision = verified.document().revision;
-        if revision >= entry.0 {
-            *entry = (revision, serde_json::to_string(verified.signed_envelope())?);
-        }
-    }
-    Ok(current)
+    newest
+        .into_iter()
+        .map(|(profile_did, (remote, accepted))| {
+            let profile = match loaded.accepted_profile_heads.get(&profile_did) {
+                Some((head, _)) if profile_order(head) > remote.profile_order => head,
+                _ => accepted,
+            };
+            let signed = serde_json::to_string(profile.signed_envelope())?;
+            Ok((profile_did, (profile.document().revision, signed)))
+        })
+        .collect()
 }
 
 /// The removed set: every ended pair, named from the same signed presentation
@@ -3467,21 +3563,17 @@ fn derive_removed_contacts(
     }
     let mut removed = Vec::new();
     for (remote_profile_did, entry) in &loaded.removed_contacts {
-        let Some(mut candidates) = grouped.remove(remote_profile_did) else {
+        let Some(candidates) = grouped.remove(remote_profile_did) else {
             anyhow::bail!("removed relationship has no signed acceptance chain");
         };
-        let winner = choose_remote_presentation(&mut candidates)?;
+        let winner = choose_remote_presentation(candidates)?;
         let (display_name, handle, endpoint) =
             match loaded.accepted_profile_heads.get(remote_profile_did) {
-                Some((verified, device_did))
-                    if verified.document().revision > winner.profile_revision =>
-                {
-                    (
-                        verified.document().display_name.clone(),
-                        verified.document().handle.clone(),
-                        device_did.clone(),
-                    )
-                }
+                Some((verified, device_did)) if profile_order(verified) > winner.profile_order => (
+                    verified.document().display_name.clone(),
+                    verified.document().handle.clone(),
+                    device_did.clone(),
+                ),
                 _ => (
                     winner.display_name.clone(),
                     winner.handle.clone(),
@@ -3533,29 +3625,25 @@ fn derive_contacts(
     }
 
     let mut contacts = Vec::new();
-    for (conversation_id, mut candidates) in grouped {
+    for (conversation_id, candidates) in grouped {
         let added_at = candidates
             .iter()
             .map(|candidate| candidate.decided_at)
             .max()
             .expect("contact candidates exist");
-        let winner = choose_remote_presentation(&mut candidates)?;
-        // A retained head that is ahead of the discovery chain supersedes the
+        let winner = choose_remote_presentation(candidates)?;
+        // A retained head that is newer than the accepted chain supersedes the
         // name, handle, and delivery endpoint without changing the contact
         // identity or the stable conversation ID.
         let (display_name, handle, endpoint) = match loaded
             .accepted_profile_heads
             .get(&winner.remote_profile_did)
         {
-            Some((verified, device_did))
-                if verified.document().revision > winner.profile_revision =>
-            {
-                (
-                    verified.document().display_name.clone(),
-                    verified.document().handle.clone(),
-                    device_did.clone(),
-                )
-            }
+            Some((verified, device_did)) if profile_order(verified) > winner.profile_order => (
+                verified.document().display_name.clone(),
+                verified.document().handle.clone(),
+                device_did.clone(),
+            ),
             _ => (
                 winner.display_name,
                 winner.handle,
@@ -3575,30 +3663,15 @@ fn derive_contacts(
     Ok(contacts)
 }
 
+/// A person accepted more than once is one contact, by the Profile that
+/// stands (`RemotePresentation::order`).
 fn choose_remote_presentation(
-    candidates: &mut Vec<RemotePresentation>,
+    candidates: Vec<RemotePresentation>,
 ) -> anyhow::Result<RemotePresentation> {
-    candidates.sort_by(|left, right| {
-        left.profile_revision
-            .cmp(&right.profile_revision)
-            .then_with(|| left.profile_envelope_hash.cmp(&right.profile_envelope_hash))
-            .then_with(|| left.event_created_at.cmp(&right.event_created_at))
-            .then_with(|| left.event_envelope_hash.cmp(&right.event_envelope_hash))
-    });
-    let winner = candidates
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("contact candidates are missing"))?;
-    for candidate in candidates.iter() {
-        if candidate.profile_revision == winner.profile_revision
-            && candidate.profile_envelope_hash != winner.profile_envelope_hash
-        {
-            anyhow::bail!(
-                "accepted contact profile revision {} has conflicting signed profile bytes",
-                winner.profile_revision
-            );
-        }
-    }
-    Ok(winner)
+    candidates
+        .into_iter()
+        .max_by(|left, right| left.order().cmp(&right.order()))
+        .ok_or_else(|| anyhow::anyhow!("contact candidates are missing"))
 }
 
 fn contact_store_state_object_uri(localhost_root: &str) -> String {
@@ -3792,26 +3865,15 @@ fn remote_presentation(
     chain: &AcceptedChain,
     local_profile_did: &str,
 ) -> anyhow::Result<RemotePresentation> {
-    let (event_created_at, event_envelope_hash) =
-        if chain.recipient.document().profile_did == local_profile_did {
-            (chain.request_created_at, chain.request_hash.clone())
-        } else {
-            (
-                chain.recipient_event_created_at,
-                chain.recipient_event_hash.clone(),
-            )
-        };
     let remote = chain.remote_profile(local_profile_did)?;
     Ok(RemotePresentation {
         remote_profile_did: remote.document().profile_did.clone(),
         remote_presence_device_did: remote.sole_endpoint_did()?.to_string(),
         display_name: remote.document().display_name.clone(),
         handle: remote.document().handle.clone(),
+        profile_order: profile_order(remote),
         decided_at: chain.decided_at,
-        profile_revision: remote.document().revision,
-        profile_envelope_hash: sha256_label_bytes(&serde_json::to_vec(remote.signed_envelope())?),
-        event_created_at,
-        event_envelope_hash,
+        request_hash: chain.request_hash.clone(),
     })
 }
 
@@ -4020,15 +4082,15 @@ fn held_profiles(
         )
 }
 
-/// A signed Profile this Home already holds for `profile_did`, newest
-/// revision first, from any chain, request, advertisement or retained head.
+/// The newest signed Profile this Home already holds for `profile_did`, from
+/// any chain, request, advertisement or retained head.
 fn known_profile(
     loaded: &LoadedState,
     profile_did: &str,
 ) -> Option<VerifiedCollaborationProfileDocument> {
     held_profiles(loaded)
         .filter(|profile| profile.document().profile_did == profile_did)
-        .max_by_key(|profile| profile.document().revision)
+        .max_by_key(|profile| profile_order(profile))
         .cloned()
 }
 
@@ -4097,16 +4159,16 @@ fn head_records_for_pair<'a>(
     )
 }
 
-/// Where `heads` records `profile_did`, with that record's revision. A file
+/// Where `heads` records `profile_did`, with that record's order. A file
 /// records a Profile at most once (`parse_accepted_profile_heads`).
 fn stored_head_position(
     heads: &[StoredAcceptedProfileHead],
     profile_did: &str,
-) -> anyhow::Result<Option<(usize, u64)>> {
+) -> anyhow::Result<Option<(usize, ProfileOrder)>> {
     for (position, stored) in heads.iter().enumerate() {
         let document = stored_head_document(stored)?;
         if document.document().profile_did == profile_did {
-            return Ok(Some((position, document.document().revision)));
+            return Ok(Some((position, profile_order(&document))));
         }
     }
     Ok(None)
@@ -4123,6 +4185,22 @@ fn retain_heads_without(loaded: &mut LoadedState, profile_did: &str) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// A removal ends the requests its signer sent before it: they wait for no
+/// answer, on either side. The other person's own requests stay, because
+/// accepting one is a new choice. Both times come from the signer's clock.
+fn ended_by_removal(
+    removed_contacts: &HashMap<String, LoadedRemovedContact>,
+    request: &CollaborationMessage,
+) -> bool {
+    [&request.sender_profile_did, &request.recipient.id]
+        .into_iter()
+        .filter_map(|profile_did| removed_contacts.get(profile_did))
+        .any(|entry| {
+            entry.revocation.revoking_profile_did() == request.sender_profile_did
+                && entry.revocation.removed_at() > request.created_at
+        })
 }
 
 /// The other side of a removal's signed pair.
@@ -4180,8 +4258,8 @@ fn stored_removal_position(
 /// in the sibling file. So the files never record one person twice. A
 /// sibling record of a person who has a v1 chain (left by an earlier build,
 /// or by alpha.25 accepting them after an Undo) moves into the v1 file; a
-/// copy already there yields only to newer content: a higher Profile
-/// revision, or a later removal (`removal_order`). A sibling removal older
+/// copy already there yields only to newer content: a newer Profile
+/// (`profile_order`), or a later removal (`removal_order`). A sibling removal older
 /// than the pair's newest v1 acceptance was reopened by that acceptance and
 /// goes. A move waits while the v1 file is at its record limit; a merge
 /// never grows it. Returns the files that changed.
@@ -4211,9 +4289,9 @@ fn settle_sibling_records(
         }
         let heads = &mut loaded.state.accepted_profile_heads;
         match stored_head_position(heads, profile_did)? {
-            Some((position, revision)) => {
+            Some((position, order)) => {
                 let stored = loaded.profile_state.accepted_profile_heads.remove(index);
-                if document.document().revision > revision {
+                if profile_order(&document) > order {
                     heads[position] = stored;
                     settled.v1 = true;
                 }
@@ -5682,6 +5760,93 @@ mod tests {
                 NOW + 10
             )
             .is_err());
+    }
+
+    #[test]
+    fn removed_contact_cannot_change_the_name_home_shows() {
+        let fixture = Fixture::new();
+        let (profile_signer, _) = generate_keypair();
+        let (device_key, _) = generate_keypair();
+        let head1 = accepted_contact_with_profile(&fixture, &profile_signer, &device_key);
+        let remote_did = head1.document().profile_did.clone();
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, &remote_did, NOW + 3),
+                &fixture.local_profile,
+                NOW + 3,
+            )
+            .unwrap();
+        let before = fixture.store.snapshot().unwrap();
+        assert_eq!(before.contacts().len(), 0);
+        assert_eq!(before.removed().len(), 1);
+        assert_eq!(before.removed()[0].display_name(), "Remote");
+
+        let head2 = signed_profile_for_device(
+            &profile_signer,
+            &device_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&profile_hash(&head1)),
+            NOW + 4,
+        );
+        let error = fixture
+            .store
+            .apply_accepted_profile_chain(
+                &[signed_bytes(&head2)],
+                &device_did(&device_key),
+                NOW + 5,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "profile chain belongs to a removed contact"
+        );
+
+        let after = fixture.store.snapshot().unwrap();
+        assert_eq!(after.contacts().len(), 0);
+        assert_eq!(after.removed().len(), 1);
+        assert_eq!(after.removed()[0].display_name(), "Remote");
+        assert_eq!(after.removed()[0].handle(), Some("remote"));
+        assert_eq!(fixture.store.snapshot().unwrap(), before);
+
+        let renamed = signed_profile_for_device(
+            &profile_signer,
+            &device_key,
+            "Remote Renamed",
+            Some("renamed"),
+            2,
+            Some(&profile_hash(&head1)),
+            NOW + 6,
+        );
+        let local_ad =
+            advertisement_with_profile(&fixture.local_key, &fixture.local_profile, NOW + 6);
+        fixture
+            .store
+            .store_local_advertisement(&local_ad, NOW + 6)
+            .unwrap();
+        let incoming = outgoing_request_with_profile(
+            &device_key,
+            &renamed,
+            &fixture.local_profile.document().profile_did,
+            &collaboration_message_envelope_sha256(&local_ad),
+            NOW + 6,
+        );
+        fixture
+            .store
+            .record_incoming_contact_request(&incoming, NOW + 6)
+            .unwrap();
+        let read = fixture.store.read_only_snapshot().unwrap();
+        let pending = read.pending_incoming_requests().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].display_name(), "Remote Renamed");
+        assert_eq!(
+            read.display_name_for(&remote_did, NOW + 6)
+                .unwrap()
+                .as_deref(),
+            Some("Remote")
+        );
     }
 
     #[test]
@@ -7203,5 +7368,557 @@ mod tests {
             fs::read(sibling_file_path(&fixture)).unwrap(),
             sibling_bytes
         );
+    }
+
+    /// `profile_key`'s next signed revision on `device_key`.
+    fn revised(
+        profile_key: &SigningKey,
+        device_key: SigningKey,
+        previous: &VerifiedCollaborationProfileDocument,
+        display_name: &str,
+        updated_at: u64,
+    ) -> RemoteIdentity {
+        RemoteIdentity {
+            profile: signed_profile_for_device(
+                profile_key,
+                &device_key,
+                display_name,
+                None,
+                previous.document().revision + 1,
+                Some(&profile_hash(previous)),
+                updated_at,
+            ),
+            device_key,
+        }
+    }
+
+    /// The one contact both this store and the store opened again show.
+    fn sole_contact(fixture: &Fixture) -> CollaborationAcceptedContact {
+        let contacts = fixture.store.snapshot().unwrap();
+        assert_eq!(reopened(fixture).snapshot().unwrap(), contacts);
+        assert_eq!(contacts.contacts().len(), 1);
+        let contact = contacts.contacts()[0].clone();
+        let profile = fixture
+            .store
+            .accepted_profile(contact.remote_profile_did())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            profile.sole_endpoint_did().unwrap(),
+            contact.remote_presence_device_did()
+        );
+        assert_eq!(
+            profile.document().display_name,
+            contact.remote_display_name()
+        );
+        contact
+    }
+
+    /// A friend saves their Recovery Kit at revision 1, renames, and is
+    /// accepted. Their computer breaks; the kit gives the new one another
+    /// revision 2. They ask again and are accepted again.
+    #[test]
+    fn a_friend_accepted_again_from_a_new_computer_is_one_contact_there() {
+        let fixture = Fixture::new();
+        let (profile_key, _) = generate_keypair();
+        let kit = RemoteIdentity::new_with_profile_key(&profile_key, "Friend");
+        let accepted = CollaborationContactDecision::Accepted;
+        let renamed = revised(
+            &profile_key,
+            generate_keypair().0,
+            &kit.profile,
+            "Friend Renamed",
+            NOW + 10,
+        );
+        decide_incoming_profile_request(&fixture, &renamed, accepted, NOW + 20);
+        let restored = revised(
+            &profile_key,
+            generate_keypair().0,
+            &kit.profile,
+            "Friend",
+            NOW + 1_000,
+        );
+        decide_incoming_profile_request(&fixture, &restored, accepted, NOW + 1_010);
+        let contact = sole_contact(&fixture);
+        assert_eq!(
+            contact.remote_presence_device_did(),
+            device_did(&restored.device_key)
+        );
+
+        // The other order of the two signed Profiles is the same contact.
+        let other = Fixture::new();
+        decide_incoming_profile_request(&other, &restored, accepted, NOW + 1_010);
+        decide_incoming_profile_request(&other, &renamed, accepted, NOW + 1_020);
+        assert_eq!(
+            sole_contact(&other).remote_presence_device_did(),
+            device_did(&restored.device_key)
+        );
+
+        // They can be removed.
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, restored.did(), NOW + 1_100),
+                &fixture.local_profile,
+                NOW + 1_100,
+            )
+            .unwrap();
+        let removed = fixture.store.snapshot().unwrap();
+        assert!(removed.contacts().is_empty());
+        assert_eq!(removed.removed().len(), 1);
+        assert_eq!(
+            fixture.store.resendable_contact_revocations(8).unwrap()[0].recipient_endpoint_did,
+            device_did(&restored.device_key)
+        );
+    }
+
+    /// The kit is older than what this Home knows: the friend renamed twice
+    /// after they were accepted. Their new computer starts at a lower
+    /// revision; messages and later renames follow the new computer.
+    #[test]
+    fn a_friend_accepted_again_at_a_lower_revision_moves_to_the_new_computer() {
+        let fixture = Fixture::new();
+        let (profile_key, _) = generate_keypair();
+        let kit = RemoteIdentity::new_with_profile_key(&profile_key, "Friend");
+        let accepted = CollaborationContactDecision::Accepted;
+        decide_incoming_profile_request(&fixture, &kit, accepted, NOW + 10);
+        let old_key = || SigningKey::from_bytes(&kit.device_key.to_bytes());
+        let second = revised(&profile_key, old_key(), &kit.profile, "Second", NOW + 20);
+        let third = revised(&profile_key, old_key(), &second.profile, "Third", NOW + 30);
+        let apply = |steps: &[&RemoteIdentity], at: u64| {
+            let bytes = steps
+                .iter()
+                .map(|step| signed_bytes(&step.profile))
+                .collect::<Vec<_>>();
+            let device = device_did(&steps.last().unwrap().device_key);
+            fixture
+                .store
+                .apply_accepted_profile_chain(&bytes, &device, at)
+        };
+        apply(&[&second, &third], NOW + 40).unwrap();
+        assert_eq!(sole_contact(&fixture).remote_display_name(), "Third");
+
+        let restored = revised(
+            &profile_key,
+            generate_keypair().0,
+            &kit.profile,
+            "Friend",
+            NOW + 1_000,
+        );
+        decide_incoming_profile_request(&fixture, &restored, accepted, NOW + 1_010);
+        assert_eq!(
+            sole_contact(&fixture).remote_presence_device_did(),
+            device_did(&restored.device_key)
+        );
+        let new_key = SigningKey::from_bytes(&restored.device_key.to_bytes());
+        let later = revised(
+            &profile_key,
+            new_key,
+            &restored.profile,
+            "Friend Again",
+            NOW + 1_100,
+        );
+        apply(&[&later], NOW + 1_110).unwrap();
+        assert_eq!(sole_contact(&fixture).remote_display_name(), "Friend Again");
+        // The old computer no longer speaks for them.
+        let stale = revised(&profile_key, old_key(), &third.profile, "Fourth", NOW + 50);
+        assert!(apply(&[&stale], NOW + 1_120).is_err());
+        assert_eq!(sole_contact(&fixture).remote_display_name(), "Friend Again");
+    }
+
+    /// Somebody signs two Profiles with the same revision and the same time,
+    /// and is accepted once from Public and once by DID. They are one
+    /// contact, on the computer of the later request.
+    #[test]
+    fn two_profiles_of_one_revision_are_one_contact_and_the_list_reads() {
+        let fixture = Fixture::new();
+        let (profile_key, _) = generate_keypair();
+        accepted_contact_with_profile(&fixture, &profile_key, &generate_keypair().0);
+        for at in [NOW + 50, NOW + 60] {
+            let again = RemoteIdentity::new_with_profile_key(&profile_key, "Again");
+            decide_incoming_profile_request(
+                &fixture,
+                &again,
+                CollaborationContactDecision::Accepted,
+                at,
+            );
+            assert_eq!(
+                sole_contact(&fixture).remote_presence_device_did(),
+                device_did(&again.device_key)
+            );
+        }
+    }
+
+    /// This Home asked by DID and through Public, then accepted the other
+    /// side's own request and removed them. Their late answers to the older
+    /// requests change nothing; a request sent after the removal does.
+    #[test]
+    fn a_removal_ends_the_requests_this_home_sent_before_it() {
+        let fixture = Fixture::new();
+        let bob = RemoteIdentity::new("Bob");
+        let accepted = CollaborationContactDecision::Accepted;
+        let by_did =
+            profile_scope_request(&fixture.local_key, &fixture.local_profile, bob.did(), NOW);
+        fixture
+            .store
+            .record_outgoing_profile_contact_request(&by_did, NOW)
+            .unwrap();
+        let listing = advertisement_with_profile(&bob.device_key, &bob.profile, NOW);
+        let ask_through_public = |at: u64| {
+            let request = outgoing_request_with_profile(
+                &fixture.local_key,
+                &fixture.local_profile,
+                bob.did(),
+                &collaboration_message_envelope_sha256(&listing),
+                at,
+            );
+            fixture
+                .store
+                .record_outgoing_contact_request(&request, &listing, at)
+                .unwrap();
+            request
+        };
+        let through_public = ask_through_public(NOW + 1);
+        decide_incoming_profile_request(&fixture, &bob, accepted, NOW + 2);
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+
+        let removed_at = NOW + 100;
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, bob.did(), removed_at),
+                &fixture.local_profile,
+                removed_at,
+            )
+            .unwrap();
+        let relationship = |at: u64| {
+            reopened(&fixture)
+                .read_only_snapshot()
+                .unwrap()
+                .relationship_with(bob.did(), at)
+                .unwrap()
+        };
+        let removed = CollaborationContactRelationship::Removed { by_local: true };
+        assert_eq!(relationship(removed_at + 1), removed);
+        assert!(fixture
+            .store
+            .resendable_outgoing_profile_contact_requests(removed_at + 1)
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .store
+            .resendable_outgoing_contact_requests(removed_at + 1, 8)
+            .unwrap()
+            .is_empty());
+
+        // Their Inbox still showed both requests, and they accept them.
+        let answered_at = removed_at + 10;
+        let _ = fixture.store.record_profile_contact_decision(
+            &profile_scope_receipt(&bob.device_key, &by_did, accepted, answered_at),
+            &signed_bytes(&bob.profile),
+            answered_at,
+        );
+        // One such answer does not stop the others in the same mailbox.
+        assert_eq!(
+            fixture
+                .store
+                .record_contact_decision_receipt(
+                    &decision_receipt(
+                        &bob.device_key,
+                        &through_public,
+                        accepted,
+                        answered_at,
+                        bob.did(),
+                    ),
+                    answered_at,
+                )
+                .unwrap(),
+            ContactStoreWrite::Replayed
+        );
+        assert_eq!(relationship(answered_at), removed);
+        assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+
+        // Asking again after the removal works both ways.
+        let asked_again = answered_at + 10;
+        let through_public = ask_through_public(asked_again);
+        assert_eq!(
+            relationship(asked_again),
+            CollaborationContactRelationship::Requested
+        );
+        fixture
+            .store
+            .record_contact_decision_receipt(
+                &decision_receipt(
+                    &bob.device_key,
+                    &through_public,
+                    accepted,
+                    asked_again + 1,
+                    bob.did(),
+                ),
+                asked_again + 1,
+            )
+            .unwrap();
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, bob.did(), asked_again + 10),
+                &fixture.local_profile,
+                asked_again + 10,
+            )
+            .unwrap();
+        add_outgoing_profile_contact(&fixture, &bob, asked_again + 20);
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+    }
+
+    /// The same removal on the other side: the remover's older request leaves
+    /// this Inbox and does not come back from the mailbox. This Home's own
+    /// request stays with the remover, who may still accept it.
+    #[test]
+    fn a_removal_by_them_takes_their_older_request_out_of_this_inbox() {
+        let fixture = Fixture::new();
+        let alice = RemoteIdentity::new("Alice");
+        let local_did = fixture.local_profile.document().profile_did.clone();
+        add_outgoing_profile_contact(&fixture, &alice, NOW);
+        let open = profile_scope_request(
+            &fixture.local_key,
+            &fixture.local_profile,
+            alice.did(),
+            NOW + 5,
+        );
+        fixture
+            .store
+            .record_outgoing_profile_contact_request(&open, NOW + 5)
+            .unwrap();
+        let old = profile_scope_request(&alice.device_key, &alice.profile, &local_did, NOW + 10);
+        let deliver = |request: &[u8], at: u64| {
+            fixture
+                .store
+                .record_incoming_profile_contact_request(request, at)
+                .unwrap();
+            fixture.store.pending_incoming_requests().unwrap().len()
+        };
+        assert_eq!(deliver(&old, NOW + 10), 1);
+        let removed_at = NOW + 20;
+        fixture
+            .store
+            .apply_remote_contact_revocation(
+                &revocation_bytes(&alice.device_key, alice.did(), &local_did, removed_at),
+                &device_did(&alice.device_key),
+                removed_at,
+            )
+            .unwrap();
+        assert!(fixture
+            .store
+            .pending_incoming_requests()
+            .unwrap()
+            .is_empty());
+        assert_eq!(deliver(&old, removed_at + 1), 0);
+        assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+
+        // They accept the request this Home sent before they removed it.
+        fixture
+            .store
+            .record_profile_contact_decision(
+                &profile_scope_receipt(
+                    &alice.device_key,
+                    &open,
+                    CollaborationContactDecision::Accepted,
+                    removed_at + 5,
+                ),
+                &signed_bytes(&alice.profile),
+                removed_at + 5,
+            )
+            .unwrap();
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), alice.did());
+    }
+
+    /// A request the other side sent before this Home removed them stays in
+    /// Inbox, and accepting it there is this person's own choice.
+    #[test]
+    fn accepting_their_waiting_request_after_a_removal_adds_them_again() {
+        let fixture = Fixture::new();
+        let bob = RemoteIdentity::new("Bob");
+        add_outgoing_profile_contact(&fixture, &bob, NOW);
+        let waiting = profile_scope_request(
+            &bob.device_key,
+            &bob.profile,
+            &fixture.local_profile.document().profile_did,
+            NOW + 5,
+        );
+        fixture
+            .store
+            .record_incoming_profile_contact_request(&waiting, NOW + 5)
+            .unwrap();
+        fixture
+            .store
+            .record_local_contact_revocation(
+                &local_removal(&fixture, bob.did(), NOW + 10),
+                &fixture.local_profile,
+                NOW + 10,
+            )
+            .unwrap();
+        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 1);
+        fixture
+            .store
+            .record_profile_contact_decision(
+                &profile_scope_receipt(
+                    &fixture.local_key,
+                    &waiting,
+                    CollaborationContactDecision::Accepted,
+                    NOW + 20,
+                ),
+                &signed_bytes(&fixture.local_profile),
+                NOW + 20,
+            )
+            .unwrap();
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+    }
+
+    /// Runs `remove`, then puts the requests it ended back into both files,
+    /// as an earlier build left them.
+    fn remove_as_an_earlier_build(fixture: &Fixture, remove: impl FnOnce()) {
+        let v1 = || -> ContactStoreState {
+            let bytes = protected_plaintext(fixture, &fixture.store.state_object_uri()).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let before = v1();
+        let mut sibling_requests = Vec::new();
+        edit_sibling_state(fixture, |state| sibling_requests = state.requests.clone());
+        remove();
+        let mut after = v1();
+        after.requests = before.requests;
+        after.advertisements = before.advertisements;
+        write_state_struct(fixture, &after);
+        edit_sibling_state(fixture, |state| state.requests = sibling_requests);
+    }
+
+    /// An earlier build removed Bob and kept the requests this Home sent
+    /// before. From the first read on, People shows "Removed" and nothing is
+    /// sent again.
+    #[test]
+    fn requests_an_earlier_build_kept_after_a_removal_are_not_shown_or_sent() {
+        let fixture = Fixture::new();
+        let bob = RemoteIdentity::new("Bob");
+        let by_did =
+            profile_scope_request(&fixture.local_key, &fixture.local_profile, bob.did(), NOW);
+        fixture
+            .store
+            .record_outgoing_profile_contact_request(&by_did, NOW)
+            .unwrap();
+        let listing = advertisement_with_profile(&bob.device_key, &bob.profile, NOW);
+        let through_public = outgoing_request_with_profile(
+            &fixture.local_key,
+            &fixture.local_profile,
+            bob.did(),
+            &collaboration_message_envelope_sha256(&listing),
+            NOW + 1,
+        );
+        fixture
+            .store
+            .record_outgoing_contact_request(&through_public, &listing, NOW + 1)
+            .unwrap();
+        let accepted = CollaborationContactDecision::Accepted;
+        decide_incoming_profile_request(&fixture, &bob, accepted, NOW + 2);
+        remove_as_an_earlier_build(&fixture, || {
+            fixture
+                .store
+                .record_local_contact_revocation(
+                    &local_removal(&fixture, bob.did(), NOW + 10),
+                    &fixture.local_profile,
+                    NOW + 10,
+                )
+                .unwrap();
+        });
+        assert_eq!(file_records(&fixture, "requests"), (1, 2));
+
+        let at = NOW + 11;
+        let store = &fixture.store;
+        let read = store.read_only_snapshot().unwrap();
+        assert!(read.outgoing_pending_requests(at).unwrap().is_empty());
+        assert_eq!(
+            read.relationship_with(bob.did(), at).unwrap(),
+            CollaborationContactRelationship::Removed { by_local: true }
+        );
+        assert!(store
+            .resendable_outgoing_contact_requests(at, 8)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .resendable_outgoing_profile_contact_requests(at)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The same on the other side: requests Alice sent before removing this
+    /// person are not in Inbox and take no answer.
+    #[test]
+    fn requests_an_earlier_build_kept_after_their_removal_are_not_in_inbox() {
+        let fixture = Fixture::new();
+        let alice = RemoteIdentity::new("Alice");
+        let local_did = fixture.local_profile.document().profile_did.clone();
+        add_outgoing_profile_contact(&fixture, &alice, NOW);
+        let through_public =
+            pending_discovery_request(&fixture, &alice.device_key, &alice.profile, NOW + 5);
+        let by_did = profile_scope_request(&alice.device_key, &alice.profile, &local_did, NOW + 6);
+        fixture
+            .store
+            .record_incoming_profile_contact_request(&by_did, NOW + 6)
+            .unwrap();
+        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 2);
+        remove_as_an_earlier_build(&fixture, || {
+            fixture
+                .store
+                .apply_remote_contact_revocation(
+                    &revocation_bytes(&alice.device_key, alice.did(), &local_did, NOW + 10),
+                    &device_did(&alice.device_key),
+                    NOW + 10,
+                )
+                .unwrap();
+        });
+        assert_eq!(file_records(&fixture, "requests"), (1, 2));
+
+        let store = &fixture.store;
+        assert!(store.pending_incoming_requests().unwrap().is_empty());
+        let hash = collaboration_message_envelope_sha256;
+        assert!(store
+            .pending_incoming_request(&hash(&through_public), NOW + 11)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .pending_incoming_profile_request(&hash(&by_did), NOW + 11)
+            .unwrap()
+            .is_none());
+    }
+
+    /// Alice removes this person at the moment they accept Alice's older
+    /// request. Inbox is told that the answer was not kept.
+    #[test]
+    fn an_answer_to_a_request_that_ends_while_it_is_signed_is_refused() {
+        let fixture = Fixture::new();
+        let alice = RemoteIdentity::new("Alice");
+        let local_did = fixture.local_profile.document().profile_did.clone();
+        add_outgoing_profile_contact(&fixture, &alice, NOW);
+        let request =
+            pending_discovery_request(&fixture, &alice.device_key, &alice.profile, NOW + 5);
+        let request_hash = collaboration_message_envelope_sha256(&request);
+        let answer = fixture
+            .store
+            .decide_incoming_contact_request(&request_hash, NOW + 11, |_| {
+                fixture.store.apply_remote_contact_revocation(
+                    &revocation_bytes(&alice.device_key, alice.did(), &local_did, NOW + 10),
+                    &device_did(&alice.device_key),
+                    NOW + 10,
+                )?;
+                Ok(decision_receipt(
+                    &fixture.local_key,
+                    &request,
+                    CollaborationContactDecision::Accepted,
+                    NOW + 11,
+                    &local_did,
+                ))
+            });
+        assert!(answer.is_err());
+        assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
     }
 }

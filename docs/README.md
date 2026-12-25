@@ -28,6 +28,8 @@ Each top-level ledger has one job:
   and head
 - [Namespaces](NAMESPACES.md): `localhost://`, `elastos://`, and principal roots
 - [Carrier](CARRIER.md): endpoint-authenticated communication and content transport
+- [Connection modules](CONNECTION_MODULE.md): the signed module that an owner may
+  choose instead of the built-in connection, and its interface
 - [Private network](PRIVATE_NETWORK.md): signed membership, named services,
   optional IP compatibility, Exit, and LAN Gateway policy
 - [Consequence-aware effects](CONSEQUENCE_AWARE_EFFECTS.md): shared observation,
@@ -100,6 +102,8 @@ Each top-level ledger has one job:
 
 - [v3 Truth-in-Labeling Matrix](V3_TRUTH_IN_LABELING.md): v3.0 vs v3.1 capability
   boundaries with proof paths
+- [Demo script for v3.0](V3_DEMO.md): the everyday journeys, their rehearsal and
+  what to say about each step that 3.0 does not have
 - [Source integration and release acceptance](RUNTIME_REPO_USER_STORY_CHECKLIST.md): source,
   installed-product, and release decision checklist
 - [Home journey audit](audits/README.md): privacy-reviewed workbook with

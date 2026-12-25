@@ -1,8 +1,10 @@
 //! What an app writes, and the loop that runs it.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 
-use crate::host::{Bus, HostError};
+use crate::host::{Bus, HostError, News};
 use crate::ui::Document;
 
 /// What the person did, or what Home tells the app.
@@ -44,6 +46,8 @@ pub enum Event {
     GrantRevoked(String),
     /// Bytes Home sends at the start, such as the item to open.
     Message(Vec<u8>),
+    /// How the call of [`App::news`] ended.
+    News(Result<Vec<u8>, HostError>),
 }
 
 impl Event {
@@ -61,6 +65,13 @@ pub trait App {
     /// after every event.
     fn screen(&self) -> Result<Document, String>;
 
+    /// A call that Home answers when there is something new, if the app wants
+    /// one. It goes on beside the events, one at a time, and its answer comes as
+    /// [`Event::News`]. After each event the app is asked whether it wants one.
+    fn news(&self) -> Option<News> {
+        None
+    }
+
     /// Change the state. An error ends the app, and Home shows its text.
     /// Write it as `async fn on_event(..)`.
     fn on_event<B: Bus>(
@@ -75,22 +86,45 @@ pub trait Events {
     fn next(&mut self) -> impl Future<Output = Option<Event>>;
 }
 
-/// Show the app's screen, then bring it each event until there are no more.
-pub async fn run(
-    app: &mut impl App,
-    bus: &mut impl Bus,
-    events: &mut impl Events,
-) -> Result<(), HostError> {
-    let mut shown = app.screen()?;
-    bus.present(&shown).await?;
-    // A right can end just before the app shows its picture. Home then refuses
-    // the screen, and the app hears why with the next event. So the refusal
-    // waits for that event: only the end of this very right explains it, and
-    // anything else ends the app with Home's reason.
-    let mut refused: Option<(HostError, String)> = None;
-    while let Some(event) = events.next().await {
-        let owed = refused.is_some();
-        if let Some((why, picture)) = refused.take() {
+type Pending = Pin<Box<dyn Future<Output = Result<Vec<u8>, HostError>>>>;
+
+/// The next thing that happens: an event, the end of them, or the answer to the
+/// call for news. An event waits in `next` until it is taken, so an answer that
+/// comes first loses none.
+async fn first(
+    next: &mut Pin<&mut impl Future<Output = Option<Event>>>,
+    news: &mut Option<Pending>,
+) -> Option<Event> {
+    std::future::poll_fn(|context| {
+        if let Poll::Ready(event) = next.as_mut().poll(context) {
+            return Poll::Ready(event);
+        }
+        let Some(call) = news else {
+            return Poll::Pending;
+        };
+        call.as_mut().poll(context).map(|answer| {
+            *news = None;
+            Some(Event::News(answer))
+        })
+    })
+    .await
+}
+
+/// The app's screen, and the refusal of a newer one that still has to be explained.
+struct Shown {
+    screen: Document,
+    refused: Option<(HostError, String)>,
+}
+
+impl Shown {
+    async fn after(
+        &mut self,
+        event: Event,
+        app: &mut impl App,
+        bus: &mut impl Bus,
+    ) -> Result<(), HostError> {
+        let owed = self.refused.is_some();
+        if let Some((why, picture)) = self.refused.take() {
             if !matches!(&event, Event::GrantRevoked(ended) if *ended == picture) {
                 return Err(why);
             }
@@ -100,27 +134,73 @@ pub async fn run(
         // change keeps its screen, so a press under way still fits it.
         let by_home = matches!(
             event,
-            Event::Opened | Event::Closed | Event::Message(_) | Event::GrantRevoked(_)
+            Event::Opened
+                | Event::Closed
+                | Event::Message(_)
+                | Event::GrantRevoked(_)
+                | Event::News(_)
         );
         app.on_event(event, bus).await?;
         let screen = app.screen()?;
-        if owed || !by_home || screen != shown {
+        if owed || !by_home || screen != self.screen {
             match (bus.present(&screen).await, screen.picture_grant()) {
-                (Ok(()), _) => shown = screen,
+                (Ok(()), _) => self.screen = screen,
                 (Err(why @ HostError::Denied(_)), Some(picture)) => {
-                    refused = Some((why, picture.to_string()));
+                    self.refused = Some((why, picture.to_string()));
                 }
                 (Err(why), _) => return Err(why),
             }
         }
+        Ok(())
     }
-    refused.map_or(Ok(()), |(why, _)| Err(why))
+}
+
+/// Show the app's screen, then bring it each event until there are no more.
+pub async fn run(
+    app: &mut impl App,
+    bus: &mut impl Bus,
+    events: &mut impl Events,
+) -> Result<(), HostError> {
+    let screen = app.screen()?;
+    bus.present(&screen).await?;
+    // A right can end just before the app shows its picture. Home then refuses
+    // the screen, and the app hears why with the next event. So the refusal
+    // waits for that event: only the end of this very right explains it, and
+    // anything else ends the app with Home's reason.
+    let refused = None;
+    let mut shown = Shown { screen, refused };
+    let mut news: Option<Pending> = None;
+    loop {
+        let mut next = std::pin::pin!(events.next());
+        loop {
+            if news.is_none() {
+                news = app.news().map(|News { after_ms, call }| {
+                    let (pause, answer) = (bus.sleep(after_ms), bus.call(call));
+                    Box::pin(async move {
+                        if after_ms > 0 {
+                            pause.await;
+                        }
+                        answer.await
+                    }) as Pending
+                });
+            }
+            let Some(event) = first(&mut next, &mut news).await else {
+                return shown.refused.map_or(Ok(()), |(why, _)| Err(why));
+            };
+            let is_news = matches!(event, Event::News(_));
+            shown.after(event, app, bus).await?;
+            if !is_news {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::{drive, FakeHost};
+    use crate::host::Call;
 
     #[derive(Default)]
     struct Notes {
@@ -278,6 +358,107 @@ mod tests {
         ];
         drive(run(&mut Notes::default(), &mut host, &mut Script(events))).unwrap();
         assert_eq!(host.presented().len(), 3);
+    }
+
+    /// Counts what is new, and asks for more until Home refuses.
+    #[derive(Default)]
+    struct Reader {
+        grant: String,
+        seen: Vec<String>,
+        over: bool,
+    }
+
+    impl App for Reader {
+        fn screen(&self) -> Result<Document, String> {
+            let mut page = Document::new();
+            page.paragraph(&self.seen.join(" "))?;
+            Ok(page)
+        }
+
+        fn news(&self) -> Option<News> {
+            let call = Call {
+                grant: self.grant.clone(),
+                resource: "localhost://people/app/summary".into(),
+                operation: "summary".into(),
+                params: format!(r#"{{"seen":{}}}"#, self.seen.len()).into_bytes(),
+            };
+            let after_ms = 10 * self.seen.len() as u64;
+            (!self.grant.is_empty() && !self.over).then_some(News { after_ms, call })
+        }
+
+        async fn on_event<B: Bus>(&mut self, event: Event, bus: &mut B) -> Result<(), HostError> {
+            match event {
+                Event::Opened => {
+                    let asked = bus.request_grant("localhost://people/app", &["read"], "show");
+                    self.grant = asked.await?.id;
+                }
+                Event::News(Ok(news)) => self.seen.push(String::from_utf8(news).unwrap()),
+                Event::News(Err(_)) => self.over = true,
+                Event::Pressed(action) => self.seen.push(action),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// Each event is held back for so many looks at it.
+    struct Late(Vec<(usize, Event)>);
+
+    impl Events for Late {
+        async fn next(&mut self) -> Option<Event> {
+            if self.0.is_empty() {
+                return None;
+            }
+            let (mut looks, event) = self.0.remove(0);
+            let wait = std::future::poll_fn(|_| match looks {
+                0 => Poll::Ready(()),
+                _ => {
+                    looks -= 1;
+                    Poll::Pending
+                }
+            });
+            wait.await;
+            Some(event)
+        }
+    }
+
+    /// `Late` takes an event out before it waits, as Home's stream does. So an
+    /// answer that comes first must not let go of the wait.
+    #[test]
+    fn news_come_beside_the_events_and_no_event_is_lost() {
+        let mut host = FakeHost::new();
+        let news = |text: &str| Ok(text.as_bytes().to_vec());
+        let refused = HostError::Denied("over".into());
+        let answers = [news("a"), news("b"), news("b"), Err(refused)];
+        host.answers.insert("summary".into(), answers.into());
+        let mut events = Late(vec![
+            (0, Event::Opened),
+            (2, Event::Pressed("press".into())),
+            (2, Event::Closed),
+        ]);
+        let mut app = Reader::default();
+        drive(run(&mut app, &mut host, &mut events)).unwrap();
+        assert_eq!(app.seen, ["a", "b", "press", "b"]);
+        assert!(app.over);
+        let asked = host.calls.iter().map(|call| call.params.clone());
+        let asked: Vec<_> = asked.map(|it| String::from_utf8(it).unwrap()).collect();
+        assert_eq!(asked[..2], [r#"{"seen":0}"#, r#"{"seen":1}"#]);
+        assert_eq!(asked.len(), 4, "one call at a time: {asked:?}");
+        // One screen at the start, one for each change, and none for the refusal.
+        assert_eq!(host.presented().len(), 5);
+        assert_eq!(host.now, 10 + 20 + 40, "it waits as long as the app says");
+    }
+
+    #[test]
+    fn a_call_without_its_right_is_refused() {
+        let mut host = FakeHost::new();
+        let call = Call {
+            grant: "none".into(),
+            resource: "localhost://people/app/summary".into(),
+            operation: "summary".into(),
+            params: b"{}".to_vec(),
+        };
+        assert!(matches!(drive(host.call(call)), Err(HostError::Denied(_))));
     }
 
     #[test]

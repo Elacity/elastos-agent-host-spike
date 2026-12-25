@@ -90,7 +90,7 @@ struct PathAttr {
 
 pub(super) struct Prepared {
     pub(super) worker: bool,
-    /// Engine, model-provider, and worker: chdir("/") and RLIMIT_CORE = 0
+    /// Engine, model-provider, and worker: chdir("/") and RLIMIT_CORE = 1 (0 on macOS)
     /// before the filter installs. Other helpers keep the inherited cwd.
     pub(super) harden_process: bool,
     plan: landlock_plan::Plan,
@@ -272,7 +272,10 @@ pub(super) fn prepare_model(
 ) -> Result<Prepared, String> {
     let plan =
         landlock_plan::build_model(admitted, inputs, executable, landlock_plan::kernel_abi()?)?;
-    assemble(RuntimeProviderId::Model, admitted, plan)
+    let mut prepared = assemble(RuntimeProviderId::Model, admitted, plan)?;
+    // Another program's socket without a file name is out of reach then.
+    prepared.isolate_netns = inputs.own_network.then(Default::default);
+    Ok(prepared)
 }
 
 /// Close every descriptor from 3 up except `held` and the two `extra`
@@ -746,6 +749,7 @@ mod tests {
             weight: base.join("weights.gguf"),
             bind_dir: base.join("bind"),
             netns: Default::default(),
+            graphics: None,
         };
         std::fs::create_dir(&inputs.lib_dir).unwrap();
         std::fs::write(&inputs.copy, b"engine fixture").unwrap();
@@ -807,6 +811,7 @@ mod tests {
                         weight,
                         bind_dir: base.join("bind"),
                         netns: Default::default(),
+                        graphics: None,
                     },
                     weight_file.as_fd(),
                     3,
@@ -818,6 +823,7 @@ mod tests {
                     &ModelInputs {
                         roots,
                         sockets: Vec::new(),
+                        own_network: true,
                     },
                     &executable,
                     3,

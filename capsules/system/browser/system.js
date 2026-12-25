@@ -1,6 +1,6 @@
-import { inventoryEntryUses, readWalletInventory, requestWalletSigninChange, walletSigninControls, watchWalletSigninMethods } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { connectorName, walletNetwork, shortWalletAddress } from "/apps/home/wallet-signin-flow.mjs?v=wallet-signin-2";
-import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
+import { inventoryEntryUses, readWalletInventory, requestWalletSigninChange, walletSigninControls, watchWalletSigninMethods } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
+import { connectorName, walletNetwork, shortWalletAddress } from "/apps/home/wallet-signin-flow.mjs?v=wallet-signin-4";
+import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-4";
 import { createTransferProgress, announceTransferProgress } from "./transfer-progress.js?v=download-progress-20261112";
 import {
   gatePreviewAuditView,
@@ -10,6 +10,7 @@ import {
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
 import { bindWebAccess } from "./www-section.js";
+import { bindConnection } from "./connection-section.js";
 import { bindAgents } from "./agents-section.js";
 
 const errorNode = document.querySelector(".system-error");
@@ -197,11 +198,12 @@ const SETTINGS_SEARCH_KEYWORDS = Object.freeze({
   shell: ["shell", "desktop", "terminal", "home gui", "home cli"],
   security: ["security", "recovery", "access", "guest", "inspection", "technical"],
   models: ["models", "www", "web access", "allowed hosts", "use", "keep", "preparation", "provider", "openrouter", "venice", "key", "ai provider"],
+  sharing: ["sharing", "share", "contacts", "request", "services", "browser engine", "browser exit", "ai model"],
   agents: ["agent", "agents", "create"],
-  about: ["about", "device", "version", "source", "channel", "network", "did", "update", "publisher", "changes"],
+  about: ["about", "connection", "module", "device", "version", "source", "channel", "network", "did", "update", "publisher", "changes"],
 });
 const ALLOWED_SETTINGS_TABS = new Set(Object.keys(SETTINGS_SEARCH_KEYWORDS));
-const requestedSettingsTab = normalizedRequestedSettingsTab(readQueryParam("settings"));
+const requestedSettingsTab = settingsTabChosenWhileLoading() || normalizedRequestedSettingsTab(readQueryParam("settings"));
 let requestedSettingsActionFocused = false;
 const homeClipboard = createHomeClipboardClient({
   targetId: "system",
@@ -218,8 +220,16 @@ const backgroundImage = createHomeBackgroundImage({
 });
 
 const loadWebAccess = bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyStepUp);
+const loadConnection = bindConnection(document, fetchJson, shellHeaders, requestPasskeyStepUp);
 let loadAgents = () => {};
 configureUpdateNotice();
+// Sharing is a sealed app of its own. Home shows it over this page. The two
+// buttons can be pressed from the moment that they do something.
+for (const view of ["mine", "people"]) {
+  const button = document.getElementById(`sharing-${view}`);
+  button.addEventListener("click", () => openCapsuleTarget("services", { view }));
+  button.disabled = false;
+}
 boot().catch((error) => {
   console.error("system boot failed", error);
   showError(error);
@@ -391,12 +401,20 @@ function activateSettingsTab(settings, focus) {
   if (tab === "models" && focus === "www") loadWebAccess(true);
   else document.querySelector("#www").hidden = true;
   if (tab === "agents") loadAgents();
+  if (tab === "about") loadConnection();
   syncSearchHit(tab);
 }
 
 function normalizedRequestedSettingsTab(settings) {
   const tab = readText(settings);
   return ALLOWED_SETTINGS_TABS.has(tab) ? tab : "";
+}
+
+// system-tabs.js lets a person choose a section while this file still loads.
+// The page itself starts with Accounts, so any other one is their choice.
+function settingsTabChosenWhileLoading() {
+  const tab = document.querySelector(".settings-sidebar-item.active")?.dataset.settings;
+  return tab === "account" ? "" : normalizedRequestedSettingsTab(tab);
 }
 
 function focusRequestedSettingsAction() {
@@ -858,7 +876,8 @@ async function onGuestRegistrationChange() {
   guestRegistrationInput.disabled = true;
   try {
     const intent = { enabled: guestRegistrationInput.checked };
-    const stepUpToken = currentProofBindingId.startsWith("proof:signin-wallet:")
+    // Letting more people in takes a fresh passkey in every session.
+    const stepUpToken = intent.enabled || currentProofBindingId.startsWith("proof:signin-wallet:")
       ? await requestPasskeyStepUp("auth.account.guest-registration", intent) : "";
     const access = await fetchJson("/api/apps/system/access/guest-registration", {
       method: "POST",
@@ -950,7 +969,21 @@ async function updateCommunityPresence(mode) {
 }
 
 function configureAiProvider() {
+  const confirmStopSharing = () => {
+    const dialog = document.querySelector("#stop-sharing-dialog");
+    if (!dialog || typeof dialog.showModal !== "function") return Promise.resolve(false);
+    dialog.returnValue = "cancel";
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => {
+        resolve(dialog.returnValue === "stop");
+      }, { once: true });
+      dialog.showModal();
+      dialog.querySelector?.('button[value="cancel"]')?.focus({ preventScroll: true });
+    });
+  };
   const instancesNode = document.querySelector("#ai-provider-instances");
+  const sharedSection = document.querySelector("#shared-models-section");
+  const sharedModelsNode = document.querySelector("#shared-models");
   const addButton = document.querySelector("#ai-provider-add");
   const webAccessButton = document.querySelector("#www-open");
   const formNode = document.querySelector("#ai-provider-form");
@@ -1009,6 +1042,9 @@ function configureAiProvider() {
       ? "Close" : "Cancel";
     instancesNode.querySelectorAll("button").forEach((button) => {
       button.disabled = busy || !hasShellAccess() || button.dataset.egressPaused === "true";
+    });
+    sharedModelsNode?.querySelectorAll("button").forEach((button) => {
+      button.disabled = busy || !hasShellAccess();
     });
   };
   let stateTone = "";
@@ -1145,6 +1181,7 @@ function configureAiProvider() {
       state.textContent = connection.egress_approval_state === "ended" ? "Hosted approval ended"
         : connection.egress_state === "consent_required" || connection.egress_approval_state === "pending" ? "Needs Inbox review"
         : connection.egress_state === "paused" ? "External HTTPS paused"
+        : connection.egress_state === "web_access_required" ? "Needs web access"
         : "";
       if (state.textContent) title.append(state);
       const more = document.createElement("div");
@@ -1229,6 +1266,67 @@ function configureAiProvider() {
       [...instancesNode.querySelectorAll("button")].find((node) => controlKey(node) === focused)?.focus({ preventScroll: true });
     }
   };
+  const renderSharedModels = (status) => {
+    if (!sharedSection || !sharedModelsNode) return;
+    const unreadable = readText(status?.shared_models_error);
+    if (unreadable) {
+      sharedModelsNode.replaceChildren();
+      sharedSection.hidden = false;
+      const card = document.createElement("div");
+      card.className = "ai-provider-instance";
+      const title = document.createElement("p");
+      title.className = "pc2-card-label";
+      title.textContent = unreadable;
+      card.append(title);
+      sharedModelsNode.append(card);
+      return;
+    }
+    const lines = Array.isArray(status?.shared_models) ? status.shared_models : [];
+    sharedModelsNode.replaceChildren();
+    sharedSection.hidden = lines.length === 0;
+    for (const line of lines) {
+      if (!line || typeof line.id !== "string" || !line.id) continue;
+      const card = document.createElement("div");
+      card.className = "ai-provider-instance";
+      card.dataset.offerId = line.id;
+      const title = document.createElement("p");
+      title.className = "pc2-card-label";
+      const people = Number.isFinite(line.people) ? line.people : 0;
+      const count = people === 1 ? "1 person" : `${people} people`;
+      title.textContent = `${readText(line.name) || "AI model"} is shared with ${count}.`;
+      card.append(title);
+      if (line.can_stop === true) {
+        const actions = document.createElement("div");
+        actions.className = "system-inline-row";
+        const stopButton = document.createElement("button");
+        stopButton.className = "pc2-btn pc2-btn-secondary";
+        stopButton.type = "button";
+        stopButton.textContent = "Stop sharing";
+        stopButton.addEventListener("click", async () => {
+          if (!hasShellAccess() || line.can_stop !== true) return;
+          if (!await confirmStopSharing()) return;
+          setBusy(true);
+          showState("", "");
+          try {
+            await hostedFetch("/api/apps/system/ai-provider/share", {
+              method: "POST",
+              headers: shellHeaders({ "content-type": "application/json" }),
+              body: JSON.stringify({ id: line.id, enabled: false }),
+            });
+            await refreshStatus();
+            showState("Sharing stopped.", "success");
+          } catch (error) {
+            showState(publicSystemError(error, "This Home could not stop sharing that model."), "error");
+          } finally {
+            setBusy(false);
+          }
+        });
+        actions.append(stopButton);
+        card.append(actions);
+      }
+      sharedModelsNode.append(card);
+    }
+  };
   const applyStatus = (status) => {
     const wasReadOnly = !canChangeHosted;
     latestStatus = status;
@@ -1246,6 +1344,7 @@ function configureAiProvider() {
     egressNote.hidden = latestStatus.hosted_external_https !== "paused";
     egressNote.textContent = egressNote.hidden ? "" : "External HTTPS is paused on this Home.";
     renderInstances(latestStatus);
+    renderSharedModels(latestStatus);
     updateValidationEnd();
   };
   const readStatus = () => {
@@ -1408,8 +1507,14 @@ function configureAiProvider() {
         keyInput.value = "";
         formNode.hidden = true;
         addButton.hidden = true;
+        if (sharedSection) sharedSection.hidden = true;
+        if (sharedModelsNode) sharedModelsNode.replaceChildren();
         showState("Hosted model setup is not available for this account yet.", "error");
         return;
+      }
+      // No list came back; that is not an empty list. Without access nothing is said.
+      if (!/^request failed: 40[13]\b/.test(String(error.message || error))) {
+        renderSharedModels({ shared_models_error: "Home cannot read which models are shared." });
       }
       showState(publicSystemError(error, "Hosted model status is unavailable."), "error");
     });
@@ -2109,7 +2214,7 @@ function shellChoiceDescription(name, fallback = "") {
     return "Apps, windows and taskbar";
   }
   if (name === "home-cli") {
-    return "Full-screen terminal";
+    return "Commands and lists, without windows";
   }
   return fallback || "Home shell";
 }
@@ -3132,14 +3237,15 @@ async function onAccountListClick(event) {
       return;
     }
     button.disabled = true;
-    showPasskeyStatus("Confirm with your passkey.", "muted");
+    // One more Admin takes a fresh passkey in every session.
+    const asksPasskey = promote || removeAccount || !currentProofBindingId.startsWith("proof:passkey:");
+    if (asksPasskey) showPasskeyStatus("Confirm with your passkey.", "muted");
     const request = removeAccount
       ? { proof_binding_id: proofBindingId, account_id: button.dataset.accountId, remove_account: true }
       : { proof_binding_id: proofBindingId };
     const operation = promote ? "auth.account.promote" : demote ? "auth.account.demote"
       : removeAccount ? "auth.account.remove" : "auth.passkey.remove";
-    const stepUpToken = removeAccount || !currentProofBindingId.startsWith("proof:passkey:")
-      ? await requestPasskeyStepUp(operation, request) : "";
+    const stepUpToken = asksPasskey ? await requestPasskeyStepUp(operation, request) : "";
     showPasskeyStatus(promote || demote ? "Updating" : "Removing", "muted");
     await fetchJson(`/api/auth/passkeys/${encodeURIComponent(proofBindingId)}/${action}`, {
       method: "POST",
@@ -3177,13 +3283,22 @@ function confirmPasskeyRemoval(button) {
   const item = removeAccount ? "account" : "passkey";
   passkeyRemoveDialog.querySelector('#passkey-remove-title').textContent = removeAccount ? "Remove account?" : "Remove passkey?";
   passkeyRemoveDialog.querySelector('button[value="remove"]').textContent = removeAccount ? "Remove account" : "Remove passkey";
-  passkeyRemoveDialog.querySelector('[data-field="passkey-remove-person"]').textContent =
-    ownAccount ? `Remove your ${item} from this Home?`
-      : accountName ? `Remove the ${item} for ${accountName} from this Home?`
-        : `Remove this ${item} from this Home?`;
+  const personLine = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-person"]');
+  if (ownAccount) {
+    personLine.textContent = `Remove your ${item} from this Home?`;
+  } else if (accountName) {
+    elastosSheet.fill(personLine, [`Remove the ${item} for `, { name: accountName }, " from this Home?"]);
+  } else {
+    personLine.textContent = `Remove this ${item} from this Home?`;
+  }
   const walletNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-wallets"]');
   walletNote.hidden = !removeAccount;
   walletNote.textContent = "Home will remove this account’s passkeys and wallet sign-in access. All windows signed in to this account will be signed out.";
+  const kitNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-kit"]');
+  kitNote.hidden = !removeAccount;
+  kitNote.textContent = "Without a Recovery Kit, this account’s private files and built-in Wallet addresses cannot be opened again. "
+    + (ownAccount ? `Cancel and save one first: System > Security > ${recoveryDownloadButton.textContent}.`
+      : "They can save one first: System > Security > Recovery Kit.");
   const currentNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-current"]');
   currentNote.hidden = removeAccount || button.dataset.current !== "true";
   passkeyRemoveDialog.querySelector('[data-field="passkey-remove-sessions"]').hidden = removeAccount;
@@ -3292,6 +3407,9 @@ function recoveryAttentionNote(status) {
     const notStarting = status.protection_configured === true ? "; until they are, Home will not start again" : "";
     notes.push(`Some files in your protected Home folders are not encrypted yet${notStarting}. Save your Recovery Kit and confirm with your passkey to encrypt them. One save takes at most 64 files and 64 MiB in total, each file up to 16 MiB. If more are waiting, move some out of your protected Home folders, save, then move them back and save again. Move a file over 16 MiB out and upload it again in Library (up to 100 MiB).`);
   }
+  if (status?.required_actions?.includes("check_wallet_keys")) {
+    notes.push("Home cannot read its list of Wallet keys, so it cannot tell if your last Recovery Kit has them all. Keep every kit you saved.");
+  }
   const count = Number(status?.objects_needing_attention_count) || 0;
   const first = Array.isArray(status?.objects_needing_attention) ? status.objects_needing_attention[0] : null;
   if (count > 0 && first) {
@@ -3316,9 +3434,12 @@ function setRecoveryStatus(status) {
     return;
   }
   const attention = recoveryAttentionNote(status);
-  if (status?.required_actions?.includes("download_recovery_kit_with_profile")) {
-    showRecoveryStatus("Profile needs backup", "muted");
-    showRecoveryNote(attention ? `Save a new kit that includes your Profile. ${attention}` : "Save a new kit that includes your Profile.", "muted");
+  const profileNeedsKit = status?.required_actions?.includes("download_recovery_kit_with_profile");
+  if (profileNeedsKit || status?.required_actions?.includes("download_recovery_kit_with_wallet_keys")) {
+    showRecoveryStatus(profileNeedsKit ? "Profile needs backup" : "Kit is out of date", "muted");
+    const note = profileNeedsKit ? "Save a new kit that includes your Profile."
+      : "Save a new kit. A Wallet address was made or imported here after the last one was saved.";
+    showRecoveryNote(attention ? `${note} ${attention}` : note, "muted");
     setRecoveryButton("Save complete Recovery Kit", false);
     return;
   }
@@ -3611,6 +3732,7 @@ function recoveryRefusal(error) {
     /(This Home has an agents file this build cannot read, so a root-key change is refused\.)/,
     /(This Home cannot open the key that wraps an agent's data, so a root-key change is refused\.)/,
     /(This passkey no longer names the account this recovery started with, so the recovery is refused\.)/,
+    /(Save this account's Recovery Kit first\. Without it you cannot come back to its files and Wallet\.)/,
     /(The agents lock changed while this Home was taking it, so the write is refused\.)/,
     /(agents are unavailable: (?:agent file path is not a regular file|agent file mode is wider than 0600|agent file cannot be read|agent file does not parse|agent file holds a field or value this Runtime does not write|agent file schema is unknown|agent file sequence is invalid|agent record version is unknown|agent file holds a record that is not an agent|agent record carries a role an agent never has|agent id is repeated|agent root is repeated|agent id, root or binding is held by a record in the sign-in file|agent storage protection is invalid|agent file custody is unsupported on Windows|agent kind binding mismatch|agent admission kind invalid|agent admission id invalid|agent admission subject mismatch|agent admission root mismatch|agent admission owner missing|agent admission request id missing|agent admission package name missing|agent admission package cid missing|agent admission binding id mismatch))/,
   ];
@@ -3633,9 +3755,18 @@ function recoveryImportSuccessMessage(response, agentsBuilt) {
   }
   const people = response && response.people_identity_restore;
   if (people && readText(people.status) === "restored") {
-    parts.push(people.contact_store_restored
-      ? "Restored your Profile and contacts."
-      : "Restored your Profile.");
+    // Why something stayed, in Home's words; without them what stayed and what came.
+    const why = readText(people.reason);
+    if (why) parts.push(why);
+    const kept = [people.profile_kept && "Profile", people.contact_store_kept && "contacts"].filter(Boolean);
+    const restored = [!people.profile_kept && "Profile",
+      people.contact_store_restored && !people.contact_store_kept && "contacts"].filter(Boolean);
+    if (!why && kept.length > 0) {
+      parts.push(`Kept the ${kept.join(" and ")} already on this Home.`);
+    }
+    if (!why && restored.length > 0) {
+      parts.push(`Restored your ${restored.join(" and ")}.`);
+    }
     if (people.rebound_device === true) {
       parts.push("This device is now authorized for your Profile; contacts learn it automatically.");
     }
@@ -3723,7 +3854,7 @@ function showRecoveryPending(plan, agentsBuilt) {
   }
   const root = shortText(readText(plan && plan.kitRoot), 14) || "this root";
   const stay = agentsBuilt ? ` ${AGENTS_STAY_ON_THIS_HOME}` : "";
-  recoveryPendingTextNode.textContent = `This kit belongs to another Home account (${root}). Recover that account with this passkey? The current temporary account will be replaced.${stay}`;
+  recoveryPendingTextNode.textContent = `This kit belongs to another Home account (${root}). Recover that account with this passkey? The passkey will then open that account, and no longer the one you use now.${stay}`;
   recoveryPendingNode.hidden = false;
   showRecoveryNote("", "muted");
   if (recoveryAttachButton) {

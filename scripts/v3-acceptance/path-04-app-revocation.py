@@ -140,10 +140,16 @@ def stopped(home, app):
     return screen["revision"] == 0 and screen["nodes"] == []
 
 
-def stays_closed(home, cid):
+def says_withdrawn(home, name):
+    """Home shows this app as one that cannot be opened, with the publisher's reason."""
+    shown = [entry for entry in home.ok("/api/capsules/catalog")["capsules"] if entry["name"] == name]
+    return bool(shown) and shown[0]["launchable"] is False and REASON in shown[0]["description"]
+
+
+def stays_closed(home, cid, name=APP):
     """Every way to open the withdrawn version is refused, and for that reason."""
     for how, reply in (
-            ("from Home", home.post("/api/apps/home/launch", {"target": APP, "query": {"home_origin": home.origin}})),
+            ("from Home", home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})),
             ("by its content ID", home.launch(cid)),
             ("by installing it again", home.post("/api/home/apps/install", {"cid": cid}))):
         assert reply.status in (400, 403), f"a withdrawn app opened {how}: {reply}"
@@ -259,9 +265,22 @@ with Case("CC-4") as case:
         stays_closed(home, second)
         assert all(app["app_name"] != SPARE for app in home.ok("/api/home/apps")["apps"]), "Home still lists it"
         not_there(home, SPARE)
-        home.frame(home.open_from_launcher(OTHER, other), "The other app")
+        beside = home.open_from_launcher(OTHER, other)
+        home.frame(beside, "The other app")
+
+        # 7. The publisher withdraws the other app too, and nobody types a command. This Home still opens it until it
+        # starts again: then it asks the publisher by itself.
+        publisher.run("catalog", "revoke", other, "--reason", REASON)
+        assert not says_withdrawn(home, OTHER) and not stopped(home, beside), \
+            "this Home knew of the withdrawal before it asked, so its next start proves nothing"
+        home.stop()
+        home.start(env=DIRECT)
+        assert home.until(lambda: says_withdrawn(home, OTHER), 120), \
+            "nobody typed the refresh command, and this Home did not learn of the withdrawal by itself"
+        stays_closed(home, other, OTHER)
         proven("the owner installs with a command that shows what the app wants and waits for their yes; an update "
                "arrives by refresh and the app still has its saved note; a withdrawal stops the running app, no way "
                "to open it works, also after a restart, Home shows the reason, and another app of the same publisher "
                "goes on running; an app the owner removes stops, stays away and finds its note when it is installed "
-               "again, and no app of another publisher reads that note")
+               "again, and no app of another publisher reads that note; and when Home starts, it learns of a "
+               "withdrawal by itself, without a command")

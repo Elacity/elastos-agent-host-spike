@@ -18,6 +18,13 @@ use sha2::{Digest, Sha256};
 // The local Bus binds this name. The generic session proxy has no launch principal.
 pub(crate) const ASSISTANT_WORKSPACE: &str = "localhost://assistant/workspace-v2";
 pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
+/// The calls of Home's own People app, and the one right to them all.
+pub(crate) const PEOPLE_APP: &str = "localhost://people/app/";
+pub(crate) const PEOPLE_APP_PATTERN: &str = "localhost://people/app/*";
+/// What a person shares with their contacts, and what they asked their contacts
+/// for. Only the Sharing app of this Home's own release asks for it, and Home's
+/// first process answers.
+pub(crate) const SHARING_OFFERS: &str = "localhost://services/offers";
 
 /// Build the capability resource string for a provider request.
 ///
@@ -110,6 +117,7 @@ pub fn build_capability_resource(
             ],
         ),
         "messaging" => messaging_resource(op),
+        "people" => people_resource(op),
         "tunnel" => simple_elastos_resource("tunnel", op, &["start", "stop", "status", "ping"]),
         "content" => content_resource(op),
         "inspect" => inspect_resource(op),
@@ -131,6 +139,11 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
         "assistant" => match op {
             "get" => Some(Action::Read),
             "put" => Some(Action::Write),
+            _ => None,
+        },
+        "services" => match op {
+            "list" => Some(Action::Read),
+            "change" => Some(Action::Write),
             _ => None,
         },
         "launch" => match op {
@@ -196,6 +209,11 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             _ => None,
         },
         "messaging" => matches!(op, "send" | "next_event").then_some(Action::Message),
+        "people" => match op {
+            "summary" => Some(Action::Read),
+            "profile" | "public" | "refresh" | "request" | "add" | "remove" => Some(Action::Write),
+            _ => None,
+        },
         "tunnel" => {
             Some(Action::Admin).filter(|_| matches!(op, "start" | "stop" | "status" | "ping"))
         }
@@ -842,6 +860,14 @@ fn messaging_resource(op: &str) -> Result<String, String> {
     Ok(format!("elastos://messaging/inbox/{op}"))
 }
 
+/// What Home's own People app asks of Home. No provider answers these names.
+fn people_resource(op: &str) -> Result<String, String> {
+    match provider_operation_action("people", op) {
+        Some(_) => Ok(format!("{PEOPLE_APP}{op}")),
+        None => Err(format!("Unsupported people operation: {op}")),
+    }
+}
+
 fn content_resource(op: &str) -> Result<String, String> {
     match op {
         "publish" => Ok("elastos://content/publish".to_string()),
@@ -917,11 +943,17 @@ fn wallet_resource(op: &str) -> Result<String, String> {
 pub(crate) const BROWSER_INTERNET_DENIAL: &str =
     "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
 
+pub(crate) const OPENED_ARCHIVE_DENIAL: &str = "Only Archive can look into an archive you opened.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestTarget {
     Launch,
+    /// What Archive asks about the file its person opened.
+    OpenedArchive,
     BrowserInternet,
     Wallet,
+    /// Only for Home's own People app.
+    PeopleApp,
     Other,
 }
 
@@ -941,6 +973,12 @@ pub(crate) fn request_target(resource: &str) -> RequestTarget {
         RequestTarget::Launch
     } else if name.eq_ignore_ascii_case("wallet") {
         RequestTarget::Wallet
+    } else if name.eq_ignore_ascii_case("people")
+        && ResourceId::path_segments(path)
+            .nth(1)
+            .is_some_and(|part| part.eq_ignore_ascii_case("app"))
+    {
+        RequestTarget::PeopleApp
     } else if name.eq_ignore_ascii_case("browser")
         && segments
             .next()
@@ -948,9 +986,23 @@ pub(crate) fn request_target(resource: &str) -> RequestTarget {
         && segments.next().is_none()
     {
         RequestTarget::BrowserInternet
+    } else if name.eq_ignore_ascii_case("object")
+        && segments.next().is_some_and(is_opened_archive_operation)
+        && segments.next().is_none()
+    {
+        RequestTarget::OpenedArchive
     } else {
         RequestTarget::Other
     }
+}
+
+/// The three operations on an opened archive. Home answers each for that file
+/// only, so the right to them is the person's opening of the file.
+pub(crate) fn is_opened_archive_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "archive_entries" | "archive_preview_entry" | "archive_extract_entries"
+    )
 }
 
 pub fn is_wallet_resource(resource: &str) -> bool {

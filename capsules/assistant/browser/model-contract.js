@@ -208,7 +208,7 @@ function offerDetailRows(kind, facts) {
     }
   };
   push("Processor", kind === "local" ? "This Home" : facts.processor || facts.intermediary);
-  push("Prompt destination", promptDestination(kind, facts));
+  push("Prompt destination", facts.destination);
   push("Payer", facts.payer === "this Home" ? "This Home" : facts.payer);
   push("Limits", facts.limits);
   push("Privacy", privacyLabel(kind, facts));
@@ -287,6 +287,7 @@ export function offerSelectionFacts(offer, backendReport = null) {
     routeSubtitle,
     summary: `${typeof offer?.title === "string" ? offer.title : requestedModel}. ${routeSubtitle}`,
   };
+  facts.destination = promptDestination(kind, facts);
   facts.detailRows = offerDetailRows(kind, facts);
   return facts;
 }

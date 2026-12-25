@@ -233,9 +233,8 @@ pub(super) fn apply_relay_pinned(
 
 fn transport_allowed(transport: &iroh::TransportAddr, relay: Option<&RelayUrl>) -> bool {
     match transport {
-        iroh::TransportAddr::Ip(_) => true,
         iroh::TransportAddr::Relay(url) => Some(url) == relay,
-        _ => false,
+        direct => super::module_link::is_direct(direct),
     }
 }
 
@@ -347,6 +346,8 @@ pub(super) struct LookupPolicy {
     /// every other lookup, so a remembered foreign relay is never resolved.
     pub tickets: iroh::address_lookup::memory::MemoryLookup,
     pub mdns: Option<iroh_mdns_address_lookup::MdnsAddressLookup>,
+    /// A connection module reaches every peer by its key.
+    pub by_key: bool,
 }
 
 impl LookupPolicy {
@@ -354,7 +355,9 @@ impl LookupPolicy {
     /// lookups, plus the pinned relay and mDNS when present. A gossip rebuild
     /// checks the endpoint holds exactly these plus the actor's own one.
     pub fn service_count(&self) -> usize {
-        2 + usize::from(self.relay.is_some()) + usize::from(self.mdns.is_some())
+        2 + usize::from(self.relay.is_some())
+            + usize::from(self.mdns.is_some())
+            + usize::from(self.by_key)
     }
 
     pub fn install(&self, endpoint: &iroh::Endpoint) -> Result<()> {
@@ -378,6 +381,9 @@ impl LookupPolicy {
                 relay: self.relay.clone(),
                 inner: mdns.clone(),
             });
+        }
+        if self.by_key {
+            services.add(super::module_link::ByKey);
         }
         Ok(())
     }
@@ -643,6 +649,16 @@ pub(super) async fn configured_server(
         let _ = admission.clients.set(service.clients().clone());
     }
     Ok(Some(server))
+}
+
+/// Ends the relay of a stopping Home. Address discovery waits for the answers
+/// of its clients as long as their connections suggest, so Home bounds it.
+pub(super) async fn finish(server: iroh_relay::server::Server) {
+    match tokio::time::timeout(super::GOODBYE_TIMEOUT, server.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("Carrier relay shutdown: {error:#}"),
+        Err(_) => tracing::info!("carrier: not every relay client answered the goodbye in time"),
+    }
 }
 
 fn source_byte_limits(config: &toml::Table) -> Result<iroh_relay::server::ClientRateLimit> {
@@ -1696,6 +1712,7 @@ mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],
@@ -1791,6 +1808,7 @@ mod tests {
                 certificate: None,
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
+                module: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],
@@ -1982,6 +2000,74 @@ mod tests {
         assert!(!pins.accepts(&CertificateDer::from(vec![0; 32])));
         assert!(RelayPins::parse("").is_err());
         assert!(RelayPins::parse(&format!("{0},{0},{0}", "ab".repeat(32))).is_err());
+    }
+
+    /// Every packet of the client reaches the relay's address discovery one
+    /// second late, and none after the connection stands. The relay then alone
+    /// waits nine seconds for an answer to its goodbye.
+    #[tokio::test]
+    async fn the_relay_of_a_stopping_home_does_not_wait_for_a_client_that_cannot_answer() {
+        let (_, tls) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
+        let mut quic = iroh_relay::server::QuicConfig::new(([127, 0, 0, 1], 0));
+        quic.server_config = Some(tls);
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.quic = Some(quic);
+        let server = iroh_relay::server::Server::spawn(config).await.unwrap();
+        let relay = server.quic_addr().unwrap();
+        let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let entry = near.local_addr().unwrap();
+        let (cut, is_cut) = tokio::sync::watch::channel(false);
+        let path = tokio::spawn(async move {
+            let (mut to_relay, mut to_client) = ([0u8; 2048], [0u8; 2048]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    got = near.recv_from(&mut to_relay) => {
+                        let (size, from) = got.unwrap();
+                        client = Some(from);
+                        let (packet, far, is_cut) =
+                            (to_relay[..size].to_vec(), far.clone(), is_cut.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if !*is_cut.borrow() {
+                                far.send_to(&packet, relay).await.unwrap();
+                            }
+                        });
+                    }
+                    got = far.recv_from(&mut to_client) => {
+                        let (size, _) = got.unwrap();
+                        near.send_to(&to_client[..size], client.unwrap()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let endpoint = noq::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        let client = iroh_relay::quic::QuicClient::new(
+            endpoint,
+            CaTlsConfig::insecure_skip_verify()
+                .client_config(Arc::new(rustls::crypto::ring::default_provider()))
+                .unwrap(),
+        );
+        let _connection = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.create_conn(entry, "localhost"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while server.metrics().server.qad_connections.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay accepted its client");
+        cut.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finish(server))
+            .await
+            .expect("the relay ends without the answer");
+        path.abort();
     }
 
     #[test]

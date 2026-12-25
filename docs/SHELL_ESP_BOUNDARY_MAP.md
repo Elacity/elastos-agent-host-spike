@@ -64,7 +64,7 @@ while still letting `localhost` serve the local browser UI during development.
 | ESP tests | `elastos/crates/elastos-server/src/api/gateway_tests/esp.rs` | Keeps initialize negotiation and no-authority claims pinned. |
 | ESP type package | `elastos/esp/` | Private non-TCB TypeScript shapes and pure projections. |
 | System Inspector | `capsules/system` plus runtime inspect routes | Reference mirror/gate-preview UI over Runtime facts. |
-| Home CLI terminal shell proof | `capsules/home-cli/browser` plus Runtime PTY routes | Runtime-owned PTY terminal shell. The browser `home-cli` terminal shell proof uses explicit start/events/input/resize/close routes; the capsule renders bytes and sends terminal input without host process authority. |
+| Terminal view | `capsules/home-cli/src/view` drawn by `capsules/home/browser/home-view-frame.js` | Sealed Bus v2 app. Home sends it the words to show; it holds no right, and Home's page does what a person presses. |
 | Home GUI shell | `capsules/home-gui` | Graphical root shell over the same Runtime Home facts and shell host contract. |
 
 ## UI Framework Rule
@@ -77,7 +77,7 @@ the System Inspector and shared `elastos/esp` projections are coherent.
 
 ## Current Claim Boundary
 
-- The browser `home-cli` terminal shell is implemented and machine-tested.
+- The browser `home-cli` view is a sealed app and machine-tested.
   Exact-commit operator evidence is still required; no arbitrary third-party
   shell or shell-marketplace UX is claimed.
 - Shell marketplace is not implemented.

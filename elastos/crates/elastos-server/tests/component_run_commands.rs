@@ -161,6 +161,149 @@ mod app_catalog {
         assert_eq!(verify_catalog_envelope(&fs::read(public)?)?.sequence, 1);
         Ok(())
     }
+
+    /// Publishing signs a copy of the app, so the build of this app printed
+    /// another ID. A person who mixes the two up has to learn it.
+    #[test]
+    fn revoke_refuses_an_id_that_is_not_offered_and_names_what_is() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert_isolated_home(home);
+        let key = publisher_key(home);
+        let data = key.parent().unwrap().parent().unwrap();
+        elastos_identity::load_or_create_did(data)?;
+        let manifest = MANIFEST
+            .replace("elastos:bus@v1", elastos_common::ELASTOS_BUS_V2_CONTRACT)
+            .replace(
+                "7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2",
+                &elastos_common::elastos_bus_v2_wit_sha256(),
+            );
+        let app = folder(home, &manifest);
+        let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+        fs::write(app.join("my-app.component.wasm"), wat::parse_str(wat)?)?;
+        let built = bundle_cid(&app)?;
+        let publish = |version: &str| -> anyhow::Result<String> {
+            fs::write(app.join("capsule.json"), manifest.replace("0.1.0", version))?;
+            let (app, key) = (app.to_str().unwrap(), key.to_str().unwrap());
+            let out = command(home, &["publish", app, "--bundle", "--key", key]);
+            anyhow::ensure!(out.status.success(), "{}", text(&out));
+            let notice: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            Ok(notice["payload"]["bundle_cid"].as_str().unwrap().into())
+        };
+        let revoke = |cid: &str, more: &[&str]| {
+            let args = ["catalog", "revoke", cid, "--reason", "A fault"];
+            let out = command(home, &[&args[..], more].concat());
+            (out.status.success(), text(&out))
+        };
+        let first = publish("0.1.0")?;
+        assert_ne!(first, built);
+        let (done, told) = revoke(&built, &[]);
+        assert!(!done, "{told}");
+        assert!(told.contains("Nothing was withdrawn"), "{told}");
+        assert!(told.contains(&format!("cli-component 0.1.0  {first}")));
+        assert!(told.contains("--unlisted"), "{told}");
+
+        // This Home still offers the earlier version, and says so.
+        let second = publish("0.2.0")?;
+        let (done, told) = revoke(&second, &[]);
+        assert!(done, "{told}");
+        assert!(told.contains("Withdrawn: cli-component 0.2.0\n"), "{told}");
+        assert!(told.contains(&format!("cli-component 0.1.0  {first}")));
+        assert!(!told.contains(&format!("0.2.0  {second}")), "{told}");
+        let (done, told) = revoke(&first, &[]);
+        assert!(done, "{told}");
+        assert!(told.contains("Withdrawn: cli-component 0.1.0\n"), "{told}");
+        assert!(told.contains("You offer no app now."), "{told}");
+
+        // An ID that this Home does not list can be withdrawn on purpose, and
+        // the same command again is no fault.
+        for (cid, more) in [(&built, &["--unlisted"][..]), (&built, &[]), (&second, &[])] {
+            let (done, told) = revoke(cid, more);
+            assert!(done, "{told}");
+            assert!(told.contains(&format!("Withdrawn: {cid}\n")), "{told}");
+        }
+
+        // A damaged notice does not stop a withdrawal.
+        let third = publish("0.3.0")?;
+        fs::write(
+            data.join(format!("marketplace-published/{third}.notice")),
+            "{",
+        )?;
+        let (done, told) = revoke(&third, &[]);
+        assert!(done, "{told}");
+        assert!(told.contains("Withdrawn: cli-component 0.3.0\n"), "{told}");
+        Ok(())
+    }
+
+    fn catalog_of(home: &Path, app: &Path) -> anyhow::Result<AppCatalogPayload> {
+        let out = command(home, &["catalog", "publish", app.to_str().unwrap()]);
+        anyhow::ensure!(out.status.success(), "{}", text(&out));
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// Where `elastos keys publisher` says that the key is.
+    fn publisher_key(home: &Path) -> std::path::PathBuf {
+        let shown = command(home, &["keys", "publisher"]);
+        assert!(shown.status.success(), "{}", text(&shown));
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        let path = shown.lines().next().unwrap();
+        path.strip_prefix("publisher key: ").unwrap().into()
+    }
+
+    /// The person learns what to keep when Home makes the key. A copy of that
+    /// folder is enough to go on on another computer, and the key alone is not.
+    #[test]
+    fn the_first_signature_names_the_folder_that_a_publisher_keeps() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert_isolated_home(home);
+        let app = folder(home, MANIFEST);
+        let source = app.to_str().unwrap();
+        let first = command(home, &["sign-bundle", source]);
+        assert!(first.status.success(), "{}", text(&first));
+        let told = String::from_utf8(first.stderr)?;
+        assert!(
+            told.contains("Your Recovery Kit does not contain your publisher key."),
+            "{told}"
+        );
+        let publisher = publisher_key(home).parent().unwrap().to_path_buf();
+        let named = format!(
+            "Keep a private copy of the whole folder {}.",
+            publisher.display()
+        );
+        assert!(told.contains(&named), "{told}");
+        let again = command(home, &["sign-bundle", source]);
+        assert!(!text(&again).contains("Recovery Kit"), "{}", text(&again));
+        let shown = command(home, &["keys", "publisher"]);
+        assert!(text(&shown).contains(&named), "{}", text(&shown));
+        // The list of what needs its own copy has it too.
+        let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../SECURITY.md");
+        let list = fs::read_to_string(list)?;
+        assert!(list.contains("\n| Publisher key and app catalog: `publisher/`"));
+
+        let published = catalog_of(home, &app)?;
+        assert_eq!(published.sequence, 1);
+        fs::write(app.join("capsule.json"), MANIFEST.replace("0.1.0", "0.2.0"))?;
+        for (whole, sequence) in [(false, 1), (true, 2)] {
+            let next = tempfile::tempdir()?;
+            assert_isolated_home(next.path());
+            let own = publisher_key(next.path());
+            let own = own.parent().unwrap();
+            fs::remove_dir_all(own)?;
+            fs::create_dir(own)?;
+            for file in fs::read_dir(&publisher)? {
+                let file = file?;
+                if whole || file.file_name() == "signing.key" {
+                    fs::copy(file.path(), own.join(file.file_name()))?;
+                }
+            }
+            let catalog = catalog_of(next.path(), &app)?;
+            assert_eq!(catalog.publisher_did, published.publisher_did);
+            // Other Homes refuse a catalog that does not go on from the last one.
+            assert_eq!(catalog.sequence, sequence, "{whole}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

@@ -785,12 +785,35 @@ copy_capsule_tree() {
     mkdir -p "$(dirname "$dest")"
     if command -v rsync >/dev/null 2>&1; then
         rsync -a --delete --exclude target "$src/" "$dest/"
-        return
+    else
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        (cd "$src" && tar --exclude './target' -cf - .) | (cd "$dest" && tar -xf -)
     fi
+    # Both keep the modes of the checkout, which umask 0002 (Ubuntu) leaves writable
+    # for the group. An installed app is written by its owner alone.
+    chmod -R go-w "$dest"
+}
 
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    (cd "$src" && tar --exclude './target' -cf - .) | (cd "$dest" && tar -xf -)
+# `git clone` under umask 0002 (Ubuntu) makes the checkout writable for the person's
+# group. The installation receipt refuses such a checkout folder, and the Linux restart
+# script refuses such a page beside the installed one. Close them before the build. What
+# everybody can write may already be changed by somebody else, so it stays refused.
+close_checkout_to_the_group() {
+    local path
+    local paths=("$ROOT" "${ROOT}/capsules/home/browser/index.html" "${ROOT}/capsules/system/browser/index.html")
+    for path in "${paths[@]}"; do
+        if [[ -n "$(find -H "$path" -maxdepth 0 -perm -002)" ]]; then
+            printf 'This checkout is writable for everybody: %s\nLook at its files, then run: chmod o-w %q\n' "$path" "$path" >&2
+            exit 1
+        fi
+    done
+    for path in "${paths[@]}"; do
+        if [[ -n "$(find -H "$path" -maxdepth 0 -perm -020)" ]]; then
+            chmod g-w "$path"
+            echo "[setup-source-home] closed to the group's changes: ${path}"
+        fi
+    done
 }
 
 install_app_capsules() {
@@ -1635,6 +1658,7 @@ fi
 require_reviewed_media_tools_dir
 require_minimum_free_space "${ROOT}"
 require_minimum_free_space "${DATA_DIR}"
+close_checkout_to_the_group
 
 CONFIG_TOML="${DATA_DIR}/config.toml"
 touch "${CONFIG_TOML}"
@@ -1716,6 +1740,8 @@ echo "[setup-source-home] install app capsules and manifest entrypoints"
 install_app_capsules
 if [[ -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
     node "${ROOT}/scripts/stage-walletconnect-release.mjs" "${DATA_DIR}/capsules/wallet-walletconnect"
+else
+    echo "[setup-source-home] No WalletConnect project number was given (ELASTOS_WALLETCONNECT_PROJECT_FILE is not set): a Home that has none will not offer WalletConnect"
 fi
 for retired_provider in "${RETIRED_SOURCE_HOME_PROVIDER_BINARIES[@]}"; do
     rm -f "${DATA_DIR}/bin/${retired_provider}"

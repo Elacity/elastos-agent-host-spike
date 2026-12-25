@@ -19,7 +19,7 @@ impl Owner {
             .ok_or_else(|| anyhow::anyhow!("gateway owner coordinates unavailable"))?;
         anyhow::ensure!(coords.is_gateway_runtime(), "gateway owner kind mismatch");
         Ok(Self {
-            data_dir: data_dir.to_path_buf(),
+            data_dir: real_folder(data_dir),
             pid: coords.pid,
             generation: sha256_bytes(&serde_json::to_vec(&coords)?),
         })
@@ -49,7 +49,7 @@ impl Owner {
             "gateway owner generation mismatch"
         );
         Ok(Some(Self {
-            data_dir: data_dir.to_path_buf(),
+            data_dir: real_folder(data_dir),
             pid: coords.pid,
             generation: sha256_bytes(&serde_json::to_vec(&coords)?),
         }))
@@ -122,6 +122,15 @@ struct Record {
     coords_path: PathBuf,
 }
 
+/// `file` in its real folder. An owner and every record that is read name real
+/// folders, so that they agree whichever way a caller came to Home's folder.
+fn in_real_folder(file: &Path) -> PathBuf {
+    match (file.parent(), file.file_name()) {
+        (Some(folder), Some(name)) => real_folder(folder).join(name),
+        _ => file.to_path_buf(),
+    }
+}
+
 /// Whether the process that wrote `coords` is gone. A process with that number
 /// and no recorded start may still be it.
 fn process_ended(coords: &RuntimeCoords) -> anyhow::Result<bool> {
@@ -168,23 +177,17 @@ impl StartingChild {
             anyhow::ensure!(owner.active(), "gateway owner stopped during runtime start");
             let directory = owner.directory();
             std::fs::create_dir_all(&directory)?;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             let record = Record {
                 pid: guard.child.id(),
                 process_start: process_start(guard.child.id())
                     .ok_or_else(|| anyhow::anyhow!("managed runtime exited during start"))?,
-                coords_path: coords_path.to_path_buf(),
+                coords_path: in_real_folder(coords_path),
             };
             let path = directory.join(format!("{}.json", record.pid));
-            let temporary = path.with_extension("tmp");
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            serde_json::to_writer(file, &record)?;
-            std::fs::rename(&temporary, &path)?;
+            // An update reads every such record, and stops at a torn one.
+            elastos_common::durable_file::create_new(&path, &serde_json::to_vec(&record)?)?;
             guard.record = Some(path);
         }
         Ok(guard)
@@ -293,6 +296,17 @@ async fn shutdown_with_limits(
         }
         let result: anyhow::Result<_> = (|| {
             let path = entry?.path();
+            if let Some(pid) = unfinished_record(&path)? {
+                retire_unfinished_record(&path, pid, |record| {
+                    classify_stale_record(
+                        record,
+                        &process_ownership::process_identity,
+                        &process_ownership::observe_exit,
+                        &process_ownership::group_descendants,
+                    )
+                })?;
+                return Ok(None);
+            }
             let record = read_record(&path)?;
             anyhow::ensure!(
                 record.coords_path.starts_with(&owner.data_dir),
@@ -389,6 +403,64 @@ struct Pending {
     killed: bool,
 }
 
+/// The processes that this gateway's records name for `coords_path`, which says
+/// their kind, and that still have the start time they had then, so that their
+/// number was not given to another process. A record that a copied Home brought
+/// along names a path in the original's folder and does not count here.
+fn recorded(owner: &Owner, coords_path: &Path) -> Vec<u32> {
+    recorded_in(&owner.data_dir, &owner.directory(), coords_path)
+}
+
+fn recorded_in(data_dir: &Path, generation: &Path, coords_path: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(generation) else {
+        return Vec::new();
+    };
+    let (data_dir, coords_path) = (real_folder(data_dir), in_real_folder(coords_path));
+    entries
+        .take(4096)
+        .flatten()
+        .filter_map(|entry| read_record(&entry.path()).ok())
+        .filter(|record| {
+            record.coords_path == coords_path
+                && record.coords_path.starts_with(&data_dir)
+                && process_start(record.pid).as_ref() == Some(&record.process_start)
+        })
+        .map(|record| record.pid)
+        .collect()
+}
+
+/// Those that are children of this very process and have not ended.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
+    let Ok(owner) = Owner::read(data_dir) else {
+        return Vec::new();
+    };
+    let mut running = recorded(&owner, coords_path);
+    running.retain(|pid| matches!(process_ownership::observe_exit(*pid), Ok(None)));
+    running
+}
+
+/// Whether any gateway of this folder recorded the Runtime `pid` as one it
+/// started. A gateway asks this before it has records of its own, so what it
+/// finds is from an earlier one.
+pub(super) fn an_earlier_gateway_started(data_dir: &Path, coords_path: &Path, pid: u32) -> bool {
+    let Ok(generations) = std::fs::read_dir(data_dir.join("gateway-owned-runtimes")) else {
+        return false;
+    };
+    generations
+        .take(4096)
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .any(|generation| recorded_in(data_dir, &generation.path(), coords_path).contains(&pid))
+}
+
+/// Whether Home may end the Runtime `pid` that it found through `coords_path`:
+/// only if its gateway's records name it. Coordinates alone prove nothing. A
+/// copied Home folder, for one, still names the Runtime of the original.
+pub(super) fn may_end(data_dir: &Path, coords_path: &Path, pid: u32) -> bool {
+    Owner::read(data_dir).is_ok_and(|owner| recorded(&owner, coords_path).contains(&pid))
+}
+
 fn read_record(path: &Path) -> anyhow::Result<Record> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -410,7 +482,7 @@ fn read_record(path: &Path) -> anyhow::Result<Record> {
         bytes.len() <= 64 * 1024,
         "managed runtime record exceeded its bound"
     );
-    let record: Record = serde_json::from_slice(&bytes)?;
+    let mut record: Record = serde_json::from_slice(&bytes)?;
     anyhow::ensure!(
         path.file_name().and_then(|name| name.to_str())
             == Some(format!("{}.json", record.pid).as_str())
@@ -423,7 +495,54 @@ fn read_record(path: &Path) -> anyhow::Result<Record> {
                 .any(|component| matches!(component, std::path::Component::ParentDir)),
         "managed runtime ownership record is incomplete"
     );
+    record.coords_path = in_real_folder(&record.coords_path);
     Ok(record)
+}
+
+/// The process number of a record that a stop left without its content: an empty
+/// `<pid>.json`, or the second file that was to become it. A record with any
+/// other content is not ours to judge and stays refused.
+fn unfinished_record(path: &Path) -> anyhow::Result<Option<u32>> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.unwrap_or_default();
+    let digits = name.strip_prefix('.').unwrap_or(name);
+    let Some((pid, rest)) = digits.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(pid) = pid
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| elastos_common::process_identity::valid_pid(*pid).is_ok())
+    else {
+        return Ok(None);
+    };
+    if rest == "tmp" || (rest.starts_with("json.") && rest.ends_with(".tmp")) {
+        return Ok(Some(pid));
+    }
+    let empty = std::fs::symlink_metadata(path)?;
+    let empty = empty.is_file() && empty.len() == 0;
+    Ok((empty && rest == "json").then_some(pid))
+}
+
+/// Without its content the record cannot tell a reused process number apart.
+/// So it goes only when no process and no group has that number.
+fn retire_unfinished_record(
+    path: &Path,
+    pid: u32,
+    classify: impl Fn(&Record) -> anyhow::Result<Option<StaleReason>>,
+) -> anyhow::Result<()> {
+    let unknown = Record {
+        pid,
+        process_start: String::new(),
+        coords_path: PathBuf::new(),
+    };
+    anyhow::ensure!(
+        classify(&unknown)? == Some(StaleReason::ProcessGone),
+        "gateway owned groups still need reconciliation"
+    );
+    std::fs::remove_file(path)?;
+    tracing::info!(pid, path = %path.display(), "retired an unfinished gateway-owned runtime record");
+    Ok(())
 }
 
 enum RecordBirth {
@@ -719,6 +838,7 @@ fn refuse_unreconciled_groups_with_probe(
     observe_exit: impl Fn(u32) -> std::io::Result<Option<std::process::ExitStatus>>,
     group_descendants: impl Fn(u32) -> std::io::Result<Vec<u32>>,
 ) -> anyhow::Result<()> {
+    let data_dir = &real_folder(data_dir);
     let root = data_dir.join("gateway-owned-runtimes");
     let metadata = match std::fs::symlink_metadata(&root) {
         Ok(metadata) => metadata,
@@ -747,6 +867,11 @@ fn refuse_unreconciled_groups_with_probe(
                     "invalid gateway ownership entry"
                 );
                 let path = entry.path();
+                if let Some(pid) = unfinished_record(&path)? {
+                    return retire_unfinished_record(&path, pid, |record| {
+                        classify_stale_record(record, &identity, &observe_exit, &group_descendants)
+                    });
+                }
                 let record = read_record(&path)?;
                 anyhow::ensure!(
                     record.coords_path.starts_with(data_dir),
@@ -908,6 +1033,363 @@ mod tests {
         }
     }
 
+    /// After an unclean end Home starts again. It ends the apps' Runtime that
+    /// the earlier gateway recorded, and leaves one that nobody recorded.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_new_gateway_ends_only_what_an_earlier_one_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let home = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_HOME);
+        let start = || {
+            Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let (published, owner) = fixture_owner(data, "earlier");
+        let mut recorded = StartingChild::new(start(), Some(&owner), &home).unwrap();
+        recorded.ready();
+        let mut unrecorded = start();
+        // The earlier gateway is gone and left its records behind. The new one
+        // holds the lock and has published nothing yet.
+        drop(published);
+        let _host =
+            crate::host_lock::acquire_host_process_lock(data, "gateway", "127.0.0.1:1").unwrap();
+        for (child, ends) in [(&mut unrecorded, false), (&mut recorded.child, true)] {
+            let coords = RuntimeCoords {
+                api_url: "http://127.0.0.1:1".into(),
+                attach_secret: "test".into(),
+                pid: child.id(),
+                runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
+                binary_sha256: String::new(),
+                policy_sha256: String::new(),
+                dependency_sha256: String::new(),
+                generation: String::new(),
+                process_start: String::new(),
+                home_url: String::new(),
+            };
+            std::fs::write(&home, b"coordinates").unwrap();
+            let stop = stop_if_recorded_earlier(data, &coords, &home);
+            let reap = async {
+                // A test is the parent here, so it collects its child.
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::join!(stop, reap);
+            assert_eq!(child.try_wait().unwrap().is_some(), ends);
+            assert_eq!(home.exists(), !ends);
+        }
+        unrecorded.kill().unwrap();
+        unrecorded.wait().unwrap();
+    }
+
+    /// A folder above Home is a link. The records name the real folder, so a
+    /// later start still ends the apps' Runtime the earlier one recorded.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_folder_above_home_that_is_a_link_still_ends_the_earlier_runtime() {
+        use std::io::{Read, Write};
+        let real = tempfile::tempdir().unwrap();
+        let folder = real.path().join("elastos");
+        std::fs::create_dir(&folder).unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let above = links.path().join("above");
+        std::os::unix::fs::symlink(real.path(), &above).unwrap();
+        let data = above.join("elastos");
+        let start = |data: PathBuf| async move {
+            let bound = crate::api::gateway::bind_gateway("127.0.0.1:0")
+                .await
+                .unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(crate::api::gateway::serve_gateway(
+                bound,
+                Some(std::sync::Arc::new(
+                    elastos_runtime::provider::ProviderRegistry::new(),
+                )),
+                crate::api::gateway::GatewayCollaborationContext::default(),
+                data.join("cache"),
+                data,
+                None,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            (task, stop)
+        };
+        let wait_owner = |data: PathBuf| async move {
+            let path = gateway_runtime_coord_path(&data);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Home did not publish its owner"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Owner::read(&data).unwrap()
+        };
+        let (first, stop_first) = start(data.clone()).await;
+        // Its owner names the real folder. The test records with that path and
+        // does not resolve the link itself.
+        let taken = wait_owner(data.clone()).await.data_dir;
+        assert_ne!(taken, data);
+        assert!(!taken.starts_with(&above));
+        let owner = Owner::read(&taken).unwrap();
+        let home = managed_runtime_coord_path(&owner.data_dir, RUNTIME_KIND_MANAGED_HOME);
+        let sleep = Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut recorded = StartingChild::new(sleep, Some(&owner), &home).unwrap();
+        recorded.ready();
+        let record: Record = read_record(
+            &owner
+                .directory()
+                .join(format!("{}.json", recorded.child.id())),
+        )
+        .unwrap();
+        assert_eq!(record.coords_path, home);
+        // It still answers for Home's apps.
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", api.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for connection in api.incoming().take(4) {
+                let mut connection = connection.unwrap();
+                let _ = connection.read(&mut [0; 4096]);
+                let _ = connection.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let coords = serde_json::json!({
+            "api_url": api_url, "attach_secret": "test", "pid": recorded.child.id(),
+            "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
+        });
+        std::fs::write(&home, coords.to_string()).unwrap();
+        // The first Home ends without stopping what it recorded.
+        first.abort();
+        let _ = first.await;
+        drop(stop_first);
+        let child = &mut recorded.child;
+        let reap = async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (second, stop_second) = start(data.clone()).await;
+        reap.await;
+        let ended = child.try_wait().unwrap().is_some();
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(ended, "it was left running");
+        assert!(!home.exists());
+        let _ = stop_second.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), second).await;
+    }
+
+    /// Home was started by one way to its folder and the terminal by another.
+    /// Home knows the Runtime that the terminal started, and ends it when it
+    /// stops, also one that an earlier build recorded by the link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_runtime_started_by_a_link_ends_with_home() {
+        let real = tempfile::tempdir().unwrap();
+        let data = real.path().canonicalize().unwrap().join("elastos");
+        std::fs::create_dir(&data).unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let above = links.path().join("above");
+        std::os::unix::fs::symlink(real.path(), &above).unwrap();
+        let link = above.join("elastos");
+        let sleep = || {
+            Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        for (homes, terminals) in [(&data, &link), (&link, &data)] {
+            for earlier_build in [false, true] {
+                let (_published, owner) = fixture_owner(homes, "started");
+                let theirs = Owner::read(terminals).unwrap();
+                let coords = managed_runtime_coord_path(terminals, RUNTIME_KIND_MANAGED_HOME);
+                let mut started = StartingChild::new(sleep(), Some(&theirs), &coords).unwrap();
+                started.ready();
+                let path = started.record.clone().unwrap();
+                let mut record: Record =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert!(record.coords_path.starts_with(&data));
+                if earlier_build {
+                    record.coords_path = coords.clone();
+                    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+                }
+                for way in [&data, &link] {
+                    let coords = managed_runtime_coord_path(way, RUNTIME_KIND_MANAGED_HOME);
+                    assert!(may_end(way, &coords, started.child.id()));
+                }
+                let ended = shutdown(Some(owner.clone())).await;
+                if ended.is_err() {
+                    let _ = started.child.kill();
+                }
+                ended.unwrap();
+                assert!(!owner.directory().exists());
+            }
+        }
+        // The record of one that has ended is cleared by the link too.
+        let (_published, owner) = fixture_owner(&data, "left");
+        let coords = managed_runtime_coord_path(&data, RUNTIME_KIND_MANAGED_HOME);
+        let mut left = StartingChild::new(sleep(), Some(&owner), &coords).unwrap();
+        left.ready();
+        left.child.kill().unwrap();
+        left.child.wait().unwrap();
+        refuse_unreconciled_groups(&link).unwrap();
+        assert!(!owner.directory().exists());
+    }
+
+    /// Which of its children Home may stop is said by its records alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_recorded_runtime_of_the_same_kind_is_ever_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let home = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_HOME);
+        let chat = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_CHAT);
+        assert_ne!(home, chat);
+        // All are alike, and run from a folder like Home's private copy.
+        let start = || {
+            let folder = tempfile::Builder::new()
+                .prefix("elastos-exec-")
+                .tempdir()
+                .unwrap();
+            let program = folder.path().join("sleep");
+            std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
+            let child = Command::new(&program)
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            // The folder is gone from here on, as after a clean-up.
+            drop(folder);
+            assert!(!program.exists());
+            child
+        };
+        let running = |child: &mut Child| child.try_wait().unwrap().is_none();
+
+        // Without a gateway there are no records, so nothing is ours.
+        let mut unrecorded = start();
+        assert!(own_running(data, &home).is_empty());
+        assert!(!may_end(data, &home, unrecorded.id()));
+
+        let (published, owner) = fixture_owner(data, "records");
+        let record = |coords_path: &Path| {
+            let mut child = StartingChild::new(start(), Some(&owner), coords_path).unwrap();
+            child.ready();
+            child
+        };
+        let mut leftover = record(&home);
+        let mut kept = record(&home);
+        let mut chatting = record(&chat);
+        let mut reused = record(&home);
+        // The same number, but the process that had it started at another time.
+        let path = reused.record.clone().unwrap();
+        let mut stale = read_record(&path).unwrap();
+        let last = stale.process_start.pop().unwrap();
+        stale
+            .process_start
+            .push(if last == '1' { '2' } else { '1' });
+        std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let mut found = own_running(data, &home);
+        found.sort_unstable();
+        let mut expected = [leftover.child.id(), kept.child.id()];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        assert_eq!(own_running(data, &chat), [chatting.child.id()]);
+        assert!(may_end(data, &home, leftover.child.id()));
+        assert!(may_end(data, &chat, chatting.child.id()));
+        for pid in [chatting.child.id(), reused.child.id(), unrecorded.id()] {
+            assert!(!may_end(data, &home, pid));
+        }
+        // A copy of this folder, records and all, is another Home.
+        let copy = tempfile::tempdir().unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg("-Rp")
+            .arg(data.join("."))
+            .arg(copy.path())
+            .status();
+        assert!(copied.unwrap().success());
+        let theirs = managed_runtime_coord_path(copy.path(), RUNTIME_KIND_MANAGED_HOME);
+        assert!(Owner::read(copy.path()).is_ok());
+        assert!(!may_end(copy.path(), &theirs, leftover.child.id()));
+        // Also not when the environment points the copy at the original.
+        assert!(!may_end(copy.path(), &home, leftover.child.id()));
+        // A gateway file that cannot be read allows nothing.
+        let gateway = gateway_runtime_coord_path(data);
+        let bytes = std::fs::read(&gateway).unwrap();
+        std::fs::write(&gateway, b"damaged").unwrap();
+        assert!(!may_end(data, &home, leftover.child.id()));
+        // Nor does one that a gateway left behind.
+        let mut left: RuntimeCoords = serde_json::from_slice(&bytes).unwrap();
+        left.generation = "earlier".into();
+        std::fs::write(&gateway, serde_json::to_vec(&left).unwrap()).unwrap();
+        assert!(!may_end(data, &home, leftover.child.id()));
+        assert!(!may_end(data, &home, unrecorded.id()));
+        std::fs::write(&gateway, bytes).unwrap();
+
+        terminate_sibling_managed_runtime_children(
+            data,
+            RUNTIME_KIND_MANAGED_HOME,
+            kept.child.id(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            match leftover.child.try_wait().unwrap() {
+                Some(ended) => break ended,
+                None if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                None => {
+                    leftover.child.kill().unwrap();
+                    panic!("the leftover was not stopped");
+                }
+            }
+        };
+        assert_eq!(ended.signal(), Some(libc::SIGTERM));
+        for child in [
+            &mut kept.child,
+            &mut chatting.child,
+            &mut reused.child,
+            &mut unrecorded,
+        ] {
+            assert!(running(child));
+        }
+
+        // One that ended by itself is no longer found, collected or not.
+        kept.child.kill().unwrap();
+        while process_ownership::observe_exit(kept.child.id())
+            .unwrap()
+            .is_none()
+        {
+            std::thread::yield_now();
+        }
+        assert!(own_running(data, &home).is_empty());
+        kept.child.wait().unwrap();
+        assert!(own_running(data, &home).is_empty());
+        drop(published);
+        assert!(!gateway.exists());
+        assert!(!may_end(data, &home, chatting.child.id()));
+        assert!(!may_end(data, &chat, chatting.child.id()));
+        for child in [&mut chatting.child, &mut reused.child, &mut unrecorded] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
     fn sweep_fixture(data: &Path) -> PathBuf {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = data.join("gateway-owned-runtimes/old-generation");
@@ -933,6 +1415,108 @@ mod tests {
 
     fn no_child(_: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
         Err(std::io::Error::from_raw_os_error(libc::ECHILD))
+    }
+
+    /// Every stop while a child is recorded, and what an older version left.
+    /// The next update finds nothing in its way once those processes are gone.
+    #[test]
+    fn an_unfinished_child_record_blocks_an_update_only_while_its_process_lives() {
+        use elastos_common::durable_file::stop_after;
+        for steps in 0.. {
+            assert!(steps < 20, "the record has no place to stop it");
+            let temp = tempfile::tempdir().unwrap();
+            let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+            let child = Command::new("sleep").arg("60").process_group(0).spawn();
+            let coords = temp.path().join("child-coords.json");
+            let done = stop_after(steps, || {
+                StartingChild::new(child.unwrap(), Some(&owner), &coords)
+            });
+            // Dropped without `ready`, the child ends and is waited for.
+            drop(done);
+            let left = std::fs::read_dir(owner.directory()).unwrap().count();
+            refuse_unreconciled_groups(temp.path()).unwrap();
+            if left == 0 {
+                assert!(steps >= 4);
+                break;
+            }
+        }
+        for name in ["42.tmp", "42.json", ".42.json.0123456789abcdef.tmp"] {
+            for content in ["", "{\"pid\":42,\"process"] {
+                let temp = tempfile::tempdir().unwrap();
+                let whole = sweep_fixture(temp.path());
+                std::fs::write(&whole, content).unwrap();
+                let path = whole.with_file_name(name);
+                std::fs::rename(&whole, &path).unwrap();
+                let check = |alive: bool| {
+                    refuse_unreconciled_groups_with_probe(
+                        temp.path(),
+                        |_| Ok(alive.then(|| "linux:boot:2".to_string())),
+                        no_child,
+                        |_| Ok(Vec::new()),
+                    )
+                };
+                check(true).unwrap_err();
+                assert!(path.exists(), "{name}");
+                let refused = name == "42.json" && !content.is_empty();
+                assert_eq!(check(false).is_err(), refused, "{name}");
+                assert_eq!(path.exists(), refused, "{name}");
+            }
+        }
+    }
+
+    /// The recovery of an update stops that Home's children first, and reads the
+    /// same records. An unfinished one must not stop it there either.
+    #[tokio::test]
+    async fn an_unfinished_child_record_does_not_stop_the_shutdown_of_its_home() {
+        // A child that has ended and was waited for has no process any more.
+        let mut child = Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        for name in [
+            format!("{gone}.tmp"),
+            format!("{gone}.json"),
+            format!(".{gone}.json.0123456789abcdef.tmp"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+            let directory = owner.directory();
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(&name), b"").unwrap();
+            shutdown(Some(owner)).await.unwrap();
+            assert!(!directory.exists(), "{name}");
+        }
+        // One whose process lives stays, and so does the refusal.
+        let temp = tempfile::tempdir().unwrap();
+        let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+        let path = owner
+            .directory()
+            .join(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir_all(owner.directory()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        shutdown(Some(owner)).await.unwrap_err();
+        assert!(path.exists());
+    }
+
+    /// A number that no process can have is no record of ours.
+    #[test]
+    fn an_unfinished_record_needs_a_possible_process_number() {
+        for pid in ["0", "4294967295"] {
+            for name in [
+                format!("{pid}.tmp"),
+                format!("{pid}.json"),
+                format!(".{pid}.json.0123456789abcdef.tmp"),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = sweep_fixture(temp.path()).with_file_name(&name);
+                std::fs::rename(path.with_file_name("42.json"), &path).unwrap();
+                std::fs::write(&path, b"").unwrap();
+                assert!(unfinished_record(&path).unwrap().is_none(), "{name}");
+                let gone = |_| Ok(Vec::new());
+                refuse_unreconciled_groups_with_probe(temp.path(), |_| Ok(None), no_child, gone)
+                    .unwrap_err();
+                assert!(path.exists(), "{name}");
+            }
+        }
     }
 
     #[test]

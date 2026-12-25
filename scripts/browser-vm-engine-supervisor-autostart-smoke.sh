@@ -427,6 +427,11 @@ NODE
   fi
 }
 
+# Another start holds the lock now; the file above is only what an earlier one left.
+if [[ "$(uname -s)" == Darwin ]]; then lock_tool=(/usr/bin/lockf -k -s -t 0); else lock_tool=(/usr/bin/flock -n -o); fi
+exec 8> >("${lock_tool[@]}" "${control_socket}.start.flock" /bin/sh -c 'echo held > "$1"; exec cat >/dev/null' sh "$tmp_dir/lock-held")
+for _ in {1..100}; do [[ -e "$tmp_dir/lock-held" ]] && break; sleep 0.05; done
+[[ -e "$tmp_dir/lock-held" ]]
 startup_lock_identity="$tmp_dir/startup-lock-identity.json"
 "$node_bin" - <<'NODE' "$startup_lock" "$startup_lock_identity"
 const fs = require("node:fs");
@@ -475,7 +480,11 @@ if (
   throw new Error("fail-closed startup changed the existing lock identity");
 }
 NODE
-rm -f "$startup_lock"
+exec 8>&-
+for _ in {1..100}; do
+  "${lock_tool[@]}" "${control_socket}.start.flock" true && break
+  sleep 0.05
+done
 
 ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE="1" \
 ELASTOS_BROWSER_VM_CONTROL_SOCKET="$control_socket" \

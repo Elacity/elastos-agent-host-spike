@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "assistant",
   "version": "0.1.0",
-  "description": "Chat with an AI model that runs on this Home.",
+  "description": "Chat with an AI model you choose.",
   "author": "elastos",
   "role": "app",
   "window_policy": "single",

@@ -64,6 +64,26 @@ test('TRACE D: cancel while the add completion is in flight',async()=>{
   assert.equal(completed.length,1,'a committed add must be reported as complete, not cancelled');
 });
 
+test('cancel during completing does not retire a committed add',async()=>{
+  const calls=[];let release;const gate=new Promise(r=>release=r);let clock=1000;
+  const wallet={address:'0x'+'11'.repeat(20),chain_id:20,network:'',check:async()=>{},sign:async()=>({signature:'0xsig',signature_type:'personal_sign',public_key:''}),close(){}};
+  const completed=[];
+  const flow=createWalletSigninFlow({now:()=>clock,render(){},select:async()=>wallet,approve:async()=>'step',onComplete:r=>completed.push(r),api:async(path)=>{calls.push(path);
+    if(path.endsWith('/begin'))return {ceremony_id:'wallet:1',expires_at:clock+180,message:'Sign',approval:{operation:'auth.wallet.method.change',request:{ceremony_id:'wallet:1',action:'add',principal_id:'acct',proof_binding_id:'m1'}}};
+    if(path==='/api/auth/wallet-methods')return {principal_id:'acct',methods:[{proof_binding_id:'m1',sign_in_enabled:true}]};
+    if(path.endsWith('/complete')){await gate;return {status:'complete',proof_binding_id:'m1',sign_in_enabled:true};}
+    return {};}});
+  await flow.start({action:'add',accountId:'acct',automatic:true});
+  const running=flow.choose('metamask');await new Promise(r=>setImmediate(r));
+  assert.equal(flow.state.stage,'completing');
+  await flow.cancel();
+  assert.equal(calls.includes('/api/auth/wallet/cancel'),false,'cancel is not sent while Home is still saving');
+  assert.match(flow.state.message,/still checking/);
+  release();await running;
+  assert.equal(completed.length,1);
+  assert.equal(calls.includes('/api/auth/wallet/cancel'),false,'a committed add is not cancelled afterwards');
+});
+
 for(const action of ['add','remove']) {
   for(const applied of [true,false])test(`${action}: a lost reply settles only from the bound method list (${applied?'Done':'NotApplied'})`,async()=>{
     let clock=1000,readsFail=true,appliedOnHome=false;const calls=[],completed=[];

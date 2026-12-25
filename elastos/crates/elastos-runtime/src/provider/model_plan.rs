@@ -15,7 +15,27 @@ use std::{
 pub(super) struct ModelInputs {
     pub roots: [(PathBuf, u64, u64); 2],
     pub sockets: Vec<PathBuf>,
+    /// Linux: the helper starts in a network space of its own.
+    pub own_network: bool,
 }
+/// Starts the model provider, on a host that gives no private namespace without
+/// one. Such a host refuses the engine as well, and this provider is the one that
+/// tells the person why.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn start_where_possible<T>(
+    plan: &mut ModelInputs,
+    mut start: impl FnMut(&ModelInputs) -> Result<T, String>,
+) -> Result<T, String> {
+    match start(plan) {
+        Err(reason) if plan.own_network && super::engine_plan::host_gives_no_namespace(&reason) => {
+            tracing::warn!(%reason, "the model provider shares the host's network space");
+            plan.own_network = false;
+            start(plan)
+        }
+        started => started,
+    }
+}
+
 impl ModelInputs {
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn new(config: &ProviderConfig, sockets: Vec<PathBuf>) -> Result<Self, String> {
@@ -59,6 +79,7 @@ impl ModelInputs {
                 .try_into()
                 .map_err(|_| "model start refused: roots unavailable")?,
             sockets,
+            own_network: true,
         })
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -282,6 +303,40 @@ int main(void) {
                     0o700,
                     "{part}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod start_tests {
+    use super::*;
+    use crate::provider::engine_plan::NETWORK_ISOLATION_UNAVAILABLE;
+
+    /// Only a host without namespaces gets a second start, and only one.
+    #[test]
+    fn a_host_without_namespaces_gets_one_start_without_them() {
+        for (reason, starts) in [
+            (NETWORK_ISOLATION_UNAVAILABLE, 2),
+            ("engine start refused: the private network namespace could not be created: errno 28", 2),
+            ("landlock install refused: errno 22", 1),
+        ] {
+            for second in [Ok(()), Err(reason.to_string())] {
+                let mut plan = ModelInputs {
+                    roots: [(PathBuf::new(), 0, 0), (PathBuf::new(), 0, 0)],
+                    sockets: Vec::new(),
+                    own_network: true,
+                };
+                let mut seen = Vec::new();
+                let answer = start_where_possible(&mut plan, |plan| {
+                    seen.push(plan.own_network);
+                    match plan.own_network {
+                        true => Err(reason.to_string()),
+                        false => second.clone(),
+                    }
+                });
+                assert_eq!(seen, [true, false][..starts]);
+                assert_eq!(answer.is_ok(), starts == 2 && second.is_ok());
             }
         }
     }

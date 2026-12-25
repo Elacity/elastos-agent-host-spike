@@ -613,6 +613,105 @@ fn ordinary_admission_refuses_invalid_installation_authority_without_writes() {
     }
 }
 
+/// A Home that a person starts keeps its update controller, and every app
+/// launch checks it. An unchanged one is read once; a changed one is refused.
+#[test]
+fn a_launch_check_reads_an_unchanged_controller_once() {
+    use crate::program_digest::tests::{
+        full_reads, let_the_clock_move, needs_fine_times, rely_on_this_machine,
+    };
+    let _relied = rely_on_this_machine();
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let controller = fixture.controller();
+    needs_fine_times(&controller);
+    let binary = fs::canonicalize(&fixture.binary).unwrap();
+    let check = || installed_host_binary(&fixture.data);
+    let before = full_reads();
+    assert_eq!(check().unwrap(), Some(binary.clone()));
+    let reads = full_reads();
+    assert_eq!(reads, before + 1, "the first check reads every byte");
+    assert_eq!(check().unwrap(), Some(binary));
+    assert_eq!(
+        full_reads(),
+        reads,
+        "the unchanged controller was read again"
+    );
+    let_the_clock_move();
+    fs::write(&controller, b"another program").unwrap();
+    let refused = check().unwrap_err();
+    assert!(format!("{refused:#}").contains("Controller binary differs"));
+}
+
+/// A Home whose folder was copied or moved brings the receipt of its old place.
+/// It starts and leaves that place as it is. While an update is open, or a Home
+/// or its controller still runs from this folder, nothing is set aside.
+#[test]
+fn a_home_brought_to_another_folder_starts_and_leaves_its_old_place_alone() {
+    let start =
+        |data: &Path| crate::host_lock::acquire_host_process_lock(data, "gateway", "offline");
+    let old = PrivateFixture::new();
+    old.publish_installed_release();
+    publish_retained_receipt(&old);
+    let writer = prepare_host_fence_release(&old, &old.binary, false);
+    let place = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(place.path()).unwrap().join("elastos");
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([&old.data, &data])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fs::write(data.join("letter"), b"mine").unwrap();
+    let directory = data.join(DIRECTORY);
+    let kept = || {
+        (
+            fs::read(directory.join(RECEIPT)).unwrap(),
+            fs::read(directory.join("runtime")).unwrap(),
+        )
+    };
+    let before = kept();
+    let refused = |because: &str| {
+        let error = format!("{:#}", start(&data).map(drop).unwrap_err());
+        assert!(error.contains(because), "{error}");
+        assert_eq!(kept(), before, "{because}");
+    };
+
+    // An update of the program both use, or one that was open when it was copied.
+    let open = format!("An update is still open from {}", old.data.display());
+    refused(&open);
+    writer.recover().unwrap();
+    drop(writer);
+    for name in [REQUEST, ACTIVE_REQUEST] {
+        write_private(&directory.join(name), &choice_fixture().1).unwrap();
+        refused(&open);
+        fs::remove_file(directory.join(name)).unwrap();
+    }
+    let host = crate::host_lock::acquire_host_process_lock(&data, "update", "offline").unwrap();
+    refused("another ElastOS host already owns");
+    drop(host);
+    let lease = acquire_lease(&directory).unwrap();
+    refused("Home already has an update controller");
+    drop(lease);
+    let sources = fs::read(data.join("sources.json")).unwrap();
+    let elsewhere = source_config(Path::new("/nowhere/alice/.local/bin/elastos"));
+    let elsewhere = serde_json::to_vec(&elsewhere).unwrap();
+    fs::write(data.join("sources.json"), elsewhere).unwrap();
+    refused("run the ElastOS installer here once; your files stay");
+    fs::write(data.join("sources.json"), sources).unwrap();
+
+    let old_place = old.snapshot();
+    for _ in 0..2 {
+        drop(start(&data).unwrap());
+        assert!(!directory.join(RECEIPT).exists() && !directory.join("runtime").exists());
+    }
+    assert_eq!(fs::read(data.join("letter")).unwrap(), b"mine");
+    assert_eq!(old.snapshot(), old_place);
+    drop(start(&old.data).unwrap());
+    assert!(old.directory.join(RECEIPT).exists());
+}
+
 #[test]
 fn restart_archives_cover_controllers_through_2_0_2() {
     let fixture = PrivateFixture::new();
@@ -3385,6 +3484,56 @@ fn publish_owner_queue_status(
     .unwrap();
 }
 
+/// Power goes at every step while the approved update is queued. The next look
+/// finds the whole request or none, and the same approval can queue it again.
+#[test]
+fn a_stop_while_an_update_is_queued_leaves_a_whole_request_or_none() {
+    use elastos_common::durable_file::stop_after;
+    for steps in 0.. {
+        assert!(steps < 20, "the request has no place to stop it");
+        let (fixture, request) = owner_queue_fixture();
+        let path = fixture.directory.join(REQUEST);
+        let done = stop_after(steps, || queue_update(&fixture.data, request.clone()));
+        if path.exists() {
+            assert_eq!(take_whole_request(&path).unwrap().unwrap(), request);
+        }
+        queue_update(&fixture.data, request.clone()).unwrap();
+        assert_eq!(take_whole_request(&path).unwrap().unwrap(), request);
+        if let Some(done) = done {
+            done.unwrap();
+            assert!(steps >= 4);
+            break;
+        }
+    }
+}
+
+/// What an older version could leave after a power cut. The controller drops it
+/// before it starts Home, so the same approval works at once. Before, Home
+/// stopped at this start and at every later one.
+#[tokio::test]
+async fn a_cut_request_of_an_older_version_does_not_stop_home() {
+    let (fixture, request) = owner_queue_fixture();
+    let whole = serde_json::to_vec(&request).unwrap();
+    let path = fixture.directory.join(REQUEST);
+    let zeros = vec![0; whole.len()];
+    for part in [&b""[..], &whole[..1], &whole[..whole.len() - 1], &zeros] {
+        write_new_private(&path, part, 0o600).unwrap();
+        let mut controller = idle_controller(&fixture);
+        controller.reconcile_pending().await.unwrap();
+        assert!(!path.exists() && controller.request.is_none(), "{part:?}");
+        queue_update(&fixture.data, request.clone()).unwrap();
+        let mut controller = idle_controller(&fixture);
+        controller.reconcile_pending().await.unwrap();
+        assert_eq!(read_private_json::<UpdateRequest>(&path).unwrap(), request);
+        fs::remove_file(&path).unwrap();
+    }
+    // A whole file with other content is not a cut one.
+    write_new_private(&path, b"{}", 0o600).unwrap();
+    let mut controller = idle_controller(&fixture);
+    assert!(controller.reconcile_pending().await.is_err());
+    assert!(path.exists());
+}
+
 fn owner_effect_sha() -> String {
     digest(b"isolated exact owner approval intent")
 }
@@ -4045,6 +4194,132 @@ async fn every_home_start_has_one_finite_readiness_budget() {
     controller.stop_child().await.unwrap();
     assert!(controller.child.is_none());
     assert!(child::generation_gone(pid, &process_birth).unwrap());
+}
+
+/// The start of a Home whose audit record was changed: what the terminal says,
+/// and whether a Home process ran. `binary` is the installed program. With
+/// `no_wait` the time limit runs out at once.
+async fn start_on_a_changed_audit_record(
+    binary: &[u8],
+    no_wait: bool,
+) -> (String, bool, PrivateFixture) {
+    let fixture = PrivateFixture::new();
+    fs::write(&fixture.binary, binary).unwrap();
+    publish_retained_receipt(&fixture);
+    // With its page installed the controller waits for the launched Home itself.
+    let capsule = fixture.data.join("capsules/home");
+    fs::create_dir_all(capsule.join("browser")).unwrap();
+    let card = json!({
+        "schema":"elastos.capsule/v1", "name":"home", "version":"0.1.0",
+        "description":"Refused start fixture", "author":"fixture",
+        "role":"app", "type":"data", "entrypoint":"browser/index.html"
+    });
+    let card = serde_json::to_vec(&card).unwrap();
+    fixture.file(&capsule.join("capsule.json"), &card, 0o600);
+    fixture.file(&capsule.join("browser/index.html"), b"Home", 0o600);
+    fixture.publish_installed_release_with_components(
+        br#"{"schema":"elastos.components/v1","external":{"home":{"install_path":"capsules/home","platforms":{}}},"capsules":{},"profiles":{}}"#,
+    );
+    let receipt: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
+    let data = receipt.data_dir.clone();
+    for index in 1..=2 {
+        let event = elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:terminal:{index}"),
+            event_type: "test.audit".to_string(),
+            principal_id: None,
+            proof_binding_id: None,
+            session_id: None,
+            challenge_id: None,
+            capsule_id: None,
+            result: "allowed".to_string(),
+            reason: format!("event {index}"),
+            occurred_at: index,
+            signer_did: None,
+            signature: None,
+        };
+        crate::auth::append_audit_event(&data, event).unwrap();
+    }
+    let state = crate::auth::auth_state_path(&data).unwrap();
+    let mut changed: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    changed["audit"][0]["reason"] = "nothing happened".into();
+    fs::write(&state, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let mut controller = Controller {
+        receipt,
+        directory: fixture.directory.clone(),
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    if no_wait {
+        tokio::time::pause();
+    }
+    let message = format!("{:#}", controller.start_initial().await.unwrap_err());
+    let launched = controller.child.is_some();
+    if no_wait {
+        // The real clock again, for the system's own end of the process.
+        tokio::time::resume();
+    }
+    controller.stop_child().await.unwrap();
+    (message, launched, fixture)
+}
+
+/// The person sees this terminal and not Home's log, so the reason stands here
+/// when a launched Home ended and its audit record is not intact.
+#[tokio::test]
+async fn a_start_refused_for_its_audit_record_says_so_at_the_terminal() {
+    // This stand-in ends by itself. That a real Home ends because of such a record
+    // is shown with the installed program, by path 12 of scripts/v3-acceptance.
+    let home = b"#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.0\\n'; exit 0; fi\nprintf 'the stand-in for Home ran\\n' >&2\nexit 1\n";
+    let (message, launched, fixture) = start_on_a_changed_audit_record(home, false).await;
+    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default();
+    assert!(
+        launched && log.contains("the stand-in for Home ran"),
+        "launched: {launched}, it says: {message}, its log: {log}"
+    );
+    let owner = crate::auth::reads::check_home_audit(&fixture.data)
+        .err()
+        .unwrap();
+    assert!(
+        message.contains(&crate::auth::reads::not_intact(&owner))
+            && message.contains("Record 1 was changed.")
+            && message.contains("elastos security verify-audit"),
+        "{message}"
+    );
+    assert!(!message.contains("startup log"), "{message}");
+}
+
+/// A Home that could not even be launched has refused nothing, so the person is
+/// sent to the log, whatever its audit record looks like.
+#[tokio::test]
+async fn a_home_that_was_never_launched_does_not_blame_its_audit_record() {
+    // Nothing can run this program, because the one it names does not exist.
+    let (message, launched, _fixture) =
+        start_on_a_changed_audit_record(b"#!/no/such/program\n", false).await;
+    assert!(
+        !launched && message.contains("startup log"),
+        "launched: {launched}, it says: {message}"
+    );
+    assert!(!message.contains("audit record"), "{message}");
+}
+
+#[tokio::test]
+async fn a_home_that_still_runs_does_not_blame_its_audit_record() {
+    // It never gets ready and does not end, so no start was refused.
+    let (message, launched, _fixture) =
+        start_on_a_changed_audit_record(b"#!/bin/sh\nexec /bin/sleep 600\n", true).await;
+    assert!(
+        launched && message.contains("startup log") && message.contains("within"),
+        "launched: {launched}, it says: {message}"
+    );
+    assert!(!message.contains("audit record"), "{message}");
 }
 
 #[tokio::test]
@@ -5492,14 +5767,19 @@ async fn follow_instruction(
 /// Every state that an interrupted update can leave, made by stopping the real
 /// updater right after it wrote that state. The one sentence for it names a
 /// command, and that command finishes the update; also when a folder is in the
-/// way of the last clean-up and the owner moves it as told. Only a Home start
-/// that was never recorded has no command, and says so.
+/// way of the last clean-up and the owner moves it as told. A Home start that was
+/// never recorded may still run, so its sentence asks for a restart of the
+/// computer, and then the same command works. Only when the record does not say
+/// in which start of the computer that was, no command can finish it.
 #[tokio::test]
 async fn the_named_command_finishes_every_interrupted_update() {
     use crate::install_transaction::{JournalFault::StopAfter, JOURNAL_FAULTS};
     const HOME: &str = "Run `elastos home --browser` to finish it.";
     const CLI: &str = "Run `elastos update` again.";
     const HAND: &str = "no command can finish this update";
+    const RESTART: &str = "restart this computer, then run `elastos home --browser`";
+    const RESTARTED: &str = " after a restart";
+    const UNKNOWN: &str = " in an unknown start";
     let heavy = crate::test_support::enter_heavy_test().await;
     for (state, by_home, named) in [
         ("staging", true, HOME),
@@ -5507,13 +5787,17 @@ async fn the_named_command_finishes_every_interrupted_update() {
         // Home's updater went back before it activated anything.
         ("recovering", true, HOME),
         ("candidate_pending", true, HOME),
-        ("candidate_start_claimed", true, HAND),
+        ("candidate_start_claimed", true, RESTART),
+        ("candidate_start_claimed in an unknown start", true, HAND),
+        ("candidate_start_claimed after a restart", true, HOME),
         ("candidate_running", true, HOME),
         ("candidate_undecided", true, HOME),
         ("candidate_ready", true, HOME),
         ("restoring", true, HOME),
         ("restored", true, HOME),
-        ("previous_start_claimed", true, HAND),
+        ("previous_start_claimed", true, RESTART),
+        ("previous_start_claimed in an unknown start", true, HAND),
+        ("previous_start_claimed after a restart", true, HOME),
         ("previous_running", true, HOME),
         ("previous_ready", true, HOME),
         ("staging", false, CLI),
@@ -5524,6 +5808,9 @@ async fn the_named_command_finishes_every_interrupted_update() {
     ] {
         for obstructed in [false, true] {
             let case = format!("{state}, by_home={by_home}, obstructed={obstructed}");
+            let restarted = state.ends_with(RESTARTED);
+            let unknown = state.ends_with(UNKNOWN);
+            let state = state.trim_end_matches(RESTARTED).trim_end_matches(UNKNOWN);
             let goes_back = state.starts_with("restor") || state.starts_with("previous");
             let end = if goes_back {
                 EndCandidate::AtTheDecision
@@ -5596,6 +5883,20 @@ async fn the_named_command_finishes_every_interrupted_update() {
                 assert!(stopped.is_err_and(|error| error.is_panic()), "{case}");
             }
 
+            if restarted || unknown {
+                // The journal is as the power loss left it; the computer is not.
+                let journal = fixture
+                    .binary
+                    .with_file_name(".elastos.update-journal.json");
+                let mut left: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                let restart = left["restart"].as_object_mut().unwrap();
+                let boot = restart.remove("boot").unwrap();
+                assert_eq!(boot, json!(child::boot_identity().unwrap()));
+                if restarted {
+                    restart.insert("boot".into(), json!("the start before this one"));
+                }
+                fs::write(&journal, serde_json::to_vec(&left).unwrap()).unwrap();
+            }
             let plain = recovery_instruction(&fixture.binary).unwrap();
             assert!(plain.contains(named), "{case}: {plain}");
             // A new start of Home says the same.
@@ -5604,7 +5905,7 @@ async fn the_named_command_finishes_every_interrupted_update() {
                 &fixture.binary,
             );
             assert_eq!(refused.unwrap_err().to_string(), plain, "{case}");
-            if named == HAND {
+            if named == HAND || named == RESTART {
                 fs::create_dir(cleanup_obstacle(&receipt)).unwrap();
                 assert_eq!(recovery_instruction(&fixture.binary).unwrap(), plain);
                 let journal = fixture
@@ -6420,6 +6721,10 @@ fn retained_controller(fixture: &PrivateFixture) -> Controller {
     assert_eq!(handoff.controller, fixture.controller());
     assert!(acquire_lease(&fixture.directory).is_err());
     drop(handoff);
+    idle_controller(fixture)
+}
+
+fn idle_controller(fixture: &PrivateFixture) -> Controller {
     Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
@@ -12115,7 +12420,7 @@ fn replace_keeping_mode(path: &Path, bytes: &[u8]) {
 }
 
 /// Point the closure fixture's signed runtime at `runtime` without changing its publisher key.
-fn resign_installed_runtime(data: &Path, runtime: &Path) {
+pub(crate) fn resign_installed_runtime(data: &Path, runtime: &Path) {
     use elastos_common::localhost::{
         installation_release_head_path, installation_release_manifest_path,
         publisher_release_head_path, publisher_release_manifest_path,
@@ -12626,6 +12931,119 @@ async fn a_look_finds_what_a_repair_would_change() {
     // The updater of an earlier release keeps no archive of the app.
     take_home_archive(&data);
     assert!(!whole().await.unwrap());
+}
+
+/// The folder name of the app in [`home_with_an_app_that_an_earlier_updater_placed`].
+pub(crate) const PLACED_APP: &str = "people";
+
+pub(crate) fn home_with_an_app_that_an_earlier_updater_placed(
+) -> crate::installed_release::tests::Fixture {
+    let app = include_str!("../../../../../capsules/people/capsule.json");
+    let app: Value = serde_json::from_str(app).unwrap();
+    let program = crate::runtime::tests::quiet_component();
+    let entrypoint = app["entrypoint"].as_str().unwrap();
+    let archive = crate::setup::tests::pack_manifest(&app, &[(entrypoint, &program)]);
+    crate::setup::release_closure_tests::install_browser_admission_fixture(PLACED_APP, archive).0
+}
+
+/// Release 2.0.2 places the apps of the next release and does not note them in
+/// this Home's list, which a start of an app reads. After the update the archives
+/// can be saved before Home looks. It then finds every file whole, and still has
+/// to note the app, or the app never opens.
+#[tokio::test]
+async fn an_app_that_an_earlier_updater_placed_is_noted_after_the_update() {
+    let home = home_with_an_app_that_an_earlier_updater_placed();
+    let data = fs::canonicalize(&home.data).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let folder = data.join("capsules").join(PLACED_APP);
+    let noted = || crate::setup::recorded_install_cid(&data, &folder);
+    let signed = crate::stage_cmd::bundle_cid(&folder).unwrap();
+    assert_eq!(noted(), None);
+
+    // As in a Home that an update started: the look decides whether to repair.
+    begin_signed_archive_repair_for_test(&data);
+    let restart = repair_signed_archives_after_cutover(&data, &binary, &source).await;
+    assert!(!restart.unwrap(), "a note needs no second start of Home");
+    assert_eq!(noted(), Some(signed.clone()));
+    let whole = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(whole.unwrap().is_some(), "the next start has nothing to do");
+
+    // An Undo and another update can leave the note of another release.
+    let list = data.join("capsules/install-cids.json");
+    let other = fs::read_to_string(&list).unwrap().replace(&signed, "other");
+    fs::write(&list, other).unwrap();
+    assert_eq!(noted().as_deref(), Some("other"));
+    let whole = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(whole.unwrap().is_none(), "the look missed the other note");
+    let restart = repair_signed_archives_after_cutover(&data, &binary, &source).await;
+    assert!(!restart.unwrap());
+    assert_eq!(noted(), Some(signed));
+}
+
+/// Home cannot write its list of installed apps. The repair says so and is not
+/// finished: Home starts a second time and tries again. It opens nevertheless,
+/// and an update or an Undo goes on. A start that can write lists the app.
+#[tokio::test]
+async fn a_repair_that_cannot_list_an_app_says_so_and_home_opens() {
+    const CHILD: &str = "ELASTOS_TEST_APP_NOT_LISTED";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let runtime = root.join("runtime");
+        copy_of_this_program(&runtime);
+        let home = home_with_an_app_that_an_earlier_updater_placed();
+        resign_installed_runtime(&home.data, &runtime);
+        let data = isolated_elastos_data(&root);
+        copy_tree_modes(&home.data, &data);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&runtime)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env(HOST_ENV, "1")
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let data = fs::canonicalize(crate::sources::default_data_dir()).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let folder = data.join("capsules").join(PLACED_APP);
+    let noted = || crate::setup::recorded_install_cid(&data, &folder);
+    // A folder where Home wants to lock its list.
+    let blocked = data.join("capsules/.install-cids.lock");
+    fs::create_dir(&blocked).unwrap();
+
+    begin_signed_archive_repair_for_test(&data);
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+    let error = repair_signed_archives_until(&data, &binary, &source, until)
+        .await
+        .expect_err("a repair that listed nothing counts as finished");
+    assert!(error.is::<crate::setup::AppsNotListed>(), "{error:#}");
+    assert!(error.to_string().contains(PLACED_APP), "{error:#}");
+    assert_eq!(noted(), None);
+    let second_start = home_restart().restart.take();
+    assert!(second_start.is_some(), "Home does not try again");
+    let update = crate::update::allow_pre_records_update(error);
+    assert!(!update.expect("the update or Undo stopped"));
+
+    enter_browser_home(true)
+        .await
+        .expect("Home stayed closed because of one app");
+    assert_eq!(noted(), None);
+
+    fs::remove_dir(&blocked).unwrap();
+    enter_browser_home(true).await.unwrap();
+    assert_eq!(noted(), crate::stage_cmd::bundle_cid(&folder).ok());
 }
 
 /// Home stops at once while the repair after an update waits. Here a page that

@@ -1,0 +1,2 @@
+delta = 32
+reason = "Hardening: the Linux model provider starts in a network namespace of its own, and without one where the host refuses namespaces; a confined helper gives no crash to a crash program"

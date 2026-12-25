@@ -85,6 +85,7 @@ impl fmt::Display for CheckSeverity {
 }
 
 /// Type of evidence supporting a decision
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceType {
@@ -94,6 +95,7 @@ pub enum EvidenceType {
     PolicyRule,
 }
 
+#[cfg(test)]
 impl fmt::Display for EvidenceType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -247,6 +249,7 @@ pub struct PolicyDecision {
 // ---------------------------------------------------------------------------
 
 /// Evidence record supporting a decision
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceRecord {
     /// Which decision this evidence supports
@@ -269,6 +272,7 @@ pub struct EvidenceRecord {
 }
 
 /// Compiled request intent for structured reasoning
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnPlan {
     /// Which request this plan describes

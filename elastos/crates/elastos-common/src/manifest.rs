@@ -898,6 +898,21 @@ impl CapsuleManifest {
             }
         }
 
+        // An app's own kernel is one of its files. The machine starts it by
+        // this path, so it cannot name a file of the computer.
+        let kernel = self.microvm.as_ref().and_then(|vm| vm.kernel.as_deref());
+        if let Some(kernel) = kernel {
+            if kernel.trim().is_empty()
+                || kernel.contains("..")
+                || kernel.contains('\\')
+                || kernel.starts_with('/')
+            {
+                return Err(format!(
+                    "microvm.kernel \"{kernel}\" must be a file inside the capsule"
+                ));
+            }
+        }
+
         if self.name.trim().is_empty() {
             return Err("manifest name must not be empty".to_string());
         }
@@ -4351,6 +4366,30 @@ mod tests {
     }
 
     #[test]
+    fn an_apps_own_kernel_is_a_file_inside_the_app() {
+        let with = |kernel: &str| -> Result<(), String> {
+            let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
+                "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "machine",
+                "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4",
+                "microvm": {"kernel": kernel},
+            }))
+            .unwrap();
+            manifest.validate()
+        };
+        with("boot/vmlinux").unwrap();
+        for kernel in [
+            "/boot/vmlinuz",
+            "../vmlinux",
+            "boot/../../vmlinux",
+            "a\\b",
+            " ",
+        ] {
+            let refusal = with(kernel).unwrap_err();
+            assert!(refusal.contains("inside the capsule"), "{refusal}");
+        }
+    }
+
+    #[test]
     fn test_validate_entrypoint_absolute_path() {
         let json = r#"{
             "schema": "elastos.capsule/v1",
@@ -5334,10 +5373,11 @@ mod tests {
         for (manifest_json, digest_before) in [
             (
                 include_str!("../../../../capsules/assistant/capsule.json"),
-                "e7b520409b5e5d5aad40013246e63a2a0483f6589e190755452966a9d0c9ba3f",
+                "07ac92945cf91dfdcae24760d7580f572b2734b8ecc3967700b64d256774aede",
             ),
             (
-                include_str!("../../../../capsules/archive-manager/capsule.json"),
+                // As Archive was while it was a web page. Now it has asks.
+                include_str!("../tests/fixtures/archive-as-a-web-page.json"),
                 "385caaf8e9ff427ab3f06679bf270b12184a8ff65d5f3e45a4455635762d0540",
             ),
             (

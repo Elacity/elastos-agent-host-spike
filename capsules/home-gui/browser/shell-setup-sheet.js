@@ -160,12 +160,14 @@ function rememberSetupReminder() {
   const profileReady = homeSetupStatus(shellState.currentSummary) === "ready";
   const unavailable = homeSetupStatus(shellState.currentSummary) === "unavailable" ||
     homeRecoveryStatus(shellState.currentSummary) === "unavailable";
+  const outdated = shellState.currentSummary?.identity?.recovery_readiness?.reason === "recovery_kit_outdated";
   rememberChromeNotification({
     id: SETUP_REMINDER_ID, kind: "home_setup",
-    title: unavailable ? "Check Home setup" : profileReady ? "Save your Recovery Kit" : "Continue recovery",
+    title: unavailable ? "Check Home setup" : profileReady ? outdated ? "Save a new Recovery Kit" : "Save your Recovery Kit" : "Continue recovery",
     body: unavailable ? "Open System to check setup."
       : profileReady
-      ? "Download your Recovery Kit in System and keep it off this device. It restores your identity and keys if you lose this device. Your files need their own backup."
+      ? outdated ? "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off this device."
+      : "Download your Recovery Kit in System and keep it off this device. It restores your identity and wallet keys if you lose this device. Your files need their own backup."
       : "Open System to finish setup or restore your Profile from a Recovery Kit.",
   });
 }
@@ -210,10 +212,12 @@ function renderSetupSheet(summary) {
   const unavailable = homeSetupStatus(summary) === "unavailable" || homeRecoveryStatus(summary) === "unavailable";
   const complete = setupFinished(summary);
   const profileReady = homeSetupStatus(summary) === "ready";
+  const outdated = summary?.identity?.recovery_readiness?.reason === "recovery_kit_outdated";
   if (titleNode) titleNode.textContent = "Welcome to Home";
   if (leadNode) leadNode.textContent = complete ? "Home is set up."
     : unavailable ? "Open System to check setup."
-    : profileReady ? "Save your Recovery Kit to finish setting up Home."
+    : profileReady ? outdated ? "Save a new Recovery Kit. Your last one does not have everything on this Home."
+      : "Save your Recovery Kit to finish setting up Home."
     : "Create your Profile and save a complete Recovery Kit in System.";
   recoveryStep?.classList.toggle("is-complete", complete);
   recoveryStep?.classList.toggle("is-current", !complete && !unavailable);

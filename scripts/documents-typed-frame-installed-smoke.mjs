@@ -245,8 +245,12 @@ try {
   const system = await launch("system");
   const systemToken = new URLSearchParams(new URL(system.route, base).hash.slice(1)).get("home_token");
   assert.ok(systemToken, "system launch carries a Home token");
+  const approval = await page.evaluate(async (token) => {
+    const { requestPasskeyStepUp } = await import("./shell-auth.js");
+    return requestPasskeyStepUp(token, "auth.account.guest-registration", { enabled: true });
+  }, systemToken);
   const enabled = await context.request.post(`${base}/api/apps/system/access/guest-registration`, {
-    headers: { "x-elastos-home-token": systemToken, origin: "null", "content-type": "application/json" },
+    headers: { "x-elastos-home-token": systemToken, "x-elastos-step-up-token": approval, origin: "null", "content-type": "application/json" },
     data: { enabled: true },
   });
   assert.equal(enabled.status(), 200, await enabled.text());

@@ -82,6 +82,7 @@ function defaultState() {
     qrCalls: [],
     qrGate: null,
     sendBodies: [],
+    sendReviews: [],
     rejectBodies: [],
     defaultBodies: [],
     renameBodies: [],
@@ -201,6 +202,7 @@ function fixtureHtml(baseUrl, mode) {
   const search = new URLSearchParams({
     home_origin: baseUrl,
     ...(mode === "rail" ? { presentation: "rail" } : {}),
+    ...(mode === "review" ? { wallet_request: "long-instruction" } : {}),
   });
   const walletSrc = `${baseUrl}/apps/wallet/?${search.toString()}${homeToken ? `#home_token=${encodeURIComponent(homeToken)}` : ""}`;
   return `<!DOCTYPE html>
@@ -401,6 +403,20 @@ async function startServer() {
         await state.qrGate;
         json(response, 200, {
           svg: '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect width="64" height="64" fill="white"/><rect x="8" y="8" width="16" height="16" fill="black"/><rect x="40" y="8" width="16" height="16" fill="black"/><rect x="24" y="24" width="16" height="16" fill="black"/><rect x="8" y="40" width="16" height="16" fill="black"/><rect x="40" y="40" width="16" height="16" fill="black"/></svg>',
+        });
+        return;
+      }
+      if (url.pathname === "/api/apps/wallet/wallet/send/review" && request.method === "POST") {
+        const body = await readBody(request);
+        const account = state.accounts.find((item) => item.account_id === body.account_id);
+        state.sendReviews.push({ body, hash: `0x${String(state.sendReviews.length + 1).padStart(64, "0")}` });
+        json(response, 200, {
+          address: account.address,
+          review_hash: state.sendReviews.at(-1).hash,
+          review: { kind: "payment", transaction: {
+            chain_id: Number(body.chain_namespace.split(":")[1]), from: account.address, to: body.to,
+            value: hexUnits(Number(body.amount), 18), data: "0x", nonce: "0x5", gas_limit: "0x5208", gas_price: "0x3b9aca00",
+          } },
         });
         return;
       }
@@ -687,8 +703,15 @@ async function run(engine) {
     await capture(frame,'wallet-dashboard','Wallet shows the rc.1 dashboard.');await assertNoHorizontalOverflow(frame,'desktop dashboard');
     await frame.locator('#wallet-send').click();
     await frame.locator('.wallet-flow-row').filter({hasText:'1.5 ETH'}).filter({hasText:'Base'}).click();
-    await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();await frame.getByRole('button',{name:'Sign',exact:true}).click();
+    await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();
+    // The person sees all that is signed before Sign is there.
+    await frame.getByRole('button',{name:'Sign',exact:true}).waitFor();const sendReview=await frame.locator('.wallet-request-review').innerText();
+    for(const shown of [sendAddress,'0.25 ETH','Base','0.000021 ETH','5 (counted by Home'])assert(sendReview.includes(shown),`Send shows ${shown} before Sign`,sendReview);
+    assert(server.state.sendReviews.length===1&&server.state.sendBodies.length===0,'Review sends nothing');
+    await assertNoHorizontalOverflow(frame,'Send review');await frame.getByRole('button',{name:'Sign',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
+    assert(server.state.sendBodies[0].review_hash===server.state.sendReviews[0].hash,'Send names the payment that was shown');
+    assert((await fixtureState(page)).stepUps.at(-1)?.request?.review_hash===server.state.sendReviews[0].hash,'the passkey stands for the shown payment');
     await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr svg').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
@@ -731,7 +754,18 @@ async function run(engine) {
     server.state.accounts=structuredClone(defaultState().accounts);
     const pressed=await pageWithErrors({width:1280,height:900});await pressed.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});const pressedFrame=await walletFrame(pressed);await pressedFrame.locator('.wallet-account').waitFor();
     await assertPressesSurviveRedraws(pressed,server,pressedFrame);await pressed.__waitForWalletIdle();await assertNoErrors(pressed,server,'presses across redraws');await pressed.close();
-    server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
+    // "Review in Wallet" opens a request at its title and warning, however long the instruction below them is.
+    server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'long-instruction',status:'pending',
+      proof_type:'managed_evm',connector_id:undefined,intent:'transaction_intent',address:groupAddress,chain_namespace:'eip155:20',expires_at:Math.floor(Date.now()/1000)+600,review_hash:`0x${'ab'.repeat(32)}`,
+      review:{kind:'payment',transaction:{chain_id:20,to:sendAddress,value:'0x0',nonce:'0x5',gas_limit:'0x5208',gas_price:'0x3b9aca00',data:`0x${'5a'.repeat(30*1024)}`}}}];
+    const small=await pageWithErrors({width:390,height:480});await small.goto(server.baseUrl+'/fixture-host.html?mode=review',{waitUntil:'networkidle'});const smallFrame=await walletFrame(small);
+    const inView=()=>smallFrame.locator('.wallet-request-review').evaluate(review=>[review.querySelector('h3'),review.querySelector('.wallet-signing-warning')].map(node=>{const box=node.getBoundingClientRect();return {text:node.textContent,top:box.top,bottom:box.bottom,height:innerHeight,shown:box.top>=0&&box.bottom<=innerHeight&&node.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2))};}));
+    await smallFrame.locator('.wallet-request-review').waitFor();let last='';
+    await waitForCondition(async()=>{const now=JSON.stringify(await inView());const still=now===last;last=now;await new Promise(done=>setTimeout(done,300));return still;},10000,'the opened request stands still');
+    const shownFirst=await inView();assert(shownFirst[0].text==='Instruction to a contract'&&shownFirst[1].text.startsWith('This tells a contract to do something.')&&shownFirst.every(part=>part.shown),'the title and the warning of a long instruction are in view',shownFirst);
+    assert(await smallFrame.locator('.wallet-signing-text').evaluate(node=>node.getBoundingClientRect().bottom>4*innerHeight),'the instruction is far longer than the window');
+    await assertNoHorizontalOverflow(smallFrame,'long instruction');await small.__waitForWalletIdle();await assertNoErrors(small,server,'long instruction');await small.close();
+    server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];
     const rail=await pageWithErrors({width:390,height:844});await rail.goto(server.baseUrl+'/fixture-host.html?mode=rail',{waitUntil:'networkidle'});let railFrame=await walletFrame(rail);await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor();assert(await railFrame.locator('#wallet-approvals-badge').textContent()==='1','WalletConnect unfinished send counts in Activity');const railState=await railFrame.evaluate(()=>({presentation:document.documentElement.dataset.walletPresentation,heroNavHidden:document.querySelector('.wallet-hero-nav')?.hasAttribute('hidden')===true}));assert(railState.presentation==='rail'&&railState.heroNavHidden,'Rail keeps its reviewed presentation');await assertNoHorizontalOverflow(railFrame,'late phone result');await pressAcross(rail,railFrame.getByRole('button',{name:'Dismiss',exact:true}),()=>redrawWithNewBalance(rail,server,railFrame));await waitForCondition(()=>server.state.rejectBodies.length===1,5000,'dismissal');await railFrame.getByRole('button',{name:'Dismiss',exact:true}).waitFor({state:'hidden'});
     server.state.approvals[0].completed_at=Math.floor(Date.now()/1000);
     // The restored rail delegates Activity/Settings to Home chrome. Exercise their visible app controls in a phone-width window.

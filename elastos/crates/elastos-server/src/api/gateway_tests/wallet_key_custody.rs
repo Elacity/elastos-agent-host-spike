@@ -367,6 +367,11 @@ async fn sign_out_of_the_last_human_locks_the_wallet() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("signed_out"), "{body}");
+    // The apps of the person tell a sign-out from a removal by this row.
+    let audit = crate::auth::load_auth_state(&root).unwrap().audit;
+    assert!(audit
+        .iter()
+        .any(|row| row.event_type == "auth.session.signed_out" && row.session_id.is_some()));
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     assert_signed_home_cycle(&root);
 }
@@ -663,6 +668,7 @@ async fn open_for_test(root: &Path, registry: Arc<ProviderRegistry>) -> anyhow::
             Some(&registry),
             zeroize::Zeroizing::new(PHRASE.into()),
             None,
+            &|| Ok(()),
             || Ok(("test owner".into(), "test session".into())),
         )
     })
@@ -1621,8 +1627,8 @@ async fn remembered_bridge_receives_the_second_lock_and_shutdown_after_refusal()
     assert!(lines.next_line().await.unwrap().is_none());
 }
 
-struct TrackingWallet {
-    locked: AtomicBool,
+pub(super) struct TrackingWallet {
+    pub(super) locked: AtomicBool,
 }
 
 #[async_trait]
@@ -2236,7 +2242,9 @@ async fn a_stop_at_any_write_leaves_one_usable_set_of_keys() {
             let phrase = || zeroize::Zeroizing::new(PHRASE.to_owned());
             let owner = || Ok(("owner".to_owned(), "session".to_owned()));
             let result = crate::home_key_custody::wrap(&dir, phrase(), || Ok("owner".into()))
-                .and_then(|()| open_home_wallet(&dir, Some(&registry), phrase(), None, owner));
+                .and_then(|()| {
+                    open_home_wallet(&dir, Some(&registry), phrase(), None, &|| Ok(()), owner)
+                });
             stop::at("");
             result
         })
@@ -2511,8 +2519,8 @@ async fn idle_lock_retries_settling_wallet_after_clearing_vault() {
 }
 
 #[tokio::test]
-async fn idle_lock_stops_after_three_failed_shutdowns() {
-    check_idle_shutdown(4, 3).await;
+async fn idle_lock_goes_on_until_the_wallet_has_stopped() {
+    check_idle_shutdown(4, 4).await;
 }
 
 #[derive(PartialEq)]
@@ -2616,6 +2624,26 @@ async fn locked_actions(wallet: Arc<dyn Provider>, routes: &[&str]) {
             "send" => {
                 let mut send =
                     json!({"account_id":id,"chain_namespace":"eip155:20","to":TO,"amount":"1"});
+                // Wallet shows the payment first; a closed wallet may answer there.
+                let review = post_null(
+                    "/api/apps/wallet/wallet/send/review",
+                    &send.to_string(),
+                    &token,
+                );
+                let (status, shown) = status_body(app.clone().oneshot(review).await.unwrap()).await;
+                if status == StatusCode::OK {
+                    let shown: Value = serde_json::from_str(&shown).unwrap();
+                    send["review_hash"] = shown["review_hash"].clone();
+                } else {
+                    assert_eq!(
+                        (status, shown.as_str()),
+                        (
+                            StatusCode::CONFLICT,
+                            "Wallet is closed. Open Home keys to see why."
+                        )
+                    );
+                    send["review_hash"] = json!(format!("0x{}", "0".repeat(64)));
+                }
                 let proof = super::step_up_token_for_app_context(
                     &root,
                     super::WALLET_CAPSULE_ID,

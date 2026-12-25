@@ -3,12 +3,32 @@ use super::super::worker::{compile_app, run_v1_app, run_v2_app, AppCode, WorkerS
 use super::*;
 use elastos_common::worker_load::app::Program;
 use serde_json::json;
-use tokio::task::JoinSet;
 
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
+/// The next answer that Home has ready for one of the app's open calls.
+async fn answered(jobs: &mut Vec<HomeJob>) -> HomeReply {
+    std::future::poll_fn(|cx| {
+        for at in 0..jobs.len() {
+            if let std::task::Poll::Ready(reply) = jobs[at].as_mut().poll(cx) {
+                drop(jobs.swap_remove(at));
+                return std::task::Poll::Ready(reply);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 /// The driver's part in one task: move messages, answer calls, pass Stop on.
-async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
+/// Stop goes last, as in a driver that hears of it late: an answer that Home
+/// has ready by then reaches the app first.
+async fn join_ends(job: WorkerJob, name_error: bool) -> WorkerEnd {
+    join_ends_with(job, name_error, false).await
+}
+
+/// With `sweep`, a revoke of everything overtakes each grant on its way.
+async fn join_ends_with(mut job: WorkerJob, name_error: bool, sweep: bool) -> WorkerEnd {
     let (to_home, mut from_worker) = mpsc::unbounded_channel();
     let start = job.bus.start_message().unwrap();
     let port = AppPort::new(start, move |message| {
@@ -43,10 +63,11 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
             (end, GUEST_ERROR.take())
         }
     });
-    let mut jobs = JoinSet::new();
+    let mut jobs = Vec::new();
     let mut stopping = false;
     loop {
         tokio::select! {
+            biased;
             end = &mut guest => {
                 let (end, error) = end.unwrap();
                 // Home reads what the worker sent before its end.
@@ -60,11 +81,17 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
             }
             Some(message) = from_worker.recv() => {
                 if let Some(job) = job.bus.receive(message).unwrap() {
-                    jobs.spawn(job);
+                    jobs.push(job);
                 }
             }
-            Some(reply) = jobs.join_next(), if !stopping => {
-                port.receive(reply.unwrap().message).unwrap();
+            reply = answered(&mut jobs), if !stopping => {
+                let message = reply.message;
+                let answer: (FromHome, _) = unpack(message.clone()).unwrap();
+                let granted = |answer: &Answer| matches!(answer, Answer::Granted { .. });
+                if sweep && matches!(&answer.0, FromHome::Answer { answer, .. } if granted(answer)) {
+                    port.receive(pack(&FromHome::RevokedAll {}, &[]).unwrap()).unwrap();
+                }
+                port.receive(message).unwrap();
             }
             event = job.bus.next_event(), if !stopping => port.receive(event).unwrap(),
             _ = &mut job.stop, if !stopping => {
@@ -201,12 +228,43 @@ async fn a_guest_uses_home_across_the_two_ends() {
         .all(|call| call[0] == handle.id.0.as_str() && call[1] == "person"));
 }
 
+/// A grant that Home gave just before everything was revoked reaches the
+/// worker after that revoke. The guest does not get it, so it never reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_overtaken_by_a_revoke_of_everything_is_not_held() {
+    let provider = ComponentProvider::in_workers(Arc::new(|_, _| {
+        Box::pin(async {
+            let start: WorkerStart = Box::new(|job| Box::pin(join_ends_with(job, false, true)));
+            Ok(start)
+        })
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    provider.set_bus_hostcall_async(picture_bridge(seen.clone()));
+    let handle = started(&provider, true, journey()).await;
+    let mut run = within(provider.start_resident(&handle)).await.unwrap();
+    let end = tokio::select! {
+        _ = frame(&provider, &handle.id) => panic!("the guest used a revoked grant"),
+        end = run.ended() => end,
+    };
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<_> = seen.iter().map(|call| call[2].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["request_capability"], "{end:?}");
+}
+
+/// The app hears of the stop itself. It hears no refusal from Home before, which
+/// it would take for a failure and name as the reason of its own end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_ends_a_guest_that_waits_for_an_answer() {
     let provider = joined();
-    provider.set_bus_hostcall_async(Arc::new(|_, _, _| Box::pin(std::future::pending())));
+    let waits = Arc::new(tokio::sync::Notify::new());
+    let home_asked = waits.clone();
+    provider.set_bus_hostcall_async(Arc::new(move |_, _, _| {
+        home_asked.notify_one();
+        Box::pin(std::future::pending())
+    }));
     let handle = started(&provider, true, journey()).await;
     let mut run = within(provider.start_resident(&handle)).await.unwrap();
+    within(waits.notified()).await;
     let asked = Instant::now();
     within(provider.stop(&handle)).await.unwrap();
     assert!(asked.elapsed() < Duration::from_secs(2));
@@ -636,6 +694,52 @@ async fn a_revoke_ends_the_workers_hold_before_the_guest_polls() {
     assert!(!held("two") && !held("three"));
 }
 
+/// Home's yes and the person's "revoke all" can both be read before the guest
+/// goes on. The guest then holds nothing.
+#[tokio::test]
+async fn a_revoke_of_all_also_ends_a_grant_the_guest_has_not_taken_up() {
+    let (mut bus, _events, revoked) = home(state());
+    let port = AppPort::new(bus.start_message().unwrap(), |_| {}).unwrap();
+    let engine = ComponentProvider::v2_engine().unwrap();
+    for take_back in [true, false] {
+        let mut store = wasmtime::Store::new(&engine, state());
+        store.set_fuel(1_000_000).unwrap();
+        let held = store
+            .run_concurrent(async |accessor| {
+                let actions = vec!["read".into()];
+                let request = port.request(accessor, "identity".into(), actions, String::new());
+                tokio::pin!(request);
+                let waits = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(request.as_mut().poll(cx).is_pending())
+                });
+                assert!(waits.await);
+                // Home's words are read while the guest does not run.
+                let id = *port.calls.lock().unwrap().open.keys().next().unwrap();
+                let answer = Answer::Granted {
+                    id: "g".into(),
+                    expires_at_ms: None,
+                    person_did: Some("did:key:person".into()),
+                };
+                port.receive(pack(&FromHome::Answer { id, answer }, &[]).unwrap())
+                    .unwrap();
+                if take_back {
+                    revoked.send_modify(|count| *count += 1);
+                    port.receive(bus.next_event().await).unwrap();
+                }
+                request.await
+            })
+            .await
+            .unwrap();
+        match held {
+            Ok(grant) => assert!(!take_back && grant.id == "g"),
+            Err(why) => assert!(take_back && matches!(why, V2BusError::Denied(_)), "{why:?}"),
+        }
+        assert_eq!(port.grants.lock().unwrap().blocks_read("g"), take_back);
+        let person = store.data().launch.principal_did.as_deref();
+        assert_eq!(person, (!take_back).then_some("did:key:person"));
+    }
+}
+
 /// One app that pins messages and holds both grants for them. Its bridge
 /// answers `next_event` from `events`, and waits when there is none.
 fn messenger(
@@ -799,6 +903,60 @@ async fn one_wait_at_a_time_and_a_wait_given_up_ends_in_home() {
     events.lock().unwrap().push(event);
     let (answer, _) = asked(&mut bus, 5, next(None), &[]).await;
     assert_eq!(answer, Answer::MessageEvent {});
+    // It gives up a call once, and only one that it made.
+    for id in [2, 1, 6, u64::MAX] {
+        assert!(bus.receive(gave_up(id)).is_err(), "{id}");
+    }
+}
+
+/// A message that arrives after its grant ended stays in Home, for a revoke of
+/// one grant and for a revoke of all.
+#[tokio::test]
+async fn a_message_after_the_end_of_its_grant_stays_in_home() {
+    type End = fn(&mut crate::providers::bus2_ui::GrantBook);
+    let ends: [(End, bool); 4] = [
+        (|_| {}, true),
+        (|book| book.revoke("may-send"), true),
+        (|book| book.revoke("may-read"), false),
+        (|book| book.revoke_all_held(), false),
+    ];
+    for (end, delivered) in ends {
+        let (mut bus, _events, _revoked) = messenger(Arc::default(), Arc::default(), Arc::new(()));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let (arrives, asks) = (arrived.clone(), asked.clone());
+        bus.state.lock().unwrap().async_hostcall = Some(Arc::new(move |_, _, _| {
+            let (arrives, asks) = (arrives.clone(), asks.clone());
+            Box::pin(async move {
+                asks.notify_one();
+                arrives.notified().await;
+                let event = json!({"kind": "delivered", "message_id": "m", "loan": 7});
+                let result = json!({"status": "ok", "data": event});
+                let response = json!({"type": "resource_result", "uri": "", "operation": "",
+                    "result": result});
+                Ok(json!({"id": 1, "response": response}).to_string())
+            })
+        }));
+        let ask = Ask::<Block>::NextMessage { finished: None };
+        let ask = pack(&FromWorker::Ask { id: 1, ask }, &[]).unwrap();
+        let wait = tokio::spawn(bus.receive(ask).unwrap().unwrap());
+        within(asked.notified()).await;
+        end(&mut bus.state.lock().unwrap().grants.lock().unwrap());
+        arrived.notify_one();
+        let reply = within(wait).await.unwrap();
+        let (FromHome::Answer { answer, .. }, bytes) = unpack(reply.message).unwrap() else {
+            panic!("not an answer");
+        };
+        if delivered {
+            assert_eq!(answer, Answer::MessageEvent {});
+            continue;
+        }
+        let refused = Answer::MessageRefused {
+            why: Undelivered::NoCapability,
+            message: "the grant is closed".into(),
+        };
+        assert_eq!((answer, bytes), (refused, Vec::new()));
+    }
 }
 
 /// The worker tells Home once that nobody waits, and only then.
@@ -926,11 +1084,20 @@ async fn a_proof_needs_a_paid_app_in_home_too() {
 async fn an_app_is_tried_in_a_worker_before_its_install() {
     let provider = Arc::new(joined());
     provider.set_bus_hostcall_async(Arc::new(|line, _, _| panic!("asked Home: {line}")));
-    within(provider.clone().check_startable(journey(), manifest(true)))
-        .await
-        .unwrap();
+    within(
+        provider
+            .clone()
+            .check_startable(journey(), manifest(true), None),
+    )
+    .await
+    .unwrap();
     let broken = b"not an app".to_vec();
-    let refused = within(provider.clone().check_startable(broken, manifest(true))).await;
+    let refused = within(
+        provider
+            .clone()
+            .check_startable(broken, manifest(true), None),
+    )
+    .await;
     let why = refused.unwrap_err().to_string();
     assert!(why.contains("could not be compiled"), "{why}");
     assert_eq!(provider.testing_held().await, (0, 0));

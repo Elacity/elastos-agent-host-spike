@@ -847,10 +847,12 @@ class TwoHomeReceiptTests(unittest.TestCase):
             window = window + b'x' * (limit_bytes - len(window))
             log_bytes = b'earlier line\n/' + window
             next_pid = [100]
+            told = []
 
             def launch_or_fail(command, *arguments, **kwargs):
                 child = mock.Mock()
                 if command and command[0] == 'node':
+                    told.append(kwargs['env'].get('ELASTOS_TWO_HOME_PASSPHRASE'))
                     log = kwargs.get('stdout')
                     log.write(log_bytes)
                     log.flush()
@@ -881,6 +883,8 @@ class TwoHomeReceiptTests(unittest.TestCase):
                     mock.patch.object(JOURNEY['subprocess'], 'run', side_effect=configure):
                 with self.assertRaisesRegex(AssertionError, 'installed two-Home browser journey failed'):
                     function(build, evidence, fixture_root=root, node_build=node)
+            # The page of these stand-in Homes has no passphrase question, and the browser is told so.
+            self.assertEqual(told, ['none'])
             self.assertFalse(root.exists())
             receipt = json.loads((evidence/'installed-journeys.json').read_text())
             tail = receipt['browser_log_tail']
@@ -1146,7 +1150,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
         runtime = data/'bin/elastos'
         runtime.write_bytes(b'fixture runtime')
         manifest = {'capsules':{}}
-        for name in ('home','home-gui','people','inbox','chat-room'):
+        for name in ('home','home-gui','inbox','chat-room'):
             directory = data/'capsules'/name
             directory.mkdir(parents=True)
             (directory/'index.html').write_text('fixture page')

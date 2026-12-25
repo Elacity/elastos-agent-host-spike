@@ -1,12 +1,12 @@
 //! A host double for native tests of UI state and refusals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 
 use elastos_frame_rules::action_refusal;
 
 use crate::host::{
-    check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
+    check_rooted_uri, check_utf8_text, Bus, Call, Grant, HostError, IdentityContext, RuntimeInfo,
     SHARED_FILE,
 };
 use crate::ui::{Block, Document};
@@ -24,6 +24,11 @@ pub struct FakeHost {
     pub ended: Vec<String>,
     /// What each part of the app answers.
     pub parts: BTreeMap<String, Vec<u8>>,
+    /// What the calls of each operation are answered with, in this order. A call
+    /// that finds nothing here stays open.
+    pub answers: BTreeMap<String, VecDeque<Result<Vec<u8>, HostError>>>,
+    /// Every call the app made.
+    pub calls: Vec<Call>,
     grants: Vec<Grant>,
     presented: Vec<Document>,
 }
@@ -81,6 +86,22 @@ impl Bus for FakeHost {
         max_bytes: usize,
     ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a {
         std::future::ready(self.read(grant, max_bytes))
+    }
+
+    fn call(&mut self, call: Call) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'static {
+        let answer = self.answer(&call);
+        self.calls.push(call);
+        async move {
+            match answer {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn sleep(&mut self, ms: u64) -> impl Future<Output = ()> + 'static {
+        self.now += ms;
+        std::future::ready(())
     }
 
     fn present<'a>(
@@ -144,6 +165,13 @@ impl FakeHost {
         };
         self.grants.push(grant.clone());
         Ok(grant)
+    }
+
+    fn answer(&mut self, call: &Call) -> Option<Result<Vec<u8>, HostError>> {
+        if !self.grants.iter().any(|held| held.id == call.grant) {
+            return Some(Err(HostError::Denied("the grant is not held".to_string())));
+        }
+        self.answers.get_mut(&call.operation)?.pop_front()
     }
 
     fn read(&self, grant: &str, max_bytes: usize) -> Result<Vec<u8>, HostError> {

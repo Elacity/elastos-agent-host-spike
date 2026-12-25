@@ -1,14 +1,22 @@
 // Run against the private release stage or source-home install, before hashing
 // its capsule. An operator supplies the project ID through a provisioned file.
+// With --check it only reads that file, so a release without it stops before it builds.
 import { readFile, writeFile, chmod } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 
+const check = process.argv[2] === "--check";
 const capsule = resolve(process.argv[2]);
 const operator = process.env.ELASTOS_WALLETCONNECT_PROJECT_FILE;
-if (operator) {
-  const projectId = (await readFile(operator, "utf8")).trim();
-  if (!/^[A-Za-z0-9_-]{8,128}$/.test(projectId)) throw new Error("Invalid WalletConnect operator project file");
+let projectId = "";
+if (operator || check) {
+  projectId = (await readFile(operator ?? "", "utf8").catch(() => "")).trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(projectId)) {
+    console.error("The WalletConnect project number is missing or not valid: set ELASTOS_WALLETCONNECT_PROJECT_FILE to the file that holds it, or people lose WalletConnect with this release.");
+    process.exit(1);
+  }
+}
+if (operator && !check) {
   const manifest = JSON.parse(await readFile(resolve(capsule, "vendor/adapter.json"), "utf8"));
   const sdk = await readFile(resolve(capsule, "vendor/reown-appkit.js"));
   if (manifest.sdk_package !== "@walletconnect/ethereum-provider"

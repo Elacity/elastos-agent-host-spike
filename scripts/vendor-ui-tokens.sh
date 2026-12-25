@@ -26,8 +26,8 @@ PICKER_JS_HEADER="/* GENERATED from ${SOURCE_PICKER_JS} — do not edit. Run \`j
 # from a browser/ subdir; viewer-style capsules serve straight from their root.
 # home/browser is the shell host (unlock surface); home-gui/browser is the GUI
 # shell package; assistant/browser is the Assistant room Home frames like any
-# capsule. home-cli stays out: its terminal surface is capsule-local xterm
-# rendering by contract. The vendored theme runtime owns no browser-profile
+# capsule. home-cli stays out: it is a sealed app that Home draws, without a
+# page of its own. The vendored theme runtime owns no browser-profile
 # storage, so it is safe in an opaque capsule; only the host installs a
 # persistence adapter, in its own non-vendored file.
 TARGETS=(
@@ -36,15 +36,12 @@ TARGETS=(
   home-gui/browser
   assistant/browser
   system/browser
-  services/browser
-  people/browser
   inbox/browser
   chat-room/browser
   library/browser
   creator/browser
   custody/browser
   marketplace/browser
-  archive-manager/browser
   wallet/browser
   wallet-metamask/browser
   wallet-unisat/browser
@@ -112,7 +109,7 @@ for target_dir in "${TARGETS[@]}"; do
 done
 
 # File sizes and transfer progress share one source in every consuming capsule.
-for target_dir in home/browser assistant/browser system/browser library/browser archive-manager/browser marketplace/browser browser/browser; do
+for target_dir in home/browser assistant/browser system/browser library/browser marketplace/browser browser/browser; do
   assets=(byte-format.js)
   case "$target_dir" in
     assistant/browser|system/browser|library/browser|marketplace/browser) assets+=(transfer-progress.js transfer-progress.css) ;;
@@ -129,6 +126,19 @@ for target_dir in home/browser assistant/browser system/browser library/browser 
       cp "$source" "$target"
     fi
   done
+done
+
+# Every page that asks a yes-or-no question uses the one shared helper.
+for target_dir in home/browser wallet/browser library/browser inbox/browser system/browser marketplace/browser creator/browser; do
+  sheet_target="capsules/$target_dir/yes-no-sheet.js"
+  if [[ "$MODE" == "--check" ]]; then
+    if ! cmp -s capsules/_shared/yes-no-sheet.js "$sheet_target"; then
+      echo "[vendor-ui] DRIFT: $sheet_target" >&2
+      FAILED=1
+    fi
+  else
+    cp capsules/_shared/yes-no-sheet.js "$sheet_target"
+  fi
 done
 
 # Connection windows and Home use the same pure presentation assets.

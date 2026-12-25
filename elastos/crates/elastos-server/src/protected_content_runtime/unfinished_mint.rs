@@ -34,7 +34,8 @@ pub(crate) const RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE: &str =
 pub(crate) enum RuntimeCustodyCreatorEffectProgress {
     /// The approval is out and nobody has answered it.
     AwaitingApproval,
-    /// The approval expired or was declined, and nothing was ever signed.
+    /// The approval expired or was declined, and nothing was ever signed; or
+    /// what was signed can never be mined, because its number is used.
     ClosedWithoutTransaction,
     /// Local handoff authority ended; the wallet may have sent a transaction.
     HandoffExpired,
@@ -66,7 +67,7 @@ pub(crate) enum RuntimeCustodyUnfinishedMintStage {
     /// The approval went to an external connector, which may sign and send
     /// without the Wallet knowing.
     ApprovalInConnector,
-    /// The approval expired or was declined before anything was signed.
+    /// The approval ended, and no transaction came or can come of it.
     ApprovalClosed,
     /// The external handoff ended; Start over keeps its record in the archive.
     ApprovalHandoffExpired,

@@ -543,7 +543,7 @@ fn launch_macos_path_allow(
     let mut command = macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
         &confinement.seatbelt,
-        &binary,
+        &prepared.start_path()?,
         &bound,
         (!worker).then_some(data_dir),
         &[],

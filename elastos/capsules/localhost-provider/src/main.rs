@@ -5,20 +5,19 @@
 //! When an encryption key is provided, files are encrypted at rest with AES-256-GCM, except `Public` and `MyWebSite`.
 
 use elastos_guest::prelude::*;
-use localhost_provider::{
-    decrypt_bytes, encrypt_bytes, encrypt_file_key_bytes, read_sealed_localhost_file,
-};
+use localhost_provider::{decrypt_bytes, encrypt_bytes, encrypt_file_key_bytes};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use elastos_common::held_path::{HeldName, NameKind};
 use elastos_common::localhost::{
     is_plaintext_root, parse_localhost_path, parse_localhost_uri, v2_read_offers,
 };
 
-/// Per-person (`Users`) and per-agent (`UsersAI`) areas.
-/// A request reaches these roots only by naming them.
+/// Per-person (`Users`) and per-agent (`UsersAI`) areas. Every other root is
+/// one place; in these two, each person or agent is a place of its own.
 const PROTECTED_AREA_ROOTS: &[&str] = &["Users", "UsersAI"];
 
 /// Provider protocol version
@@ -178,11 +177,10 @@ impl LocalProvider {
     /// roots fail that read. A sealed root, including a file migration left
     /// plain, stays on the sealed reader. A file past the hard limit is
     /// refused before its body is read.
-    fn address_uses_the_old_envelope(path: &str, full_path: &Path) -> io::Result<bool> {
+    fn address_uses_the_old_envelope(path: &str, file: &mut fs::File) -> io::Result<bool> {
         if parse_localhost_uri(path).is_none() || !plain_root_path(path) {
             return Ok(false);
         }
-        let mut file = fs::File::open(full_path)?;
         let len = file.metadata()?.len();
         if len > localhost_provider::SEALED_READ_HARD_LIMIT {
             return Err(io::Error::new(
@@ -192,6 +190,7 @@ impl LocalProvider {
         }
         let mut header = [0u8; 64];
         let read = file.read(&mut header)?;
+        file.rewind()?;
         Ok(!localhost_provider::header_is_file_key_envelope(
             &header[..read],
         ))
@@ -251,126 +250,95 @@ impl LocalProvider {
         })
     }
 
-    /// Resolve and validate a path (hardened against symlink traversal).
-    ///
-    /// The resolved location is used only for the access check below. Every
-    /// operation acts on the path as requested, so deleting a link removes the
-    /// link, not its target.
+    /// Where a request leads, checked. A link is followed only to somewhere in
+    /// the place the request names: the same root, and in `Users` and `UsersAI`
+    /// the same person or agent. A link that leads anywhere else is refused and
+    /// left as it is. The answer holds no link.
     fn resolve_path(&self, path: &str) -> io::Result<PathBuf> {
-        // Normalize the path
-        let normalized = if let Some((root, rest)) = parse_localhost_uri(path) {
-            if rest.is_empty() {
-                root.to_string()
-            } else {
-                format!("{}/{}", root, rest)
-            }
-        } else {
-            path.trim_start_matches('/').to_string()
+        self.resolve(path, true)
+    }
+
+    /// With `follow_last` off the last name is taken as it is, link or not.
+    fn resolve(&self, path: &str, follow_last: bool) -> io::Result<PathBuf> {
+        let requested = match parse_localhost_uri(path) {
+            // Without a slash at the end: the fence refuses what the system
+            // then asks about the name.
+            Some((root, "")) => PathBuf::from(root),
+            Some((root, rest)) => PathBuf::from(format!("{root}/{rest}")),
+            None => PathBuf::from(path.trim_start_matches('/')),
         };
-        let path = normalized.as_str();
-        if path.is_empty() {
+        let refused = |message: &str| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                message.to_string(),
+            ))
+        };
+        for component in requested.components() {
+            match component {
+                std::path::Component::Normal(_) => {}
+                std::path::Component::ParentDir => return refused("Path traversal not allowed"),
+                _ => return refused(&format!("Invalid path component in: {path}")),
+            }
+        }
+        if requested.as_os_str().is_empty() {
             return Ok(self.base_path.clone());
         }
 
-        // Reject explicit ".." components (defense in depth)
-        for component in std::path::Path::new(path).components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Path traversal not allowed",
-                    ));
-                }
-                std::path::Component::Normal(_) => {}
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("Invalid path component in: {}", path),
-                    ));
-                }
+        let full_path = self.base_path.join(&requested);
+        let resolved = match (full_path.parent(), full_path.file_name()) {
+            (Some(parent), Some(name)) if !follow_last => {
+                Self::resolve_existing_prefix(parent)?.join(name)
             }
-        }
-
-        let full_path = self.base_path.join(path);
-
-        // Double-check the joined path is under base_path
-        if !full_path.starts_with(&self.base_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Path escapes sandbox",
-            ));
-        }
-
-        // Resolve the location the request actually addresses: the target when
-        // it exists, otherwise its deepest existing ancestor plus the names that
-        // do not exist yet. Every check below uses this resolved form, so a
-        // symlink inside the data folder cannot widen what a request reaches.
-        let resolved = Self::resolve_existing_prefix(&full_path)?;
-        if !resolved.starts_with(&self.base_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Path escapes sandbox via symlink",
-            ));
-        }
-
-        let resolved_relative = resolved
-            .strip_prefix(&self.base_path)
-            .unwrap_or(resolved.as_path());
-        let resolved_root = match resolved_relative.components().next() {
-            Some(std::path::Component::Normal(name)) => Some(name),
-            _ => None,
+            _ => Self::resolve_existing_prefix(&full_path)?,
         };
-        let requested_root = Path::new(path)
-            .components()
-            .find_map(|component| match component {
-                std::path::Component::Normal(name) => Some(name),
-                _ => None,
-            });
-
-        // Requests into `Users` or `UsersAI` must name the area.
-        if let Some(root) = resolved_root {
-            if PROTECTED_AREA_ROOTS.iter().any(|area| root == *area) && requested_root != Some(root)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Path is not inside the requested root",
-                ));
-            }
+        let Ok(relative) = resolved.strip_prefix(&self.base_path) else {
+            return refused("Path escapes sandbox via symlink");
+        };
+        let place = |path: &Path| {
+            let mut names = path.iter().map(ToOwned::to_owned);
+            let root = names.next();
+            let person = root
+                .as_deref()
+                .filter(|root| PROTECTED_AREA_ROOTS.iter().any(|area| *root == *area))
+                .and_then(|_| names.next());
+            (root, person)
+        };
+        if place(relative) != place(&requested) {
+            return refused(
+                "This link leads to another place in your Home. Open the file where it really is.",
+            );
         }
 
-        // Check against allowed paths if configured, on the resolved path
-        if !self.config.allowed_paths.is_empty() {
-            let rel_str = resolved_relative.to_string_lossy();
-
-            let allowed = self.config.allowed_paths.iter().any(|allowed| {
-                if allowed == "*" {
-                    return true;
-                }
-                rel_str.as_ref() == allowed || rel_str.starts_with(&format!("{}/", allowed))
-            });
-
-            if !allowed {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Path not in allowed list",
-                ));
-            }
+        let allowed = &self.config.allowed_paths;
+        if !allowed.is_empty()
+            && !allowed
+                .iter()
+                .any(|allowed| allowed == "*" || relative.starts_with(allowed))
+        {
+            return refused("Path not in allowed list");
         }
-
-        // Return the checked request path. Link deletion operates on the
-        // link itself and preserves its target.
-        Ok(full_path)
+        Ok(resolved)
     }
 
-    fn resolve_mutation_path(&self, path: &str) -> io::Result<PathBuf> {
-        let full_path = self.resolve_path(path)?;
-        if full_path == self.base_path {
+    /// The checked name in its held folder, so that a link put in its way after
+    /// the check is refused too.
+    fn hold(&self, resolved: &Path) -> io::Result<HeldName> {
+        HeldName::hold(&self.base_path, self.below_base(resolved))
+    }
+
+    fn below_base<'a>(&self, resolved: &'a Path) -> &'a Path {
+        resolved.strip_prefix(&self.base_path).unwrap_or(resolved)
+    }
+
+    fn resolve_mutation_path(&self, path: &str, follow_last: bool) -> io::Result<PathBuf> {
+        let resolved = self.resolve(path, follow_last)?;
+        if resolved == self.base_path {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Cannot modify provider base folder",
             ));
         }
-        Ok(full_path)
+        Ok(resolved)
     }
 
     /// Canonicalize the deepest existing ancestor of `full_path` and reattach
@@ -419,9 +387,8 @@ impl LocalProvider {
         length: Option<u64>,
     ) -> io::Result<Vec<u8>> {
         self.validate_token(token, "read", path)?;
-        let full_path = self.resolve_path(path)?;
-
-        let metadata = fs::metadata(&full_path)?;
+        let mut file = self.hold(&self.resolve_path(path)?)?.open()?;
+        let metadata = file.metadata()?;
         if metadata.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -431,11 +398,9 @@ impl LocalProvider {
 
         if let Some(ref key) = self.encryption_key {
             if Self::is_plaintext_path(path) {
-                let mut file = fs::File::open(&full_path)?;
                 let file_size = metadata.len();
 
                 if let Some(off) = offset {
-                    use std::io::Seek;
                     file.seek(std::io::SeekFrom::Start(off))?;
                 }
 
@@ -447,21 +412,23 @@ impl LocalProvider {
                 return Ok(buffer);
             }
 
-            let plaintext = if Self::address_uses_the_old_envelope(path, &full_path)? {
-                let raw = fs::read(&full_path)?;
+            let plaintext = if Self::address_uses_the_old_envelope(path, &mut file)? {
+                let mut raw = Vec::new();
+                file.read_to_end(&mut raw)?;
                 decrypt_bytes(key, &raw)?
             } else {
                 if (offset.is_some() || length.is_some())
-                    && localhost_provider::is_plain_localhost_file(&full_path)?
+                    && localhost_provider::is_plain_open_file(&mut file)?
                 {
-                    return localhost_provider::read_plain_localhost_range(
-                        &full_path,
+                    return localhost_provider::read_plain_open_range(
+                        file,
                         path,
                         offset.unwrap_or(0),
                         length,
                     );
                 }
-                read_sealed_localhost_file(key, &full_path, path)?
+                file.rewind()?;
+                read_whole_sealed_file(key, file, path)?
             };
 
             let off = offset.unwrap_or(0) as usize;
@@ -479,11 +446,9 @@ impl LocalProvider {
         }
 
         // No encryption: stream directly
-        let mut file = fs::File::open(&full_path)?;
         let file_size = metadata.len();
 
         if let Some(off) = offset {
-            use std::io::Seek;
             file.seek(std::io::SeekFrom::Start(off))?;
         }
 
@@ -526,35 +491,32 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "write", path)?;
-        let full_path = self.resolve_mutation_path(path)?;
-
-        // Ensure parent directory exists
-        if let Some(parent) = full_path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        let resolved = self.resolve_mutation_path(path, true)?;
+        // Makes the folders on the way that are missing. A write that does not
+        // append leaves the file whole or as it was, also after a power cut.
+        let held = HeldName::hold_making_folders(&self.base_path, self.below_base(&resolved))?;
 
         if let Some(ref key) = self.encryption_key {
             if Self::is_plaintext_path(path) {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .append(append)
-                    .truncate(!append)
-                    .open(&full_path)?;
+                if !append {
+                    held.replace_whole(content)?;
+                    return Ok(content.len() as u64);
+                }
+                let mut file = held.open_to_write(true)?;
 
                 file.write_all(content)?;
                 file.flush()?;
                 return Ok(content.len() as u64);
             }
 
-            let plaintext = if append && full_path.exists() {
-                let mut existing = if Self::address_uses_the_old_envelope(path, &full_path)? {
-                    let raw = fs::read(&full_path)?;
+            let plaintext = if append && held.kind()?.is_some() {
+                let mut file = held.open()?;
+                let mut existing = if Self::address_uses_the_old_envelope(path, &mut file)? {
+                    let mut raw = Vec::new();
+                    file.read_to_end(&mut raw)?;
                     decrypt_bytes(key, &raw)?
                 } else {
-                    read_sealed_localhost_file(key, &full_path, path)?
+                    read_whole_sealed_file(key, file, path)?
                 };
                 existing.extend_from_slice(content);
                 existing
@@ -563,17 +525,16 @@ impl LocalProvider {
             };
 
             let encrypted = self.seal(key, &plaintext)?;
-            fs::write(&full_path, &encrypted)?;
+            held.replace_whole(&encrypted)?;
             return Ok(content.len() as u64);
         }
 
+        if !append {
+            held.replace_whole(content)?;
+            return Ok(content.len() as u64);
+        }
         // No encryption: write directly
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .append(append)
-            .truncate(!append)
-            .open(&full_path)?;
+        let mut file = held.open_to_write(true)?;
 
         file.write_all(content)?;
         file.flush()?;
@@ -584,26 +545,23 @@ impl LocalProvider {
     /// List directory contents
     pub fn list_dir(&self, path: &str, token: &str) -> io::Result<Vec<DirEntry>> {
         self.validate_token(token, "list", path)?;
-        let full_path = self.resolve_path(path)?;
-
-        if !full_path.is_dir() {
+        let held = self.hold(&self.resolve_path(path)?)?;
+        if held.kind()? != Some(NameKind::Folder) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Path is not a directory",
             ));
         }
-
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&full_path)? {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
-            entries.push(DirEntry {
-                name: entry.file_name().to_string_lossy().to_string(),
-                is_file: metadata.is_file(),
-                is_dir: metadata.is_dir(),
-                size: metadata.len(),
-            });
-        }
+        let mut entries: Vec<_> = held
+            .entries()?
+            .into_iter()
+            .map(|entry| DirEntry {
+                name: entry.name.to_string_lossy().to_string(),
+                is_file: entry.kind == NameKind::File,
+                is_dir: entry.kind == NameKind::Folder,
+                size: entry.size,
+            })
+            .collect();
 
         // Sort by name
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -621,27 +579,18 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "delete", path)?;
-        let full_path = self.resolve_mutation_path(path)?;
-
-        if full_path.is_dir() {
-            if recursive {
-                fs::remove_dir_all(&full_path)?;
-            } else {
-                fs::remove_dir(&full_path)?;
-            }
-        } else {
-            fs::remove_file(&full_path)?;
+        // A link is removed itself, wherever it leads; its target stays.
+        let held = self.hold(&self.resolve_mutation_path(path, false)?)?;
+        if !recursive && held.kind()? == Some(NameKind::Folder) {
+            return held.remove_empty_folder();
         }
-
-        Ok(())
+        held.remove()
     }
 
     /// Get file/directory metadata
     pub fn stat(&self, path: &str, token: &str) -> io::Result<FileStat> {
         self.validate_token(token, "stat", path)?;
-        let full_path = self.resolve_path(path)?;
-
-        let metadata = fs::metadata(&full_path)?;
+        let metadata = self.hold(&self.resolve_path(path)?)?.metadata()?;
 
         // Get timestamps if available
         let modified = metadata
@@ -677,22 +626,31 @@ impl LocalProvider {
         }
 
         self.validate_token(token, "write", path)?;
-        let full_path = self.resolve_mutation_path(path)?;
-
+        let resolved = self.resolve_mutation_path(path, true)?;
         if parents {
-            fs::create_dir_all(&full_path)?;
+            HeldName::hold_making_folders(&self.base_path, self.below_base(&resolved))?
+                .make_folder_if_absent()
         } else {
-            fs::create_dir(&full_path)?;
+            self.hold(&resolved)?.make_folder()
         }
-
-        Ok(())
     }
 
     /// Check if path exists
     pub fn exists(&self, path: &str, token: &str) -> io::Result<bool> {
         self.validate_token(token, "stat", path)?;
-        let full_path = self.resolve_path(path)?;
-        Ok(full_path.exists())
+        let held = self.hold(&self.resolve_path(path)?);
+        match held.and_then(|held| held.kind()) {
+            Ok(kind) => Ok(kind.is_some()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Handle a request
@@ -840,6 +798,15 @@ impl LocalProvider {
     }
 }
 
+fn read_whole_sealed_file(key: &[u8; 32], file: fs::File, path: &str) -> io::Result<Vec<u8>> {
+    localhost_provider::read_sealed_open_file(
+        key,
+        file,
+        path,
+        localhost_provider::SEALED_READ_HARD_LIMIT,
+    )
+}
+
 #[derive(Debug)]
 struct V2ReadFail {
     code: &'static str,
@@ -967,8 +934,8 @@ fn read_v2_window(
             format!("{root} is not offered"),
         ));
     }
-    let full_path = provider.resolve_path(path)?;
-    let metadata = fs::metadata(&full_path)?;
+    let held = provider.hold(&provider.resolve_path(path)?)?;
+    let metadata = held.metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -999,7 +966,7 @@ fn read_v2_window(
     }
     if ranged {
         let before = FileIdentity::new(&metadata)?;
-        let mut file = fs::File::open(&full_path)?;
+        let mut file = held.open()?;
         let opened = FileIdentity::from_open_file(&file)?;
         if before != opened {
             return Err(plain_revision_conflict());
@@ -1016,7 +983,7 @@ fn read_v2_window(
             between_revision_reads();
             // Keep the descriptor open until both checks finish so the filesystem
             // cannot reuse the inode while we compare it with the path.
-            let after = fs::metadata(&full_path).and_then(|meta| FileIdentity::new(&meta));
+            let after = held.metadata().and_then(|meta| FileIdentity::new(&meta));
             if FileIdentity::from_open_file(&file)? != opened
                 || !after.is_ok_and(|identity| identity == opened)
             {
@@ -1027,7 +994,7 @@ fn read_v2_window(
     }
     let read_once = |provider: &LocalProvider| -> io::Result<(Vec<u8>, String)> {
         if ranged
-            && encrypted_plaintext_lower_bound(fs::metadata(&full_path)?.len())
+            && encrypted_plaintext_lower_bound(held.metadata()?.len())
                 > WHOLE_OBJECT_RANGED_MAX_BYTES
         {
             return Err(v2_fail("invalid", WHOLE_OBJECT_RANGED_LIMIT_MSG));
@@ -1038,9 +1005,7 @@ fn read_v2_window(
             // Bound the read as well as metadata: the file can grow after preflight.
             let limit = 2 * (WHOLE_OBJECT_RANGED_MAX_BYTES + 16) + 96;
             let mut raw = Vec::new();
-            fs::File::open(&full_path)?
-                .take(limit + 1)
-                .read_to_end(&mut raw)?;
+            held.open()?.take(limit + 1).read_to_end(&mut raw)?;
             if raw.len() as u64 > limit {
                 return Err(v2_fail(
                     "invalid",
@@ -1086,22 +1051,21 @@ fn read_v2_window(
             .encryption_key
             .as_ref()
             .expect("encrypted root key");
-        let plain =
-            localhost_provider::read_sealed_localhost_file_bounded(key, &full_path, path, limit)
-                .map_err(|err| {
-                    if err.kind() == io::ErrorKind::FileTooLarge {
-                        v2_fail(
-                            "invalid",
-                            if ranged {
-                                WHOLE_OBJECT_RANGED_LIMIT_MSG
-                            } else {
-                                "object is over the read cap"
-                            },
-                        )
-                    } else {
-                        err
-                    }
-                })?;
+        let plain = localhost_provider::read_sealed_open_file(key, held.open()?, path, limit)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::FileTooLarge {
+                    v2_fail(
+                        "invalid",
+                        if ranged {
+                            WHOLE_OBJECT_RANGED_LIMIT_MSG
+                        } else {
+                            "object is over the read cap"
+                        },
+                    )
+                } else {
+                    err
+                }
+            })?;
         if ranged && plain.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
             return Err(v2_fail("invalid", WHOLE_OBJECT_RANGED_LIMIT_MSG));
         }
@@ -1116,7 +1080,7 @@ fn read_v2_window(
     let (bytes, revision) = read_once(provider)?;
     let revision = if ranged { revision } else { fnv_hex(&bytes) };
     between_revision_reads();
-    let after = fs::metadata(&full_path)?;
+    let after = held.metadata()?;
     if after.len() != before_len || after.modified().ok() != before_modified {
         return Err(v2_fail("revision_conflict", "revision_conflict"));
     }
@@ -1734,6 +1698,114 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_link_is_followed_only_inside_the_place_a_request_names() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = protected_area_provider(&dir);
+        let at = |path: &str| dir.path().join(path);
+        for folder in [
+            "ElastOS/System",
+            "Local/notes",
+            "Users/other",
+            "Public/real",
+        ] {
+            fs::create_dir_all(at(folder)).unwrap();
+        }
+        fs::write(at("ElastOS/System/state.json"), b"home state").unwrap();
+        fs::write(at("Users/other/a.md"), b"other person").unwrap();
+        fs::write(at("Public/real/page.txt"), b"my page").unwrap();
+        symlink("../ElastOS/System", at("Public/way")).unwrap();
+        symlink("../ElastOS/System/state.json", at("Public/end")).unwrap();
+        symlink("../../ElastOS/System/state.json", at("Local/notes/end")).unwrap();
+        symlink("../other", at("Users/self/way")).unwrap();
+        symlink("real", at("Public/short")).unwrap();
+        let mut ask = |request: serde_json::Value| {
+            let request = serde_json::from_value(request).unwrap();
+            serde_json::to_value(provider.handle_request(request)).unwrap()
+        };
+
+        for (path, folder) in [
+            ("localhost://Public/end", false),
+            ("localhost://Public/way/state.json", false),
+            ("localhost://Public/way", true),
+            ("localhost://Local/notes/end", false),
+            ("localhost://Users/self/way/a.md", false),
+            ("localhost://Users/self/way", true),
+        ] {
+            for request in [
+                serde_json::json!({"op": "read", "path": path}),
+                serde_json::json!({"op": "read", "path": path, "check_revision": true}),
+                serde_json::json!({"op": "write", "path": path, "content": [1], "append": false}),
+                serde_json::json!({"op": "write", "path": path, "content": [1], "append": true}),
+                serde_json::json!({"op": "stat", "path": path}),
+                serde_json::json!({"op": "exists", "path": path}),
+                serde_json::json!({"op": "list", "path": path}),
+                serde_json::json!({"op": "mkdir", "path": format!("{path}/new"), "parents": true}),
+                serde_json::json!({"op": "write", "path": format!("{path}/new"), "content": [1], "append": false}),
+            ] {
+                let answer = ask(request.clone());
+                assert_eq!(answer["status"], "error", "{request} {folder}: {answer}");
+            }
+        }
+        let inside = serde_json::json!({
+            "op": "delete", "path": "localhost://Public/way/state.json", "recursive": true,
+        });
+        assert_eq!(ask(inside)["status"], "error");
+        assert_eq!(
+            fs::read(at("ElastOS/System/state.json")).unwrap(),
+            b"home state"
+        );
+        assert_eq!(fs::read_dir(at("ElastOS/System")).unwrap().count(), 1);
+        assert_eq!(fs::read(at("Users/other/a.md")).unwrap(), b"other person");
+
+        // A link that stays in its place goes on working, and any link can be
+        // removed without touching what it leads to.
+        let page = "localhost://Public/short/page.txt";
+        let read = ask(serde_json::json!({"op": "read", "path": page}));
+        assert_eq!(read["status"], "ok", "{read}");
+        let write =
+            serde_json::json!({"op": "write", "path": page, "content": [33], "append": true});
+        assert_eq!(ask(write)["status"], "ok");
+        assert_eq!(fs::read(at("Public/real/page.txt")).unwrap(), b"my page!");
+        for link in [
+            "Public/way",
+            "Public/end",
+            "Public/short",
+            "Local/notes/end",
+        ] {
+            let removed = ask(serde_json::json!({
+                "op": "delete", "path": format!("localhost://{link}"), "recursive": true,
+            }));
+            assert_eq!(removed["status"], "ok", "{link}: {removed}");
+            assert!(fs::symlink_metadata(at(link)).is_err(), "{link}");
+        }
+        assert_eq!(
+            fs::read(at("ElastOS/System/state.json")).unwrap(),
+            b"home state"
+        );
+        assert_eq!(fs::read(at("Public/real/page.txt")).unwrap(), b"my page!");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_exchanged_for_a_link_after_the_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = protected_area_provider(&dir);
+        fs::create_dir_all(dir.path().join("Public/pages")).unwrap();
+        fs::create_dir_all(dir.path().join("ElastOS")).unwrap();
+        fs::write(dir.path().join("Public/pages/x"), b"page").unwrap();
+        fs::write(dir.path().join("ElastOS/x"), b"home state").unwrap();
+        let checked = provider.resolve_path("localhost://Public/pages/x").unwrap();
+        fs::remove_dir_all(dir.path().join("Public/pages")).unwrap();
+        std::os::unix::fs::symlink("../ElastOS", dir.path().join("Public/pages")).unwrap();
+        assert_eq!(
+            provider.hold(&checked).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn new_files_in_protected_roots_need_the_root_name() {
         let dir = tempfile::tempdir().unwrap();
         let provider = protected_area_provider(&dir);
@@ -1866,6 +1938,47 @@ mod tests {
 
         let content = fs::read_to_string(dir.path().join("new.txt")).unwrap();
         assert_eq!(content, "new content");
+    }
+
+    /// A new file takes the place of the old one, which is never cut short: who
+    /// has it open still reads all of it. Nothing is left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_replaces_the_file_whole_and_respects_read_only() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        for key in [String::new(), "11".repeat(32)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ProviderConfig {
+                base_path: dir.path().to_string_lossy().to_string(),
+                allowed_paths: vec!["*".to_string()],
+                read_only: false,
+                encryption_key: key,
+                extra: serde_json::Value::Null,
+            };
+            let provider = LocalProvider::new(config).unwrap();
+            let write = |text: &[u8]| provider.write_file("Local/a.txt", "token", text, false);
+            write(b"the old text").unwrap();
+            let path = dir.path().join("Local/a.txt");
+            let before = fs::read(&path).unwrap();
+            let mut held = fs::File::open(&path).unwrap();
+            write(b"new").unwrap();
+            let mut read = Vec::new();
+            held.read_to_end(&mut read).unwrap();
+            assert_eq!(read, before);
+            assert_ne!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read_dir(dir.path().join("Local")).unwrap().count(), 1);
+            let link = dir.path().join("Local/link.txt");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            provider
+                .write_file("Local/link.txt", "token", b"through", false)
+                .unwrap();
+            assert!(link.is_symlink() && !path.is_symlink());
+            let read = provider.read_file("Local/a.txt", "token", None, None);
+            assert_eq!(read.unwrap(), b"through");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(write(b"refused").is_err());
+        }
     }
 
     #[test]

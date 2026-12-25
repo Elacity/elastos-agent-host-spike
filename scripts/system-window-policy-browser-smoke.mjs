@@ -123,6 +123,7 @@ try {
         else if (url.pathname === "/api/apps/system/ai-provider") body = {can_change:true,connections:[]};
         else if (url.pathname === "/api/apps/system/agents") body = {agents:[]};
         else if (url.pathname === "/api/apps/system/agents/apps") body = {apps:[]};
+        else if (url.pathname === "/api/apps/system/connection") body = {supported:true, in_use:null, chosen:null, restart_needed:false, problem:null, modules:[]};
         else if (url.pathname === "/api/apps/browser/internet") body = {status:'off'};
         // An unconfigured Home: gateway_home_system.rs system_community_membership_summary
         // and gateway_collaboration_presence.rs community_presence_response.

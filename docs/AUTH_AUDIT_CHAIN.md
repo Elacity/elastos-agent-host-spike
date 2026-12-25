@@ -29,7 +29,16 @@ checkpoint, and device-key identities remain stable. The auth-file identity
 includes inode, size, modification and change times, and a SHA-256 content hash.
 A mismatch or a write failure leaves the cache cold. Auth state still reaches
 disk before its signed checkpoint, and the retained window stays at 512 events
-plus the signed anchor.
+plus the signed anchor. The owner's events that leave the window go to a second
+list of at most 512, signed as a whole together with the anchor's sequence.
+
+`owner-audit-required.json` is a signed witness of that list: its range, hash and
+the anchor's sequence. It is not in the signed checkpoint, because older versions
+refuse a checkpoint with an unknown field. Runtime saves the witness once,
+directly before `auth-state.json`; an interrupted save leaves it ahead, which is
+accepted when the list is whole, or where the first list was about to begin. A
+witness that cannot be read or saved never stops a save. A list that does not
+fit is reported and never refuses a start.
 
 ## Compatibility Policy
 

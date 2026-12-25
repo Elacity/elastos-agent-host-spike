@@ -1,6 +1,6 @@
 name: v3 checks in the installed program
 
-# Installs a release build of `elastos` in clean Homes and tries the 15 paths of
+# Installs a release build of `elastos` in clean Homes and tries the paths of
 # the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
@@ -9,6 +9,10 @@ name: v3 checks in the installed program
 # same commit: scripts/v3-acceptance/combine.py puts the three together. A Linux ARM64
 # result of the lab counts just as well as the one from here: what counts is the
 # commit, the programs of a release and Home's start, and each result names them.
+#
+# One job for each system builds once and hands the programs on, with their SHA-256 as its output. Then three jobs, side by
+# side, each try one part of the paths with exactly these programs (PARTS in scripts/v3-acceptance/run.py). Each part has
+# a result of its own; combine.py takes them all, names a part that is missing and refuses parts with other programs.
 #
 # It reports and blocks nothing: it is not a required check and no pull request
 # waits for it, so a change of the product alone does not start it before it is
@@ -100,30 +104,29 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
-  v3-installed-paths:
-    name: ${{ matrix.result }}
-    needs: [engine-llama-amd64, engine-llama-arm64]
-    # Without the engine one row says NO RESULT. The other rows still get theirs.
-    if: ${{ !cancelled() }}
+  # The programs of a release, built once for all parts of a system.
+  v3-programs:
+    name: v3-programs-${{ matrix.arch }}
     strategy:
-      # Each system gets its table, also when the other one stops.
+      # Each system gets its programs, also when the other one stops.
       fail-fast: false
       matrix:
         include:
-          - result: v3-installed-paths
+          - arch: amd64
             os: ubuntu-24.04
-            arch: amd64
             target: x86_64-unknown-linux-musl
-          - result: v3-installed-paths-arm64
+          - arch: arm64
             os: ubuntu-24.04-arm
-            arch: arm64
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      # What a release ships, and Home as a person starts it: nothing else closes a check.
+      # What a release ships: nothing else closes a check.
       V3_BUILD: shipped
-      V3_START: home
+    outputs:
+      # Each system writes only its own.
+      sha256-amd64: ${{ steps.build.outputs.sha256-amd64 }}
+      sha256-arm64: ${{ steps.build.outputs.sha256-arm64 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -138,7 +141,62 @@ jobs:
         env:
           CI_APT_PACKAGES: musl-tools
         run: bash scripts/ci-apt-prerequisites.sh
-      # The browser of paths 9, 11, 13 and 15: Playwright and Chromium as ci.yml pins them. Its installer
+      - name: build the programs and put them into one file
+        id: build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          scripts/v3-installed-binary-acceptance.sh --build-only --hand-on "$RUNNER_TEMP/v3-programs/programs.tar"
+          echo "sha256-$ARCH=$(sha256sum "$RUNNER_TEMP/v3-programs/programs.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: hand the programs on
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v3-programs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/v3-programs/programs.tar
+          if-no-files-found: error
+          retention-days: 1
+  v3-installed-paths:
+    name: ${{ matrix.result }}-part-${{ matrix.part }}
+    needs: [engine-llama-amd64, engine-llama-arm64, v3-programs]
+    # Without the engine one row says NO RESULT. The other rows still get theirs. Without the programs of its
+    # system a part ends at its first download, and the other system goes on.
+    if: ${{ !cancelled() }}
+    strategy:
+      # Each part gets its table, also when another one stops.
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        part: [1, 2, 3]
+        include:
+          - arch: amd64
+            result: v3-installed-paths
+            os: ubuntu-24.04
+          - arch: arm64
+            result: v3-installed-paths-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      # What a release ships, and Home as a person starts it: nothing else closes a check.
+      V3_BUILD: shipped
+      V3_START: home
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The commit of the job above; the programs are refused for any other.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: download the programs of this system
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-programs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/v3-programs
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          # Some paths build an app, as its developer does.
+          targets: wasm32-unknown-unknown
+      # The browser of the paths that click through a page: Playwright and Chromium as ci.yml pins them. Its installer
       # hangs under Node 26, so Node 24 does that. Without a browser those checks are NO RESULT.
       - name: install Playwright system libraries
         id: playwright-libraries
@@ -209,15 +267,20 @@ jobs:
             echo "V3_ENGINE_ARCHIVE=$RUNNER_TEMP/llama-$ENGINE_ARCH-bundle/llama-b10516-bin-ubuntu22.04-$ENGINE_ARCH-cpu.tar.gz"
             echo "V3_ENGINE_MODEL=$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf"
           } >> "$GITHUB_ENV"
-      - name: install the program and try the 15 paths
+      - name: install the program and try the paths of this part
+        env:
+          PART: ${{ matrix.part }}
+          # The build job's own word for its file, not the file's.
+          PROGRAMS_SHA256: ${{ needs.v3-programs.outputs[format('sha256-{0}', matrix.arch)] }}
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
-          scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance"
+          scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance" --part "$PART" \
+            --handed "$RUNNER_TEMP/v3-programs/programs.tar" "$PROGRAMS_SHA256"
       - name: upload the table
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: ${{ matrix.result }}
+          name: ${{ matrix.result }}-part-${{ matrix.part }}
           path: ${{ runner.temp }}/v3-acceptance
           retention-days: 14
           if-no-files-found: error

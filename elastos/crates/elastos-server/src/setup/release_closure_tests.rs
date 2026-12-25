@@ -774,9 +774,13 @@ async fn a_release_installs_the_six_carrier_capsules() {
             }
         }
         if !providers.contains(&name) {
-            assert!(folder
-                .join(manifest["entrypoint"].as_str().unwrap())
-                .is_file());
+            let entrypoint = folder.join(manifest["entrypoint"].as_str().unwrap());
+            // A sealed app has its program, built from its source, and no page.
+            if manifest["execution"] == "component" {
+                let (_, program) = crate::runtime::tests::shipped_guest(name);
+                fs::write(&entrypoint, program).unwrap();
+            }
+            assert!(entrypoint.is_file());
         }
         archives.push((name.to_owned(), pack_tree(&folder, "pkg")));
     }
@@ -4162,6 +4166,30 @@ async fn cached_browser(data: &Path) {
     assert!(std::sync::Arc::ptr_eq(&first.snapshot, &next.snapshot));
 }
 
+/// After a clock is set back, a file can be from a later time than now. Home
+/// serves its app, and checks it in full each time, until the clock is past it.
+#[tokio::test]
+async fn browser_admission_serves_an_app_whose_files_are_ahead_of_the_clock() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let page = home.data.join("capsules/browser/payload.bin");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    let file = fs::File::open(&page).unwrap();
+    file.set_modified(later).unwrap();
+    // The write itself leaves the current second. Only the file's date is ahead.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let first = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    let next = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first.snapshot, &next.snapshot));
+    next.read_asset(page).await.unwrap();
+    // The wait of the other tests must not last as long as the clock went back.
+    cached_browser(&home.data).await;
+}
+
 #[tokio::test]
 async fn browser_admission_rechecks_a_cached_app_after_revocation() {
     let root = browser_archive(serde_json::json!([]));
@@ -4239,7 +4267,7 @@ impl std::io::Write for WarningWriter {
     }
 }
 
-fn captured_warnings() -> (
+pub(crate) fn captured_warnings() -> (
     std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     crate::isolated_test_subscriber::IsolatedTestSubscriber,
 ) {
@@ -4275,6 +4303,57 @@ async fn browser_admission_refuses_an_app_revoked_inside_its_check() {
         refused.is_err(),
         "an app revoked inside its check was admitted"
     );
+}
+
+/// A file that changes between the check and the read is a change like any other.
+#[tokio::test]
+async fn an_app_file_that_changed_after_the_check_makes_the_request_check_again() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let file = home.data.join("capsules/browser/capsule.json");
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, bytes).unwrap();
+    let (log, guard) = captured_warnings();
+    let error = admitted.read_asset(file).await.unwrap_err();
+    drop(guard);
+    assert!(error.is::<InputsChanged>(), "{error:#}");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("asset changed after browser admission"),
+        "{log}"
+    );
+    assert!(
+        log.contains("\"capsules/browser/capsule.json\": asset changed"),
+        "the log did not name the file: {log}"
+    );
+}
+
+/// A request that checks again judges everything anew: the first check fails because a setting
+/// changed, the app is revoked meanwhile, and the second check refuses it for that.
+#[tokio::test]
+async fn a_request_that_checks_again_refuses_an_app_revoked_meanwhile() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    fs::create_dir_all(home.data.join("ElastOS/System/Auth")).unwrap();
+    let data = home.data.clone();
+    crate::setup::during_next_browser_check(&home.data, move || {
+        fs::write(data.join("config.toml"), b"# changed\n").unwrap();
+        let again = data.clone();
+        crate::setup::during_next_browser_check(&data, move || {
+            revoke_release_member(&again, &admission, "browser");
+        });
+    });
+    let answer = check_page_until_update_ends(&home.data, || {
+        admit_browser_capsule_folder(&home.data, "browser")
+    });
+    let last = format!("{:#}", answer.await.err().expect("a revoked app opened"));
+    assert!(last.contains("bundle_revoked"), "{last}");
 }
 
 /// The folder's own time no longer counts, so the revocation file must: the
@@ -4350,6 +4429,211 @@ async fn browser_admission_names_the_app_whose_inputs_changed_during_the_check()
     assert_eq!(forged.lines().count(), 1, "{forged}");
 }
 
+/// Folder times that the check ignores are never named. The log names the
+/// release input that actually made the check refuse.
+#[tokio::test]
+async fn browser_admission_log_skips_folder_times_the_check_ignores() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let auth = home.data.join("ElastOS/System/Auth");
+    fs::create_dir_all(&auth).unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    let state = auth.join("auth-state.json");
+    fs::write(state.with_extension("tmp"), b"{}").unwrap();
+    fs::rename(state.with_extension("tmp"), &state).unwrap();
+    let head = elastos_common::localhost::installation_release_head_path(&home.data);
+    freshen_mtime(&head);
+    assert!(
+        !admitted.snapshot.inputs_match(),
+        "a changed release head was treated as current"
+    );
+    let (log, guard) = captured_warnings();
+    let read = admitted
+        .read_asset(home.data.join("capsules/browser/capsule.json"))
+        .await;
+    drop(guard);
+    assert!(read.is_err(), "a changed release head served a page");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.contains("installation/release-head.json"),
+        "the log did not name the release head: {log}"
+    );
+    assert!(
+        !log.contains("ElastOS/System/Auth") && !log.contains("\"\":"),
+        "the log blamed a folder time the check ignores: {log}"
+    );
+}
+
+/// Home writes files of its own in each folder above the publisher's release. That changes
+/// the folder's time only, so the log names the release input that changed after it.
+#[tokio::test]
+async fn browser_admission_log_skips_each_folder_above_the_publisher_release() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    fs::create_dir_all(home.data.join("ElastOS/SystemServices/Publisher")).unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+    let head = elastos_common::localhost::installation_release_head_path(&home.data);
+    for folder in [
+        "",
+        "ElastOS",
+        "ElastOS/SystemServices",
+        "ElastOS/SystemServices/Publisher",
+    ] {
+        let admitted = admit_browser_capsule_folder(&home.data, "browser")
+            .await
+            .unwrap();
+        let path = home.data.join(folder);
+        let time = || fs::metadata(&path).unwrap().modified().unwrap();
+        let before = time();
+        fs::write(path.join("saved.json"), b"{}").unwrap();
+        assert_ne!(time(), before, "the write left the time of {folder:?}");
+        assert!(
+            admitted.snapshot.inputs_match(),
+            "the check counted the time of {folder:?}"
+        );
+        freshen_mtime(&head);
+        let (log, guard) = captured_warnings();
+        let read = admitted
+            .read_asset(home.data.join("capsules/browser/capsule.json"))
+            .await;
+        drop(guard);
+        assert!(read.is_err(), "a changed release head served a page");
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("\"installation/release-head.json\": time"),
+            "after a write in {folder:?} the log did not name the release head: {log}"
+        );
+    }
+}
+
+/// Two inputs differ here, but the read refuses for the release head only: a write that kept
+/// its file's stamp shows in the contents, which the read of another file does not look at.
+#[tokio::test]
+async fn browser_admission_log_names_what_the_read_refused_before_other_contents() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    cached_browser(&home.data).await;
+    flip_first_byte(&home.data.join("capsules/browser/payload.bin"));
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
+    let data = fs::canonicalize(&home.data).unwrap();
+    let key = (data.clone(), "browser".to_owned());
+    let snapshot = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
+        .lock()
+        .unwrap()[&key]
+        .clone();
+    assert!(snapshot.is_current() && !snapshot.inputs_match());
+    let admitted = BrowserCapsuleAdmission {
+        data_dir: data.clone(),
+        snapshot,
+        cutover: None,
+    };
+    freshen_mtime(&elastos_common::localhost::installation_release_head_path(
+        &data,
+    ));
+    let (log, guard) = captured_warnings();
+    let read = admitted
+        .read_asset(data.join("capsules/browser/capsule.json"))
+        .await;
+    drop(guard);
+    assert!(read.is_err(), "a changed release head served a page");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.contains("\"installation/release-head.json\": time"),
+        "the log did not name the release head: {log}"
+    );
+}
+
+/// A linked input that points somewhere else is named, not reported as changed back.
+#[tokio::test]
+async fn browser_admission_log_names_a_retargeted_linked_input() {
+    use std::os::unix::fs::symlink;
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let first = home.data.join("config-a.toml");
+    let second = home.data.join("config-b.toml");
+    fs::write(&first, "dev_mode = false\n").unwrap();
+    fs::write(&second, "dev_mode = false\n").unwrap();
+    let link = home.data.join("config.toml");
+    let _ = fs::remove_file(&link);
+    symlink(&first, &link).unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&second, &link).unwrap();
+    assert!(
+        !admitted.snapshot.inputs_match(),
+        "a retargeted config link was treated as current"
+    );
+    let (log, guard) = captured_warnings();
+    let read = admitted
+        .read_asset(home.data.join("capsules/browser/capsule.json"))
+        .await;
+    drop(guard);
+    assert!(read.is_err(), "a retargeted config link served a page");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.contains("config.toml"),
+        "the log did not name the linked input: {log}"
+    );
+    assert!(
+        !log.contains("it changed back"),
+        "the log missed the linked input: {log}"
+    );
+}
+
+/// A restart archive whose copy is gone is named, not reported as changed back.
+#[tokio::test]
+async fn browser_admission_log_names_a_dropped_restart_archive() {
+    use crate::release_closure::{archive_path, RestartArchives};
+    let (home, admission, served) = installed_without_archives().await;
+    let archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .unwrap();
+    drop(archives);
+    assert!(
+        !admitted.snapshot.inputs_match(),
+        "a dropped restart archive was treated as current"
+    );
+    let (log, guard) = captured_warnings();
+    let read = admitted
+        .read_asset(home.data.join("capsules/root/payload.bin"))
+        .await;
+    drop(guard);
+    assert!(read.is_err(), "a dropped restart archive served a page");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let row = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let archive = archive_path(&home.data, &row).unwrap();
+    let name = archive.strip_prefix(&home.data).unwrap();
+    assert!(
+        log.contains(&name.display().to_string()),
+        "the log did not name the restart archive: {log}"
+    );
+    assert!(
+        !log.contains("it changed back"),
+        "the log missed the restart archive: {log}"
+    );
+}
+
 /// The second check is a whole one: an app revoked by then gets the same empty
 /// refusal as before.
 #[tokio::test]
@@ -4410,17 +4694,27 @@ async fn a_page_checked_again_is_refused_when_its_app_was_revoked_meanwhile() {
 }
 
 /// Home checks a page again only for changed inputs or an ending update, with a
-/// pause before each new check, and not for ever.
+/// pause before each new check, and not for ever. Without an update it makes three
+/// checks at most.
 #[tokio::test(start_paused = true)]
 async fn home_checks_a_page_again_only_while_an_update_ends() {
     use std::cell::Cell;
     use tokio::time::Instant;
 
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let journal = crate::install_transaction::InstallTransaction::pending_recovery_path(Path::new(
+        &source.install_path,
+    ))
+    .unwrap();
+    fs::write(&journal, b"an update that has not ended").unwrap();
+
     let checks = Cell::new(0);
     let changed = || anyhow::Error::from(InputsChanged("browser".into()));
     let pause = crate::update_controller::SIGNED_ARCHIVE_REPAIR_POLL;
     let start = Instant::now();
-    let result = check_page_until_update_ends(Path::new("unused"), || async {
+    let result = check_page_until_update_ends(&home.data, || async {
         checks.set(checks.get() + 1);
         if checks.get() < 4 {
             return Err(changed());
@@ -4436,7 +4730,7 @@ async fn home_checks_a_page_again_only_while_an_update_ends() {
     );
 
     checks.set(0);
-    let result: anyhow::Result<()> = check_page_until_update_ends(Path::new("unused"), || async {
+    let result: anyhow::Result<()> = check_page_until_update_ends(&home.data, || async {
         checks.set(checks.get() + 1);
         Err(anyhow::anyhow!("bundle_revoked"))
     })
@@ -4445,7 +4739,7 @@ async fn home_checks_a_page_again_only_while_an_update_ends() {
     assert_eq!(result.unwrap_err().to_string(), "bundle_revoked");
 
     let start = Instant::now();
-    let result: anyhow::Result<()> = check_page_until_update_ends(Path::new("unused"), || async {
+    let result: anyhow::Result<()> = check_page_until_update_ends(&home.data, || async {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         Err(changed())
     })
@@ -4454,6 +4748,19 @@ async fn home_checks_a_page_again_only_while_an_update_ends() {
     // The limit runs from the first change, and a check that has begun ends.
     let limit = crate::update_controller::page_wait_deadline() - Instant::now();
     assert_eq!(start.elapsed().as_secs(), 3 + limit.as_secs());
+
+    // The update ends in the fifth check. What changes afterwards is somebody else's write.
+    checks.set(0);
+    let result: anyhow::Result<()> = check_page_until_update_ends(&home.data, || async {
+        checks.set(checks.get() + 1);
+        if checks.get() == 5 {
+            fs::remove_file(&journal).unwrap();
+        }
+        Err(changed())
+    })
+    .await;
+    assert!(result.unwrap_err().is::<InputsChanged>());
+    assert_eq!(checks.get(), 4 + PAGE_CHECKS);
 }
 
 /// Replacing one of those folders, or opening it to others, still counts.
@@ -4633,8 +4940,8 @@ async fn browser_admission_rereads_when_admitted_bytes_change() {
     let cid = admit_racy_without_reuse(&home.data, "browser", &page).await;
     flip_first_byte(&page);
     // A stored racy snapshot would now claim the new stat and the old bytes.
-    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
     wait_until_browser_stamps_are_stable(&home.data);
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
     let error = match admit_browser_capsule_folder(&home.data, "browser").await {
         Ok(_) => panic!("changed bytes were admitted"),
         Err(error) => error,
@@ -4672,8 +4979,8 @@ async fn browser_admission_refuses_a_same_tick_dependency_edit() {
     let dependency = home.data.join("capsules/dep/payload.bin");
     let _ = admit_racy_without_reuse(&home.data, "browser", &dependency).await;
     flip_first_byte(&dependency);
-    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
     wait_until_browser_stamps_are_stable(&home.data);
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
     let error = match admit_browser_capsule_folder(&home.data, "browser").await {
         Ok(_) => panic!("changed dependency bytes were admitted"),
         Err(error) => error,
@@ -4708,8 +5015,8 @@ async fn browser_admission_rechecks_closure_bytes_when_metadata_matches() {
     drop(admitted);
 
     flip_first_byte(&home.data.join("capsules/dep/payload.bin"));
-    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
     wait_until_browser_stamps_are_stable(&home.data);
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
     let error = match admit_browser_capsule_folder(&home.data, "browser").await {
         Ok(_) => panic!("cached admission accepted different dependency bytes"),
         Err(error) => error,

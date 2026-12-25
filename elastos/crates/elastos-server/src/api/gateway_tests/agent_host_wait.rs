@@ -21,6 +21,7 @@ struct Host {
     data_dir: PathBuf,
     folder: PathBuf,
     agent_id: String,
+    _providers: Arc<ProviderRegistry>,
 }
 
 struct ClockGuard {
@@ -89,9 +90,10 @@ async fn host() -> Host {
         Arc::new(MetricsManager::new()),
     ));
     let store = Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit_log));
+    let providers = Arc::new(ProviderRegistry::new());
     runtime
         .set_provider_registry(
-            Arc::new(ProviderRegistry::new()),
+            providers.clone(),
             manager.clone(),
             store.clone(),
             data_dir.clone(),
@@ -106,6 +108,7 @@ async fn host() -> Host {
         data_dir,
         folder,
         agent_id,
+        _providers: providers,
     }
 }
 

@@ -15,9 +15,8 @@ localhost, object, chain, DID, wallet and model providers and the local AI
 engine inside an operating-system box. Each box holds only the rights compiled
 into the signed Runtime. The other native providers, such as IPFS and WebSpace,
 still have the Runtime user's rights. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+also runs as a native host process. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
 
 The [data, keys and backups](#data-keys-and-backups) section explains current
 host access and the protection target for hosted and locked self-hosted Homes.
@@ -287,12 +286,16 @@ board's network address.
 Updates are pull only. Nothing is pushed to your Home. The publisher's seed
 keeps the signed release, and your Home asks for it.
 
-**When Home checks.** Home checks only while its System page is open. System
-asks every 5 seconds while it is visible (every 2 seconds while Home restarts)
-and every 30 seconds while it is hidden, and the Runtime reuses a check that is
-less than 30 seconds old. Home does not check when the Runtime starts, on a
-timer or when System is closed. Home itself shows no update badge yet; open
-System to see an update.
+**When Home checks.** Home looks for updates by itself while it runs: first 3 to 6
+minutes after it starts, then about every 6 to 7 hours. The update server can see
+the address your Home connects from and when it checks, but not your name or
+installed version. When Home finds an update, Inbox shows an admin
+"Update available". An admin can stop these checks with
+**Check for updates automatically** in **System > About**.
+
+System also asks while it is open, whatever that switch says: every 5 seconds while
+it is visible (every 2 seconds while Home restarts) and every 30 seconds while it
+is hidden. The Runtime reuses a check that is less than 30 seconds old.
 
 **What a check does.** The Runtime opens one Carrier connection to the trusted
 source saved in `sources.json` during install. It asks for the latest signed
@@ -322,7 +325,10 @@ SHA-256 and size. The Runtime stages everything beside the running Home and
 restarts Home. A download fails only after 30 seconds without data.
 
 **If it fails.** If the new release does not start, the previous release is
-restored.
+restored. If the computer loses power while Home restarts, run
+`elastos home --browser` afterwards: it finishes the update or goes back to the
+previous release. The version that ran the update decides how; see
+[Recover an interrupted update](#recover-an-interrupted-update).
 
 **Terminal.** From a terminal, check or install in place:
 
@@ -360,6 +366,29 @@ Home does not start and asks you to run `install.sh` again.
 How releases get to the seed is in
 [VERSIONING.md](VERSIONING.md#publishing-a-release).
 
+### Before you update to 3.0
+
+After the update to 3.0 has finished, no command brings 2.0.2 or older back, and
+those releases cannot open the app files that 3.0 has moved. Keep a copy if you
+may want to run your present release again:
+
+1. In System, choose **Download Recovery Kit** and keep the file outside Home.
+2. Stop Home, and leave it stopped until the copy is complete.
+3. Copy the whole data directory and the Runtime binary with their file rights,
+   for example with `cp -a`. The table in [Installed files](#installed-files)
+   says where they are.
+4. Start Home and update.
+
+The copy holds your keys, wallets and files. Protect it as you protect Home.
+
+To run the earlier release again, stop Home, move the present data directory and
+binary aside, and put both copies back in the same places. That Home is as it was
+when you copied it: what you did since then is only in the data directory that
+you moved aside, so keep that one. Never run both at the same time.
+
+If 3.0 works badly for you, you can also leave your data in place and wait for
+the next 3.0 release. It installs as a normal update.
+
 ### Undo an update
 
 Use Undo if an update causes a problem and you need the previous release. Undo
@@ -375,9 +404,16 @@ elastos update --rollback-to <previous head CID>
 ```
 
 Replace `<previous head CID>` with the saved CID. A plain update to an older
-release is refused. Undo can restore a verified older release that predates
-v2 capsule records. The restored Runtime applies its own capsule admission
-rules when you start it.
+release is refused.
+
+Undo goes back only to a release with signed app records. Version 3.0 is the
+first that has them, so a Home on 3.0 or later can go back to 3.0.0 at the
+earliest. It cannot go back to 2.0.2 or older. Undo then says "This Home cannot
+go back from 3.0.0 to 2.0.2 with Undo.", gives the reason and changes nothing.
+This is not the case where an update does not start: then the previous release
+comes back by itself. [Copy your data](#before-you-update-to-30) before the
+update if you may want 2.0.2 again.
+
 Undo needs the network because it fetches the changed parts of the
 previous release again by CID from the trusted source, so the source must be
 reachable. Undo keeps your identity, accounts, and user data, including data
@@ -596,13 +632,20 @@ This deletes the ElastOS data directory, including the identity, wallets, and
 recovery material stored there. A Recovery Kit file saved outside that directory
 remains. Delete that file yourself if you want it gone. Keep your Recovery Kit
 and separate data backups first; check the
-[storage table](../SECURITY.md#stored-keys-and-recovery) for coverage.
+[storage table](../SECURITY.md#stored-keys-and-recovery) for coverage. If you
+publish apps, copy the `publisher` folder of the data directory too: no Recovery
+Kit contains its key, and without it you can never update or withdraw your apps.
 
 ## Data, keys and backups
 
 Runtime stores keys next to the data they protect in its data home. A complete
 data-folder copy contains the keys needed to read the protected data. Protect
-the backup with the same care as the running Home. System's **Download Recovery Kit**
+the backup with the same care as the running Home. Close Home before you copy the
+folder, and copy it when no update is open. A copy opens in another place when
+its ElastOS program is where it was; if not, run the installer there once.
+Its start changes nothing in the folder it came from. Two Homes that use the same
+program file also share its updates, so give a copy its own program if you keep
+both. System's **Download Recovery Kit**
 saves one recovery file. Keep it under your own control, with its optional
 password.
 The [storage table](../SECURITY.md#stored-keys-and-recovery) lists its contents
@@ -625,6 +668,9 @@ only; it does not replace those keys. If your device or a Recovery Kit copy was
 stolen, move funds to new wallet keys and create a new Profile before you treat
 the old identity as closed.
 
+Each new or imported Wallet address has its own key. A Recovery Kit saved
+before then does not hold it, so Home asks you to save a new one.
+
 If you lose every passkey, use your Recovery Kit on the same Home, even when guest
 accounts are off:
 
@@ -640,6 +686,8 @@ accounts are off:
    passkey becomes the admin and the old passkey stops working. Any other Kit,
    an expired code or a used code changes nothing. After five wrong codes the
    code stops working; run the command again for a new one.
+4. A Profile and contacts that this Home still has, and that the Kit is not newer
+   than, stay as they are. Only what is missing or damaged comes from the Kit.
 
 ## Capability policy
 

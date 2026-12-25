@@ -17,20 +17,26 @@ First-party apps run as web projections in the browser's opaque sandboxed
 frames. Runtime checks each app's signed launch token and actor before it performs an effect.
 Home can currently obtain every app's capability, so a compromised Home can
 reach those apps' authority. The target limits Home to delegation and gives each
-app a separate, revocable capability. The WASM Component authoring path runs in
-Wasmtime with memory and fuel limits and Runtime Bus hostcalls. Components run
-inside the Runtime process: separate linear memories, but the same operating
-system process as Runtime keys. Installed Homes admit only release-path
-capsules matched by signed CID receipts and capsules signed by the release
-publisher, so third-party executable capsules need key-free, confined
-worker processes before they are admitted
-([World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)).
+app a separate, revocable capability.
 
-In an installed Home, apps run in a second Runtime process, and Home trusts
-that process to say which running app is calling when it sends or reads
-messages: if it were taken over, it could use the apps that a person has open
-and has already allowed to use messages, within their rate limit, but no other
-app or person, and it gets no file through that connection.
+Each WASM Component app runs in a closed worker process of its own, in Wasmtime
+with memory and fuel limits. Another worker compiles it. The worker gets the app
+and a channel for its Bus calls, which Runtime checks and answers. It gets none of
+Home's keys, and it cannot read Home's files, open a connection or start another
+program. This works on macOS and Linux; other systems refuse to start such an app.
+An installed Home runs the capsules of its release, matched by signed CID receipts
+or signed by the release publisher, and signed Component apps of publishers that
+the owner approved.
+The [World Computer plan](https://github.com/elastos/elastos-runtime/issues/285)
+names what is still to come.
+
+In an installed Home, a second Runtime process starts the apps and answers their
+calls, and Home trusts that process to say which running app is calling when it
+sends or reads messages: if it were taken over, it could use the apps that a person
+has open and has already allowed to use messages, within their rate limit, but no
+other app or person, and it gets no file through that connection. While Home is
+unlocked, this process also holds the key that opens everybody's private files and
+the Wallet accounts that Home made. The apps themselves do not get it.
 
 Providers run as native operating-system processes with the Runtime user's
 rights. The did provider and the wallet provider start through
@@ -57,6 +63,10 @@ before it accepts the start. Runtime refuses engine start if it cannot create
 and confirm this namespace. The refusal names an AppArmor user namespace
 restriction when applicable and points to the operator remedies in
 [Model provider](docs/MODEL_PROVIDER.md#linux-user-namespaces).
+The Linux model provider starts in its own namespace too, where the host gives
+one. This closes sockets without a file name. It does not close sockets that
+have one: the provider can still connect to a socket file that the account of
+Home may write to.
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
@@ -64,9 +74,8 @@ cancel/release signaling. The rights of both come from the signed Runtime; a
 changed manifest in the Home folder is ignored.
 [What the engine's box holds](docs/MODEL_PROVIDER.md#what-the-engines-box-holds)
 lists each limit and how it is checked. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+also runs as a native host process. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
 
 Home checks every program it starts on an installed release: apps, providers,
 and the programs that providers start. The fingerprint and the publisher come
@@ -124,9 +133,9 @@ without the key they stay unreadable.
 Such an app can write only to this scratch storage. It cannot use files in
 `Users/`, `UsersAI/` or `ElastOS/`, save to Library, publish content or start a
 model run. Documents, which opens files from `Users/`, therefore cannot open or
-save a guest's document there. The app and the key are in the same operating
-system process, as described above, so this protects files on disk and is not
-isolation from a compromised Runtime. It works on macOS and Linux; other systems
+save a guest's document there. The key stays in the Runtime process, and the app
+runs in its own worker, as described above. So this protects files on disk and is
+not isolation from a compromised Runtime. It works on macOS and Linux; other systems
 refuse to start a guest's Component app on an operator-run Home.
 
 A visit does leave account records, so the guest can come back. After sign-out
@@ -220,11 +229,13 @@ batch is at most 64 files and 64 MiB. Larger files stay plain until you move
 them out and upload them again in Library, which encrypts uploads of up to 100
 MiB.
 
-An interrupted upload over 512 KiB can leave a readable copy in Home's
-`Runtime/ObjectUploadSessions/<id>/payload.bin`. Library cannot resume that
-upload, and uploading the file again leaves the old copy. Home deletes it only
-when a later chunked upload starts more than 24 hours after the interrupted one
-last received data. To remove it sooner, stop Home and delete that `<id>` folder.
+While an upload over 512 KiB arrives, Home keeps its parts in
+`Runtime/ObjectUploadSessions/<id>/payload.bin`, sealed with a key that is only
+in Home's memory. An interrupted upload cannot be resumed. Home drops the key
+and removes the parts when it locks. If they cannot be removed then, they stay
+sealed until Home starts again. A later chunked upload removes parts that have
+received no data for 24 hours. Older versions kept these parts readable. This version removes
+what they left when it starts.
 
 Library can encrypt a surviving plain file of 16 MiB or less when it reads
 it. Migration and
@@ -255,8 +266,10 @@ Protect any other copy of an existing key file as a secret.
 After the passphrase is set, an older version cannot open private files or
 built-in Wallet accounts. If one ran anyway and left its own key files, Home
 names the file to move away before it unlocks. A lost passphrase cannot be
-reset: restore a saved Recovery Kit into a new Home. While Home is locked,
-files you share with your contacts wait until you unlock this Home.
+reset: move this Home's data folder aside, start a new Home and restore a saved
+Recovery Kit into it. Home locks when its last signed-in owner signs out or uses
+Lock Screen. While Home is locked, files you share with your contacts wait until
+you unlock this Home.
 
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
 |---|---|---|---|
@@ -273,6 +286,7 @@ files you share with your contacts wait until you unlock this Home.
 | Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4` | No | None | Omitted |
 | Model run records: `providers/model-provider/journal` | No; retains answers, events, and a hash of the input under its retention policy | None | Omitted |
 | Model provider credentials: `providers/model-provider/secrets` | No; files restricted to the host account | None | Omitted |
+| Publisher key and app catalog: `publisher/` | No; files restricted to the host account | `signing.key` in the same folder | Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal |
 | Home settings: `Users/<person>/.AppData/ElastOS/Home` | Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk stays plain | Person's data key | Data key; files separate |
 
 Community history, notifications, document metadata, and the Wallet file are
@@ -318,7 +332,25 @@ says where the record ends. Home checks the record at every start, and
 
 The check refuses a record with a changed, removed, added or reordered entry, an
 older copy of the record, and a missing end mark. Home keeps the newest 512
-entries; a signed anchor ties them to the entries before.
+entries of everybody; a signed anchor ties them to the entries before. The
+owner's entries that make room for newer ones go to a second signed list, which
+keeps the newest 512 of them (without mere extensions of a sign-in). The check
+covers that list and prints how many there are, with the first and last number;
+write these down too. A record from before there was such a list starts one when
+the next entry makes room.
+
+A small signed file, `owner-audit-required.json`, says that there is a list and
+which. When the list is missing, changed or older, the command fails and says so.
+Home starts all the same. With its next entry Home writes into the record what
+it found, and begins a new list when the old one is not whole; the command then
+prints the date. A key rotation is such an entry too. When only the file cannot
+be read or saved, Home goes on, notes it once, and the command goes on telling.
+The command checks what is there. Compare the numbers it prints with the ones
+you wrote down: they show you when a list is gone.
+
+When the check refuses the record, Home does not start. It says at the terminal
+what is wrong, in the same words as the command, and changes nothing in the
+record. To use the Home again, put back a complete backup of its folder.
 
 Home's own check at a start is the same with one exception. When only the end mark
 is missing, a start takes that for a first save that was interrupted, for example

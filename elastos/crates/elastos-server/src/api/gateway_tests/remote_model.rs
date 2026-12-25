@@ -17,7 +17,7 @@ use elastos_model_contract::{model_input_hash, RuntimeAccessBinding, RuntimeCrea
 use elastos_runtime::signature::{generate_keypair, SigningKey};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-const NETWORK: &str = "remote-model";
+pub(super) const NETWORK: &str = "remote-model";
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const REQUEST_ID: &str = "request-model-1";
 const SEED_PRINCIPAL: &str = "seed-principal-a";
@@ -304,7 +304,7 @@ fn signed_message(
     .unwrap()
 }
 
-fn accept_seed_contact(
+pub(super) fn accept_seed_contact(
     store: &CollaborationContactStore,
     owner_key: &SigningKey,
     owner_profile: &VerifiedCollaborationProfileDocument,
@@ -1128,6 +1128,217 @@ async fn local_share_pause_waits_for_admitted_create_then_refuses_next_create() 
 }
 
 #[cfg(unix)]
+async fn stop_model_share(fx: &TwoRuntimes, id: &str) {
+    std::fs::create_dir_all(fx.owner.path().join("bin")).unwrap();
+    std::fs::write(fx.owner.path().join("bin/model-provider"), b"").unwrap();
+    let app = gateway_router(test_state(fx.owner.path()));
+    let (status, body) = home_test_post_json(
+        &app,
+        "/api/apps/system/ai-provider/share",
+        &fx.authority.system_token,
+        "null",
+        json!({ "id": id, "enabled": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+async fn share_hosted_openrouter(fx: &TwoRuntimes) {
+    use crate::api::model_provider_config::{HostedAiProvider, HostedOfferSave};
+    crate::api::model_provider_config::save_hosted_offer(
+        fx.owner.path(),
+        None,
+        HostedOfferSave {
+            provider: HostedAiProvider::OpenRouter,
+            api_key: "fixture-key",
+            model: "fixture/model",
+            expected_response_model: None,
+            privacy: None,
+            name: "Hosted fixture",
+            instance_id: Some("model:openrouter"),
+        },
+    )
+    .await
+    .unwrap();
+    crate::api::model_provider_config::set_hosted_offer_share(
+        fx.owner.path(),
+        "model:openrouter",
+        true,
+        Some(HostedAiProvider::OpenRouter.share_terms_ack()),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_update_local_share_remote_call_works_until_stop() {
+    let fx = TwoRuntimes::start().await;
+    let created = fx.create_run("before-local-stop", "qwen-local").await;
+    assert_eq!(created["ok"], true, "{created}");
+    stop_model_share(&fx, "local:provider:model").await;
+    let refused = fx.create_run("after-local-stop", "qwen-local").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(fx.create_count().await, 1);
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_update_hosted_share_remote_call_works_until_stop() {
+    let fx = TwoRuntimes::start().await;
+    share_hosted_openrouter(&fx).await;
+    fx.write_request_record_with_expiry_and_offers(
+        "approved",
+        now_ts() + 3600,
+        &["model:openrouter"],
+    );
+    let created = fx
+        .create_run("before-hosted-stop", "model:openrouter")
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    stop_model_share(&fx, "model:openrouter").await;
+    let refused = fx.create_run("after-hosted-stop", "model:openrouter").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(fx.create_count().await, 1);
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_that_read_rights_before_stop_does_not_start_a_run() {
+    let fx = TwoRuntimes::start().await;
+    share_hosted_openrouter(&fx).await;
+    let barrier = install_create_race_barrier(fx.owner.path(), CreateRacePoint::BeforeShareGuard);
+    let (created, _) = tokio::join!(fx.create_run("rights-before-stop", "qwen-local"), async {
+        barrier.wait_prepared().await;
+        stop_model_share(&fx, "local:provider:model").await;
+        barrier.release();
+    });
+    assert_eq!(created["ok"], false, "{created}");
+    assert_eq!(fx.create_count().await, 0);
+    assert!(fx.provider.run_owners.lock().unwrap().is_empty());
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_after_dispatch_cancels_the_offer_that_run_used() {
+    let fx = TwoRuntimes::start().await;
+    share_hosted_openrouter(&fx).await;
+    let barrier = install_create_race_barrier(fx.owner.path(), CreateRacePoint::AfterShareDrop);
+    let (created, _) = tokio::join!(
+        fx.create_run("local-run-after-dispatch-stop", "qwen-local"),
+        async {
+            barrier.wait_prepared().await;
+            stop_model_share(&fx, "local:provider:model").await;
+            barrier.release();
+        }
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let run_id = run_id_for(&fx.remote_principal(), "local-run-after-dispatch-stop");
+    let record = fx.run_record(&run_id);
+    assert_eq!(record["terminal_status"], "cancelled", "{record}");
+    let ops = fx.provider_ops().await;
+    assert!(ops.iter().any(|op| op == "runs_cancel"), "{ops:?}");
+    fx.shutdown().await;
+}
+
+/// Shares a hosted offer only an operator writes, by its id and its address,
+/// and grants it.
+#[cfg(unix)]
+async fn share_and_grant_operator_hosted(fx: &TwoRuntimes) {
+    share_hosted_openrouter(fx).await;
+    let mut offers =
+        crate::api::model_provider_config::load_model_provider_operator_offers(fx.owner.path())
+            .unwrap();
+    let mut custom = offers
+        .iter()
+        .find(|offer| offer["id"] == "model:openrouter")
+        .unwrap()
+        .clone();
+    custom["id"] = json!("model:custom");
+    custom["adapter"]["api_url"] = json!("https://models.example/v1/responses");
+    offers.push(custom);
+    crate::api::model_provider_config::seed_model_provider_operator_offers_for_test(
+        fx.owner.path(),
+        offers,
+    )
+    .unwrap();
+    fx.write_request_record_with_expiry_and_offers("approved", now_ts() + 3600, &["model:custom"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_operator_hosted_run_goes_on_while_the_local_model_is_not_shared() {
+    let fx = TwoRuntimes::start().await;
+    share_and_grant_operator_hosted(&fx).await;
+    stop_model_share(&fx, "local:provider:model").await;
+    let created = fx.create_run("operator-hosted", "model:custom").await;
+    assert_eq!(created["ok"], true, "{created}");
+    let record = fx.run_record(&run_id_for(&fx.remote_principal(), "operator-hosted"));
+    assert!(record["terminal_status"].is_null(), "{record}");
+    let ops = fx.provider_ops().await;
+    assert!(!ops.iter().any(|op| op == "runs_cancel"), "{ops:?}");
+    stop_model_share(&fx, "model:openrouter").await;
+    let alone = fx.create_run("operator-hosted-alone", "model:custom").await;
+    assert_eq!(alone["ok"], true, "{alone}");
+    stop_model_share(&fx, "model:custom").await;
+    let refused = fx.create_run("operator-hosted-ended", "model:custom").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_after_dispatch_cancels_an_operator_hosted_run_while_local_stays_shared() {
+    let fx = TwoRuntimes::start().await;
+    share_and_grant_operator_hosted(&fx).await;
+    let barrier = install_create_race_barrier(fx.owner.path(), CreateRacePoint::AfterShareDrop);
+    let (created, _) = tokio::join!(
+        fx.create_run("operator-hosted-stop", "model:custom"),
+        async {
+            barrier.wait_prepared().await;
+            stop_model_share(&fx, "model:custom").await;
+            barrier.release();
+        }
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let record = fx.run_record(&run_id_for(&fx.remote_principal(), "operator-hosted-stop"));
+    assert_eq!(record["terminal_status"], "cancelled", "{record}");
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_held_share_read_times_out_and_does_not_block_the_async_thread() {
+    let fx = TwoRuntimes::start().await;
+    let barrier = install_create_race_barrier(fx.owner.path(), CreateRacePoint::BeforeShareGuard);
+    let request = scoped_create_request(&fx, "held-share-read");
+    let (created, _) = tokio::join!(fx.call("runs_create", request.clone()), async {
+        barrier.wait_prepared().await;
+        let path = fx.owner.path().to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            crate::auth::hold_principal_root_lock_for_test(&path, ready_tx, release_rx);
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the principal-root lock is held");
+        barrier.release();
+        // This timer shares the one async thread with the create. If the read
+        // blocked that thread, the lock would never be released here.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        release_tx.send(()).expect("release the lock");
+        holder.join().expect("principal-root lock holder");
+    });
+    assert_authority_timeout_refusal(&created, &request);
+    assert_eq!(fx.create_count().await, 0);
+    fx.shutdown().await;
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn revoke_after_dispatch_keeps_ownership_and_cancels() {
     let fx = TwoRuntimes::start().await;
@@ -1565,6 +1776,41 @@ mod consumer_path {
         );
         assert_eq!(created["data"]["output"]["offer_id"], "nested-user-offer");
         assert_eq!(created["data"]["output"]["text"], "keep");
+        fx.shutdown().await;
+    }
+
+    /// A run in the Home of somebody else ends there too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_run_in_another_home_ends_with_the_lock() {
+        let fx = TwoRuntimes::start().await;
+        let route = crate::api::gateway::gateway_model_remote::RunRoute {
+            registry: fx.seed_registry.clone(),
+            data_dir: fx.seed.path().to_path_buf(),
+            grants: vec![fx.consumer_grant()],
+            context: seed_context(),
+            capsule_id: "assistant".into(),
+        };
+        let create = json!({ "op": "runs_create", "offer_id": remote_offer_id(&fx.grant_id, "qwen-local"),
+            "operation": "text.generate", "input": { "prompt": "hello" },
+            "runtime_binding": { "principal_id": SEED_PRINCIPAL, "session_id": "auth:seed",
+                "capsule_id": "assistant", "grant_id": "grant:seed-launch",
+                "request_id": "seed-req-lock" } });
+        let runs = crate::model_runs::of_pages(fx.seed.path());
+        let (ask, body) = (route.clone(), create.clone());
+        let answer = async move { ask.send("runs_create", &body).await };
+        let read = |answer: &Result<Option<Value>, RemoteRouteError>| {
+            answer.as_ref().ok().cloned().flatten()
+        };
+        let held = Arc::strong_count(&fx.seed_registry);
+        let cancel = route.clone().canceller();
+        assert_eq!(Arc::strong_count(&fx.seed_registry), held);
+        let created = runs.track(&create, cancel, answer, read).await;
+        assert!(created.unwrap().unwrap().is_some());
+        assert!(crate::model_runs::pages_end_with_home(fx.seed.path()).await);
+        let run_id = run_id_for(&fx.remote_principal(), "seed-req-lock");
+        let status = fx.provider.run_status.lock().unwrap()[&run_id].clone();
+        assert_eq!(status, "cancelled");
         fx.shutdown().await;
     }
 

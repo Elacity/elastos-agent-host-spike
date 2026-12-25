@@ -942,6 +942,21 @@ pub(in crate::api::gateway) fn shareable_offer_for_home(
         .find(|offer| offer["id"].as_str() == Some(id) && offer["operation"] == "text.generate")
 }
 
+/// `hosted` is what the offer was in Home's list when its run was admitted.
+fn remote_run_offer_is_shared(
+    data_dir: &Path,
+    provider_principal_id: &str,
+    offer_id: &str,
+    hosted: bool,
+) -> bool {
+    if hosted {
+        crate::api::model_provider_config::shared_hosted_offers(data_dir)
+            .is_ok_and(|offers| offers.iter().any(|(id, _)| id == offer_id))
+    } else {
+        super::gateway_home_system::local_model_offer_is_shared(data_dir, provider_principal_id)
+    }
+}
+
 fn shareable_offers_for_grant(
     result: &Value,
     data_dir: &Path,
@@ -975,6 +990,17 @@ fn with_offers(mut result: Value, offers: Vec<Value>) -> Value {
         }
     }
     result
+}
+
+/// Reads share state off the async thread. `None` when it takes longer than
+/// an authority check may, so a slow read never holds the share gate.
+async fn read_share_state<T: Send + 'static>(
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    tokio::time::timeout(AUTHORITY_DEADLINE, tokio::task::spawn_blocking(read))
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn read_authority(
@@ -1049,8 +1075,10 @@ async fn check_authority(
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CreateRacePoint {
+    BeforeShareGuard,
     BeforeDispatch,
     BeforeCommit,
+    AfterShareDrop,
 }
 
 #[cfg(test)]
@@ -1141,7 +1169,7 @@ async fn await_create_race_barrier(data_dir: &Path, point: CreateRacePoint) {
 /// the terminal statuses (a `terminal` outcome accompanies it). `runs_events`
 /// answers with an events page and no status; its terminal event carries
 /// `terminal: true`. Both indexes settle their records from this one reading.
-pub(super) fn run_result_is_terminal(result: &Value) -> bool {
+pub(crate) fn run_result_is_terminal(result: &Value) -> bool {
     run_result_terminal_status(result).is_some()
 }
 
@@ -1342,111 +1370,101 @@ pub(crate) async fn invoke(
     local_object.remove("_runtime_invocation");
     local_object.remove("op");
 
-    let (
-        context,
-        indexed_run,
-        include_local,
-        approved_offer_ids,
-        approved_offer_revision,
-        may_share_hosted,
-    ) = match operation {
-        "offers_list" | "runs_create" => {
-            let grant = match check_authority(
-                data_dir,
-                &network,
-                source,
-                grant_id,
-                requester_principal_id,
-                now,
-            )
-            .await
-            {
-                AuthorityCheck::Active(grant) => grant,
-                AuthorityCheck::TimedOut => {
-                    return refused_before_dispatch(
-                        data_dir,
-                        &source_did,
-                        request,
-                        MODEL_AUTHORITY_TIMEOUT_CODE,
-                        MODEL_AUTHORITY_TIMEOUT_MESSAGE,
-                        false,
-                    );
-                }
-                AuthorityCheck::Inactive => {
-                    return refused_before_dispatch(
-                        data_dir,
-                        &source_did,
-                        request,
-                        "denied",
-                        "model grant is not active for this requester",
-                        false,
-                    );
-                }
-            };
-            let include_local = super::gateway_home_system::local_model_offer_is_shared(
-                data_dir,
-                &grant.provider_principal_id,
-            );
-            let remote_principal = remote_principal_id(&source_did, requester_principal_id);
-            let Ok(context) =
-                remote_context(&remote_principal, &grant.grant_id).inspect_err(|err| {
-                    tracing::warn!("no model context for {remote_principal}: {err}")
-                })
-            else {
-                return denied("provider_failure", "model context is unavailable");
-            };
-            (
-                context,
-                None,
-                include_local,
-                grant.approved_offer_ids,
-                grant.approved_offer_revision,
-                grant.provider_may_share_hosted,
-            )
-        }
-        _ => {
-            let Some(run_id) = local_object
-                .get("run_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            else {
-                return denied(
-                    "invalid_provider_invocation",
-                    "model run operation requires run_id",
-                );
-            };
-            let record = match remote_model_run(data_dir, &run_id) {
-                Ok(Some(record)) => record,
-                Ok(None) => return denied("denied", "model run is not owned by this grant"),
-                Err(err) => {
-                    tracing::warn!("remote model run index unavailable: {err}");
-                    return denied("provider_failure", "model run index is unavailable");
-                }
-            };
-            if record.grant_id != grant_id
-                || record.source_endpoint_did != source_did
-                || record.requester_principal_id != requester_principal_id
-                || record.capsule_id != capsule_id
-            {
-                return denied("denied", "model run is not owned by this grant");
+    let mut provider_principal_id = String::new();
+    let (context, indexed_run, approved_offer_ids, approved_offer_revision, may_share_hosted) =
+        match operation {
+            "offers_list" | "runs_create" => {
+                let grant = match check_authority(
+                    data_dir,
+                    &network,
+                    source,
+                    grant_id,
+                    requester_principal_id,
+                    now,
+                )
+                .await
+                {
+                    AuthorityCheck::Active(grant) => grant,
+                    AuthorityCheck::TimedOut => {
+                        return refused_before_dispatch(
+                            data_dir,
+                            &source_did,
+                            request,
+                            MODEL_AUTHORITY_TIMEOUT_CODE,
+                            MODEL_AUTHORITY_TIMEOUT_MESSAGE,
+                            false,
+                        );
+                    }
+                    AuthorityCheck::Inactive => {
+                        return refused_before_dispatch(
+                            data_dir,
+                            &source_did,
+                            request,
+                            "denied",
+                            "model grant is not active for this requester",
+                            false,
+                        );
+                    }
+                };
+                provider_principal_id = grant.provider_principal_id.clone();
+                let remote_principal = remote_principal_id(&source_did, requester_principal_id);
+                let Ok(context) =
+                    remote_context(&remote_principal, &grant.grant_id).inspect_err(|err| {
+                        tracing::warn!("no model context for {remote_principal}: {err}")
+                    })
+                else {
+                    return denied("provider_failure", "model context is unavailable");
+                };
+                (
+                    context,
+                    None,
+                    grant.approved_offer_ids,
+                    grant.approved_offer_revision,
+                    grant.provider_may_share_hosted,
+                )
             }
-            let Ok(context) =
-                remote_context(&record.remote_principal_id, grant_id).inspect_err(|err| {
-                    tracing::warn!("no model context for {}: {err}", record.remote_principal_id)
-                })
-            else {
-                return denied("provider_failure", "model context is unavailable");
-            };
-            (
-                context,
-                Some((run_id, record)),
-                true,
-                BTreeSet::new(),
-                String::new(),
-                false,
-            )
-        }
-    };
+            _ => {
+                let Some(run_id) = local_object
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return denied(
+                        "invalid_provider_invocation",
+                        "model run operation requires run_id",
+                    );
+                };
+                let record = match remote_model_run(data_dir, &run_id) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => return denied("denied", "model run is not owned by this grant"),
+                    Err(err) => {
+                        tracing::warn!("remote model run index unavailable: {err}");
+                        return denied("provider_failure", "model run index is unavailable");
+                    }
+                };
+                if record.grant_id != grant_id
+                    || record.source_endpoint_did != source_did
+                    || record.requester_principal_id != requester_principal_id
+                    || record.capsule_id != capsule_id
+                {
+                    return denied("denied", "model run is not owned by this grant");
+                }
+                let Ok(context) = remote_context(&record.remote_principal_id, grant_id)
+                    .inspect_err(|err| {
+                        tracing::warn!("no model context for {}: {err}", record.remote_principal_id)
+                    })
+                else {
+                    return denied("provider_failure", "model context is unavailable");
+                };
+                (
+                    context,
+                    Some((run_id, record)),
+                    BTreeSet::new(),
+                    String::new(),
+                    false,
+                )
+            }
+        };
 
     let mut normalized =
         match normalize_model_provider_request(operation, &local, &context, capsule_id) {
@@ -1462,27 +1480,74 @@ pub(crate) async fn invoke(
 
     // A Share change waits until an admitted create has reached the provider
     // and its run has been recorded or cancelled on this Runtime.
-    let share_guard = if operation == "runs_create" {
+    if operation == "runs_create" {
+        #[cfg(test)]
+        await_create_race_barrier(data_dir, CreateRacePoint::BeforeShareGuard).await;
+    }
+    let share_guard = if operation == "runs_create" || operation == "offers_list" {
         Some(model_share_gate().read().await)
     } else {
         None
     };
+    let include_local = if operation == "runs_create" || operation == "offers_list" {
+        let share_data_dir = data_dir.to_path_buf();
+        let share_principal = provider_principal_id.clone();
+        let shared = read_share_state(move || {
+            super::gateway_home_system::local_model_offer_is_shared(
+                &share_data_dir,
+                &share_principal,
+            )
+        })
+        .await;
+        let Some(shared) = shared else {
+            return refused_before_dispatch(
+                data_dir,
+                &source_did,
+                request,
+                MODEL_AUTHORITY_TIMEOUT_CODE,
+                MODEL_AUTHORITY_TIMEOUT_MESSAGE,
+                false,
+            );
+        };
+        shared
+    } else {
+        true
+    };
+    // Set from Home's list when a create is admitted.
+    let mut run_offer_is_hosted = false;
     if operation == "runs_create" {
         let (offers, revisions) = match registry
             .send_raw("model", &json!({ "op": "offers_list" }))
             .await
         {
-            Ok(result) => (
-                shareable_offers_for_grant(
-                    &result,
-                    data_dir,
-                    include_local,
-                    &approved_offer_ids,
-                    &approved_offer_revision,
-                    may_share_hosted,
-                ),
-                result["data"]["offer_revisions"].clone(),
-            ),
+            Ok(result) => {
+                let revisions = result["data"]["offer_revisions"].clone();
+                let share_data_dir = data_dir.to_path_buf();
+                let approved_ids = approved_offer_ids.clone();
+                let approved_revision = approved_offer_revision.clone();
+                let offers = read_share_state(move || {
+                    shareable_offers_for_grant(
+                        &result,
+                        &share_data_dir,
+                        include_local,
+                        &approved_ids,
+                        &approved_revision,
+                        may_share_hosted,
+                    )
+                })
+                .await;
+                let Some(offers) = offers else {
+                    return refused_before_dispatch(
+                        data_dir,
+                        &source_did,
+                        request,
+                        MODEL_AUTHORITY_TIMEOUT_CODE,
+                        MODEL_AUTHORITY_TIMEOUT_MESSAGE,
+                        false,
+                    );
+                };
+                (offers, revisions)
+            }
             Err(err) => {
                 tracing::warn!("remote model offers unavailable: {err}");
                 return refused_before_dispatch(
@@ -1496,10 +1561,10 @@ pub(crate) async fn invoke(
             }
         };
         let offer_id = normalized["offer_id"].as_str().unwrap_or_default();
-        if !offers
+        let Some(offer) = offers
             .iter()
-            .any(|offer| offer["id"].as_str() == Some(offer_id))
-        {
+            .find(|offer| offer["id"].as_str() == Some(offer_id))
+        else {
             return refused_before_dispatch(
                 data_dir,
                 &source_did,
@@ -1508,7 +1573,8 @@ pub(crate) async fn invoke(
                 "model offer is not shared through this grant",
                 false,
             );
-        }
+        };
+        run_offer_is_hosted = listed_offer_is_hosted(offer);
         let Some(execution_revision) = revisions[offer_id]
             .as_str()
             .filter(|value| valid_offer_execution_revision(value))
@@ -1716,17 +1782,28 @@ pub(crate) async fn invoke(
     };
 
     let result = match operation {
-        "offers_list" => with_offers(
-            result.clone(),
-            shareable_offers_for_grant(
-                &result,
-                data_dir,
-                include_local,
-                &approved_offer_ids,
-                &approved_offer_revision,
-                may_share_hosted,
-            ),
-        ),
+        "offers_list" => {
+            let listed = result.clone();
+            let share_data_dir = data_dir.to_path_buf();
+            let offers = read_share_state(move || {
+                shareable_offers_for_grant(
+                    &listed,
+                    &share_data_dir,
+                    include_local,
+                    &approved_offer_ids,
+                    &approved_offer_revision,
+                    may_share_hosted,
+                )
+            })
+            .await;
+            let Some(offers) = offers else {
+                return denied(
+                    MODEL_AUTHORITY_TIMEOUT_CODE,
+                    MODEL_AUTHORITY_TIMEOUT_MESSAGE,
+                );
+            };
+            with_offers(result, offers)
+        }
         "runs_create" => {
             if let Some(run_id) = reply.run_id.clone() {
                 let mut record = create_record();
@@ -1772,8 +1849,27 @@ pub(crate) async fn invoke(
     };
     drop(share_guard);
     if held_slot {
+        #[cfg(test)]
+        await_create_race_barrier(data_dir, CreateRacePoint::AfterShareDrop).await;
         // The run already started. A late timeout cannot prove the grant is
-        // still active, so cancel it.
+        // still active, so cancel it. The offer this run used must still be
+        // shared, even when another offer on the same grant remains shared.
+        let offer_id = normalized["offer_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let offer_data_dir = data_dir.to_path_buf();
+        let offer_principal = provider_principal_id.clone();
+        let offer_still_shared = read_share_state(move || {
+            remote_run_offer_is_shared(
+                &offer_data_dir,
+                &offer_principal,
+                &offer_id,
+                run_offer_is_hosted,
+            )
+        })
+        .await
+        .unwrap_or(false);
         match check_authority(
             data_dir,
             &network,
@@ -1784,8 +1880,8 @@ pub(crate) async fn invoke(
         )
         .await
         {
-            AuthorityCheck::Active(_) => {}
-            AuthorityCheck::Inactive | AuthorityCheck::TimedOut => {
+            AuthorityCheck::Active(_) if offer_still_shared => {}
+            AuthorityCheck::Active(_) | AuthorityCheck::Inactive | AuthorityCheck::TimedOut => {
                 let _ = cancel_grant_runs(registry, data_dir, grant_id).await;
             }
         }

@@ -172,21 +172,19 @@ MEDIA_TOOLS_ARCHIVE=$(
 export MEDIA_TOOLS_ARCHIVE
 
 rustup target add wasm32-unknown-unknown
-"${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/documents"
-test ! -e "${ROOT}/capsules/documents/browser/index.html"
+for sealed in documents services people archive-manager home-cli; do
+    "${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/${sealed}"
+    test ! -e "${ROOT}/capsules/${sealed}/browser"
+done
 
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"
 for capsule in \
     home \
-    home-cli \
     home-gui \
-    archive-manager \
     assistant \
     chat-room \
     browser \
     system \
-    services \
-    people \
     inbox \
     library \
     marketplace \
@@ -468,14 +466,15 @@ test -x "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
 cmp "$COMPONENT_WORKER_BIN" "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
 for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/home/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/home-cli/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/home-cli/home-cli.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/home-gui.js" \
     "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/home-gui-template.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/style.css" \
     "$HOME_DIR/xdg-data/elastos/capsules/system/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/people/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/people/people.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/browser/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/documents/documents.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/services/services.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/inbox/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/library.css" \
@@ -484,7 +483,7 @@ for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/marketplace.css" \
     "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/marketplace.js" \
-    "$HOME_DIR/xdg-data/elastos/capsules/archive-manager/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/archive-manager/archive-manager.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/wallet/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/wallet-metamask/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/wallet-walletconnect/browser/index.html" \
@@ -510,7 +509,6 @@ do
 done
 # Optional components are installed through `setup --with`.
 for absent in \
-    "$HOME_DIR/xdg-data/elastos/capsules/services" \
     "$HOME_DIR/xdg-data/elastos/capsules/elacity-player" \
     "$HOME_DIR/xdg-data/elastos/bin/content-block-graph-provider" \
     "$HOME_DIR/xdg-data/elastos/bin/media-provider" \

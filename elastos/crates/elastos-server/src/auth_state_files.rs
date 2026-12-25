@@ -220,8 +220,10 @@ fn auth_sign_in_family(path: &Path) -> bool {
     };
     name == "auth-state.json"
         || name == "audit-chain-required.json"
+        || name == "owner-audit-required.json"
         || (name.starts_with(".auth-state.json.") && name.ends_with(".tmp"))
         || (name.starts_with(".audit-chain-required.json.") && name.ends_with(".tmp"))
+        || (name.starts_with(".owner-audit-required.json.") && name.ends_with(".tmp"))
 }
 
 /// Open `path` with `O_NOFOLLOW` and `fchmod` it to `mode` when the mode

@@ -718,6 +718,11 @@ lifecycle. Keeping one endpoint also avoids giving ordinary capsules transport
 credentials or raw peer topology. The retired `peer-provider` source capsule is
 not an alternate compatibility path.
 
+An owner can choose a signed [connection module](CONNECTION_MODULE.md) for that
+endpoint. The module then moves the endpoint's sealed packets, and the built-in
+sockets, relay and LAN discovery stay off. Identity, encryption, admission and
+routing stay in the Runtime.
+
 This placement is an implementation choice, not a rule that all Carrier
 protocol logic belongs in the trusted core. A later adapter may move protocol
 work behind a private host contract if Runtime continues to own endpoint

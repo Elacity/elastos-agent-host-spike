@@ -701,7 +701,7 @@ export function renewHomeGuiFrameAuthority(homeToken, launched, homeOrigin, appl
   let route;
   try { route = new URL(launched?.route, homeOrigin); } catch { return false; }
   if (!entry || entry.targetId !== launched?.target || !frame?.contentWindow
-    || !["chat-room", "people", "assistant", "library",
+    || !["chat-room", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(launched?.target)
     || launched.attach_kind !== "iframe"
     || (launched.launch_status && launched.launch_status !== "launched")
@@ -1201,7 +1201,7 @@ export function bindHomeGuiInteractions(options = {}) {
 
   document.querySelector("#identity-menu-keys")?.addEventListener("click", () => options.homeKeys?.());
   document.querySelector("#identity-menu-lock")?.addEventListener("click", () => {
-    homeGuiHostActions.requestHomeUnlock?.();
+    options.lockScreen?.();
   });
 
   bindAboutOverlay();

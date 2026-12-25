@@ -114,8 +114,6 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_GRANT_ID",
     "ELASTOS_HOME_CLI_GATEWAY_API_URL",
-    "ELASTOS_HOME_CLI_TERMINAL_PROGRAM",
-    "ELASTOS_HOME_CLI_TERMINAL_ARGS_JSON",
     "ELASTOS_BROWSER_MAX_ACTIVE_SESSIONS",
     "ELASTOS_BROWSER_MAX_SESSIONS_PER_PRINCIPAL",
     "ELASTOS_QUIET_RUNTIME_NOTICES",
@@ -354,6 +352,9 @@ pub fn resume_restart_recovery() -> Result<()> {
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
+    // Recovery reads the program's journal, which can be the old place's.
+    #[cfg(unix)]
+    leave_old_place(&data)?;
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -1162,7 +1163,9 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
             );
         }
     } else {
-        repair_signed_archives_after_cutover(&data, &binary, &source).await?;
+        repair_signed_archives_after_cutover(&data, &binary, &source)
+            .await
+            .or_else(crate::setup::go_on_without_listed_apps)?;
     }
     if opened_by_controller {
         return Ok(());
@@ -1469,6 +1472,17 @@ pub(crate) fn page_wait_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + BROWSER_ARCHIVE_REPAIR_WAIT
 }
 
+/// Whether an updater has yet to clear its journal, its last step.
+#[cfg(unix)]
+pub(crate) fn update_has_not_ended(data: &Path) -> bool {
+    let binary = crate::install_transaction::installed_binary(data, None);
+    binary
+        .ok()
+        .flatten()
+        .as_deref()
+        .is_some_and(InstallTransaction::has_pending_recovery)
+}
+
 /// Block until the updater has cleared its journal, its last step, or `deadline`.
 #[cfg(unix)]
 pub(crate) async fn wait_until_update_ends(data: &Path, deadline: tokio::time::Instant) {
@@ -1711,6 +1725,13 @@ async fn repair_signed_archives_until(
                 }
                 tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
             }
+            // The rest of the repair is done and may need the second start,
+            // which also tries again to list the apps.
+            #[cfg(unix)]
+            Err(error) if error.is::<crate::setup::AppsNotListed>() => {
+                request_home_restart_after_archive_repair(data, binary, source)?;
+                return Err(error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1938,9 +1959,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         test_readiness: None,
     };
     #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut stop = crate::stop_request::StopSignals::listen()?;
     #[cfg(unix)]
     let result = tokio::select! {
         result = async {
@@ -1948,8 +1967,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
             controller.complete_reconciliation().await?;
             controller.serve().await
         } => result,
-        _ = interrupt.recv() => Ok(()),
-        _ = term.recv() => Ok(()),
+        _ = stop.recv() => Ok(()),
     };
     #[cfg(windows)]
     let result = async {
@@ -2050,11 +2068,47 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         "An earlier update requires recovery. {}",
         next_step(Path::new(&source.install_path))
     );
+    publish_new_private(&data_dir.join(DIRECTORY).join(REQUEST), &request)
+        .context("Another update is queued. Wait for it to finish.")
+}
+
+const CUT_REQUEST: &str = "The approved update was not saved completely, so it was not started. Approve it again in System.";
+
+/// The queued request. An older version wrote it in place, so a power cut could
+/// leave a part of it, or zeros. Nothing began then: the part goes and Home
+/// stays up. It is never taken for a request.
+/// A file that is not private is still refused.
+fn take_whole_request(path: &Path) -> Result<Option<UpdateRequest>> {
+    match read_private_json(path) {
+        Ok(request) => Ok(Some(request)),
+        Err(error)
+            if error
+                .downcast_ref::<serde_json::Error>()
+                .is_some_and(|error| error.is_eof() || error.is_syntax()) =>
+        {
+            fs::remove_file(path)?;
+            elastos_common::durable_file::sync_parent(path)?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// For the installer: a Home that an older version left with a cut request does
+/// not start, so it cannot drop that request itself. A running Home keeps it.
+pub(crate) fn drop_cut_request(data_dir: &Path) -> Result<()> {
     let path = data_dir.join(DIRECTORY).join(REQUEST);
-    let bytes = serde_json::to_vec(&request)?;
-    write_new_private(&path, &bytes, 0o600)
-        .context("Another update is queued. Wait for it to finish.")?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    if !path_present(&path)? {
+        return Ok(());
+    }
+    let Ok(_stopped) = crate::host_lock::acquire_host_process_lock(data_dir, "update", "offline")
+    else {
+        return Ok(());
+    };
+    // Any other problem with the file is the installer's own refusal.
+    if matches!(take_whole_request(&path), Ok(None)) {
+        eprintln!("{CUT_REQUEST}");
+    }
     Ok(())
 }
 
@@ -2217,11 +2271,22 @@ impl Controller {
             .await
         }
         .await
-        .with_context(|| {
-            format!(
+        .map_err(|error| {
+            // The person at this terminal cannot see what Home wrote to its log.
+            // A Home that was never launched, or still runs, has refused nothing.
+            #[cfg(unix)]
+            if let Some(refusal) = self
+                .child
+                .as_ref()
+                .and_then(|child| child.observed_exit().ok().flatten())
+                .and_then(|_| crate::auth::reads::start_refusal(&self.receipt.data_dir))
+            {
+                return anyhow::anyhow!(refusal);
+            }
+            error.context(format!(
                 "Home could not start. Check the startup log at {} before starting Home again.",
                 self.directory.join(RUNTIME_LOG).display()
-            )
+            ))
         })?;
         self.publish_ready_result()?;
         println!("Home: http://localhost:{BROWSER_HOME_PORT}/home/");
@@ -2638,6 +2703,11 @@ impl Controller {
     }
 
     async fn reconcile_pending(&mut self) -> Result<()> {
+        // Before Home starts, so no approval meets a cut request.
+        let queued = self.directory.join(REQUEST);
+        if path_present(&queued)? && take_whole_request(&queued)?.is_none() {
+            eprintln!("{CUT_REQUEST}");
+        }
         if path_present(&self.directory.join(ACTIVE_REQUEST))? {
             self.request = Some(read_private_json(&self.directory.join(ACTIVE_REQUEST))?);
         }
@@ -2678,11 +2748,8 @@ impl Controller {
             "Pending recovery belongs to a different controller."
         );
         // A claim without a process receipt may still have a running child.
-        if matches!(
-            record.phase,
-            RestartPhase::CandidateStartClaimed | RestartPhase::PreviousStartClaimed
-        ) {
-            bail!("Home start was claimed without a process receipt. Retain recovery files for operator repair.");
+        if record.start_may_run_unrecorded() {
+            bail!("Home start was claimed without a process receipt. Recovery files are kept.");
         }
         // The pipe closes on controller death. A new owner proves exact generation absence.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -2725,7 +2792,10 @@ impl Controller {
             "update-recovery",
             "offline",
         )?;
-        if record.phase == RestartPhase::PreviousRunning {
+        if matches!(
+            record.phase,
+            RestartPhase::PreviousStartClaimed | RestartPhase::PreviousRunning
+        ) {
             // The failed previous generation is gone (proved above); the restored
             // release is started again.
             transaction.repair_restart_support(true)?;
@@ -3065,11 +3135,11 @@ fn validate_retained_receipt_record(receipt: &Receipt) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn controller_file_digest(path: &Path) -> Result<Option<String>> {
+fn open_controller_file(path: &Path) -> Result<Option<File>> {
     if !path_present(path)? {
         return Ok(None);
     }
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -3081,7 +3151,29 @@ fn controller_file_digest(path: &Path) -> Result<Option<String>> {
             && metadata.mode() & 0o7777 == 0o700,
         "Retained controller file is unsafe."
     );
-    Ok(Some(crate::installed_release::program_sha256(&mut file)?))
+    Ok(Some(file))
+}
+
+/// For the check at each app launch: an unchanged controller, over 100 MB, is
+/// not read again.
+#[cfg(unix)]
+fn controller_launch_digest(path: &Path) -> Result<Option<String>> {
+    open_controller_file(path)?
+        .map(|mut file| Ok(crate::program_digest::launch_digest(&mut file)?.0))
+        .transpose()
+}
+
+#[cfg(windows)]
+fn controller_launch_digest(path: &Path) -> Result<Option<String>> {
+    controller_file_digest(path)
+}
+
+#[cfg(unix)]
+fn controller_file_digest(path: &Path) -> Result<Option<String>> {
+    let Some(mut file) = open_controller_file(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::running_executable::sha256_of_all(&mut file)?))
 }
 
 #[cfg(windows)]
@@ -3310,6 +3402,59 @@ fn controller_lease_held(_: &Path) -> bool {
     false
 }
 
+/// A Home that was copied here brings the receipt of the controller that ran it
+/// in its old place. Setup and every start would stop at it. The next start
+/// writes this Home's own. Call it with the host lock and no pending recovery.
+/// The receipt goes last, so a run that was cut is finished by the next one.
+#[cfg(unix)]
+pub(crate) fn drop_receipt_from_elsewhere(data_dir: &Path, binary: &Path) -> Result<()> {
+    let directory = data_dir.join(DIRECTORY);
+    if !path_present(&directory.join(RECEIPT))? {
+        return Ok(());
+    }
+    check_controller_directory(&directory)?;
+    let receipt: Receipt = read_private_json(&directory.join(RECEIPT))?;
+    let program = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    if receipt.data_dir == fs::canonicalize(data_dir)? && receipt.binary == program {
+        return Ok(());
+    }
+    let _lease = acquire_lease(&directory)?;
+    for name in ["runtime", RECEIPT] {
+        match fs::remove_file(directory.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => File::open(&directory)?.sync_all()?,
+        }
+    }
+    Ok(())
+}
+
+/// The start of a Home that was copied or moved here sets the receipt of its old
+/// place aside as the installer does: never while an update is open, or while a
+/// Home or its controller runs from this folder. It only reads the old place's name.
+#[cfg(unix)]
+pub(crate) fn leave_old_place(data_dir: &Path) -> Result<()> {
+    let directory = data_dir.join(DIRECTORY);
+    if !path_present(&directory.join(RECEIPT))? {
+        return Ok(());
+    }
+    check_controller_directory(&directory)?;
+    let receipt: Receipt = read_private_json(&directory.join(RECEIPT))?;
+    if receipt.data_dir == fs::canonicalize(data_dir)? {
+        return Ok(());
+    }
+    let Some(source) = crate::setup::installed_release_source(data_dir)? else {
+        return Ok(());
+    };
+    let binary = crate::binaries::installed_program(&source)?;
+    anyhow::ensure!(
+        !has_queued_update(data_dir)? && !InstallTransaction::has_pending_recovery(&binary),
+        "An update is still open from {}, where this Home was before. If you moved its folder, put it back there. Start Home there until the update is finished, then bring the folder here again. Nothing was changed.",
+        receipt.data_dir.display()
+    );
+    let _offline = crate::host_lock::acquire_host_process_lock(data_dir, "update", "offline")?;
+    drop_receipt_from_elsewhere(data_dir, &binary)
+}
+
 /// The retained receipt locates the writer lock even during an interrupted sources rename.
 pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>> {
     let path = data_dir.join(DIRECTORY).join(RECEIPT);
@@ -3425,7 +3570,7 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
             && fs::canonicalize(&receipt.trusted_source.install_path)? == receipt.binary,
         "Controller host receipt belongs to another installed binary."
     );
-    let existing = controller_file_digest(&receipt.controller)?
+    let existing = controller_launch_digest(&receipt.controller)?
         .context("Retained controller binary is missing. Preserve its files for repair.")?;
     if existing != receipt.controller_sha256 {
         let sources = load_trusted_sources(data_dir)?;
@@ -3712,8 +3857,20 @@ fn write_new_private(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Whole or not there, also after a power cut: every start of Home reads it.
+/// One that is there already stays.
+#[cfg(unix)]
+fn publish_new_private(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PRIVATE_JSON,
+        "private controller record is too large"
+    );
+    Ok(elastos_common::durable_file::create_new(path, &bytes)?)
+}
+
 #[cfg(windows)]
-fn write_new_private(_path: &Path, _bytes: &[u8], _mode: u32) -> Result<()> {
+fn publish_new_private(_path: &Path, _value: &impl Serialize) -> Result<()> {
     Err(unsupported_windows(
         "update controller private record creation",
     ))

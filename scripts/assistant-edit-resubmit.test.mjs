@@ -20,8 +20,9 @@ const until = async (predicate, label) => {
 };
 
 /** Run N answers "Reply N"; `firstReply` holds run 1's events until it resolves.
-    `eventsPage(after_sequence)`, when given, serves every run's events pages instead. */
-async function openAssistant(t, { firstReply = null, eventsPage = null } = {}) {
+    `eventsPage(after_sequence)`, when given, serves every run's events pages instead.
+    `offers`, when given, are Home's models; `offersReady` holds the list back. */
+async function openAssistant(t, { firstReply = null, eventsPage = null, offers = null, offersReady = null } = {}) {
   let stored = { schema, revision: 0, document: { v: 1, liveOfferId: offerId, sessions: [] } };
   const creates = [], errors = [], cancels = [];
   const server = createServer(async (req, res) => {
@@ -52,7 +53,8 @@ async function openAssistant(t, { firstReply = null, eventsPage = null } = {}) {
           json(stored); return;
         }
         if (url.pathname === "/api/provider/model/offers_list") {
-          json({ offers: [{ id: offerId, title: "Edit fixture", operation: "text.generate",
+          await offersReady;
+          json({ offers: offers ?? [{ id: offerId, title: "Edit fixture", operation: "text.generate",
             context: { context_window_tokens: 8192, max_output_tokens: 1024 },
             input_modalities: ["text/plain"], output_modalities: ["text/plain"] }] }); return;
         }
@@ -543,5 +545,82 @@ test("Two consecutive deltas settle before reopen when the provider drops its ou
   await app.composer.waitFor({ state: "visible" });
   await app.replies.waitFor();
   assert.equal(await app.replies.innerHTML(), finished);
+  assert.deepEqual(app.errors, []);
+});
+
+/** The kinds of model a person can choose: on this Home, at an online company
+    with a key, on a contact's Home, and online through a contact's Home. */
+const textModel = (id, title, more = {}) => ({ id, title, operation: "text.generate",
+  input_modalities: ["text/plain"], output_modalities: ["text/plain"], ...more });
+const online = label => ({ hosted: { placement: "hosted", backend_provider_label: label, requested_selector: "vendor/model" } });
+const context = { context_window_tokens: 8192, max_output_tokens: 1024 };
+const annas = { remote_service: { grant_id: "grant-1", display_name: "Anna's Home" } };
+const KINDS = [
+  { title: "Kept here", offer: textModel(offerId, "Kept here", { context }), here: true, says: "Private on this Home" },
+  { title: "Online model", offer: textModel("hosted:one", "Online model", online("OpenRouter")),
+    says: "Your messages go to OpenRouter" },
+  { title: "Anna's model", offer: textModel("remote:grant-1:kept", "Anna's model", annas),
+    says: "Your messages go to Anna's Home" },
+  { title: "Anna's online model", offer: textModel("remote:grant-1:online", "Anna's online model", { ...annas, ...online("Venice") }),
+    says: "Your messages go to Anna's Home, then Venice" },
+];
+const chooseModel = async (app, title) => {
+  await app.frame.locator("#agent-model-picker").click();
+  await app.frame.locator("#agent-model-menu .agent-model-option")
+    .filter({ has: app.frame.locator(".agent-model-option-title").getByText(title, { exact: true }) }).click();
+  await app.frame.locator("#agent-model-menu").waitFor({ state: "hidden", timeout: 5000 });
+};
+const emptyLine = app => app.frame.locator(".agent-harness-empty-sub");
+
+test("A new chat says where its messages go before the first one is sent, and so does the instruction", async t => {
+  const app = await openAssistant(t, { offers: KINDS.map(kind => kind.offer) });
+  for (const [index, kind] of [...KINDS, KINDS[0]].entries()) {
+    if (index) await app.frame.locator("#agent-harness-new-chat").click();
+    await emptyLine(app).waitFor({ state: "visible", timeout: 5000 });
+    await chooseModel(app, kind.title);
+    assert.equal(await emptyLine(app).textContent(), kind.says, kind.title);
+    await app.send(`Question ${index + 1}`, `Reply ${index + 1}`);
+    const sent = JSON.stringify(app.creates[index]);
+    assert.equal(app.creates[index].offer_id, kind.offer.id);
+    assert.equal(/running privately|this machine/.test(sent), kind.here === true, `${kind.title}: ${sent}`);
+    assert.match(sent, /helpful assistant.*This chat has no tools/s, "every model reads that it has no tools");
+  }
+  // Another app of Home hands over a model while a new chat is open.
+  await app.frame.locator("#agent-harness-new-chat").click();
+  assert.equal(await emptyLine(app).textContent(), KINDS[0].says);
+  await app.page.evaluate(id => document.querySelector("iframe").contentWindow
+    .postMessage({ type: "home-agent:open", query: { offer_id: id } }, "*"), KINDS[1].offer.id);
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 2000 });
+  assert.deepEqual(app.errors, []);
+});
+
+test("Until Home knows the chosen model, a new chat does not say that it is private", async t => {
+  let release;
+  const app = await openAssistant(t, { offers: [{ ...KINDS[1].offer, id: offerId }], offersReady: new Promise(done => { release = done; }) });
+  t.after(() => release());
+  await emptyLine(app).waitFor({ state: "attached", timeout: 5000 });
+  assert.equal(await emptyLine(app).textContent(), "");
+  release();
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  assert.deepEqual(app.errors, []);
+});
+
+test("Notes on this Home reach only a model on this Home, as Settings says", async t => {
+  const app = await openAssistant(t, { offers: KINDS.map(kind => kind.offer) });
+  await app.frame.locator('[data-sidebar-nav="configure"]').click();
+  await app.frame.locator('[data-configure-section="prompt"]').click();
+  const notes = app.frame.locator("[data-agent-notes]");
+  await notes.fill("My sister is called Fixture Marlene.");
+  for (const [index, kind] of KINDS.entries()) {
+    await app.frame.locator("#agent-harness-new-chat").click();
+    await chooseModel(app, kind.title);
+    await app.send(`Question ${index + 1}`, `Reply ${index + 1}`);
+    assert.equal(JSON.stringify(app.creates[index]).includes("Fixture Marlene"), kind.here === true, kind.title);
+  }
+  await app.frame.locator('[data-sidebar-nav="configure"]').click();
+  assert.equal(await notes.inputValue(), "My sister is called Fixture Marlene.", "the notes stay as written");
+  const page = await app.frame.locator("[data-prompt-panel]").textContent();
+  assert.match(page, /Used only with models on this Home\./);
+  assert.doesNotMatch(page, /never leave this Home/);
   assert.deepEqual(app.errors, []);
 });

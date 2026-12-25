@@ -935,6 +935,14 @@ mod on {
             .unwrap()
             .to_string();
         let route = "/api/apps/system/agents/document";
+        let names = || async {
+            let folder = json!({"agent_id": id, "path": "Documents/"});
+            let (status, body) =
+                call(&installed.app, route, &owner.system_token, Some(folder)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["names"].clone()
+        };
+        assert_eq!(names().await, json!([]));
         let request =
             json!({"agent_id": id, "path": "Documents/task.txt", "content": "booking task"});
         let (status, body) = call(
@@ -1006,6 +1014,12 @@ mod on {
             b"approved answer",
         )
         .unwrap();
+        // A folder, a hidden file and a link are not files of the agent.
+        let folder = output_path.parent().unwrap();
+        std::fs::create_dir(folder.join("more")).unwrap();
+        std::fs::write(folder.join(".hidden"), b"x").unwrap();
+        std::os::unix::fs::symlink(&path, folder.join("link.txt")).unwrap();
+        assert_eq!(names().await, json!(["session-summary.txt", "task.txt"]));
         let (status, body) = call(
             &installed.app,
             route,
@@ -1118,6 +1132,32 @@ mod on {
                     .await
                     .0,
                 StatusCode::CONFLICT
+            );
+        }
+        // A file that is missing, and one that is not text, each say so.
+        crate::auth::write_protected_principal_root_object(
+            data,
+            &id,
+            &agent.record.localhost_root,
+            &output_uri,
+            &output_path,
+            &[0xff],
+        )
+        .unwrap();
+        for (name, said) in [
+            (
+                "missing.txt",
+                "Home could not open this file. It is missing, damaged or too large.",
+            ),
+            (
+                "session-summary.txt",
+                "This file is not text, so Home cannot show it here.",
+            ),
+        ] {
+            let body = json!({"agent_id": id, "path": format!("Documents/{name}")});
+            assert_eq!(
+                call(&installed.app, route, &owner.system_token, Some(body)).await,
+                (StatusCode::CONFLICT, said.to_string())
             );
         }
         // Audit holds terminal outcomes for successful and refused operations.

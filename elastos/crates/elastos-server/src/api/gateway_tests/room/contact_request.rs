@@ -352,10 +352,169 @@ fn contact_request_router(
     service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
     chat: &crate::collaboration_product::CollaborationChatProductPort,
 ) -> Router {
+    gateway_router(contact_request_state(data_dir, service, chat))
+}
+
+fn contact_request_state(
+    data_dir: &std::path::Path,
+    service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    chat: &crate::collaboration_product::CollaborationChatProductPort,
+) -> GatewayState {
     let mut state = test_state(data_dir);
     state.collaboration_discovery_service = Some(service.clone());
     state.collaboration_chat_product_port = Some(chat.clone());
-    gateway_router(state)
+    state
+}
+
+/// The People app asks Home, and gets what the People page got: the same
+/// contacts, the same changes and the same refusals.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_people_app_gets_from_home_what_the_people_page_got() {
+    use crate::api::people_app::{answer, PeopleCall};
+    use std::time::{Duration, Instant};
+
+    let home = &ContactRequestHome::new().await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    let state = contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let state = &state;
+    // The person as Home knows them when they open an app.
+    let context = &require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    let ask_at = |since: Instant, looks: bool, op: &'static str, params: serde_json::Value| async move {
+        let call = PeopleCall::read(op, params).expect("a call on the list");
+        let answered = answer(state, context, &call, since, || false, || looks).await;
+        assert!(!answered.to_string().contains(" DID"), "{answered}");
+        answered
+    };
+    let ask = |op, params| ask_at(Instant::now(), true, op, params);
+    let none = || serde_json::json!({});
+
+    let first = ask("summary", none()).await;
+    let data = &first["data"];
+    assert_eq!(data["profile"]["state"], "ready", "{first}");
+    assert_eq!(data["profile"]["name"], "Local Profile");
+    assert_eq!(
+        data["id"],
+        home.local_profile.document().profile_did.as_str()
+    );
+    assert_eq!(data["contacts"]["all"], 0);
+    assert!(!first.to_string().contains(home.remote.did()));
+    let visible = data["public"]["rows"][0]["id"].clone();
+    assert_eq!(data["public"]["rows"][0]["name"], "Remote", "{first}");
+    assert_eq!(data["public"]["rows"][0]["status"], "visible");
+
+    // Nothing is new. An app that shows this picture is told so after the wait,
+    // and one that nobody looks at is told so whatever happened.
+    let seen = serde_json::json!({ "seen": data["seen"] });
+    let late = Instant::now() - Duration::from_secs(24);
+    let same = serde_json::json!({ "status": "ok", "data": seen });
+    assert_eq!(ask_at(late, true, "summary", seen.clone()).await, same);
+
+    let asked = ask("request", serde_json::json!({ "visible": visible })).await;
+    assert_eq!(asked["data"]["message"], "Request sent.", "{asked}");
+    assert_eq!(home.outgoing_requests().len(), 1);
+    assert_eq!(ask_at(late, false, "summary", seen.clone()).await, same);
+    let news = ask("summary", seen).await;
+    assert_eq!(
+        news["data"]["contacts"]["rows"][0]["relationship"],
+        "requested"
+    );
+    assert_eq!(news["data"]["public"]["rows"][0]["status"], "requested");
+
+    let add = |id: &str| ask("add", serde_json::json!({ "id": id }));
+    let own = add(&home.local_profile.document().profile_did).await;
+    assert_eq!(own["data"]["message"], "That's your own ID.");
+    let odd = add("somebody").await;
+    let told = "That isn't a person's ID. Ask them to copy it in People.";
+    assert_eq!(
+        (&odd["status"], &odd["message"]),
+        (&"error".into(), &told.into())
+    );
+    let device = add(&home.remote.chat.test_core().test_local_device_did()).await;
+    assert_eq!(
+        device["message"],
+        "That's the ID of their device. Use the ID shown in their People."
+    );
+    assert_eq!(home.outgoing_requests().len(), 1);
+    let unknown = RemotePerson::new("Unknown", home.now);
+    assert_eq!(add(unknown.did()).await["status"], "ok");
+    assert_eq!(home.outgoing_requests().len(), 2);
+
+    // A name finds contacts, and a request without a name stays in the list.
+    let find = |find: &str| ask("summary", serde_json::json!({ "find": find }));
+    let (all, some, nobody) = (find("").await, find(" REM ").await, find("zz").await);
+    let counts = |it: &serde_json::Value| {
+        let contacts = &it["data"]["contacts"];
+        (contacts["all"].as_u64(), contacts["found"].as_u64())
+    };
+    assert_eq!(counts(&all), (Some(2), Some(2)), "{all}");
+    assert_eq!(counts(&some), (Some(2), Some(1)), "{some}");
+    assert_eq!(counts(&nobody), (Some(2), Some(0)), "{nobody}");
+    assert_eq!(some["data"]["find"], "REM");
+
+    let gone = ask("remove", serde_json::json!({ "contact": "contact:none" })).await;
+    assert_eq!(
+        gone["message"], "Could not complete that. Try again.",
+        "{gone}"
+    );
+    // Home shows the person's name in other places too, so its page hears of it.
+    let events = |cursor: String| async move {
+        let path = format!("/api/apps/home/events?wait_ms=0&cursor={cursor}");
+        let token = &home.authority.home_token;
+        let origin = "http://localhost:61180";
+        let (status, events) = home_test_get_json(&home.app, &path, token, origin).await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let kinds = events["events"].as_array().unwrap().iter();
+        let people = kinds
+            .filter(|event| event["kind"] == "people.changed")
+            .count();
+        (events["cursor"].as_str().unwrap().to_string(), people)
+    };
+    let (before, _) = events(String::new()).await;
+    assert_eq!(events(before.clone()).await, (before.clone(), 0));
+    let named = ask("profile", serde_json::json!({ "name": " New Name " })).await;
+    assert_eq!(named["data"]["message"], "Profile saved.", "{named}");
+    assert_eq!(events(before).await.1, 1);
+    assert_eq!(find("").await["data"]["profile"]["name"], "New Name");
+    for name in [" ", &"x".repeat(65), "a/b", "ElastOS user"] {
+        let not_taken = ask("profile", serde_json::json!({ "name": name })).await;
+        assert_eq!(not_taken["status"], "error", "{not_taken}");
+        let told = not_taken["message"].as_str().unwrap();
+        assert!(told.starts_with("Choose another name"), "{name}: {told}");
+    }
+    assert_eq!(find("").await["data"]["profile"]["name"], "New Name");
+}
+
+/// The list of calls is closed: no other operation, no field that names a
+/// person or an app, and not Home's own question about the app.
+#[cfg(unix)]
+#[test]
+fn the_people_app_cannot_say_more_than_the_list() {
+    use crate::api::people_app::PeopleCall;
+    let read = |op: &str, params: &str| PeopleCall::read(op, json(params)).is_some();
+    assert!(read("summary", "{}") && read("refresh", "{}"));
+    // An app that names no picture gets the one of now.
+    assert!(read("summary", r#"{"seen":null,"find":""}"#));
+    assert!(read("remove", r#"{"contact":"contact:a"}"#));
+    for (op, params) in [
+        ("opened", "{}"),
+        ("delete_all", "{}"),
+        ("remove", "{}"),
+        (
+            "remove",
+            r#"{"contact":"contact:a","principal_id":"person:b"}"#,
+        ),
+        ("summary", r#"{"launch":"other"}"#),
+        ("public", r#"{"enabled":"yes"}"#),
+    ] {
+        assert!(!read(op, params), "{op} {params}");
+    }
 }
 
 fn json(body: &str) -> serde_json::Value {
@@ -542,11 +701,11 @@ async fn test_people_contact_request_by_did_answers_each_status_without_echoing_
     for (profile_id, expected) in [
         (
             "did:key:not-a-key".to_string(),
-            "That isn't a DID. A DID starts with did:key:z.",
+            "That isn't a person's ID. Ask them to copy it in People.",
         ),
         (
             device_did,
-            "That's this Home's device DID. Use the DID shown in People.",
+            "That's the ID of this device. Use the ID shown in People.",
         ),
     ] {
         let (status, body) = ask(Some(token.clone()), profile_id).await;
@@ -560,7 +719,7 @@ async fn test_people_contact_request_by_did_answers_each_status_without_echoing_
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         json(&body),
-        serde_json::json!({ "status": "own_profile", "message": "That's your own DID." })
+        serde_json::json!({ "status": "own_profile", "message": "That's your own ID." })
     );
     assert!(home.outgoing_requests().is_empty());
 
@@ -657,7 +816,7 @@ async fn test_people_refuses_the_device_did_of_someone_who_posted_in_community()
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(
         body,
-        "That's a Home's device DID. Use the DID shown in their People."
+        "That's the ID of their device. Use the ID shown in their People."
     );
     assert!(home.outgoing_requests().is_empty());
 }
@@ -861,4 +1020,168 @@ async fn community_presence_choice_is_the_callers_own_and_separate_from_discover
     }
     assert_eq!(home.store.discovery_enabled().unwrap(), discovery_before);
     assert_eq!(std::fs::read(&contact_file).ok(), contacts_before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corrupt_contact_store_refuses_people_presence_and_community_cards() {
+    let mut home = ContactRequestHome::new().await;
+    let mut state = test_state(home.dir.path());
+    state.collaboration_discovery_service = Some(home.service.clone());
+    state.collaboration_chat_product_port = Some(home.chat.clone());
+    state.collaboration_presence_product_port = Some(
+        crate::collaboration_presence::CollaborationPresenceProductPort::new(
+            home.chat.test_core().clone(),
+        )
+        .unwrap()
+        .with_presence_authority(crate::collaboration_presence_grant::test_authority()),
+    );
+    home.app = gateway_router(state);
+
+    let presence = home
+        .app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/people/presence")
+                .header("x-elastos-home-token", home.authority.people_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let presence_status = presence.status();
+    let presence_body = String::from_utf8(
+        axum::body::to_bytes(presence.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(presence_status, StatusCode::OK, "{presence_body}");
+    let presence_json: serde_json::Value = serde_json::from_str(&presence_body).unwrap();
+    assert_eq!(presence_json["configured"], true);
+
+    let start = home
+        .app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/chat-room/session/start")
+                .header("x-elastos-home-token", home.chat_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let start_status = start.status();
+    let start_body = String::from_utf8(
+        axum::body::to_bytes(start.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(start_status, StatusCode::OK, "{start_body}");
+
+    let (poll_status, poll_body) = home
+        .post(
+            "/api/apps/chat-room/poll",
+            Some(&home.chat_token),
+            serde_json::json!({ "since": 0 }),
+        )
+        .await;
+    assert_eq!(poll_status, StatusCode::OK, "{poll_body}");
+
+    let object_uri = format!(
+        "{}/.AppData/ElastOS/People/contact-state.json",
+        home.store.localhost_root()
+    );
+    let path =
+        elastos_common::localhost::rooted_localhost_fs_path(home.dir.path(), &object_uri).unwrap();
+    crate::auth::write_protected_principal_root_object(
+        home.dir.path(),
+        home.store.principal_id(),
+        home.store.localhost_root(),
+        &object_uri,
+        &path,
+        b"{}",
+    )
+    .unwrap();
+    assert!(home.store.read_only_snapshot().is_err());
+
+    let presence = home
+        .app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/people/presence")
+                .header("x-elastos-home-token", home.authority.people_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let presence_status = presence.status();
+    let presence_body = String::from_utf8(
+        axum::body::to_bytes(presence.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        presence_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{presence_body}"
+    );
+    assert!(
+        presence_body.contains("invalid contact store"),
+        "{presence_body}"
+    );
+
+    let (poll_status, poll_body) = home
+        .post(
+            "/api/apps/chat-room/poll",
+            Some(&home.chat_token),
+            serde_json::json!({ "since": 0 }),
+        )
+        .await;
+    assert_eq!(
+        poll_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{poll_body}"
+    );
+    assert!(poll_body.contains("invalid contact store"), "{poll_body}");
+
+    let start = home
+        .app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/chat-room/session/start")
+                .header("x-elastos-home-token", home.chat_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let start_status = start.status();
+    let start_body = String::from_utf8(
+        axum::body::to_bytes(start.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        start_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{start_body}"
+    );
+    assert!(start_body.contains("invalid contact store"), "{start_body}");
 }

@@ -21,6 +21,7 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "home-gui",
     "home",
     "system",
+    "services",
     "people",
     "wallet-metamask",
     "wallet-unisat",
@@ -2317,9 +2318,9 @@ mod tests {
         assert_eq!(selected, expected);
         assert!(selected.contains(&"archive-manager".to_string()));
         assert!(!selected.iter().any(|name| name == "shell"));
+        assert!(selected.contains(&"services".to_string()));
         // Hidden in 0.8.0: still published as release assets for `setup --with`.
         for hidden in [
-            "services",
             "content-block-graph-provider",
             "creator",
             "custody",

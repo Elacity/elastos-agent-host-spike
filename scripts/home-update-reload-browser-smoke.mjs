@@ -294,6 +294,10 @@ try {
   await restart(page, "0.8.0");
   await assertNoBar(page, "no bar after a restart on the same version");
 
+  stage = "first start after an update, before the second one";
+  await restart(page, null);
+  await assertNoBar(page, "no bar while Home names no version");
+
   stage = "restart on a new version";
   await restart(page, "0.8.1");
   await assertOneBar(page, "after the update");

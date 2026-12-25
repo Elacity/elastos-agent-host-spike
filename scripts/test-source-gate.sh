@@ -2,12 +2,16 @@
 # The fast source checks: CI (source-gate, release-proofs, production-callers) and
 # the local pre-push gate both run this file, so a failure shows locally before it
 # shows in CI.
-#   test-source-gate.sh           runs every section
+#   test-source-gate.sh           runs every section: quick, then release
+#   test-source-gate.sh quick     runs every section but release, side by side
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
 #                                 redteam, audit, trusted, callers, bus-wit
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# One Python test file, several of its tests at a time.
+tests() { python3 scripts/run-python-tests.py "$@"; }
 
 product_data() {
   python3 scripts/capsule-authority-stable-check.py
@@ -28,7 +32,7 @@ product_data() {
 }
 
 prepush() {
-  python3 scripts/ci-local-prepush-test.py
+  tests scripts/ci-local-prepush-test.py
   node scripts/run-node-tests.mjs scripts/capsule-script-browser-ci.test.mjs
 }
 
@@ -72,7 +76,7 @@ product_ui() {
   node scripts/home-shell-recovery-smoke.mjs
   node scripts/home-shell-auth-gate-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
-  node scripts/people-discovery-smoke.mjs
+  node scripts/run-node-tests.mjs scripts/home-people-frame.test.mjs
   node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
   node scripts/run-node-tests.mjs scripts/web-access-request.test.mjs
   node scripts/home-clipboard-source-gate.mjs
@@ -130,25 +134,28 @@ bus_wit() {
 release() {
   bash scripts/managed-install-marker.test.sh
   # test-behaviour.sh runs ci-installed-home-navigation.test.mjs with Chromium.
-  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-home-model-stop.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-home-model-stop.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs scripts/lib/test-wallet.test.mjs
   python3 scripts/holder-canary-fixture-test.py
+  python3 -I scripts/holder-idle-ci-test.py
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test
-  python3 scripts/ci-release-policy-test.py
-  python3 -I scripts/repeat-failed-test-test.py
+  python3 -I scripts/run-python-tests-test.py
+  tests scripts/ci-release-policy-test.py
+  python3 -I scripts/run-python-tests.py scripts/repeat-failed-test-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/app-worker-facts-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
+  python3 scripts/perf-gate-test.py
   python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
   python3 -I scripts/ci-download-repeat-test.py
   python3 scripts/components-release-integrity-check.py --self-test
-  python3 scripts/publish-platform-artifacts-test.py
+  tests scripts/publish-platform-artifacts-test.py
   python3 scripts/fixture-git-env-test.py
   python3 scripts/release-platform-input-test.py
-  python3 scripts/prepare-release-platform-test.py
+  tests scripts/prepare-release-platform-test.py
   python3 scripts/browser-vm-linux-network.test.py
   python3 scripts/browser-root-helper.test.py
   python3 scripts/owned-removal-test.py
@@ -162,6 +169,36 @@ release() {
   python3 scripts/local-carrier-setup-smoke-redactor.test.py
 }
 
+# Each section in a process of its own, with a temporary folder of its own, all at once. The
+# output comes section by section, in the order given. Every section must say that it passed.
+side_by_side() {
+  local folder section pid pids="" failed=""
+  folder="$(mktemp -d /tmp/source-gate.XXXXXX)"
+  # Each section leads a process group, so that stopping this script stops what it started.
+  set -m
+  for section in "$@"; do
+    mkdir "$folder/$section.tmp"
+    { TMPDIR="$folder/$section.tmp" bash scripts/test-source-gate.sh "$section" && echo passed > "$folder/$section.verdict"; } \
+      > "$folder/$section.log" 2>&1 < /dev/null &
+    pids="$pids $!"
+  done
+  # Their folder goes when they have ended: until then they still write there.
+  trap 'for pid in '"$pids"'; do kill -TERM -- "-$pid" 2>/dev/null || true; done; wait || true; rm -rf "'"$folder"'"; exit 143' INT TERM HUP
+  wait
+  trap - INT TERM HUP
+  set +m
+  for section in "$@"; do
+    echo "== source gate: $section"
+    cat "$folder/$section.log"
+    [[ "$(cat "$folder/$section.verdict" 2>/dev/null)" == passed ]] || failed="$failed $section"
+  done
+  rm -rf "$folder"
+  [[ -z "$failed" ]] || { echo "source gate: failed:$failed" >&2; return 1; }
+}
+
+# The release section makes and removes folders inside the checkout, so it does not run beside these.
+quick() { side_by_side product-data prepush product-ui redteam audit trusted callers bus-wit; }
+
 case "${1:-all}" in
   product-data) product_data ;;
   prepush) prepush ;;
@@ -172,6 +209,7 @@ case "${1:-all}" in
   trusted) trusted ;;
   callers) callers ;;
   bus-wit) bus_wit ;;
-  all) product_data; prepush; product_ui; release; redteam; audit; trusted; callers; bus_wit ;;
-  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted|callers|bus-wit]" >&2; exit 2 ;;
+  quick) quick ;;
+  all) quick; release ;;
+  *) echo "usage: $0 [quick|product-data|prepush|product-ui|release|redteam|audit|trusted|callers|bus-wit]" >&2; exit 2 ;;
 esac

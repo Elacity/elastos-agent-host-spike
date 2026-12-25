@@ -16,7 +16,6 @@ function browserAssetRoot(capsuleName) {
 }
 
 const capsuleRoot = browserAssetRoot("library");
-const archiveManagerRoot = browserAssetRoot("archive-manager");
 const homeNavigationClientPath = path.resolve("capsules/home/browser/home-navigation-client.js");
 const homeClipboardClientFixture = `
 export function createHomeClipboardClient({ targetId } = {}) {
@@ -95,21 +94,14 @@ const pickerHostFixture = `
     cancelLibraryPicker(launchedAppContexts.get(openerToken));
     launchedAppContexts.clear();
     const loaded = new Promise(resolve => { openerFrame.onload = resolve; });
-    if (target === 'browser') {
-      // Browser ACK is a chooser fixture, not a Browser/CDP product proof.
-      openerFrame.src = '/picker-browser.html';
-    } else {
-      openerFrame.src = '/apps/archive-manager/?home_origin=' + encodeURIComponent(location.origin)
-        + '#home_token=' + encodeURIComponent(openerToken);
-    }
+    // Browser ACK is a chooser fixture, not a Browser/CDP product proof.
+    openerFrame.src = '/picker-browser.html';
     await loaded;
-    library.hidden = true; openerFrame.hidden = target === 'browser';
+    library.hidden = true; openerFrame.hidden = true;
     const opener = { targetId: target, source: openerFrame.contentWindow, origin: location.origin };
     launchedAppContexts.set(openerToken, opener);
-    if (target === 'browser') {
-      openLibraryPicker({ ...opener, homeToken: openerToken }, { requestId: 'browser-chooser',
-        documentNonce: 'browser-document', query: { mode: 'attach', returnTarget: 'browser' } });
-    }
+    openLibraryPicker({ ...opener, homeToken: openerToken }, { requestId: 'browser-chooser',
+      documentNonce: 'browser-document', query: { mode: 'attach', returnTarget: 'browser' } });
   };
   window.__pickerRecord = () => launchedAppContexts.get(openerToken)?.pickerRequest;
   window.addEventListener('message', async event => {
@@ -799,10 +791,8 @@ async function serveStatic(req, res) {
     res.end(homeClipboardClientFixture);
     return;
   }
-  const root = url.pathname.startsWith("/apps/archive-manager/")
-    ? archiveManagerRoot
-    : capsuleRoot;
-  let relative = url.pathname.replace(/^\/apps\/(?:library|archive-manager)\/?/, "") || "index.html";
+  const root = capsuleRoot;
+  let relative = url.pathname.replace(/^\/apps\/library\/?/, "") || "index.html";
   relative = decodeURIComponent(relative);
   const filePath = path.resolve(root, relative);
   if (!filePath.startsWith(root + path.sep) && filePath !== root) {
@@ -1044,175 +1034,6 @@ function handleProvider(op, payload, res) {
     const created = putObject(parent, createFolderObject(childUri(parent, name), name));
     return sendJson(res, 200, ok({ object: created, source_uri: found.uri }));
   }
-  if (op === "archive_entries") {
-    const found = findObject(payload.uri);
-    if (!found) return sendJson(res, 404, JSON.stringify({ status: "error", message: "not found" }));
-    if (found.name.endsWith(".7z")) {
-      return sendJson(res, 200, JSON.stringify({
-        status: "error",
-        code: "library_error",
-        message: "library archive listing only supports .tar, .tar.gz, .tgz, and .zip archives",
-      }));
-    }
-    return sendJson(res, 200, ok({
-      schema: "elastos.library.archive-entries/v1",
-      object: found,
-      uri: found.uri,
-      family: found.name.endsWith(".zip") ? "zip" : (found.name.endsWith(".tar") ? "tar" : "tar.gz"),
-      entries: [
-        {
-          id: "entry:0",
-          path: "alpha.txt",
-          display_path: "alpha.txt",
-          name: "alpha.txt",
-          kind: "file",
-          size: 9,
-          compressed_size: 7,
-          modified_at: 1780000000,
-          safety: { status: "safe", reason: null },
-        },
-        {
-          id: "entry:1",
-          path: "Nested/deep.txt",
-          display_path: "Nested/deep.txt",
-          name: "deep.txt",
-          kind: "file",
-          size: 10,
-          compressed_size: 8,
-          modified_at: 1780000000,
-          safety: { status: "safe", reason: null },
-        },
-        {
-          id: "entry:2",
-          path: "../escape.txt",
-          display_path: "../escape.txt",
-          name: "escape.txt",
-          kind: "blocked",
-          size: 6,
-          compressed_size: 6,
-          modified_at: null,
-          safety: { status: "blocked", reason: "library archive entry path must be relative and safe" },
-        },
-      ],
-      limits: {
-        max_entries: 512,
-        returned_entries: 3,
-        truncated: false,
-      },
-    }));
-  }
-  if (op === "archive_preview_entry") {
-    const found = findObject(payload.uri);
-    if (!found) return sendJson(res, 404, JSON.stringify({ status: "error", message: "not found" }));
-    if (String(payload.entry || "").includes("..")) {
-      return sendJson(res, 200, JSON.stringify({ status: "error", message: "library archive entry path must be relative and safe" }));
-    }
-    return sendJson(res, 200, ok({
-      schema: "elastos.library.archive-preview-entry/v1",
-      object: found,
-      uri: found.uri,
-      family: found.name.endsWith(".zip") ? "zip" : "tar.gz",
-      entry: {
-        path: payload.entry,
-        display_path: payload.entry,
-        name: baseName(payload.entry),
-        kind: "file",
-        size: payload.entry === "Nested/deep.txt" ? 10 : 9,
-        compressed_size: 8,
-        modified_at: 1780000000,
-        mime: "text/plain",
-        safety: { status: "safe", reason: null },
-        viewers: [{ id: "documents", label: "Documents", default: true }],
-      },
-      preview: {
-        encoding: "base64",
-        data: Buffer.from(payload.entry === "Nested/deep.txt" ? "zip nested" : "zip alpha").toString("base64"),
-        text: payload.entry === "Nested/deep.txt" ? "zip nested" : "zip alpha",
-        truncated: false,
-        max_bytes: 65536,
-        mode: "provider_bounded_safe_entry_preview",
-      },
-    }));
-  }
-  if (op === "archive_extract_entries") {
-    const found = findObject(payload.uri);
-    const destination = findObject(payload.destination_uri) || (folders.has(payload.destination_uri)
-      ? createFolderObject(payload.destination_uri, baseName(payload.destination_uri))
-      : null);
-    if (!found || !destination) return sendJson(res, 404, JSON.stringify({ status: "error", message: "not found" }));
-    const selectedEntries = Array.isArray(payload.entries) ? payload.entries.filter(Boolean) : [];
-    if (payload.cancel === true) {
-      return sendJson(res, 200, ok({
-        schema: "elastos.library.archive-extract-entries/v1",
-        object: destination,
-        source_uri: found.uri,
-        destination_uri: payload.destination_uri,
-        family: found.name.endsWith(".zip") ? "zip" : "tar.gz",
-        conflict_policy: payload.conflict_policy || "keep_both",
-        written: [],
-        skipped: [],
-        blocked: [],
-        receipt: {
-          schema: "elastos.library.archive-extract-entries.receipt/v1",
-          status: "cancelled",
-          progress: {
-            requested_entries: selectedEntries.length,
-            processed_entries: 0,
-            written_entries: 0,
-            skipped_entries: 0,
-            blocked_entries: 0,
-          },
-          cancel: {
-            supported: true,
-            requested: true,
-            status: "cancelled_before_write",
-            mode: "bounded_synchronous_provider_operation",
-          },
-        },
-      }));
-    }
-    const written = selectedEntries
-      .filter((entry) => !entry.includes(".."))
-      .map((entry) => {
-        const uri = childUri(payload.destination_uri, entry.split("/").pop());
-        const created = putObject(payload.destination_uri, createFileObject(uri, entry.split("/").pop(), {
-          mime: "text/plain",
-          size: 64,
-        }));
-        return { path: entry, uri: created.uri, kind: "file", size: created.size };
-      });
-    return sendJson(res, 200, ok({
-      schema: "elastos.library.archive-extract-entries/v1",
-      object: destination,
-      source_uri: found.uri,
-      destination_uri: payload.destination_uri,
-      family: found.name.endsWith(".zip") ? "zip" : "tar.gz",
-      conflict_policy: payload.conflict_policy || "keep_both",
-      written,
-      skipped: [],
-      blocked: selectedEntries.includes("../escape.txt") ? [{
-        path: "../escape.txt",
-        reason: "library archive entry path must be relative and safe",
-      }] : [],
-      receipt: {
-        schema: "elastos.library.archive-extract-entries.receipt/v1",
-        status: "completed",
-        progress: {
-          requested_entries: selectedEntries.length,
-          processed_entries: selectedEntries.length,
-          written_entries: written.length,
-          skipped_entries: 0,
-          blocked_entries: selectedEntries.includes("../escape.txt") ? 1 : 0,
-        },
-        cancel: {
-          supported: true,
-          requested: false,
-          status: "not_requested",
-          mode: "bounded_synchronous_provider_operation",
-        },
-      },
-    }));
-  }
   if (op === "compress_archive") {
     const selectedUris = Array.isArray(payload.uris) ? payload.uris.filter(Boolean) : [];
     const source = selectedUris.length ? findObject(selectedUris[0]) : findObject(payload.uri);
@@ -1453,31 +1274,6 @@ function createServer() {
       });
       res.end(Buffer.from(uris.length > 1 ? `Smoke selected archive: ${uris.join(",")}` : `Smoke raw download: ${found.name}`));
       return;
-    }
-    if (url.pathname === "/api/viewers/archive-manager/library-roots") {
-      if (req.method !== "GET" || ![token, openerToken].includes(req.headers["x-elastos-home-token"])) {
-        return sendJson(res, 403, JSON.stringify({ status: "error", message: "forbidden" }));
-      }
-      return handleProvider("roots", {}, res);
-    }
-    if (url.pathname === "/api/viewers/archive-manager/library-object") {
-      if (!["GET", "POST"].includes(req.method) || ![token, openerToken].includes(req.headers["x-elastos-home-token"])) {
-        return sendJson(res, 403, JSON.stringify({ status: "error", message: "forbidden" }));
-      }
-      const uri = url.searchParams.get("uri") || "";
-      const found = findObject(uri);
-      if (!found) return sendJson(res, 404, JSON.stringify({ status: "error", message: "not found" }));
-      if (req.method === "POST") {
-        const payload = JSON.parse(await readBody(req) || "{}");
-        return handleProvider("archive_extract_entries", { uri, ...payload }, res);
-      }
-      if (url.searchParams.get("entries") === "true") {
-        return handleProvider("archive_entries", { uri }, res);
-      }
-      if (url.searchParams.has("preview_entry")) {
-        return handleProvider("archive_preview_entry", { uri, entry: url.searchParams.get("preview_entry") || "" }, res);
-      }
-      return sendJson(res, 200, ok({ object: found }));
     }
     const providerMatch = url.pathname.match(/^\/api\/provider\/object\/([^/]+)$/);
     if (providerMatch) {
@@ -2701,6 +2497,23 @@ async function run() {
     });
     await page.locator(".item").filter({ hasText: "Upload.txt" }).first().waitFor();
     assert(ops.some((entry) => entry.op === "upload" && entry.payload.uri.endsWith("/Upload.txt") && entry.payload.transport === "raw-body"), "Upload must use the raw Library upload transport");
+    const uploadsSoFar = () => ops.filter((entry) => ["upload", "trash"].includes(entry.op)).length;
+    for (const [answer, wanted] of [
+      ["Cancel", []],
+      ["Replace", [["trash", "Upload.txt"], ["upload", "Upload.txt"]]],
+      ["Keep both", [["upload", "Upload 2.txt"]]],
+    ]) {
+      const before = uploadsSoFar();
+      await page.setInputFiles("#file-input", { name: "Upload.txt", mimeType: "text/plain", buffer: Buffer.from("Uploaded again") });
+      await page.locator("#dialog").filter({ hasText: "\"Upload.txt\" is already there" }).first().waitFor();
+      await page.locator("#dialog button").filter({ hasText: answer }).first().click();
+      await page.locator("#status-text").filter({ hasText: answer === "Cancel" ? "Nothing was uploaded." : "Uploaded 1 file." }).first().waitFor();
+      const done = ops.filter((entry) => ["upload", "trash"].includes(entry.op)).slice(before);
+      assert(
+        JSON.stringify(done.map((entry) => [entry.op, baseName(entry.payload.uri)])) === JSON.stringify(wanted),
+        `An upload with a name that is there must do what "${answer}" says: ${JSON.stringify(done)}`,
+      );
+    }
 
     await page.setInputFiles("#file-input", {
       name: "LargeVideo.mp4",
@@ -2810,13 +2623,16 @@ async function run() {
     const publishLayout = await publishDialog.evaluate((card) => ({
       eyebrow: card.querySelectorAll(".eyebrow").length,
       title: card.querySelector("h2")?.textContent,
+      name: card.querySelector("h2 bdi")?.textContent,
       lines: Array.from(card.querySelectorAll(".subtitle")).map((line) => line.textContent),
       buttons: Array.from(card.querySelectorAll(".button-row button")).map((button) => `${button.textContent}:${button.className}`),
     }));
+    // The name stands in a place of its own, so no name can change the question.
     assert(
       JSON.stringify(publishLayout) === JSON.stringify({
         eyebrow: 0,
-        title: 'Share "Guide.md" with your contacts?',
+        title: "Share Guide.md with your contacts?",
+        name: "Guide.md",
         lines: ["Your contacts can get it while your Home is open."],
         buttons: ["Cancel:btn", "Share:btn btn-primary"],
       }),
@@ -2861,7 +2677,8 @@ async function run() {
     includesAll(batchRows, ["Share selected with contacts"], "file and folder selection menu");
     await clickMenuExact(page, "Share selected with contacts");
     await publishDialog.waitFor();
-    assert(await publishDialog.locator("h2").textContent() === 'Share "Guide.md" with your contacts?', "Share selected must name its one file");
+    assert(await publishDialog.locator("h2").textContent() === "Share Guide.md with your contacts?"
+      && await publishDialog.locator("h2 bdi").textContent() === "Guide.md", "Share selected must name its one file");
     assert(await publishDialog.locator("[data-publish-files]").count() === 0, "One file needs no list");
     assert(await publishDialog.locator("[data-publish-excluded]").textContent() === "Not included: Work (folder)",
       "Publish Selected must name the folders it leaves out on one line");
@@ -2977,8 +2794,7 @@ async function run() {
       window.__shellMessages?.some((message) =>
         message?.type === "home:open-target" &&
         message?.target === "archive-manager" &&
-        message?.query?.objectUri?.endsWith("/Legacy.7z") &&
-        message?.query?.archiveSupport?.includes("policy_gated_unsupported_archive_family")),
+        message?.query?.objectUri?.endsWith("/Legacy.7z")),
     );
     assert(
       ops.filter((entry) => entry.op === "read" && entry.payload.uri.endsWith("/Legacy.7z")).length === readsBeforeArchiveViewerOpen,
@@ -3056,115 +2872,6 @@ async function run() {
     await browserOpener.evaluate(() => window.ack({}));
     await page.waitForFunction(() => window.__pickerCloses.length === 1);
     assert(await page.evaluate(() => window.__pickerCloses[0] === "accepted"), "Browser picker closed without accepted delivery");
-
-    await page.evaluate(() => {
-      window.__shellMessages = [];
-    });
-    await page.evaluate(() => window.__openPickerOpener("archive-manager"));
-    const archiveOpener = await (await page.locator("#opener-frame").elementHandle()).contentFrame();
-    await archiveOpener.locator("#open-existing-archive").waitFor();
-    const archiveReadsBeforeRejectedDelivery = ops.filter(entry => entry.op === "archive_entries").length;
-    await archiveOpener.evaluate(uri => window.dispatchEvent(new MessageEvent("message", {
-      origin: "null", source: window.parent,
-      data: { type: "archive:open-library-object", object: { uri } },
-    })), `${documentsUri}/Portable.zip`);
-    await page.evaluate(uri => document.querySelector("#opener-frame").contentWindow.postMessage({
-      type: "archive:open-library-object", requestId: "missing-request", documentNonce: "missing-document",
-      pickerId: "missing-picker", deliveryId: "missing-delivery", object: { uri },
-    }, location.origin), `${documentsUri}/Portable.zip`);
-    await page.waitForFunction(() => window.__shellMessages.some(message => message.type === "home:picker-accepted" && message.requestId === "missing-request" && message.accepted === false));
-    await archiveOpener.locator("#open-existing-archive").click();
-    await libraryFrame.locator("#picker-action-button").filter({ hasText: "Open in Archive" }).first().waitFor();
-    assert(new URL(libraryFrame.url()).searchParams.get("mode") === "archive-open" &&
-      new URL(libraryFrame.url()).searchParams.get("returnTarget") === "archive-manager", "Home must launch Archive's exact open chooser");
-    for (const changed of ["requestId", "documentNonce"]) {
-      await page.evaluate(({ uri, changed }) => {
-        const record = window.__pickerRecord();
-        document.querySelector("#opener-frame").contentWindow.postMessage({
-          type: "archive:open-library-object", pickerId: record.id, deliveryId: "stale-delivery",
-          requestId: record.requestId, documentNonce: record.documentNonce, [changed]: "stale-" + changed, object: { uri },
-        }, location.origin);
-      }, { uri: `${documentsUri}/Portable.zip`, changed });
-      await page.waitForFunction(changed => window.__shellMessages.some(message => message.type === "home:picker-accepted" && message[changed] === "stale-" + changed && message.accepted === false), changed);
-    }
-    assert(ops.filter(entry => entry.op === "archive_entries").length === archiveReadsBeforeRejectedDelivery,
-      "Forged, unowned and stale Archive deliveries must not read an archive");
-    await libraryFrame.waitForFunction(() => document.querySelector("#status-text")?.classList.contains("hidden"));
-    const pickerZipItem = libraryFrame.locator(".item").filter({ hasText: "Loose.zip" }).first();
-    await pickerZipItem.click();
-    await pickerZipItem.locator(".item-name").dblclick();
-    await page.waitForFunction(() =>
-      window.__shellMessages?.some((message) =>
-        message?.type === "home:deliver-to-target" &&
-        message?.target === "archive-manager" &&
-        message?.payload?.type === "archive:open-library-object" &&
-        message?.payload?.object?.uri?.endsWith("/Loose.zip")),
-    );
-    await page.waitForFunction(() => window.__pickerCloses.length === 2);
-    assert(await page.evaluate(() => window.__pickerCloses.every(phase => phase === "accepted")),
-      "Archive must accept its current document before Library closes");
-    await archiveOpener.locator("#title").filter({ hasText: "Loose.zip" }).waitFor();
-    await archiveOpener.locator("#new-archive-button").click();
-    await libraryFrame.locator("#picker-action-button").filter({ hasText: "Create ZIP" }).waitFor();
-    assert(new URL(libraryFrame.url()).searchParams.get("mode") === "archive-create", "Home must launch Archive's exact create chooser");
-    assert(new URL(libraryFrame.url()).searchParams.get("pickerRequestId"), "Archive New ZIP must receive Home's owned picker ID");
-
-    const archivePage = await context.newPage();
-    await archivePage.goto(
-      `http://127.0.0.1:${port}/apps/archive-manager/?objectUri=${encodeURIComponent(`${documentsUri}/Portable.zip`)}&name=Portable.zip#home_token=${encodeURIComponent(token)}`,
-    );
-    await archivePage.locator("#entry-list").filter({ hasText: "Nested/deep.txt" }).first().waitFor();
-    await archivePage.locator("#entry-list").filter({ hasText: "../escape.txt" }).first().waitFor();
-    await archivePage.locator("#entries-pill").filter({ hasText: "3 entries" }).first().waitFor();
-    await archivePage.locator("#destination-roots").filter({ hasText: "Documents" }).first().waitFor();
-    await archivePage.locator("#entry-list").filter({ hasText: "Nested/deep.txt" }).first().click();
-    await archivePage.locator("#entry-preview").filter({ hasText: "zip nested" }).first().waitFor();
-    await archivePage.locator("#entry-search").fill("deep");
-    await archivePage.locator("#entry-list").filter({ hasText: "Nested/deep.txt" }).first().waitFor();
-    assert(
-      await archivePage.locator("#entry-list").filter({ hasText: "alpha.txt" }).count() === 0,
-      "Archive search must filter entry rows",
-    );
-    await archivePage.locator("#extract-all").waitFor();
-    await archivePage.locator("#select-all-safe").click();
-    await archivePage.locator("#extract-selected").click();
-    await archivePage.locator("#extract-status").filter({ hasText: "1 written" }).first().waitFor();
-    await archivePage.close();
-    const archiveBlankPage = await context.newPage();
-    await archiveBlankPage.goto(
-      `http://127.0.0.1:${port}/apps/archive-manager/#home_token=${encodeURIComponent(token)}`,
-    );
-    await archiveBlankPage.locator("#open-existing-archive").click();
-    await archiveBlankPage.locator("#empty-state").getByText("Open Archive from Home to choose a Library item.", { exact: true }).waitFor();
-    assert(new URL(archiveBlankPage.url()).pathname === "/apps/archive-manager/", "Standalone Archive must stay outside Home's picker authority");
-    assert(await archiveBlankPage.locator("#empty-state").isVisible(), "Standalone Archive lost its empty state");
-    await archiveBlankPage.locator("#make-new-archive").click();
-    await archiveBlankPage.locator("#empty-state").getByText("Open Archive from Home to choose a Library item.", { exact: true }).waitFor();
-    assert(new URL(archiveBlankPage.url()).pathname === "/apps/archive-manager/", "Standalone New ZIP must not invent a chooser route");
-    await archiveBlankPage.close();
-    assert(
-      ops.some((entry) => entry.op === "roots"),
-      "Archive destination picker must load roots through the Runtime viewer route",
-    );
-    assert(
-      ops.some((entry) => entry.op === "archive_entries" && entry.payload.uri.endsWith("/Portable.zip")),
-      "Archive must load entries through the Runtime viewer route archive_entries bridge",
-    );
-    assert(
-      ops.some((entry) =>
-        entry.op === "archive_preview_entry" &&
-        entry.payload.uri.endsWith("/Portable.zip") &&
-        entry.payload.entry === "Nested/deep.txt"),
-      "Archive must preview entries through the Runtime viewer route archive_preview_entry bridge",
-    );
-    assert(
-      ops.some((entry) =>
-        entry.op === "archive_extract_entries" &&
-        entry.payload.uri.endsWith("/Portable.zip") &&
-        entry.payload.destination_uri === documentsUri &&
-        entry.payload.entries?.includes("Nested/deep.txt")),
-      "Archive Extract selected must use the Runtime viewer route archive_extract_entries bridge",
-    );
 
     console.log("PASS Library menu smoke");
   } finally {

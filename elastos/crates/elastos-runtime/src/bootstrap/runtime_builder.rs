@@ -189,6 +189,7 @@ impl RuntimeConfig {
     ///
     /// A missing file is no approval, and this read does not create one.
     /// A file that does not parse is no approval.
+    #[cfg(test)]
     pub fn read_trusted_publishers(data_dir: &std::path::Path) -> Vec<TrustedPublisher> {
         let path = data_dir.join("config.toml");
         let contents = match std::fs::read_to_string(path) {
@@ -474,6 +475,7 @@ impl ElastosRuntime {
 }
 
 /// Errors during runtime building
+#[cfg(test)]
 #[derive(Debug)]
 pub enum BuildError {
     /// IO error
@@ -482,6 +484,7 @@ pub enum BuildError {
     Config(String),
 }
 
+#[cfg(test)]
 impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -491,9 +494,11 @@ impl std::fmt::Display for BuildError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for BuildError {}
 
 /// Errors during runtime startup
+#[cfg(test)]
 #[derive(Debug)]
 pub enum StartError {
     /// Runtime already started
@@ -502,6 +507,7 @@ pub enum StartError {
     ShellBootstrap(String),
 }
 
+#[cfg(test)]
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -511,15 +517,18 @@ impl std::fmt::Display for StartError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for StartError {}
 
 /// Errors during runtime shutdown
+#[cfg(test)]
 #[derive(Debug)]
 pub enum StopError {
     /// Runtime not started
     NotStarted,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for StopError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -528,6 +537,7 @@ impl std::fmt::Display for StopError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for StopError {}
 
 #[cfg(test)]

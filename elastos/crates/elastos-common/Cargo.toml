@@ -16,7 +16,7 @@ hex = "0.4"
 [target.'cfg(unix)'.dependencies]
 # Exact pins at the locked versions (rust-dkms rule 4); rustix makes the process calls safe (ADV-04).
 libc = "=0.2.189"
-rustix = { version = "=1.1.4", features = ["process"] }
+rustix = { version = "=1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Exact pin at the locked version (rust-dkms rule 4); sets errno before each libproc read.

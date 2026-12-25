@@ -300,6 +300,48 @@ class InstalledHome(unittest.TestCase):
         self.host.wait()
         until("the last worker to end", lambda: all(row[0] != last for row in processes()), 10)
 
+    def copies(self):
+        """The worker copies in Home's private folder, by their bytes, named as a Mac starts them."""
+        return {f"/.vol/{one.stat().st_dev}/{one.stat().st_ino}": one for one in (self.data / "provider-copies").glob("*/provider")
+                if hashlib.sha256(one.read_bytes()).hexdigest() == self.worker_digest}
+
+    @unittest.skipUnless(sys.platform == "darwin", "Linux starts the checked open file and makes no copy")
+    def test_a_run_of_home_has_one_checked_copy_of_the_worker(self):
+        def started():
+            before = set(self.workers())
+            status, app = self.launch()
+            self.assertEqual(status, 200, f"{app} {self.log()}")
+            self.running(app["id"])
+            pid, = set(self.workers()) - before
+            return self.workers()[pid]
+
+        self.serve()
+        one = started()
+        self.assertEqual(started(), one, "the second app has a copy of its own")
+        self.assertEqual(set(self.copies()), {one})
+        # Changed between two starts: refused, and a new one is made.
+        copy = self.copies()[one]
+        bytes_ = copy.read_bytes()
+        copy.unlink()
+        copy.write_bytes(bytes_[:-1] + bytes([bytes_[-1] ^ 1]))
+        copy.chmod(0o500)
+        new = started()
+        self.assertNotEqual(new, one)
+        self.assertEqual(set(self.copies()), {new})
+        self.assertIn("private copy", self.log())
+        # A crash leaves it. The next start removes it, before any app opens.
+        os.kill(self.host.pid, signal.SIGKILL)
+        self.host.wait()
+        until("the workers to end", lambda: not any(command in (one, new) for _, _, command in processes()), 10)
+        self.assertEqual(set(self.copies()), {new})
+        self.serve()
+        self.assertEqual(self.copies(), {})
+        # An ordinary end leaves nothing.
+        last = started()
+        self.assertEqual(set(self.copies()), {last})
+        self.end_host()
+        self.assertEqual(self.copies(), {})
+
     def refused(self, why=""):
         status, reply = self.launch()
         self.assertGreaterEqual(status, 400, f"{why}: {reply}")

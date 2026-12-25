@@ -1,8 +1,14 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
+import { homeAnswered, homeSaid } from "./wallet-api.js?v=wallet-20261224d";
+import { publicWalletText } from "./wallet-render.js?v=wallet-20261224a";
+import { signingReview } from "./wallet-signing-review.js?v=wallet-20261224c";
+
 export function createWalletSendFlow({
   METHOD_LABELS,
   accountDisplayBalance,
   buildViewAccounts,
   closeModal,
+  currentSheet = () => ({ live: () => true }),
   fetchJson,
   flowRow,
   flowStaticRow,
@@ -23,6 +29,7 @@ export function createWalletSendFlow({
   setCurrentRequests,
   shellHeaders,
   shortAddress,
+  showMayHaveLeft = (_title, message) => showStatus(message, "error"),
   showStatus,
   textNode,
   validateAddress,
@@ -163,26 +170,41 @@ export function createWalletSendFlow({
     };
   }
 
-  function renderSendReview(account, asset, amount, to) {
-    const rows = [
-      flowStaticRow("From", account.name),
-      flowStaticRow("To", shortAddress(to)),
-      flowStaticRow("Amount", `${amount} ${asset.symbol}`),
-      flowStaticRow("Network", account.network),
-      flowStaticRow("Signer", METHOD_LABELS[account.method] || "Unknown"),
-    ];
+  // Home prepares the payment first. This page shows all of it, and Home then
+  // signs exactly the shown one.
+  async function renderSendReview(account, asset, amount, to) {
+    const back = modalButton("Back", () => renderSendForm(account, asset), true);
     const unavailableReason = sendUnavailableReason(account);
     if (unavailableReason) {
-      rows.push(flowStaticRow("Status", unavailableReason));
+      openFlowModal("Review send", "This address cannot send", [flowStaticRow("Status", unavailableReason)], [back]);
+      return;
     }
-    const sign = modalButton("Sign", (button) =>
-      sendTransactionFromReview(account, amount, to, button),
-    );
-    sign.disabled = Boolean(unavailableReason);
-    openFlowModal("Review send", "Confirm details", rows, [
-      modalButton("Back", () => renderSendForm(account, asset), true),
-      sign,
-    ]);
+    const intent = { account_id: account.account_id, chain_namespace: account.chain_namespace, to, amount };
+    const waiting = textNode("p", "Preparing the payment.", "wallet-flow-hint");
+    openFlowModal("Review send", account.name, [waiting], [back]);
+    const sheet = currentSheet();
+    try {
+      const shown = await fetchJson("/api/apps/wallet/wallet/send/review", {
+        method: "POST",
+        headers: shellHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify(intent),
+      });
+      // A closed sheet stays closed, also while it still slides away.
+      if (!sheet.live() || !waiting.isConnected) return;
+      const review = signingReview(shown);
+      if (!review) throw new Error("Wallet cannot show this payment, so it cannot be sent.");
+      const signer = flowStaticRow("Signer", METHOD_LABELS[account.method] || "Unknown");
+      openFlowModal("Review send", account.name, [review, signer], [
+        back,
+        modalButton("Sign", (button) =>
+          sendTransactionFromReview(account, { ...intent, review_hash: shown.review_hash }, button)),
+      ]);
+    } catch (error) {
+      if (!waiting.isConnected) return;
+      // The chain's words come here too, for example that the funds do not reach.
+      const said = elastosSheet.clean(homeSaid(error)) || error.message;
+      waiting.textContent = publicWalletText(said, "Wallet could not prepare this payment. Try again.");
+    }
   }
 
   function sendUnavailableReason(account) {
@@ -230,17 +252,19 @@ export function createWalletSendFlow({
     return sendUnavailableReason(account) || "Ready to sign on this device.";
   }
 
-  async function sendTransactionFromReview(account, amount, to, button) {
+  async function sendTransactionFromReview(account, intent, button) {
     setBusy(button, true);
     showStatus("Confirm with your passkey to sign.", "muted");
+    const sheet = currentSheet();
+    // From here on the payment may leave, and only an answer from Home says no.
+    let asked = false;
     try {
-      const intent = {
-        account_id: account.account_id,
-        chain_namespace: account.chain_namespace,
-        to,
-        amount,
-      };
       const stepUpToken = await requestPasskeyStepUp("wallet.send", intent);
+      if (!sheet.live()) {
+        showStatus("Nothing was sent.", "muted");
+        return;
+      }
+      asked = true;
       const payload = await fetchJson("/api/apps/wallet/wallet/send", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
@@ -250,23 +274,41 @@ export function createWalletSendFlow({
         }),
       });
       const hash = readText(payload.transaction_hash);
-      closeModal();
-      showStatus(
-        hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent.",
-        "success",
-      );
+      const confirmed = payload.completion_status !== "unknown";
       notifyHomeSummaryChanged();
-      recordCompletedSendActivity(payload, account);
-      await refreshWalletState();
+      recordSendActivity(payload, account, confirmed);
       schedulePostSendBalanceRefresh();
+      if (!confirmed) {
+        showMayHaveBeenSent(hash);
+        return;
+      }
+      if (sheet.live()) closeModal();
+      const sent = hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent";
+      showStatus(hash ? sent : `${sent}.`, "success");
+      try {
+        await refreshWalletState();
+      } catch (_) {
+        showStatus(`${sent}. ${NOT_REFRESHED}`, "error");
+      }
     } catch (error) {
+      if (asked && !homeAnswered(error)) {
+        showMayHaveBeenSent();
+        return;
+      }
       showStatus(String(error.message || error), "error");
     } finally {
       setBusy(button, false);
     }
   }
 
-  function recordCompletedSendActivity(payload, account) {
+  const NOT_REFRESHED = "Wallet could not refresh your balances.";
+
+  function showMayHaveBeenSent(hash) {
+    showMayHaveLeft("Payment not confirmed",
+      "This payment may have been sent. Check Activity before you send again.", hash);
+  }
+
+  function recordSendActivity(payload, account, confirmed) {
     const request = payload && payload.approval_request;
     if (!request || !request.request_id) {
       return;
@@ -277,7 +319,7 @@ export function createWalletSendFlow({
       capsule_id: "wallet",
       address: request.address || account.address,
       completed_at: Math.floor(Date.now() / 1000),
-      transaction_hash: readText(payload.transaction_hash),
+      [confirmed ? "transaction_hash" : "signed_transaction_hash"]: readText(payload.transaction_hash),
     };
     const currentRequests = getCurrentRequests();
     const nextRequests = [
@@ -291,9 +333,7 @@ export function createWalletSendFlow({
   function schedulePostSendBalanceRefresh() {
     [2500, 7000, 15000].forEach((delay) => {
       window.setTimeout(() => {
-        refreshWalletState().catch((error) =>
-          showStatus(String(error.message || error), "error"),
-        );
+        refreshWalletState().catch(() => showStatus(NOT_REFRESHED, "error"));
       }, delay);
     });
   }

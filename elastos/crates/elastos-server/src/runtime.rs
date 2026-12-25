@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::access_gate::{AccessDenial, AccessGate, AccessQuery, InstalledGate, PaidLaunch};
+use crate::app_openers::Openers;
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::bundle_revocation::{load_revocations, RevocationSet};
 use crate::model_budget::{AgentKey, ModelBudget};
@@ -238,6 +239,7 @@ impl std::error::Error for LaunchError {}
 pub(crate) fn access_check_unavailable(denial: &AccessDenial) -> bool {
     match denial {
         AccessDenial::NotConfigured
+        | AccessDenial::WebAccess(_)
         | AccessDenial::Unavailable(_)
         | AccessDenial::UnsupportedChain(_) => true,
         AccessDenial::OwnershipDenied
@@ -431,9 +433,12 @@ fn withdrawn(data_dir: &Path, cid: &str) -> bool {
 }
 
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
+    // A Home view is no window, and a person looks at one Home.
+    let one = manifest.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single)
+        || manifest.role == elastos_common::CapsuleRole::Shell;
     manifest.is_component_capsule()
         && manifest.uses_bounded_bus()
-        && manifest.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single)
+        && one
         && manifest.agent.is_none()
 }
 
@@ -530,11 +535,14 @@ pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
     crate::api::gateway::home_launch_auth_data_dir(data_dir)
 }
 
+/// Home's own names, in any mix of large and small letters: a person could not
+/// tell the two apart, and on a Mac they are one folder.
 pub(crate) fn reserved_resident_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     name.starts_with("home")
         || name.starts_with("wallet")
         || matches!(
-            name,
+            name.as_str(),
             "system"
                 | "inbox"
                 | "shell"
@@ -548,6 +556,8 @@ pub(crate) fn reserved_resident_name(name: &str) -> bool {
                 | "assistant"
                 | "archive-manager"
                 | "gba-emulator"
+                | "creator"
+                | "custody"
         )
 }
 
@@ -600,13 +610,36 @@ fn rebuild_verifier(
     verifier
 }
 
-/// The name of the staged bundle `cid`, when this Home would accept it now:
-/// its publisher is still trusted or approved, and it is not withdrawn.
+/// Whether this verifier accepts what `signer_did` signs.
+pub(crate) fn accepts_signer(verifier: &SignatureVerifier, signer_did: &str) -> bool {
+    crate::crypto::decode_did_key(signer_did)
+        .is_ok_and(|key| bundle_admission::publisher_key_is_accepted(verifier, signer_did, &key))
+}
+
+/// Whether every member still has a signer this Home accepts: a key it trusts,
+/// a publisher its owner approves, or who signs its installed release. The last
+/// is read now, as a start of the release's own member reads it.
+fn members_stand(verifier: &SignatureVerifier, dir: &Path, members: &BundleMembers) -> bool {
+    let others: Vec<_> = members
+        .iter()
+        .filter(|(_, signer)| !accepts_signer(verifier, signer))
+        .collect();
+    if others.is_empty() {
+        return true;
+    }
+    let release = crate::setup::installed_release_source(dir).ok().flatten();
+    release.is_some_and(|source| {
+        others
+            .iter()
+            .all(|(_, signer)| source.publisher_dids.contains(signer))
+    })
+}
+
+/// The keys this Home trusts and the publishers its owner approves, read now.
 #[cfg(unix)]
-pub(crate) fn accepted_bundle_name(
+pub(crate) fn home_verifier(
     data_dir: &Path,
-    cid: &LabCid,
-) -> std::result::Result<String, BundleRefusal> {
+) -> std::result::Result<SignatureVerifier, BundleRefusal> {
     let invalid = |error: String| BundleRefusal::ManifestInvalid(error);
     let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
     let installed = crate::setup::installed_release_source(data_dir)
@@ -625,7 +658,21 @@ pub(crate) fn accepted_bundle_name(
         let key = crate::crypto::decode_did_key(did).map_err(|error| invalid(error.to_string()))?;
         base_keys.push(key);
     }
-    let verifier = rebuild_verifier(&base_keys, read_trusted_publishers_bounded(data_dir));
+    Ok(rebuild_verifier(
+        &base_keys,
+        read_trusted_publishers_bounded(data_dir),
+    ))
+}
+
+/// The name of the staged bundle `cid`, when this Home would accept it now:
+/// its publisher is still trusted or approved, and it is not withdrawn.
+#[cfg(unix)]
+pub(crate) fn accepted_bundle_name(
+    data_dir: &Path,
+    cid: &LabCid,
+) -> std::result::Result<String, BundleRefusal> {
+    let invalid = |error: String| BundleRefusal::ManifestInvalid(error);
+    let verifier = home_verifier(data_dir)?;
     let file = bundle_admission::bundle_signature_path(data_dir, cid);
     let accepted = bundle_admission::check_bundle_signature(&file, cid, &verifier)?;
     let withdrawn = bundle_admission::store_revocations(data_dir)?;
@@ -765,13 +812,19 @@ pub(crate) enum Signer {
     Reused(String),
 }
 
-/// Navigation data only. An externally tagged enum admits exactly one key.
+/// Navigation data, or what a Home view shows. It gives no right. An externally
+/// tagged enum admits exactly one key.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LaunchSelector {
+    /// The archive that a person opened. Home keeps the right to it.
+    Archive(String),
     ConversationId(String),
     Did(String),
     NotificationId(String),
+    /// The page of Sharing that a person chose in System.
+    View(String),
+    HomeView(Box<crate::home_view::HomeView>),
 }
 
 impl LaunchSelector {
@@ -779,6 +832,17 @@ impl LaunchSelector {
         match (name, self) {
             ("chat-room", Self::ConversationId(id)) => {
                 crate::collaboration_protocol::validate_id(id, "conversation_id").is_ok()
+            }
+            ("archive-manager", Self::Archive(uri)) => {
+                #[cfg(unix)]
+                {
+                    crate::api::opened_archives::may_be_opened(uri)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = uri;
+                    false
+                }
             }
             ("people", Self::Did(did)) => crate::crypto::decode_did_key(did).is_ok(),
             ("inbox", Self::NotificationId(id)) => {
@@ -788,6 +852,10 @@ impl LaunchSelector {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
             }
+            (crate::api::gateway::SHARING_APP, Self::View(page)) => {
+                matches!(page.as_str(), "mine" | "people")
+            }
+            ("home-cli", Self::HomeView(view)) => view.fits(),
             _ => false,
         }
     }
@@ -1025,8 +1093,10 @@ pub struct Runtime {
     pub(crate) running_bundle_providers: crate::provider_install::RunningBundleProviders,
     /// Unsigned capsule admission; signed capsules always use the verifier.
     unsigned_capsules: RwLock<UnsignedCapsules>,
-    /// Provider registry (optional, set when server mode is active)
-    provider_registry: RwLock<Option<Arc<ProviderRegistry>>>,
+    /// Provider registry (optional, set when server mode is active). Home keeps
+    /// it. This Runtime can stay on record after its Home has stopped, as that
+    /// of an agent which did not end, and Home ends only when nobody keeps it.
+    provider_registry: RwLock<Option<std::sync::Weak<ProviderRegistry>>>,
     /// Registry of running capsules (for API queries). Shared with each
     /// activation's ending watcher so the entry it wrote at admission can be
     /// ended without the Runtime handle.
@@ -1097,6 +1167,7 @@ pub struct Runtime {
     /// capability plane (the CLI): an ending there has nothing to settle.
     instance_authority: StdRwLock<Option<InstanceAuthority>>,
     shared_files: Arc<crate::shared_files::SharedFiles>,
+    runs_left: Arc<crate::model_runs::RunsLeft>,
     /// A detached activation's stop request, by its capsule id: the flag the
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
@@ -1114,6 +1185,8 @@ pub struct Runtime {
     /// The rights check for a capsule whose manifest declares `access`.
     /// A Runtime with no rights adapter installed refuses every check.
     pub(crate) access_gate: InstalledGate,
+    /// Who installs apps with this Runtime. See [`Runtime::installs_for`].
+    installer: std::sync::OnceLock<String>,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -1645,8 +1718,8 @@ impl Drop for LaunchHeld {
 
 /// Apps without a row among the running capsules, by their capsule ids: a
 /// bounded component while its start runs, and a virtual machine until it is
-/// stopped. A Home lock finds them here.
-type UnlistedApps = HashMap<String, (Arc<dyn ComputeProvider>, CapsuleHandle)>;
+/// stopped. A Home lock and a revoke find them here.
+type UnlistedApps = HashMap<String, (Arc<dyn ComputeProvider>, CapsuleHandle, BundleMembers)>;
 
 /// One start on that list, for as long as the start runs.
 struct Unlisted {
@@ -1661,11 +1734,13 @@ impl Unlisted {
         list: &Arc<StdMutex<UnlistedApps>>,
         provider: &Arc<dyn ComputeProvider>,
         handle: &CapsuleHandle,
+        members: &BundleMembers,
     ) -> Self {
         let id = handle.id.0.clone();
+        let app = (provider.clone(), handle.clone(), Arc::clone(members));
         list.lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(id.clone(), (provider.clone(), handle.clone()));
+            .insert(id.clone(), app);
         Self {
             list: list.clone(),
             id,
@@ -1740,6 +1815,16 @@ impl InstanceAuthority {
     /// revocations stay in the memory store this authority already holds.
     fn revocation_dir(&self) -> Option<&std::path::Path> {
         self.persist_revocations.then_some(self.data_dir.as_path())
+    }
+}
+
+const RUN_GOES_ON: &str = "a model run did not confirm its end and may still go on";
+
+impl RunningCapsuleInfo {
+    /// Whether it ended while a model run of it may still go on.
+    pub(crate) fn has_a_run_left(&self) -> bool {
+        let cause = self.cause.as_deref();
+        cause.is_some_and(|cause| cause.contains(RUN_GOES_ON))
     }
 }
 
@@ -1833,6 +1918,8 @@ struct ActivationStop {
     /// The installation this copy runs from. A removal stops only copies of the
     /// installation it takes away, and none that was installed after it.
     install_number: OnceLock<u64>,
+    /// The sign-ins that opened this copy, if a person did.
+    openers: OnceLock<Arc<Openers>>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1854,6 +1941,7 @@ impl ActivationStop {
         Self {
             members: Arc::default(),
             install_number: OnceLock::new(),
+            openers: OnceLock::new(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag {
                 guest: crate::enclave::bridge::current(),
                 ..Default::default()
@@ -2517,6 +2605,9 @@ pub(crate) struct AskingApp {
     pub(crate) publisher_did: String,
     #[serde(default)]
     pub(crate) place: String,
+    /// The folder of the person it runs for. See `principal_did::folder_of`.
+    #[serde(default)]
+    pub(crate) folder: String,
 }
 
 type LaunchTurn = Arc<tokio::sync::Mutex<()>>;
@@ -2604,6 +2695,7 @@ struct ActivationContextHeld {
     /// its content from here until its end, and no other activation does.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
     shared_files: Arc<crate::shared_files::SharedFiles>,
+    runs_left: Arc<crate::model_runs::RunsLeft>,
     /// This activation's stop request, the same value the bridge and the stop
     /// route hold.
     stop: Arc<ActivationStop>,
@@ -2655,6 +2747,10 @@ impl ActivationContextHeld {
                 .map(|authority| authority.data_dir.clone()),
         );
         stop.members = members;
+        // The flag is this start's own until the line below shares it.
+        if let Some(flag) = Arc::get_mut(&mut stop.flag) {
+            flag.release_app = runtime.release_app_of(handle);
+        }
         let stop = Arc::new(stop);
         runtime
             .activation_stops
@@ -2675,6 +2771,7 @@ impl ActivationContextHeld {
             unwiped_guests: runtime.unwiped_guests.clone(),
             launch_contents: runtime.launch_contents.clone(),
             shared_files: runtime.shared_files.clone(),
+            runs_left: runtime.runs_left.clone(),
             stop,
             authority,
             agent_sessions: runtime.agent_launches.clone(),
@@ -2857,6 +2954,17 @@ impl ActivationContextHeld {
                 // An activation that already ended has no entry to stop; an
                 // ending one keeps it until its worker sees the stop flag.
                 let _ = self.component.stop(&self.handle).await;
+                // A run can cost money. This end is not said before its runs end.
+                let runs = &self.stop.flag.model_runs;
+                let runs_ended = runs.end().await;
+                if !runs_ended {
+                    let row = self.registry.read().await.get(&self.id.0).cloned();
+                    let (session, principal) = row.map_or_else(
+                        || (self.id.0.clone(), None),
+                        |row| (row.session_id, row.principal),
+                    );
+                    self.runs_left.keep(runs, session, principal);
+                }
                 let settled = settle_instance_authority(
                     self.authority.as_ref(),
                     &self.id.0,
@@ -2883,6 +2991,14 @@ impl ActivationContextHeld {
                             grants_settled,
                         )
                     }
+                };
+                let ended = match runs_ended {
+                    true => ended,
+                    false => (
+                        CAPSULE_FAILED.to_string(),
+                        format!("{}; {RUN_GOES_ON}", ended.1),
+                        ended.2,
+                    ),
                 };
                 self.settled = Some(ended.clone());
                 ended
@@ -3038,6 +3154,7 @@ impl ActivationContextHeld {
             unwiped_guests: self.unwiped_guests.clone(),
             launch_contents: self.launch_contents.clone(),
             shared_files: self.shared_files.clone(),
+            runs_left: self.runs_left.clone(),
             stop: self.stop.clone(),
             authority: self.authority.clone(),
             agent_sessions: self.agent_sessions.clone(),
@@ -3334,7 +3451,7 @@ impl ComponentBridgeTables {
 
 struct ComponentBridgeTables {
     bundle_apps: BundleApps,
-    registry: Arc<ProviderRegistry>,
+    registry: std::sync::Weak<ProviderRegistry>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     data_dir: PathBuf,
@@ -3364,6 +3481,8 @@ struct RunningIdentity {
 struct LaunchIdentity {
     principal_id: Option<String>,
     running: RunningIdentity,
+    /// The sign-in that opened it. See [`Openers`].
+    sign_in: Option<(String, String)>,
 }
 
 impl From<BridgePrincipal> for LaunchIdentity {
@@ -3373,6 +3492,7 @@ impl From<BridgePrincipal> for LaunchIdentity {
                 principal_did: principal.public_did(),
                 publisher_did: None,
             },
+            sign_in: principal.sign_in(),
             principal_id: Some(principal.into_bridge_principal_string()),
         }
     }
@@ -3385,6 +3505,7 @@ impl From<Option<String>> for LaunchIdentity {
         Self {
             principal_id,
             running: RunningIdentity::default(),
+            sign_in: None,
         }
     }
 }
@@ -3546,12 +3667,14 @@ impl Runtime {
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             shared_files: Arc::default(),
+            runs_left: Arc::default(),
             activation_stops: Arc::default(),
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
             machines: Default::default(),
             access_gate: InstalledGate::default(),
+            installer: Default::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -3598,12 +3721,14 @@ impl Runtime {
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             shared_files: Arc::default(),
+            runs_left: Arc::default(),
             activation_stops: Arc::default(),
             unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
             machines: Default::default(),
             access_gate: InstalledGate::default(),
+            installer: Default::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -3616,6 +3741,13 @@ impl Runtime {
         self.access_gate.set(gate).await;
     }
 
+    /// Lets this person install a paid app whose item they hold. An install
+    /// opens the app once, and `gate` answers for it as it does for a start.
+    pub(crate) async fn installs_for(&self, person: &str, gate: Arc<dyn AccessGate>) {
+        self.set_access_gate(gate).await;
+        self.installer.get_or_init(|| person.to_string());
+    }
+
     /// The one rights check of every launch route. It runs before a component
     /// is loaded, so before any of the app's code is compiled and before a
     /// process is started for it.
@@ -3624,11 +3756,19 @@ impl Runtime {
         manifest: &CapsuleManifest,
         principal: Option<&BridgePrincipal>,
     ) -> std::result::Result<Option<PaidLaunch>, AccessDenial> {
+        let person = principal.map(BridgePrincipal::principal_str);
+        self.check_pass(manifest, person).await
+    }
+
+    async fn check_pass(
+        &self,
+        manifest: &CapsuleManifest,
+        person: Option<&str>,
+    ) -> std::result::Result<Option<PaidLaunch>, AccessDenial> {
         let Some(policy) = manifest.access.as_ref() else {
             return Ok(None);
         };
-        let person = principal
-            .map(BridgePrincipal::principal_str)
+        let person = person
             .filter(|id| is_human_principal_id(id))
             .ok_or(AccessDenial::PrincipalRequired)?;
         let query = AccessQuery {
@@ -3716,12 +3856,13 @@ impl Runtime {
 
     /// The ceiling and the launch content for one bridge call, looked up by
     /// that caller's own capsule id. Both hostcalls use this. The locks end
-    /// here, before the call.
+    /// here, before the call. `None` when this Home is ending.
     fn component_bridge_context(
         tables: &ComponentBridgeTables,
         capsule_id: &str,
         principal_id: Option<&str>,
-    ) -> crate::resource_bridge::BridgeContext {
+    ) -> Option<crate::resource_bridge::BridgeContext> {
+        let provider_registry = tables.registry.upgrade()?;
         let manifest_capabilities = tables
             .manifest_capabilities
             .read()
@@ -3757,8 +3898,8 @@ impl Runtime {
             .unwrap_or_else(|it| it.into_inner())
             .get(capsule_id)
             .map(|stop| stop.flag.clone());
-        crate::resource_bridge::BridgeContext {
-            provider_registry: tables.registry.clone(),
+        Some(crate::resource_bridge::BridgeContext {
+            provider_registry,
             capability_manager: tables.capability_manager.clone(),
             pending_store: tables.pending_store.clone(),
             capsule_id: capsule_id.to_string(),
@@ -3776,7 +3917,7 @@ impl Runtime {
             stop,
             host_state: tables.host_state.clone(),
             plan_book: Some(Arc::clone(&tables.plan_book)),
-        }
+        })
     }
 
     /// Set the provider registry and capability manager for provider dispatch
@@ -3806,10 +3947,11 @@ impl Runtime {
         &self,
         body: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let registry = self.provider_registry.read().await.clone()?;
+        let registry = self.provider_registry.read().await.clone()?.upgrade()?;
         registry.send_raw("model", body).await.ok()
     }
 
+    /// The caller keeps `registry` for as long as its apps may use it.
     pub async fn set_provider_registry(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -3819,6 +3961,7 @@ impl Runtime {
     ) {
         let gate = crate::provider_access_gate(registry.clone(), data_dir.clone()).await;
         self.set_access_gate(gate).await;
+        let registry = Arc::downgrade(&registry);
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
@@ -3881,6 +4024,7 @@ impl Runtime {
                             Ok(line) => line,
                             Err(refusal) => return Ok(refusal),
                         };
+                        let ctx = ctx.ok_or("this Home is ending")?;
                         let component = launch_provider.upgrade();
                         shared_files
                             .end_signed_out(&app, host_state.as_deref(), component.as_deref())
@@ -4099,9 +4243,9 @@ impl Runtime {
     /// Returns a read guard held for the full check or closure walk, so trust
     /// cannot change mid-walk. Revoke boundary: revoking a publisher applies to
     /// every admission that starts after the atomic `config.toml` replace; an
-    /// admission already in flight with an earlier reading may complete, and
-    /// stopping already-running residents of a revoked publisher is the tracked
-    /// KT3 follow-up.
+    /// admission in flight with an earlier reading goes on, and the start asks
+    /// again before the app runs. The revoke stops what runs already
+    /// ([`Self::stop_revoked_bundles`]).
     async fn trust_now(&self) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
         let reload = self
             .trust_reload
@@ -4366,8 +4510,60 @@ impl Runtime {
         BundleRefusal,
     > {
         let trust = self.trust_now().await;
+        self.admit_staged_under(&trust, signature, bundle, report, budget, store)
+            .await
+    }
+
+    /// Whether staging would take `bundle` once the owner approves this key.
+    /// The same admission and the same check of the store answer, under a copy
+    /// of the trust with that approval. Nothing is stored, nobody is approved.
+    pub(crate) async fn would_stage_once_approved(
+        &self,
+        publisher_did: &str,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+        budget: Budget,
+        store: &Path,
+    ) -> bool {
+        let Ok(key) = crate::crypto::decode_did_key(publisher_did) else {
+            return false;
+        };
+        let mut approved = self
+            .signature_verifier()
+            .await
+            .approved_publishers()
+            .to_vec();
+        approved.push(elastos_runtime::bootstrap::TrustedPublisher {
+            did: publisher_did.to_owned(),
+            fingerprint: crate::publisher_key::fingerprint(&key),
+            approved_at: 1,
+        });
+        let base_keys = {
+            let reload = self.trust_reload.read().unwrap_or_else(|e| e.into_inner());
+            reload.as_ref().map(|reload| reload.base_keys.clone())
+        };
+        let trust = rebuild_verifier(&base_keys.unwrap_or_default(), approved);
+        self.admit_staged_under(&trust, signature, bundle, report, budget, store)
+            .await
+            .is_ok()
+            && crate::stage_cmd::stored_whole(store, &bundle.cid(), publisher_did).is_ok()
+    }
+
+    async fn admit_staged_under(
+        &self,
+        trust: &SignatureVerifier,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+        budget: Budget,
+        store: &Path,
+    ) -> std::result::Result<
+        (AcceptedSignature, Option<bundle_admission::AdmittedBundle>),
+        BundleRefusal,
+    > {
         let set = load_revocations(&self.revocation_trust_dir(Some(store))?)?;
-        let trust = (&*trust, &set);
+        let trust = (trust, &set);
         let signed =
             bundle_admission::signed_bundle(signature, bundle, trust).map_err(|refusal| {
                 match refusal {
@@ -5131,6 +5327,12 @@ impl Runtime {
             .collect();
         ids.sort();
         ids
+    }
+
+    /// The ended sessions of this agent that may still have a model run going.
+    /// It is asked again to end.
+    pub(crate) async fn agent_runs_left(&self, agent_id: &str) -> Vec<String> {
+        self.runs_left.of_agent(agent_id).await
     }
 
     pub(crate) const AGENT_STOPPING: &'static str = "this agent is stopping";
@@ -7082,8 +7284,10 @@ impl Runtime {
                 "App installation requires Bus v2".into(),
             ));
         }
-        let (manifest, bytes) = root.starts.into_component();
-        self.check_admitted_app(&root.accepted.signer_did, bytes, &manifest)
+        let mut starts = root.starts;
+        let parts = starts.take_parts();
+        let (manifest, bytes) = starts.into_component();
+        self.check_admitted_app(&root.accepted.signer_did, bytes, &manifest, parts)
             .await?;
         Ok(AdmittedApp {
             members: root.members,
@@ -7106,20 +7310,29 @@ impl Runtime {
             .admit_staged_bundle(signature, bundle, report, budget, data_dir)
             .await?;
         let app = bundle_admission::admit_bundle_manifest(bundle)?;
-        self.check_admitted_app(&accepted.signer_did, app.component, &app.manifest)
+        let parts = bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
+        self.check_admitted_app(&accepted.signer_did, app.component, &app.manifest, parts)
             .await
     }
 
     /// What an app still has to show once it and all it pins are admitted, for
-    /// every way in. The last of it opens the app once in a worker, so nothing
-    /// is compiled before the rest has passed.
+    /// every way in. The last of it opens the app once in a worker, together
+    /// with its parts as a launch does, so nothing is compiled before the rest
+    /// has passed.
     async fn check_admitted_app(
         &self,
         signer_did: &str,
         bytes: Vec<u8>,
         manifest: &CapsuleManifest,
+        parts: Option<ModuleBundle>,
     ) -> std::result::Result<(), BundleRefusal> {
-        crate::app_install::refuse_paid(manifest)?;
+        match self.installer.get() {
+            Some(person) => {
+                let held = self.check_pass(manifest, Some(person.as_str())).await;
+                held.map_err(bundle_access_refusal)?;
+            }
+            None => crate::app_install::refuse_paid(manifest)?,
+        }
         crate::app_data::check_asks(signer_did, manifest)?;
         crate::component::validate_component_imports_for_manifest(&bytes, manifest)
             .map_err(BundleRefusal::NotAComponent)?;
@@ -7127,7 +7340,7 @@ impl Runtime {
             BundleRefusal::StartFailed("No component compute provider is configured".into())
         })?;
         component
-            .check_startable(bytes, manifest.clone())
+            .check_startable(bytes, manifest.clone(), parts)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))
     }
@@ -7166,10 +7379,9 @@ impl Runtime {
         // until the last of them is judged: trust cannot change between two
         // bundles of one start. It is let go before anything is loaded.
         // Revoke boundary: revoking a publisher applies to every admission
-        // that starts after the atomic `config.toml` replace; an in-flight
-        // start that already took its reading here may complete, and stopping
-        // already-running residents of a revoked publisher is the tracked KT3
-        // follow-up.
+        // that starts after the atomic `config.toml` replace; a start that
+        // already took its reading here asks again before its app runs. The
+        // revoke stops what runs already.
         let trust = self.trust_now().await;
         let revocations = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
         let view = (&*trust, &revocations);
@@ -7486,6 +7698,9 @@ impl Runtime {
                     BundleRefusal::StartFailed("installed component inventory unavailable".into())
                 })?;
         let name = &starts.manifest().name;
+        if installed.iter().any(|part| part.eq_ignore_ascii_case(name)) {
+            return Err(BundleRefusal::ResidentNameReserved);
+        }
         if reserved_resident_name(name) || installed.contains(name) {
             return Err(BundleRefusal::ResidentNameReserved);
         }
@@ -7643,11 +7858,20 @@ impl Runtime {
         Ok(())
     }
 
-    /// Stop each matching instance, including any still waiting for its worker.
+    /// Stop each instance that holds a withdrawn bundle, or one of a publisher
+    /// whom this Home does not trust any more, including any still waiting for
+    /// its worker.
     /// An id selected while its revocation was unsaved is an error when the
     /// row has gone, until a later call saves that revocation.
     pub async fn stop_revoked_bundles(&self, data_dir: &Path) -> anyhow::Result<Vec<String>> {
-        let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        let dir = self.revocation_trust_dir(Some(data_dir))?;
+        let set = load_revocations(&dir)?;
+        // Trust is read before the list of what runs, so an app that comes on
+        // the list meanwhile is judged as well.
+        let trust = self.signature_verifier().await;
+        let stands = |members: &BundleMembers| {
+            check_members(members, &set).is_ok() && members_stand(&trust, &dir, members)
+        };
         let mut ids = {
             let capsules = self.running_capsules.read().await;
             let stops = self
@@ -7659,7 +7883,7 @@ impl Runtime {
                 let Some(stop) = stops.get(&row.id) else {
                     continue;
                 };
-                if check_members(&stop.members, &set).is_ok() {
+                if stands(&stop.members) {
                     continue;
                 }
                 let live = row.ended_at.is_none()
@@ -7675,15 +7899,22 @@ impl Runtime {
                 if !stop.flag.requested.load(Ordering::Acquire) {
                     continue;
                 }
-                if check_members(&stop.members, &set).is_ok() {
+                if stands(&stop.members) {
                     continue;
                 }
                 ids.push(id.clone());
             }
             ids
         };
+        let mut unlisted: Vec<_> = self.unlisted_apps().values().cloned().collect();
+        unlisted.retain(|(_, _, members)| !stands(members));
+        drop(trust);
         ids.sort();
-        self.stop_and_settle(ids, "revoked").await
+        // Each of them is asked to stop, whatever comes of the others.
+        let without_row = self.stop_unlisted(unlisted).await;
+        let stopped = self.stop_and_settle(ids, "revoked").await?;
+        anyhow::ensure!(without_row, "an app of a revoked publisher did not stop");
+        Ok(stopped)
     }
 
     /// Stop every running copy of one installation of a publisher's app, for
@@ -8297,6 +8528,13 @@ impl Runtime {
                 self.stop_capsule_with_reason(&info.id, "replaced").await?;
             }
         }
+        if let Some(sign_in) = principal.sign_in() {
+            let stops = self.activation_stops.read();
+            let stops = stops.unwrap_or_else(|err| err.into_inner());
+            if let Some(openers) = stops.get(&keep.id).and_then(|stop| stop.openers.get()) {
+                openers.join(sign_in);
+            }
+        }
         Ok(self.live_unstopping_capsule(&keep.id).await)
     }
 
@@ -8324,6 +8562,7 @@ impl Runtime {
         let LaunchIdentity {
             principal_id,
             running,
+            sign_in,
         } = identity.into();
         let (model_admission, mut live_run) = match model_admission {
             Some((ceiling, live_run)) => (Some(ceiling), live_run),
@@ -8378,6 +8617,13 @@ impl Runtime {
         });
         if let Some(held) = held.as_ref().filter(|h| h.stop.flag.guest.is_some()) {
             held.leave_file_names_out(true);
+        }
+        if let (Some(held), Some(person), Some(sign_in), Some(home)) =
+            (&held, &principal_id, sign_in, self.apps_home())
+        {
+            let auth = crate::api::gateway::home_launch_auth_data_dir(&home);
+            let openers = Openers::new(auth, person.clone(), sign_in);
+            let _ = held.stop.openers.set(Arc::new(openers));
         }
         // Published before revalidation: detach either sees this slot or won already.
         if let Some(guest) = held.as_ref().and_then(|h| h.stop.flag.guest.as_ref()) {
@@ -8455,6 +8701,7 @@ impl Runtime {
                     .or(data_dir.as_deref());
                 let checked = self
                     .recheck_launch_members(&held.stop.members, dir)
+                    .await
                     .and_then(|()| {
                         // A removal stops what it can see. One that ran before
                         // this row was there has already emptied the list.
@@ -8470,6 +8717,7 @@ impl Runtime {
                         BundleRefusal::Revoked { .. } => "revoked",
                         BundleRefusal::NotActiveVersion => "not the active version",
                         BundleRefusal::PublisherChanged(_) => "publisher changed",
+                        BundleRefusal::SignatureNotAccepted => "publisher not approved",
                         BundleRefusal::StartFailed(_) => "installed app list unavailable",
                         _ => "revocation store unreadable",
                     };
@@ -8513,19 +8761,20 @@ impl Runtime {
             return Ok(());
         }
 
-        // Bounded components have no registry row for a sweep to stop.
+        // Bounded components have no registry row. A Home lock and a revoke find
+        // this list, or they came before the app stood there, and then the app
+        // does not start. Installed apps are residents and never come here.
+        let mut unlisted = Unlisted::new(&self.unlisted, &provider, handle, &members);
         // Close the admission window after compilation and context binding.
         if !members.is_empty() {
-            if let Err(refusal) = self.recheck_launch_members(&members, data_dir.as_deref()) {
+            let checked = self.recheck_launch_members(&members, data_dir.as_deref());
+            if let Err(refusal) = checked.await {
                 let stopped = provider.stop(handle).await;
                 self.release_launch_context(&handle.id).await;
                 stopped?;
                 return Err(StartFailure::Bundle(refusal));
             }
         }
-        // Nor does a Home lock find a row. It finds this list, or it came
-        // before the app stood there, and then the app does not start.
-        let mut unlisted = Unlisted::new(&self.unlisted, &provider, handle);
         let locked = || ElastosError::PermissionDenied("home_locked".into());
         if self.home_is_locked() {
             let stopped = provider.stop(handle).await;
@@ -8536,6 +8785,11 @@ impl Runtime {
         let start = provider.start(handle).await;
         unlisted.stays = start.is_ok() && !handle.manifest.is_component_capsule();
         self.release_launch_context(&handle.id).await;
+        if !members.is_empty() && !self.home_is_locked() {
+            // A stopped guest ends like one that is done. A revoke says so.
+            let checked = self.recheck_launch_members(&members, data_dir.as_deref());
+            checked.await.map_err(StartFailure::Bundle)?;
+        }
         start.map_err(|error| match self.home_is_locked() {
             true => locked().into(),
             false => error.into(),
@@ -8577,6 +8831,7 @@ impl Runtime {
     /// The name and publisher of a running app, and in plain words the place it
     /// asks for if that is in its own folder.
     pub(crate) async fn asking_app(&self, session_id: &str, resource: &str) -> AskingApp {
+        let folder = self.persons_folder(session_id).await.unwrap_or_default();
         let app = self
             .bundle_apps
             .read()
@@ -8588,6 +8843,7 @@ impl Runtime {
                 publisher_did: app.publisher_did.clone(),
                 place: app.own_place(resource).unwrap_or_default(),
                 app: app.name,
+                folder,
             },
             // Any other app of a signed folder is named by its row and its signer.
             None => {
@@ -8605,10 +8861,17 @@ impl Runtime {
                         .map(|row| row.name)
                         .unwrap_or_default(),
                     publisher_did,
-                    ..Default::default()
+                    place: String::new(),
+                    folder,
                 }
             }
         }
+    }
+
+    async fn persons_folder(&self, session_id: &str) -> Option<String> {
+        let id = elastos_common::CapsuleId(session_id.to_string());
+        let person = self.component_provider.as_ref()?.bridge_principal(&id);
+        crate::principal_did::folder_of(self.apps_home().as_deref(), &person.await??)
     }
 
     /// Hold an app's turn, so a test can change the list under a waiting start.
@@ -8623,13 +8886,33 @@ impl Runtime {
             .expect("a signed app has a turn")
     }
 
-    fn recheck_launch_members(
+    /// What was withdrawn, or whose publisher was revoked, while this start
+    /// was under way. A sweep that ran before the start had a row missed it.
+    async fn recheck_launch_members(
         &self,
         members: &BundleMembers,
         data_dir: Option<&Path>,
     ) -> std::result::Result<(), BundleRefusal> {
         let dir = self.revocation_trust_dir(data_dir)?;
-        check_members(members, &load_revocations(&dir)?)
+        check_members(members, &load_revocations(&dir)?)?;
+        let trust = self.signature_verifier().await;
+        match members_stand(&trust, &dir, members) {
+            true => Ok(()),
+            false => Err(BundleRefusal::SignatureNotAccepted),
+        }
+    }
+
+    /// The name of an app that came with Home's own release: a name kept for
+    /// Home, on files that are nobody's published bundle.
+    fn release_app_of(&self, handle: &CapsuleHandle) -> Option<String> {
+        let published = self
+            .bundle_apps
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains_key(&handle.id.0);
+        let manifest = &handle.manifest;
+        (!published && manifest.agent.is_none() && reserved_resident_name(&manifest.name))
+            .then(|| manifest.name.clone())
     }
 
     /// From here on this activation is the app of this publisher.
@@ -8984,7 +9267,22 @@ impl Runtime {
                             }
                         }
                     } else {
-                        Ok(activation.ended().await)
+                        let gone = async {
+                            match held.stop.openers.get() {
+                                Some(openers) => openers.clone().gone().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            outcome = activation.ended() => Ok(outcome),
+                            why = gone => {
+                                let ticket = OpenStop::stage(&held.stop, why);
+                                if held.component.stop(&handle).await.is_ok() {
+                                    ticket.commit();
+                                }
+                                Ok(activation.ended().await)
+                            }
+                        }
                     }
                 }
                 Err(err) => Err(err),
@@ -9100,8 +9398,10 @@ impl Runtime {
     /// Check that all providers required by a capsule are registered
     async fn check_provider_dependencies(&self, manifest: &CapsuleManifest) -> Result<()> {
         if let Some(ref providers) = manifest.providers {
-            let registry = self.provider_registry.read().await;
-            if let Some(ref registry) = *registry {
+            let registry = self.provider_registry.read().await.clone();
+            if let Some(registry) = registry {
+                let ending = || ElastosError::Compute("this Home is ending".into());
+                let registry = registry.upgrade().ok_or_else(ending)?;
                 for scheme in providers.keys() {
                     if !registry.has_provider(scheme).await {
                         return Err(ElastosError::Compute(format!(
@@ -9297,8 +9597,15 @@ impl Runtime {
 
     /// Ends every app without a row, as a Home lock does with the others.
     pub async fn stop_unlisted_apps(&self) -> bool {
-        let apps: Vec<_> = self.unlisted_apps().values().cloned().collect();
-        let stops = apps.iter().map(|(provider, handle)| async move {
+        let apps = self.unlisted_apps().values().cloned().collect();
+        self.stop_unlisted(apps).await
+    }
+
+    async fn stop_unlisted(
+        &self,
+        apps: Vec<(Arc<dyn ComputeProvider>, CapsuleHandle, BundleMembers)>,
+    ) -> bool {
+        let stops = apps.iter().map(|(provider, handle, _)| async move {
             let stopped = provider.stop(handle).await.is_ok();
             if stopped {
                 self.unlisted_apps().remove(&handle.id.0);
@@ -9464,23 +9771,48 @@ impl Runtime {
         // before provider calls and attempt every stop even after a failure.
         let snapshot = self.list_capsules().await;
         let live = snapshot.iter().filter(|row| row.ended_at.is_none());
-        let apps = futures_util::future::join_all(
-            live.map(|row| self.stop_capsule_with_reason(&row.id, "Home locked")),
-        );
+        let apps = futures_util::future::join_all(live.map(|row| self.end_for_lock(&row.id)));
         let machines = async {
             match self.machines.get() {
                 Some(machines) => machines.stop_apps().await,
                 None => true,
             }
         };
-        let (apps, unlisted, machines) = tokio::join!(apps, self.stop_unlisted_apps(), machines);
+        let left = self.runs_left.end_again();
+        // The runs of an app without a stop of its own, as one in a machine.
+        let others = async {
+            let home = {
+                let authority = self.instance_authority.read();
+                let authority = authority.unwrap_or_else(|err| err.into_inner());
+                authority.as_ref().map(|held| held.data_dir.clone())
+            };
+            match home {
+                Some(home) => crate::model_runs::pages_end_with_home(&home).await,
+                None => true,
+            }
+        };
+        let (apps, unlisted, machines, (), others) =
+            tokio::join!(apps, self.stop_unlisted_apps(), machines, left, others);
         let guests = self.component_provider.as_deref();
         (self.shared_files.end_all(&self.host_state(), guests)).await;
-        unlisted
-            && machines
-            && apps
-                .into_iter()
-                .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
+        let runs = others && self.runs_left.is_empty();
+        runs && unlisted && machines && apps.into_iter().all(|ended| ended)
+    }
+
+    /// Whether this app has ended. One that breaks off its own stop has: its
+    /// process is gone then. It does not decide whether the lock succeeded.
+    #[cfg(unix)]
+    async fn end_for_lock(&self, id: &str) -> bool {
+        let row = match self.stop_capsule_with_reason(id, "Home locked").await {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(%error, "an app did not end as asked when Home locked");
+                let ended = self.wait_ended(id);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ended).await;
+                self.get_capsule(id).await
+            }
+        };
+        row.is_none_or(|row| row.ended_at.is_some())
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a
@@ -10394,6 +10726,7 @@ pub(crate) mod tests {
                 .read()
                 .await
                 .clone()
+                .and_then(|registry| registry.upgrade())
                 .expect("the runtime has a provider registry");
             let authority = self
                 .instance_authority
@@ -13434,6 +13767,7 @@ pub(crate) mod tests {
         folder: std::path::PathBuf,
         _home: crate::agents::tests::Home,
         _temp: tempfile::TempDir,
+        _providers: Arc<ProviderRegistry>,
     }
 
     #[cfg(unix)]
@@ -13497,9 +13831,10 @@ pub(crate) mod tests {
         let pending_store = Arc::new(
             elastos_runtime::capability::pending::PendingRequestStore::new(audit_log.clone()),
         );
+        let providers = Arc::new(ProviderRegistry::new());
         runtime
             .set_provider_registry(
-                Arc::new(ProviderRegistry::new()),
+                providers.clone(),
                 capability_manager.clone(),
                 pending_store.clone(),
                 data_dir.clone(),
@@ -13515,6 +13850,7 @@ pub(crate) mod tests {
             folder,
             _home: home,
             _temp: temp,
+            _providers: providers,
         }
     }
 
@@ -13904,7 +14240,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 capability_manager.clone(),
                 pending_store.clone(),
                 runtime_data,
@@ -14391,7 +14727,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&runtime_data).unwrap();
         runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 capability_manager.clone(),
                 pending_store.clone(),
                 runtime_data,
@@ -14530,7 +14866,7 @@ pub(crate) mod tests {
         elastos_identity::load_or_create_did(&data_dir).unwrap();
         runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 capability_manager.clone(),
                 pending_store.clone(),
                 data_dir,
@@ -15170,9 +15506,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .1;
             let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+            let providers = Arc::new(ProviderRegistry::new());
             runtime
                 .set_provider_registry(
-                    Arc::new(ProviderRegistry::new()),
+                    providers.clone(),
                     Arc::new(elastos_runtime::capability::CapabilityManager::new(
                         Arc::new(elastos_runtime::capability::CapabilityStore::new()),
                         audit.clone(),
@@ -15280,17 +15617,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// Compile the shipped guest once per test process. Each caller reads its
+    /// Compile each shipped guest once per test process. Each caller reads its
     /// own manifest and admits a private copy of the bytes into its Runtime.
     #[cfg(unix)]
-    fn documents_fixture() -> (CapsuleManifest, Vec<u8>) {
-        static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let source_wasm = source.join("documents.component.wasm");
+    pub(crate) fn shipped_guest(app: &str) -> (CapsuleManifest, Vec<u8>) {
+        static WASM: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules");
+        let source = source.join(app);
+        let source_wasm = source.join(format!("{app}.component.wasm"));
         let before = std::fs::read(&source_wasm).ok();
         let manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
-        let bytes = WASM.get_or_init(|| {
+        let mut built_before = WASM.lock().unwrap_or_else(|error| error.into_inner());
+        let bytes = built_before.entry(app.into()).or_insert_with(|| {
             let built = tempfile::tempdir().unwrap();
             build_guest_component(&source, built.path());
             std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
@@ -15301,6 +15641,102 @@ pub(crate) mod tests {
             "cargo test rewrote the source component"
         );
         (manifest, bytes.clone())
+    }
+
+    /// Home names the page with the launch, and Sharing waits for it: it asks for
+    /// the list once and shows that page, so nothing moves under the next press.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sharing_starts_on_the_page_that_was_opened_with_one_look() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/services");
+        let built = tempfile::tempdir().unwrap();
+        build_guest_component(&source, built.path());
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let bytes = std::fs::read(built.path().join(&manifest.entrypoint)).unwrap();
+        for (view, title) in [
+            ("mine", "What you share"),
+            ("people", "What your contacts share"),
+        ] {
+            let component = ComponentProvider::new();
+            let looks = Arc::new(AtomicUsize::new(0));
+            let looked = looks.clone();
+            component.set_bus_hostcall_async(Arc::new(move |line, _, _| {
+                let look = line.contains(r#""operation":"list""#);
+                looked.fetch_add(usize::from(look), Ordering::SeqCst);
+                let response = match look {
+                    true => serde_json::json!({"type": "resource_result", "audit": "a", "result": {
+                        "status": "ok", "data": {"mine": [], "people": [], "page": 0, "pages": 1,
+                        "set_up_here": []}}}),
+                    false => serde_json::json!({"type": "capability_token", "token": "its-own"}),
+                };
+                let answer = serde_json::json!({"id": 1, "response": response}).to_string();
+                Box::pin(async { Ok(answer) })
+            }));
+            let person = "person:local:sharing";
+            let load = component.load_admitted(bytes.clone(), manifest.clone());
+            let handle = load.await.unwrap();
+            component
+                .set_bridge_principal(&handle.id, Some(person.into()))
+                .await;
+            let page = serde_json::to_vec(&LaunchSelector::View(view.into())).unwrap();
+            component
+                .deliver_launch_selector(&handle.id, person, page)
+                .await
+                .unwrap();
+            component.start(&handle).await.unwrap();
+            let shown = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let frame = component.read_v2_frame(Some(person), handle.id.as_str());
+                    let shown = format!("{:?}", frame.await);
+                    if shown.contains("Look again") && !shown.contains("One moment") {
+                        break shown;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let heading = shown.split("Paragraph").next().unwrap();
+            assert!(heading.contains(title), "{view}: {shown}");
+            assert_eq!(looks.load(Ordering::SeqCst), 1, "{view}");
+            component.stop(&handle).await.unwrap();
+        }
+    }
+
+    /// A Runtime of this Home, and Archive's folder as the release ships it.
+    #[cfg(unix)]
+    pub(crate) async fn archive_runtime(
+        dir: &Path,
+        registry: Arc<ProviderRegistry>,
+    ) -> (Runtime, PathBuf) {
+        let storage = LocalFSProvider::new(dir.join("storage")).await.unwrap();
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), Some(component));
+        runtime
+            .configure_capsule_admission(dir, &[], true)
+            .await
+            .unwrap();
+        let audit = Arc::new(AuditLog::new());
+        let manager = CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        );
+        let pending = elastos_runtime::capability::pending::PendingRequestStore::new(audit);
+        runtime
+            .set_provider_registry(
+                registry,
+                Arc::new(manager),
+                Arc::new(pending),
+                dir.to_owned(),
+            )
+            .await;
+        let (manifest, bytes) = shipped_guest("archive-manager");
+        let folder = dir.join("capsules/archive-manager");
+        std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
+        (runtime, folder)
     }
 
     /// Exercise the shipped guest against the real bridge and protected object
@@ -15364,7 +15800,7 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let (manifest, bytes) = documents_fixture();
+        let (manifest, bytes) = shipped_guest("documents");
         assert!(manifest.resource_authority_bounds().is_empty());
         let probe = component
             .load_admitted(bytes.clone(), manifest.clone())
@@ -15775,7 +16211,8 @@ pub(crate) mod tests {
     /// [`people_runtime`] connected to its Home folder, as every shipped start
     /// connects it.
     #[cfg(all(unix, feature = "passphrase-unlock"))]
-    pub(crate) async fn connected_people_runtime() -> (Runtime, tempfile::TempDir) {
+    pub(crate) async fn connected_people_runtime(
+    ) -> (Runtime, tempfile::TempDir, Arc<ProviderRegistry>) {
         use elastos_runtime::capability::{CapabilityManager, CapabilityStore};
         let (runtime, dir) = people_runtime().await;
         let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
@@ -15785,15 +16222,16 @@ pub(crate) mod tests {
             Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
         );
         let pending = elastos_runtime::capability::pending::PendingRequestStore::new(audit);
+        let providers = Arc::new(ProviderRegistry::new());
         runtime
             .set_provider_registry(
-                Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+                providers.clone(),
                 Arc::new(manager),
                 Arc::new(pending),
                 dir.path().to_path_buf(),
             )
             .await;
-        (runtime, dir)
+        (runtime, dir, providers)
     }
 
     async fn people_runtime_with_policy(
@@ -15832,6 +16270,212 @@ pub(crate) mod tests {
         assert!(!locked().await);
         crate::HomeKeyVault::lock(dir.path());
         assert!(locked().await);
+    }
+
+    /// A sign-out ends an app when its person is signed in nowhere, also when
+    /// somebody else still is. A sign-in that is taken back ends what it
+    /// opened, and not what another window opened as well.
+    #[cfg(all(unix, feature = "passphrase-unlock", not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn an_app_ends_with_its_person_or_with_a_removed_sign_in() {
+        use crate::enclave::bridge::tests::{sign_in, signed_in};
+        let runs = |fate: &'static str| async move {
+            let (runtime, dir, _providers) = connected_people_runtime().await;
+            let home = dir.path();
+            for visit in ["laptop", "phone"] {
+                sign_in(home, visit).unwrap();
+            }
+            // Another person stays signed in.
+            let mut other = crate::auth::load_auth_state(home).unwrap().sessions[0]
+                .grant
+                .clone();
+            let person = crate::auth::store_test_human_principal(home, "person:local:other");
+            other.principal_id = person.principal_id;
+            other.proof_binding_id = person.proof_binding_id;
+            (other.session_id, other.grant_id) = ("auth:other".into(), "grant:other".into());
+            crate::auth::store_session_grant(home, other).unwrap();
+            let folder = home.join("people");
+            let open = async |who: BridgePrincipal| {
+                let start = runtime.start_local_with_signer(
+                    &folder,
+                    vec![],
+                    Some(who),
+                    Some("people"),
+                    None,
+                );
+                let id = Box::pin(start).await.unwrap().0.id.0;
+                wait_v2_status(&runtime, &id, true).await;
+                id
+            };
+            if fate == "ran out" {
+                let state = crate::auth::load_auth_state(home).unwrap();
+                let mut laptops = state.sessions.into_iter().map(|stored| stored.grant);
+                let mut grant = laptops.find(|g| g.session_id == "auth:laptop").unwrap();
+                grant.expires_at = crate::auth::now_ts();
+                crate::auth::store_session_grant(home, grant).unwrap();
+            }
+            let app = open(signed_in("laptop")).await;
+            if fate == "joined" {
+                assert_eq!(open(signed_in("phone")).await, app, "one window, one app");
+            }
+            let end = |session: &str, signed_out: bool| {
+                crate::auth::revoke_session_grant(home, session, crate::auth::now_ts()).unwrap();
+                if signed_out {
+                    let row = elastos_runtime::auth::RuntimeAuditEventV1 {
+                        schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(),
+                        event_id: format!("audit:{session}"),
+                        event_type: "auth.session.signed_out".into(),
+                        principal_id: None,
+                        proof_binding_id: None,
+                        session_id: Some(session.into()),
+                        challenge_id: None,
+                        capsule_id: None,
+                        result: "ok".into(),
+                        reason: "test".into(),
+                        occurred_at: crate::auth::now_ts(),
+                        signer_did: None,
+                        signature: None,
+                    };
+                    crate::auth::append_audit_event(home, row).unwrap();
+                }
+            };
+            let cause = async || {
+                let ended = wait_v2_status(&runtime, &app, false).await;
+                ended.cause.unwrap()
+            };
+            if fate != "ran out" {
+                end("auth:laptop", fate == "signed out");
+            }
+            if fate == "removed" {
+                assert_eq!(
+                    cause().await,
+                    "stopped: the sign-in that opened it was removed"
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let running = runtime.get_capsule(&app).await.unwrap();
+            assert_eq!(running.status, CAPSULE_RUNNING, "{fate}");
+            end("auth:phone", true);
+            let gone = "stopped: the person who opened it is no longer signed in";
+            assert_eq!(cause().await, gone, "{fate}");
+        };
+        runs("removed").await;
+        runs("joined").await;
+        runs("signed out").await;
+        runs("ran out").await;
+    }
+
+    /// An app that no sign-in opened does not end with one.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn an_app_without_a_sign_in_stays() {
+        let (runtime, dir, _providers) = connected_people_runtime().await;
+        let folder = dir.path().join("people");
+        let who = BridgePrincipal::for_test("person:local:visitor");
+        let start =
+            runtime.start_local_with_signer(&folder, vec![], Some(who), Some("people"), None);
+        let id = Box::pin(start).await.unwrap().0.id.0;
+        wait_v2_status(&runtime, &id, true).await;
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let running = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        runtime.stop_capsule_by_id(&id).await.unwrap();
+    }
+
+    /// Says that a run is there, and that it has ended once it may.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[derive(Debug, Default)]
+    struct OneRun(StdMutex<&'static str>);
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::Provider for OneRun {
+        async fn handle(
+            &self,
+            _: elastos_runtime::provider::ResourceRequest,
+        ) -> std::result::Result<
+            elastos_runtime::provider::ResourceResponse,
+            elastos_runtime::provider::ProviderError,
+        > {
+            unreachable!("a model run is asked for as a raw request")
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["model"]
+        }
+        fn name(&self) -> &'static str {
+            "one-run"
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> std::result::Result<serde_json::Value, elastos_runtime::provider::ProviderError>
+        {
+            let ends = *self.0.lock().unwrap();
+            Ok(match ends {
+                "run_not_found" => serde_json::json!({"status": "error", "code": ends}),
+                "cancelled" if request["op"] == "runs_cancel" => {
+                    serde_json::json!({"status": "ok", "data": {"status": ends, "run_id": "run:1"}})
+                }
+                _ => serde_json::json!({
+                    "status": "ok", "data": {"status": "running", "run_id": "run:1"},
+                }),
+            })
+        }
+    }
+
+    /// A stop says that a run of the app may go on, and a lock does not hold
+    /// before that run has ended.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_stop_and_a_lock_answer_for_the_model_runs() {
+        for ends in ["cancelled", "run_not_found"] {
+            let (runtime, dir, _providers) = connected_people_runtime().await;
+            let folder = dir.path().join("people");
+            let who = BridgePrincipal::for_test("person:local:visitor");
+            let start =
+                runtime.start_local_with_signer(&folder, vec![], Some(who), Some("people"), None);
+            let id = Box::pin(start).await.unwrap().0.id.0;
+            wait_v2_status(&runtime, &id, true).await;
+            let model = Arc::new(OneRun::default());
+            let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+            registry
+                .register_sub_provider("model", model.clone())
+                .await
+                .unwrap();
+            let stop = runtime.activation_stops.read().unwrap().get(&id).cloned();
+            let binding = |name: &str| (name.to_string(), serde_json::json!("x"));
+            let names = ["principal_id", "session_id", "capsule_id", "grant_id"];
+            let mut bound: serde_json::Map<_, _> = names.map(binding).into_iter().collect();
+            bound.extend([binding("request_id")]);
+            let request = serde_json::json!({"op": "runs_create", "runtime_binding": bound});
+            let runs = stop.unwrap().flag.model_runs.clone();
+            let again_from = (registry.clone(), request.clone());
+            runs.create(registry, request).await.unwrap();
+
+            let row = runtime.stop_capsule_by_id(&id).await.unwrap().unwrap();
+            assert!(row.has_a_run_left(), "{:?}", row.cause);
+            assert!(!runtime.lock_active_home_state().await);
+            // A second stop does not say "stopped" either.
+            let again = async || {
+                let agent = "person:local:visitor";
+                let answer =
+                    crate::api::routes::stop_collected_agent_rows(&runtime, agent, None).await;
+                answer.status()
+            };
+            assert_eq!(again().await, axum::http::StatusCode::ACCEPTED);
+            *model.0.lock().unwrap() = ends;
+            assert_eq!(again().await, axum::http::StatusCode::NOT_FOUND);
+            assert!(runtime.lock_active_home_state().await);
+            // The lock looks after a run without an app's stop as well.
+            *model.0.lock().unwrap() = "";
+            let runs = crate::model_runs::of_pages(dir.path());
+            let (registry, request) = again_from;
+            runs.create(registry.clone(), request).await.unwrap();
+            assert!(!runtime.lock_active_home_state().await);
+            *model.0.lock().unwrap() = ends;
+            assert!(runtime.lock_active_home_state().await);
+        }
     }
 
     #[tokio::test]
@@ -16271,6 +16915,98 @@ pub(crate) mod tests {
         runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
     }
 
+    /// The page asks for a frame as soon as an app opens, before the app has
+    /// painted. That read answers when the first frame exists, not on the
+    /// page's next timer. It is bounded, and signing out ends it.
+    #[tokio::test]
+    async fn the_first_frame_read_waits_for_the_app_to_paint() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::bus2_ui::{Block, Span};
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use std::time::{Duration, Instant};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let runtime = Arc::new(runtime);
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        let routes = crate::api::server::resident_frame_routes(
+            runtime.clone(),
+            sessions.clone(),
+            shells.clone(),
+        );
+        let open = async |person: &str| {
+            let launcher = Some(BridgePrincipal::for_test(person));
+            let opened = runtime
+                .start_local_with_signer(&folder, vec![], launcher, Some("people"), None)
+                .await;
+            let shell = sessions.create_session(SessionType::Shell, None).await;
+            shells.note_frame(&shell.token, person);
+            (opened.unwrap().0.id, shell.token.clone())
+        };
+        let read = |token: &str| {
+            let request = Request::get("/api/residents/frame?app=people&principal=ignored")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let answer = routes.oneshot(request).await.unwrap();
+                let status = answer.status().as_u16();
+                let body = axum::body::to_bytes(answer.into_body(), 4096)
+                    .await
+                    .unwrap();
+                if status != 200 {
+                    return (status, 0, 0);
+                }
+                let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let nodes = frame["nodes"].as_array().unwrap().len();
+                (status, frame["revision"].as_u64().unwrap(), nodes)
+            })
+        };
+        let paint = |id: &CapsuleId, person: &str| {
+            runtime.component_guests().unwrap().testing_store_v2_frame(
+                id.as_str(),
+                Some(person),
+                vec![Block::Paragraph {
+                    spans: vec![Span::Plain("first".into())],
+                }],
+            );
+        };
+
+        let (id, token) = open("guest").await;
+        let early = read(&token);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!early.is_finished(), "answered before the app painted");
+        paint(&id, "guest");
+        let painted = Instant::now();
+        assert_eq!(early.await.unwrap(), (200, 1, 1));
+        // Promptness only. The time from the click is for an installed Home to
+        // prove.
+        assert!(painted.elapsed() < Duration::from_millis(500));
+
+        // Signing out during the wait gets no frame, even once one exists.
+        let (id, token) = open("leaver").await;
+        let left = read(&token);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(sessions.invalidate_session(&token).await.is_some());
+        paint(&id, "leaver");
+        assert_eq!(left.await.unwrap().0, 401);
+
+        // An app that never paints answers empty inside the page's own limit.
+        let (_, token) = open("silent").await;
+        let asked = Instant::now();
+        assert_eq!(read(&token).await.unwrap(), (200, 0, 0));
+        assert!(asked.elapsed() < Duration::from_millis(1400));
+        // An app that is not open has nothing to wait for.
+        let stranger = sessions.create_session(SessionType::Shell, None).await;
+        shells.note_frame(&stranger.token, "stranger");
+        let asked = Instant::now();
+        assert_eq!(read(&stranger.token).await.unwrap(), (200, 0, 0));
+        assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
     /// Two Documents opens at once keep one resident and a frame that presses.
     #[cfg(unix)]
     #[tokio::test]
@@ -16296,15 +17032,11 @@ pub(crate) mod tests {
         ));
         let pending =
             Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        let providers = Arc::new(ProviderRegistry::new());
         runtime
-            .set_provider_registry(
-                Arc::new(ProviderRegistry::new()),
-                capabilities,
-                pending,
-                temp.path().into(),
-            )
+            .set_provider_registry(providers.clone(), capabilities, pending, temp.path().into())
             .await;
-        let (manifest, bytes) = documents_fixture();
+        let (manifest, bytes) = shipped_guest("documents");
         let write_doc = |name: &str, body: &str| {
             let object = format!("{root}/Documents/{name}");
             let path = elastos_common::localhost::rooted_localhost_fs_path(

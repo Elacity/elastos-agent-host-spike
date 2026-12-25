@@ -25,6 +25,8 @@ on:
       - elastos/crates/elastos-server/src/server_infra.rs
       - elastos/crates/elastos-server/src/gateway_entry.rs
       - elastos/crates/elastos-server/src/gateway_cmd.rs
+      - scripts/ci-free-disk.sh
+      - scripts/ci-swap-room.sh
       - scripts/holder-idle-ci.py
       - scripts/holder-idle-ci-test.py
       - scripts/holder-canary-fixture.py
@@ -62,6 +64,39 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.95.0
+      # The gateway step below builds the elastos-server lib-test, whose one rustc needs more
+      # memory than this 16 GB runner has. ci.yml caps the same compile in the same three steps;
+      # scripts/ci-release-policy-test.py keeps the copies equal.
+      - name: cap Rust compile memory below the runner's
+        # Only the 16 GB hosted runner needs it.
+        if: runner.environment == 'github-hosted'
+        run: |
+          # Room on / first, so the swap file does not take disk the later steps need.
+          bash scripts/ci-free-disk.sh 60
+          if test -e /ci-swapfile || test -L /ci-swapfile; then
+            # Not ours: leave it alone, and the removal step below will too.
+            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
+            exit 0
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
+            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
+          else
+            # Only this step's own half-made file reaches here.
+            sudo swapoff /ci-swapfile 2>/dev/null || true
+            sudo rm -f /ci-swapfile
+            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
+            exit 0
+          fi
+          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
+            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
+          cg=/sys/fs/cgroup/ci-rust-compile
+          sudo mkdir "$cg"
+          echo 12G | sudo tee "$cg/memory.max" >/dev/null
+          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
+          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          swapon --show
+          free -m
+          df -h /
       - name: build Runtime, IPFS provider and localhost provider from this source
         timeout-minutes: 40
         run: |
@@ -80,11 +115,27 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           python3 -I scripts/holder-idle-ci-test.py
           for filter in runtime_host_role_init browser_home_public_mode_refuses_before_provider_setup public_gateway_ipfs_refresh; do
             cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-server --lib "$filter"
           done
           cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-runtime private_ipfs_generic_and_remote_dispatch_rejected_before_transmission
+      - name: report Rust compile memory after every compile
+        if: always() && env.CI_COMPILE_CGROUP != ''
+        run: |
+          cg="$CI_COMPILE_CGROUP"
+          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
+          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
+          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
+          free -m
+          bash scripts/ci-swap-room.sh "$cg"
+      - name: remove the lib-test swap
+        if: always() && env.CI_LIBTEST_SWAP == '1'
+        run: |
+          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
+          sudo rm -f /ci-swapfile
+          df -h /
       - name: seed the checksum-pinned isolated Kubo prerequisite
         run: |
           set -euo pipefail
@@ -93,8 +144,13 @@ jobs:
       - name: test the IPFS provider with real Kubo
         timeout-minutes: 10
         run: |
-          export ELASTOS_TEST_KUBO="$HOLDER_BUILD/kubo-input/bin/kubo"
-          cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml --features kubo-integration
+          set -euo pipefail
+          # The tests marked "ignored" are the ones that need these programs, so they run here. One makes a repository with
+          # Kubo's own command and requires that it is private.
+          umask 077
+          export ELASTOS_TEST_KUBO="$HOLDER_BUILD/kubo-input/bin/kubo" ELASTOS_TEST_KUBO_PATH="$HOLDER_BUILD/kubo-input/bin/kubo"
+          export ELASTOS_TEST_IPFS_PROVIDER_PATH="$HOLDER_BUILD/ipfs-provider"
+          cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml --features kubo-integration -- --include-ignored
       - name: prove repeated watcher stops and uncached gateway and Carrier recovery
         timeout-minutes: 20
         run: |
@@ -111,6 +167,7 @@ jobs:
           fixture_spec.loader.exec_module(holder_fixture)
           output, accepted = Path(os.environ['HOLDER_OUTPUT']), Path(os.environ['HOLDER_BUILD'])
           processes = observer.CliProcesses(output)
+          pipes = []
           root = Path.home() / '.local/share/elastos-issue89-holder'
           assert not root.exists() and not root.is_symlink()
           root.mkdir(mode=0o700, parents=True)
@@ -430,12 +487,12 @@ jobs:
               assert reply['exit'] == 0
               bounded_cid = processes.text('bounded-content-add').strip()
               assert bounded_cid == cids[2]
-              diagnostic = (output / 'bounded.stderr').open('wb')
-              native = subprocess.Popen([str(bounded_data / 'bin/ipfs-provider')], env=env(bounded_home),
-                  cwd=bounded_home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostic,
-                  start_new_session=True)
+              with (output / 'bounded.stderr').open('wb') as diagnostic:
+                  native = subprocess.Popen([str(bounded_data / 'bin/ipfs-provider')], env=env(bounded_home),
+                      cwd=bounded_home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostic,
+                      start_new_session=True)
               processes.processes.append(native)
-              processes.streams.extend([diagnostic, native.stdin, native.stdout])
+              pipes.extend([native.stdin, native.stdout])
               native_identity = child_identity(native.pid)
               def native_request(request, timeout=70):
                   assert native.poll() is None and child_identity(native.pid) == native_identity
@@ -495,6 +552,8 @@ jobs:
               raise
           finally:
               result['cleanup'] = processes.cleanup()
+              for pipe in pipes:
+                  pipe.close()
               # Identity, repository and Home state stay outside the public artifact.
               if not result['cleanup']['errors'] and result['cleanup']['remaining_pids'] == []:
                   shutil.rmtree(root)

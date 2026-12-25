@@ -11,7 +11,8 @@ use gateway_browser_wallet_bridge::{
     browser_wallet_account_is_signable_evm, BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES,
 };
 pub(in crate::api::gateway) use gateway_browser_wallet_bridge::{
-    browser_chain_namespace_network, browser_wallet_bridge_payload, is_browser_wallet_intent,
+    browser_chain_namespace_network, browser_wallet_bridge_payload, browser_wallet_home_port,
+    is_browser_wallet_intent,
 };
 use gateway_browser_wallet_reads::browser_wallet_read;
 
@@ -54,6 +55,16 @@ pub(in crate::api::gateway) async fn browser_app_wallet_cors_preflight(
     browser_wallet_cors_response(&headers, StatusCode::NO_CONTENT.into_response())
 }
 
+/// A path of Browser's Wallet routes, written plainly: no step upwards, also
+/// not an encoded one.
+pub(in crate::api::gateway) fn is_browser_wallet_path(path: &str) -> bool {
+    let plain = path.to_ascii_lowercase();
+    path.starts_with("/api/apps/browser/wallet/")
+        && !["..", "\\", "%2e", "%2f", "%5c", "%25"]
+            .iter()
+            .any(|part| plain.contains(part))
+}
+
 pub(in crate::api::gateway) async fn browser_app_wallet_bridge(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -83,7 +94,8 @@ pub(in crate::api::gateway) async fn browser_app_wallet_bridge(
             &state,
             &context,
             &authority,
-            home_launch_token_header(&headers).as_deref(),
+            // The caller keeps the key it called with.
+            None,
             Some(request_origin.as_str()),
         )
         .await,
@@ -194,6 +206,11 @@ fn validate_browser_wallet_page_origin(
         ));
     }
     Ok(canonical)
+}
+
+/// The site that Wallet and Inbox name on a request: always that of its page.
+fn requesting_site(page_url: &str, origin: Option<&str>) -> Result<String, (StatusCode, String)> {
+    validate_browser_wallet_page_origin(page_url, origin.unwrap_or_default())
 }
 
 pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
@@ -523,6 +540,7 @@ async fn create_browser_wallet_transaction_request(
             "invalid browser page URL".to_string(),
         ));
     }
+    let origin = requesting_site(&page_url, input.origin.as_deref())?;
     let params = input.params.as_array().ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -603,7 +621,7 @@ async fn create_browser_wallet_transaction_request(
         "chain_namespace": chain_namespace.clone(),
         "address": address.to_ascii_lowercase(),
         "page_url": page_url.clone(),
-        "origin": input.origin.clone(),
+        "origin": origin.clone(),
     });
     let request_sha256 = runtime_transaction_request_sha256(&stable_request)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
@@ -636,7 +654,7 @@ async fn create_browser_wallet_transaction_request(
             metadata: serde_json::json!({
                 "method": method,
                 "page_url": page_url,
-                "origin": input.origin,
+                "origin": origin,
                 "principal_id": context.principal_id().to_string(),
                 "session_id": context.session_id().to_string(),
             }),
@@ -752,7 +770,6 @@ async fn create_browser_wallet_signature_request(
     let chain_namespace = input.chain_namespace.clone();
     let address = input.address.clone();
     let page_url = input.page_url.clone();
-    let origin = input.origin.clone();
     let method = input.method.trim();
     let is_personal = method == "personal_sign" || method == "eth_sign";
     let is_typed_data = is_browser_typed_data_sign_method(method);
@@ -834,6 +851,7 @@ async fn create_browser_wallet_signature_request(
             "invalid browser page URL".to_string(),
         ));
     }
+    let origin = requesting_site(&page_url, input.origin.as_deref())?;
     let accounts = wallet_action_accounts(state, authority).await?;
     let Some(account) = accounts.accounts.iter().find(|account| {
         account.account_id == account_id

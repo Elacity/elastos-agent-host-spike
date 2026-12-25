@@ -76,6 +76,8 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
     await iframe.evaluate(element => { element.dataset.route = ""; element.srcdoc = "<script>setInterval(() => {}, 10)</script>"; });
     state = await homeState(page);
     await assert.rejects(() => assertSignedOutShell(page, state), /remained mounted/);
+    const mounted = await (await iframe.elementHandle()).contentFrame();
+    await mounted.waitForFunction(() => document.URL === "about:srcdoc", null, { timeout: 5_000, polling: 100 });
     await iframe.evaluate(element => element.removeAttribute("srcdoc"));
     state = await homeState(page);
     await assertSignedOutShell(page, state);

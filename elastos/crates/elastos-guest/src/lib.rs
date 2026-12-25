@@ -17,8 +17,8 @@
 //!     #[cfg(feature = "serde")]
 //!     {
 //!         let mut client = RuntimeClient::new();
-//!         let token = client.request_capability("elastos://did/*", "execute").unwrap();
-//!         let did = client.resource_invoke("elastos://did/*", "get_did", &serde_json::json!({}), &token).unwrap();
+//!         let token = client.request_capability("localhost://did/*", "execute").unwrap();
+//!         let did = client.resource_invoke("localhost://did/*", "get_did", &serde_json::json!({}), &token).unwrap();
 //!         println!("DID: {did}");
 //!     }
 //! }

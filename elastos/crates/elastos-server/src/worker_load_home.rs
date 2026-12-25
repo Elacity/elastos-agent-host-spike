@@ -116,14 +116,51 @@ pub(super) struct Workers {
     /// Each with the folder it was prepared for, or none yet after a press that
     /// came before the preparing.
     pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
+    /// The one checked copy of the worker that these workers start from.
+    #[cfg(target_os = "macos")]
+    copy: Arc<elastos_runtime::provider::CheckedCopy>,
+}
+
+/// The worker copy of each Home of this process. A Runtime that ends does not drop all it
+/// holds, so the program's end removes them by name.
+#[cfg(target_os = "macos")]
+static COPIES: Mutex<
+    Vec<(
+        PathBuf,
+        std::sync::Weak<elastos_runtime::provider::CheckedCopy>,
+    )>,
+> = Mutex::new(Vec::new());
+
+/// Called once, when nothing starts an app any more.
+#[cfg(target_os = "macos")]
+pub fn end_copies() {
+    let mut copies = COPIES.lock().unwrap_or_else(|err| err.into_inner());
+    for copy in copies.drain(..).filter_map(|(_, copy)| copy.upgrade()) {
+        copy.end();
+    }
 }
 
 impl Workers {
     pub fn new(home: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        let copy = {
+            let mut copies = COPIES.lock().unwrap_or_else(|err| err.into_inner());
+            copies.retain(|(_, copy)| copy.strong_count() > 0);
+            let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+            let same = copies.iter().find(|(of, _)| *of == home);
+            same.and_then(|(_, copy)| copy.upgrade())
+                .unwrap_or_else(|| {
+                    let copy = Arc::default();
+                    copies.push((home, Arc::downgrade(&copy)));
+                    copy
+                })
+        };
         Self {
             home: home.to_path_buf(),
             preview: false,
             kept: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            copy,
         }
     }
 
@@ -132,6 +169,8 @@ impl Workers {
             home: home.to_path_buf(),
             preview: true,
             kept: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            copy: Arc::default(),
         }
     }
 
@@ -183,7 +222,7 @@ impl Workers {
     async fn worker(&self) -> std::result::Result<(CheckedExecutable, String), String> {
         let home = self.home.clone();
         let preview = self.preview;
-        tokio::task::spawn_blocking(move || {
+        let pinned = tokio::task::spawn_blocking(move || {
             if preview {
                 pinned_preview_worker(&home)
             } else {
@@ -192,7 +231,14 @@ impl Workers {
         })
         .await
         .map_err(|err| err.to_string())?
-        .map_err(|err| format!("{err:#}"))
+        .map_err(|err| format!("{err:#}"));
+        // A preview has no Home of its own that would remove the copy.
+        #[cfg(target_os = "macos")]
+        let pinned = match self.preview {
+            true => pinned,
+            false => pinned.map(|(worker, pin)| (worker.with_checked_copy(&self.copy), pin)),
+        };
+        pinned
     }
 
     /// The program made from this app by this worker. A prepared app takes it

@@ -461,7 +461,18 @@ server.on("upgrade", (req, socket) => {
   ].join("\r\n"));
 
   let buffer = Buffer.alloc(0);
+  const currentPageUrl = () => historyEntries[currentIndex]?.url || requested.navigated || firstUrl;
   const emitWalletBinding = (payload) => {
+    // Chromium names the script context of a page before that page can call.
+    sendText(socket, JSON.stringify({
+      method: "Runtime.executionContextCreated",
+      params: { context: {
+        id: walletExecutionContextId,
+        uniqueId: "wallet-context-smoke",
+        origin: new URL(currentPageUrl()).origin,
+        auxData: { isDefault: true, type: "default", frameId: "target-smoke" },
+      } },
+    }));
     sendText(socket, JSON.stringify({
       method: "Runtime.bindingCalled",
       params: {
@@ -519,19 +530,13 @@ server.on("upgrade", (req, socket) => {
         fs.writeFileSync(`${readyPath}.init-script`, requested.initScript);
         walletBridgeEventSent = false;
         sendText(socket, JSON.stringify({ id: message.id, result: { identifier: "wallet-bridge-smoke" } }));
+      } else if (message.method === "Page.getFrameTree") {
+        sendText(socket, JSON.stringify({ id: message.id, result: { frameTree: { frame: {
+          id: "target-smoke", loaderId: "loader-smoke", url: currentPageUrl(),
+        } } } }));
       } else if (message.method === "Runtime.evaluate") {
         const expression = String(message.params?.expression || "");
-        if (expression.includes("elastos-wallet-context-v1")) {
-          const result = message.params?.contextId === walletExecutionContextId
-            ? { result: { type: "object", value: {
-              marker: "elastos-wallet-context-v1",
-              page_url: historyEntries[currentIndex]?.url || requested.navigated || firstUrl,
-              is_document: true,
-              is_top_level: true,
-            } } }
-            : { exceptionDetails: { text: "Unknown fixture execution context" } };
-          sendText(socket, JSON.stringify({ id: message.id, result }));
-        } else if (expression.includes("online: navigator.onLine === true")) {
+        if (expression.includes("online: navigator.onLine === true")) {
           sendText(socket, JSON.stringify({
             id: message.id,
             result: {
@@ -546,6 +551,10 @@ server.on("upgrade", (req, socket) => {
             }
           }));
         } else if (expression.includes("globalThis[\"__elastosBrowserWalletRuntimeResult\"]")) {
+          if (message.params?.uniqueContextId !== "wallet-context-smoke") {
+            sendText(socket, JSON.stringify({ id: message.id, error: { message: "Unknown fixture execution context" } }));
+            continue;
+          }
           fs.appendFileSync(`${readyPath}.wallet-results`, `${expression}\n`);
           let reply;
           new Function("globalThis", expression)({
@@ -690,11 +699,10 @@ server.on("upgrade", (req, socket) => {
             fs.writeFileSync(`${readyPath}.wallet-completed`, "ok");
           }
           sendText(socket, JSON.stringify({ id: message.id, result: { result: { type: "undefined" } } }));
-      } else if (typeof message.params?.expression === "string" && message.params.expression.includes("JSON.stringify({ url: window.location.href")) {
-          const currentUrl = historyEntries[currentIndex]?.url || requested.navigated || firstUrl;
+      } else if (expression === "document.title") {
           sendText(socket, JSON.stringify({
             id: message.id,
-            result: { result: { type: "string", value: JSON.stringify({ url: currentUrl, title: "Example Domain" }) } }
+            result: { result: { type: "string", value: "Example Domain" } }
           }));
         } else {
           try {

@@ -1,3 +1,5 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
+import { isTopQuestion } from "./home-top-question.js";
 import { formatBytes as formatSize } from "./byte-format.js?v=download-progress-20261112";
 // Home opens an app's web link or shared file after the person sees the exact address
 // and chooses Open link (#430). App documents have no popup permission.
@@ -188,6 +190,10 @@ export function createHomeExternalLinkPrompt({
   let pointerPress = null;
   let keyboardPress = null;
   const cooldownUntil = new Map();
+  const shownOutside = elastosSheet.clean;
+  function showOutside(node, prefix, name, suffix) {
+    if (node) elastosSheet.fill(node, [prefix, { name }, suffix], windowRef.document);
+  }
 
   function hide() {
     root.hidden = true;
@@ -223,7 +229,7 @@ export function createHomeExternalLinkPrompt({
   function renderShared(request) {
     const value = request.result;
     const sender = value?.sender_display_name || "";
-    const name = sender || "The sender";
+    const name = shownOutside(sender) || "The sender";
     const state = request.state;
     if (eyebrow) eyebrow.hidden = true;
     if (appName.parentElement) appName.parentElement.hidden = true;
@@ -233,15 +239,16 @@ export function createHomeExternalLinkPrompt({
     host.textContent = "";
     address.hidden = true;
     address.textContent = "";
-    title.textContent = state === "local" ? "Open this file?"
-      : state === "not_contact" ? "Only contacts can send you files"
-      : sender ? `Get this file from ${sender}?` : "Get this file?";
+    if (state === "local") title.textContent = "Open this file?";
+    else if (state === "not_contact") title.textContent = "Only contacts can send you files";
+    else if (sender) showOutside(title, "Get this file from ", sender, "?");
+    else title.textContent = "Get this file?";
     const ready = ["local", "available", "getting"].includes(state);
     size.textContent = ready && value?.size_bytes !== undefined ? formatSize(value.size_bytes) : "";
     size.hidden = !size.textContent;
     const messages = {
       sender_offline: `${name} is offline. Try again later.`,
-      not_contact: `Add ${sender || "this person"} as a contact to get this file.`,
+      not_contact: `Add ${shownOutside(sender) || "this person"} as a contact to get this file.`,
       not_here: "This file isn't on your Home.",
       not_shared: `${name} no longer shares this file.`,
       too_large: "This file is too large to get.",
@@ -251,7 +258,10 @@ export function createHomeExternalLinkPrompt({
       get_failed: "Home could not get this file. Try again.",
       open_failed: "Home could not open this file. Try again.",
     };
-    status.textContent = messages[state] || "";
+    if (sender && state === "not_contact") showOutside(status, "Add ", sender, " as a contact to get this file.");
+    else if (sender && state === "sender_offline") showOutside(status, "", sender, " is offline. Try again later.");
+    else if (sender && state === "not_shared") showOutside(status, "", sender, " no longer shares this file.");
+    else status.textContent = messages[state] || "";
     status.hidden = !status.textContent;
     openButton.textContent = state === "local" ? "Open" : state === "available" ? "Get"
       : state === "getting" ? "Getting…" : state === "checking" ? "Checking…" : "Try again";
@@ -397,11 +407,12 @@ export function createHomeExternalLinkPrompt({
     }
   });
   windowRef.addEventListener("keydown", (event) => {
-    if (active?.phase !== "shown") {
+    if (active?.phase !== "shown" || !isTopQuestion(root, windowRef.document)) {
       return;
     }
     if (event?.key === "Escape") {
       event.preventDefault?.();
+      event.stopImmediatePropagation?.();
       cancel();
     } else if (event?.key === "Tab") {
       // Focus stays on the sheet's two buttons while it is open.
@@ -454,7 +465,7 @@ export function createHomeExternalLinkPrompt({
         if (title) title.textContent = "Open this link?";
         if (appName.parentElement) appName.parentElement.hidden = false;
         if (asker) asker.textContent = inBrowser ? " wants to open this address in the Browser app." : " wants to open this address in your browser.";
-        appName.textContent = checked.appTitle;
+        showOutside(appName, "", checked.appTitle, "");
         host.hidden = false;
         host.textContent = checked.host;
         address.hidden = false;

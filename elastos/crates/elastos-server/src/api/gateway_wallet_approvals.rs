@@ -102,41 +102,13 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
     }
 }
 
-pub(in crate::api::gateway) async fn system_wallet_approval_approve(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Path(request_id): Path<String>,
-    Json(input): Json<WalletApprovalApproveRequest>,
-) -> Response {
-    let launch =
-        match require_home_launch_token_binding(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
-            Ok(launch) => launch,
-            Err(err) => return system_error_response(err),
-        };
-    let authority = match runtime_wallet_authority(&state.data_dir, &launch) {
-        Ok(authority) => authority,
-        Err(err) => return system_error_response(err),
-    };
-    let context = launch.context.clone();
-    approve_wallet_managed_request(
-        &state,
-        &launch,
-        &context,
-        &authority,
-        &request_id,
-        input,
-        SYSTEM_CAPSULE_ID,
-    )
-    .await
-}
-
 pub(in crate::api::gateway) async fn approve_wallet_managed_request(
     state: &GatewayState,
     launch: &RequiredHomeLaunchToken,
     context: &HomeLaunchTokenContext,
     authority: &RuntimeWalletAuthority,
     request_id: &str,
-    input: WalletApprovalApproveRequest,
+    input: WalletManagedApproveRequest,
     capsule_id: &'static str,
 ) -> Response {
     let request = match pending_wallet_approval_request(state, authority, request_id).await {
@@ -153,13 +125,13 @@ pub(in crate::api::gateway) async fn approve_wallet_managed_request(
             "fresh passkey verification is required to sign with a built-in wallet"
         ));
     };
-    let reason = input.reason.clone().unwrap_or_else(|| {
-        if capsule_id == SYSTEM_CAPSULE_ID {
-            "Approved in System".to_string()
-        } else {
-            "Approved in Wallet".to_string()
-        }
-    });
+    if let Err(err) = require_shown_request(&request, input.review_hash.as_deref()) {
+        return system_error_response(err);
+    }
+    let reason = input
+        .reason
+        .clone()
+        .unwrap_or_else(|| "Approved in Wallet".to_string());
     if let Err(err) = consume_passkey_step_up_token(
         &state.data_dir,
         step_up_token,
@@ -169,6 +141,7 @@ pub(in crate::api::gateway) async fn approve_wallet_managed_request(
         &serde_json::json!({
             "request_id": request_id,
             "reason": reason,
+            "review_hash": request.review_hash,
         }),
     ) {
         return system_error_response(err);
@@ -192,6 +165,29 @@ pub(in crate::api::gateway) async fn approve_wallet_managed_request(
         Err(err) => system_error_response(err),
     }
 }
+
+/// The person approves what Wallet showed: a request that Home can show
+/// completely, and that is still the one with the shown hash.
+fn require_shown_request(
+    request: &SystemWalletApprovalSummary,
+    shown_hash: Option<&str>,
+) -> anyhow::Result<()> {
+    if !is_managed_wallet_proof_type(&request.proof_type) || request.connector_id.is_some() {
+        anyhow::bail!("Open the approval method to approve external wallet requests");
+    }
+    if request.review.is_none() || request.review_hash.is_none() {
+        anyhow::bail!(WALLET_CANNOT_SHOW_REQUEST);
+    }
+    let shown_hash =
+        shown_hash.ok_or_else(|| anyhow::anyhow!("Reload Wallet and review the request again."))?;
+    if request.review_hash.as_deref() != Some(shown_hash) {
+        anyhow::bail!("This request changed. Review it again before you approve it.");
+    }
+    Ok(())
+}
+
+const WALLET_CANNOT_SHOW_REQUEST: &str =
+    "Wallet cannot show what this would sign, so it cannot be approved.";
 
 pub(in crate::api::gateway) struct WalletApprovalReviewOutcome {
     pub(in crate::api::gateway) message: String,
@@ -229,6 +225,9 @@ pub(in crate::api::gateway) async fn approve_pending_managed_wallet_request(
     }
     if !is_managed_wallet_proof_type(&request.proof_type) || request.connector_id.is_some() {
         anyhow::bail!("Open the approval method to approve external wallet requests");
+    }
+    if request.review.is_none() {
+        anyhow::bail!(WALLET_CANNOT_SHOW_REQUEST);
     }
     let request_id = request.request_id.as_str();
     let signed = runtime_wallet_data(
@@ -282,7 +281,7 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
         );
     }
     if is_managed_wallet_proof_type(&request.proof_type) {
-        anyhow::bail!("Use System to approve built-in wallet requests");
+        anyhow::bail!("Use Wallet to approve built-in wallet requests");
     }
     if request.connector_id.as_deref() != Some(capsule_id) {
         anyhow::bail!("wallet approval belongs to a different connector");
@@ -464,13 +463,23 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
     authority: &RuntimeWalletAuthority,
     include_resolved: bool,
 ) -> SystemWalletApprovalsSummary {
-    read_wallet_approvals(state, authority, include_resolved)
+    let mut summary = read_wallet_approvals(state, authority, include_resolved)
         .await
         .unwrap_or_else(|err| SystemWalletApprovalsSummary {
             available: false,
             note: Some(err.to_string()),
             ..SystemWalletApprovalsSummary::default()
-        })
+        });
+    // What a request signs goes to Wallet, the one page that shows it.
+    if authority.verified_context().actor() != WALLET_CAPSULE_ID {
+        for request in &mut summary.approval_requests {
+            request.review_hash = None;
+            if request.intent != "browser_account_access" {
+                request.review = None;
+            }
+        }
+    }
+    summary
 }
 
 async fn read_wallet_approvals(
@@ -491,6 +500,15 @@ async fn read_wallet_approvals(
         .flatten()
         .filter_map(|record| {
             let mut summary = system_wallet_approval_summary(record)?;
+            // The chain answered, and Wallet's own record does not say so yet.
+            if summary.signed_transaction_hash.is_some() {
+                match gateway_transaction_effects::chain_took_transaction(state, authority, record)
+                {
+                    Some(true) => summary.transaction_hash = summary.signed_transaction_hash.take(),
+                    Some(false) => summary.wallet_outcome = Some("number_used".to_string()),
+                    None => {}
+                }
+            }
             let actor = authority.verified_context().actor();
             let private_audience = matches!(actor, WALLET_CAPSULE_ID | INBOX_CAPSULE_ID)
                 || (!is_managed_wallet_proof_type(&summary.proof_type)
@@ -632,6 +650,16 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
     let signature_receipt = value
         .get("signature_receipt")
         .filter(|value| value.is_object());
+    let hash = signed_result
+        .and_then(|value| value.get("transaction_hash"))
+        .and_then(|value| value.as_str())
+        .map(ToString::to_string);
+    let unconfirmed = signed_result.is_some_and(|value| value["signed_transaction"].is_string())
+        && !value["validated_chain_outcome"].is_object();
+    let waiting_managed = value["status"] == "pending"
+        && value["proof_type"]
+            .as_str()
+            .is_some_and(is_managed_wallet_proof_type);
     Some(SystemWalletApprovalSummary {
         wallet_outcome: (value["status"] == "rejected" && value["wallet_outcome"] == "declined")
             .then(|| "declined".to_string()),
@@ -668,7 +696,14 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
             .get("connector_id")
             .and_then(|value| value.as_str())
             .map(ToString::to_string),
-        review: wallet_account_access_review(value),
+        review: wallet_account_access_review(value).or_else(|| {
+            waiting_managed
+                .then(|| managed_signing_review(value))
+                .flatten()
+        }),
+        review_hash: waiting_managed
+            .then(|| stored_payload_hash(value))
+            .flatten(),
         created_at: value.get("created_at")?.as_u64()?,
         expires_at: value.get("expires_at")?.as_u64()?,
         completed_at: value
@@ -680,10 +715,8 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
                     .and_then(|value| value.as_u64())
             }),
         approved_at: value.get("approved_at").and_then(|value| value.as_u64()),
-        transaction_hash: signed_result
-            .and_then(|value| value.get("transaction_hash"))
-            .and_then(|value| value.as_str())
-            .map(ToString::to_string),
+        transaction_hash: hash.clone().filter(|_| !unconfirmed),
+        signed_transaction_hash: hash.filter(|_| unconfirmed),
     })
 }
 

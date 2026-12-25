@@ -329,6 +329,40 @@ pub(super) fn reject_pre_v2_pending_approvals(store: &mut WalletStore, now: u64)
     changed
 }
 
+/// A removed account answers no request any more: what still waits for a yes or
+/// for its wallet ends here. An approved WalletConnect send may already be on
+/// its way, so it ends as a dismissal, which still records a late receipt.
+pub(super) fn end_requests_of_removed_accounts(store: &mut WalletStore, now: u64) -> usize {
+    let mut changed = 0;
+    for request in &mut store.approval_requests {
+        let sending = awaiting_external_transaction(request);
+        let open = matches!(
+            request.status,
+            ApprovalStatus::Pending | ApprovalStatus::Approved
+        );
+        let removed = store.accounts.iter().any(|account| {
+            account.principal_id == request.principal_id
+                && account.account_id == request.account_id
+                && account.revoked_at.is_some()
+        });
+        if !removed || !(open || sending) {
+            continue;
+        }
+        request.status = ApprovalStatus::Rejected;
+        request.resolved_at = Some(now);
+        request.rejection_reason = Some(
+            if sending {
+                elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
+            } else {
+                "Wallet account was removed"
+            }
+            .to_string(),
+        );
+        changed += 1;
+    }
+    changed
+}
+
 pub(super) fn expire_approval_if_elapsed(request: &mut WalletApprovalRequest, now: u64) {
     if awaiting_external_transaction(request) {
         // Older stores may have expired a handoff while the wallet was still

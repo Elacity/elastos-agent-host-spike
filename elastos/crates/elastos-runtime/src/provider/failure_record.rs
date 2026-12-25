@@ -707,11 +707,17 @@ fn launch(
             }
         }
         if prepared.harden_process {
-            let core = libc::rlimit {
+            // Linux gives a crash to a crash program even at a limit of 0. At
+            // 1 it does not, and no file is that small. A lower limit stays.
+            let mut core = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
+            let read = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut core) };
+            core.rlim_max = core.rlim_max.min(1);
+            core.rlim_cur = core.rlim_max;
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+                || read != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
             {
                 write_record_and_exit(
@@ -2137,6 +2143,17 @@ mod tests {
         let reason = decode(&error_record(NETNS_TAG, libc::ENOSPC), None);
         assert!(!reason.contains(unavailable), "{reason}");
         assert!(reason.contains("private network namespace"), "{reason}");
+        // The model provider starts all the same on such a host.
+        let no_namespace = super::super::super::engine_plan::host_gives_no_namespace;
+        for (tag, errno) in [
+            (NETNS_TAG, libc::EPERM),
+            (NETNS_TAG, libc::ENOSPC),
+            (ID_MAP_TAG, libc::EPERM),
+            (ID_MAP_TAG, libc::EIO),
+        ] {
+            assert!(no_namespace(&decode(&error_record(tag, errno), None)));
+        }
+        assert!(!no_namespace(&decode(&error_record(GROUP_TAG, 1), None)));
         let reason = decode(&error_record(ID_MAP_TAG, libc::EPERM), None);
         assert!(reason.contains("id maps"), "{reason}");
         let (line, length) = id_map_line(1000);

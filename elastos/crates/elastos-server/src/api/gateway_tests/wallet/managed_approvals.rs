@@ -1,5 +1,23 @@
 use super::super::*;
 
+const MANAGED_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+
+fn signed_message_payload(message: &str) -> Value {
+    json!({
+        "schema": "elastos.browser.wallet-signature-request/v1",
+        "method": "personal_sign",
+        "address": MANAGED_ADDRESS,
+        "message": message,
+    })
+}
+
+fn payload_hash(payload: &Value) -> String {
+    format!(
+        "0x{:x}",
+        Sha256::digest(serde_json::to_vec(payload).unwrap())
+    )
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_can_select_default_wallet_without_exposing_connector_authority() {
@@ -53,12 +71,15 @@ async fn test_system_can_select_default_wallet_without_exposing_connector_author
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_system_approves_managed_wallet_request_and_executes_signature() {
+async fn test_wallet_approves_managed_wallet_request_and_executes_signature() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let token = authority.system_token.clone();
+    let token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
     let wallet_authority =
-        runtime_wallet_authority_for_app_token(dir.path(), SYSTEM_CAPSULE_ID, &token);
+        runtime_wallet_authority_for_app_token(dir.path(), WALLET_CAPSULE_ID, &token);
+    let payload = signed_message_payload("Publish this document");
+    let payload_hash = payload_hash(&payload);
     let provider = MockWalletProvider {
         challenges: TokioMutex::default(),
         bitcoin_challenges: TokioMutex::default(),
@@ -66,14 +87,15 @@ async fn test_system_approves_managed_wallet_request_and_executes_signature() {
         approvals: TokioMutex::new(vec![json!({
             "request_id": "wallet-approval:managed",
             "status": "pending",
-            "intent": "publish_envelope",
+            "intent": "browser_personal_sign",
             "capsule_id": "documents",
             "resource": "elastos://content/publish",
             "reason": "Publish document revision",
             "account_id": "wallet:eip155:20:0x1111111111111111111111111111111111111111",
             "address": "0x1111111111111111111111111111111111111111",
             "proof_type": "managed_evm",
-            "payload_hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "payload_hash": payload_hash,
+            "payload": payload,
             "principal_id": authority.principal_id.clone(),
             "session_id": authority.session_id.clone(),
             "created_at": 10,
@@ -91,7 +113,7 @@ async fn test_system_approves_managed_wallet_request_and_executes_signature() {
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
-                .uri("/api/apps/system/wallet/approvals/wallet-approval%3Amanaged/approve")
+                .uri("/api/apps/wallet/wallet/managed-approvals/wallet-approval%3Amanaged/approve")
                 .header("x-elastos-home-token", token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"reason":"Looks correct"}"#))
@@ -106,26 +128,51 @@ async fn test_system_approves_managed_wallet_request_and_executes_signature() {
     let missing_text = String::from_utf8(missing_body.to_vec()).unwrap();
     assert!(missing_text.contains("fresh passkey verification is required"));
 
+    // System has no door for approvals: they belong to Wallet, which shows them.
+    let system = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/system/wallet/approvals/wallet-approval%3Amanaged/approve")
+                .header("x-elastos-home-token", authority.system_token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"reason":"Looks correct"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(system.status(), StatusCode::BAD_REQUEST);
+    let system = axum::body::to_bytes(system.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let system = String::from_utf8(system.to_vec()).unwrap();
+    assert!(
+        system.contains("unknown wallet connector capsule"),
+        "{system}"
+    );
+
     let approval_token = step_up_token_for_app_context(
         dir.path(),
-        SYSTEM_CAPSULE_ID,
+        WALLET_CAPSULE_ID,
         &token,
         "wallet.approve",
         &json!({
             "request_id": "wallet-approval:managed",
             "reason": "Looks correct",
+            "review_hash": payload_hash,
         }),
     );
     let approved = app
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
-                .uri("/api/apps/system/wallet/approvals/wallet-approval%3Amanaged/approve")
+                .uri("/api/apps/wallet/wallet/managed-approvals/wallet-approval%3Amanaged/approve")
                 .header("x-elastos-home-token", token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"reason":"Looks correct","step_up_token":"{}"}}"#,
-                    approval_token
+                    r#"{{"reason":"Looks correct","step_up_token":"{}","review_hash":"{}"}}"#,
+                    approval_token, payload_hash
                 )))
                 .unwrap(),
         )
@@ -153,10 +200,11 @@ async fn test_system_approves_managed_wallet_request_and_executes_signature() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_system_does_not_approve_external_wallet_request() {
+async fn test_wallet_does_not_sign_external_wallet_request() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let token = authority.system_token.clone();
+    let token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
     let provider = MockWalletProvider {
         challenges: TokioMutex::default(),
         bitcoin_challenges: TokioMutex::default(),
@@ -185,7 +233,7 @@ async fn test_system_does_not_approve_external_wallet_request() {
 
     let approval_token = step_up_token_for_app_context(
         dir.path(),
-        SYSTEM_CAPSULE_ID,
+        WALLET_CAPSULE_ID,
         &token,
         "wallet.approve",
         &json!({
@@ -197,7 +245,7 @@ async fn test_system_does_not_approve_external_wallet_request() {
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
-                .uri("/api/apps/system/wallet/approvals/wallet-approval%3Aexternal/approve")
+                .uri("/api/apps/wallet/wallet/managed-approvals/wallet-approval%3Aexternal/approve")
                 .header("x-elastos-home-token", token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
@@ -214,4 +262,139 @@ async fn test_system_does_not_approve_external_wallet_request() {
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(text.contains("approval method"));
+}
+
+/// The passkey stands for the text that Wallet showed. A request that changed
+/// since, the hash of another request, a page that names no hash, and a request
+/// Home cannot show are all refused, and nothing is signed.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_wallet_signs_only_the_request_that_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token =
+        projection_launch_token_for_authority_context(dir.path(), WALLET_CAPSULE_ID, &authority);
+    let request = |id: &str, payload: Value| {
+        json!({
+            "schema": "elastos.wallet.approval_request/v1",
+            "request_id": id,
+            "status": "pending",
+            "intent": "browser_personal_sign",
+            "requested_by_actor": "browser",
+            "resource": "elastos://wallet/eip155:20/sign/browser_personal_sign",
+            "reason": "Browser asks you to sign a message.",
+            "account_id": "wallet:eip155:20:managed",
+            "chain_namespace": "eip155:20",
+            "address": MANAGED_ADDRESS,
+            "proof_type": "managed_evm",
+            "payload_hash": payload_hash(&payload),
+            "payload": payload,
+            "principal_id": authority.principal_id.clone(),
+            "session_id": authority.session_id.clone(),
+            "created_at": now_ts(),
+            "expires_at": now_ts() + 600,
+        })
+    };
+    let provider = MockWalletProvider {
+        approvals: TokioMutex::new(vec![
+            request("request:shown", signed_message_payload("Pay 1")),
+            request("request:other", signed_message_payload("Pay 2")),
+            request("request:unclear", json!({"method": "personal_sign"})),
+        ]),
+        ..MockWalletProvider::default()
+    };
+    let (state, recorder) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let app = gateway_router(state);
+    let summary = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/wallet/wallet/summary")
+                .header("x-elastos-home-token", token.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(summary.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_slice(&bytes).unwrap();
+    let shown = summary["wallet_approvals"]["approval_requests"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        shown[0]["review"],
+        json!({"kind": "message", "text": "Pay 1"})
+    );
+    assert!(shown[2].get("review").is_none());
+
+    // The step-up token always carries exactly what the page sends.
+    let approve = |id: &'static str, hash: Option<Value>| {
+        let mut intent = json!({"request_id": id, "reason": "Approved in Wallet"});
+        let mut body = json!({"reason": "Approved in Wallet"});
+        if let Some(hash) = hash {
+            intent["review_hash"] = hash.clone();
+            body["review_hash"] = hash;
+        }
+        body["step_up_token"] = json!(step_up_token_for_app_context(
+            dir.path(),
+            WALLET_CAPSULE_ID,
+            &token,
+            "wallet.approve",
+            &intent,
+        ));
+        let route = id.replace(':', "%3A");
+        let call = app.clone().oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!(
+                    "/api/apps/wallet/wallet/managed-approvals/{route}/approve"
+                ))
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        );
+        async move {
+            let response = call.await.unwrap();
+            let ok = response.status() == StatusCode::OK;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (ok, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+    let hash = |index: usize| Some(shown[index]["review_hash"].clone());
+    for (id, sent, answer) in [
+        ("request:shown", hash(1), "This request changed"),
+        ("request:shown", None, "Reload Wallet"),
+        (
+            "request:unclear",
+            hash(2),
+            "cannot show what this would sign",
+        ),
+    ] {
+        let (ok, text) = approve(id, sent).await;
+        assert!(!ok && text.contains(answer), "{id}: {text}");
+    }
+    let changed = signed_message_payload("Pay 1000");
+    {
+        let mut stored = recorder.provider.approvals.lock().await;
+        stored[0]["payload_hash"] = json!(payload_hash(&changed));
+        stored[0]["payload"] = changed;
+    }
+    let (ok, text) = approve("request:shown", hash(0)).await;
+    assert!(!ok && text.contains("This request changed"), "{text}");
+    for stored in recorder.provider.approvals.lock().await.iter() {
+        assert_eq!(stored["status"], "pending", "nothing was signed: {stored}");
+    }
+
+    let (ok, text) = approve("request:other", hash(1)).await;
+    assert!(ok, "{text}");
+    assert_eq!(
+        recorder.provider.approvals.lock().await[1]["status"],
+        "completed"
+    );
 }

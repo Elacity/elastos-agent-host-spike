@@ -36,12 +36,13 @@ pub(crate) async fn start_gateway_local_control(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
 ) -> anyhow::Result<GatewayLocalControl> {
-    start_gateway_local_control_with_home_url(data_dir, registry, String::new()).await
+    start_gateway_local_control_with_home_url(data_dir, registry, None, String::new()).await
 }
 
 pub(crate) async fn start_gateway_local_control_with_home_url(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
+    contacts: Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
     home_url: String,
 ) -> anyhow::Result<GatewayLocalControl> {
     // Resolve fallible release identity before opening listeners or spawning tasks.
@@ -59,7 +60,9 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     #[cfg(unix)]
     let rights = crate::home_access_router(registry.clone(), data_dir.into(), &attach_secret);
     #[cfg(unix)]
-    let home_door = super::home_door::host(data_dir, registry.clone());
+    let home_door = super::home_door::host(data_dir, registry.clone()).with_contacts(contacts);
+    #[cfg(not(unix))]
+    drop(contacts);
     let (app, key_tasks) =
         gateway_local_control_router(data_dir, registry, session_registry, &attach_secret);
     #[cfg(unix)]
@@ -296,14 +299,17 @@ async fn home_security(
                 .then(|| crate::wallet_key_custody::closed_reason(&home))
                 .flatten()
                 .map(str::to_owned);
+            #[cfg(unix)]
+            let lock_unfinished = crate::api::home_lock_gateway::unfinished_lock(&home);
             #[cfg(not(unix))]
-            let wallet_closed = {
+            let (wallet_closed, lock_unfinished) = {
                 drop(home);
-                None
+                (None, None)
             };
             Json(LocalHomeState {
                 open,
                 wallet_closed,
+                lock_unfinished,
             })
         })
 }
@@ -314,6 +320,9 @@ pub(crate) struct LocalHomeState {
     pub(crate) open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wallet_closed: Option<String>,
+    /// Home is locked and has not confirmed yet that everything stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lock_unfinished: Option<String>,
 }
 
 /// Local commands move the wallet with the Home. A wallet that does not take
@@ -364,6 +373,7 @@ fn change_home_and_wallet(
                 .map_err(conflict)?;
             return Err(conflict(error));
         }
+        wallet::unfinished_lock_is_over(&dir);
     }
     Ok(open)
 }
@@ -396,7 +406,9 @@ pub(crate) fn home_security_command(
             };
             #[cfg(unix)]
             let result = if action == "unlock" {
-                HomeKeyVault::unlock_existing(&dir, parsed, cancel)
+                HomePassphrase::from_exact(text)
+                    .and_then(|first| HomeKeyVault::finish_stopped_protection(&dir, first, cancel))
+                    .and_then(|()| HomeKeyVault::unlock_existing(&dir, parsed, cancel))
             } else {
                 HomeKeyVault::wrap_keys(&dir, parsed, cancel)
             };
@@ -1478,10 +1490,8 @@ mod tests {
             let blocker =
                 tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
             HANDED_OVER.set(false);
-            crate::api::home_lock_gateway::detach_for_test(app.oneshot(request), slots, || {
-                HANDED_OVER.get()
-            })
-            .await;
+            use crate::api::home_lock_gateway::test_hooks::detach;
+            detach(app.oneshot(request), slots, || HANDED_OVER.get()).await;
             let mut drain = Box::pin(control.drain());
             let early = tokio::time::timeout(Duration::from_millis(100), &mut drain).await;
             release.send(()).unwrap();

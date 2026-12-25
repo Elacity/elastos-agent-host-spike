@@ -111,7 +111,7 @@ pub(crate) const MESSAGING_NEXT_EVENT: &str = "elastos://messaging/inbox/next_ev
 /// that checks a grant decides it, for `asked` as the app wrote it and in its
 /// other scheme, against both schemes of the name. So a star, a dot or a spare
 /// slash hides nothing, wherever it stands.
-fn covers(asked: &str, name: &str) -> bool {
+pub(crate) fn covers(asked: &str, name: &str) -> bool {
     let schemes = |uri: &str| {
         let rest = ["localhost://", "elastos://"]
             .into_iter()
@@ -132,6 +132,13 @@ pub(crate) fn only_about_the_person(asked: &str) -> Option<(&'static str, Action
         .find(|(name, _)| covers(asked, name))
 }
 
+/// The name of a person's own folder below `localhost://Users/`. It also names
+/// a person who has no Profile.
+pub(crate) fn folder_of(dir: Option<&Path>, principal_id: &str) -> Option<String> {
+    let root = crate::auth::principal_stored_localhost_root(dir, principal_id).ok()?;
+    root.strip_prefix("localhost://Users/").map(str::to_owned)
+}
+
 /// Whose an app's request is to see and to answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Belongs<'a> {
@@ -146,7 +153,8 @@ pub(crate) enum Belongs<'a> {
 }
 
 /// Decides that for `asked`. The files of a person are theirs alone, also when
-/// the app that asks for them was opened by somebody else.
+/// the app that asks for them was opened by somebody else. In Assistant and in
+/// Library an app acts for the person who opened it, so they answer for that.
 pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
     if only_about_the_person(asked).is_some() {
         return Belongs::Asker;
@@ -157,8 +165,10 @@ pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
         .unwrap_or(asked)
         .split('/')
         .filter(|part| !matches!(*part, "" | "."));
-    if parts.next() != Some("Users") {
-        return Belongs::Home;
+    match parts.next() {
+        Some("Users") => {}
+        Some("assistant" | "object") => return Belongs::Asker,
+        _ => return Belongs::Home,
     }
     match parts.next() {
         // A session that runs for nobody has no such folder.

@@ -841,7 +841,7 @@ fn refused(reason: &str) -> BridgeError {
     BridgeError::Refused(reason.to_string())
 }
 
-fn open_directory(path: &Path) -> std::io::Result<OwnedFd> {
+pub(super) fn open_directory(path: &Path) -> std::io::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
@@ -858,7 +858,10 @@ fn open_directory(path: &Path) -> std::io::Result<OwnedFd> {
     }
 }
 
-fn open_directory_at(parent: &OwnedFd, name: &std::ffi::CStr) -> std::io::Result<OwnedFd> {
+pub(super) fn open_directory_at(
+    parent: &OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<OwnedFd> {
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -897,7 +900,7 @@ fn stat_ino(info: &libc::stat) -> u64 {
     info.st_ino
 }
 
-fn lstat_at(directory: &OwnedFd, name: &std::ffi::CStr) -> std::io::Result<libc::stat> {
+pub(super) fn lstat_at(directory: &OwnedFd, name: &std::ffi::CStr) -> std::io::Result<libc::stat> {
     let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe {
         libc::fstatat(
@@ -914,7 +917,7 @@ fn lstat_at(directory: &OwnedFd, name: &std::ffi::CStr) -> std::io::Result<libc:
     }
 }
 
-fn list_entries(directory: &OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+pub(super) fn list_entries(directory: &OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
     let duplicate = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 {
         return Err(std::io::Error::last_os_error());
@@ -1740,6 +1743,8 @@ impl ProviderBridge {
         }
         if component_key == "elastos-component-worker" {
             bridge.worker_ready(INIT_TIMEOUT).await?;
+            #[cfg(target_os = "macos")]
+            bridge.confirm_copy().await?;
         } else {
             bridge.init_provider(config, INIT_TIMEOUT).await?;
         }
@@ -1830,6 +1835,22 @@ impl ProviderBridge {
         Err(BridgeError::InitFailed(format!(
             "worker Ready failed: {detail}"
         )))
+    }
+
+    /// Before a worker gets an app: the copy it started from is still the
+    /// checked one. Otherwise the worker ends, and nothing was given to it.
+    #[cfg(target_os = "macos")]
+    async fn confirm_copy(&self) -> Result<(), BridgeError> {
+        let confirmed = match self.executable_copy.lock().await.as_ref() {
+            Some(copy) => copy.confirm_started(),
+            None => Err("the program ended as it started. Try again".into()),
+        };
+        let Err(why) = confirmed else {
+            return Ok(());
+        };
+        self.abandon_child_for_restart().await;
+        self.executable_copy.lock().await.take();
+        Err(BridgeError::Refused(why))
     }
 
     fn install_chain_resolver(&self, resolver: Arc<super::chain_resolver::ChainResolver>) {
@@ -2014,12 +2035,15 @@ impl ProviderBridge {
             .as_object_mut()
             .ok_or_else(|| BridgeError::Refused("model start refused: config unavailable".into()))?
             .remove("runtime_provider_authority");
-        let admitted = super::rights::check_rights_against_runtime_templates(
-            super::rights_table::RuntimeProviderId::Model,
-            &authority,
-            super::rights_table::RIGHTS,
-        )
-        .map_err(BridgeError::Refused)?;
+        let signed = authority.clone();
+        let admit = move || {
+            super::rights::check_rights_against_runtime_templates(
+                super::rights_table::RuntimeProviderId::Model,
+                &signed,
+                super::rights_table::RIGHTS,
+            )
+        };
+        admit().map_err(BridgeError::Refused)?;
         let local_ids = local_llama_ids(
             config.extra["offers"]
                 .as_array()
@@ -2107,21 +2131,22 @@ impl ProviderBridge {
         });
         #[cfg(not(target_os = "macos"))]
         let listener = None;
-        let plan =
+        let mut plan =
             super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
         let executable = binary.duplicate();
-        let stdio = Self::protocol_pipes()?;
         // File verification and fork preparation stay off the executor.
         let launched = tokio::task::spawn_blocking(move || {
-            super::child::start(super::child::ChildSpec {
-                model: Some(&plan),
-                engine: None,
-                root: plan.root(),
-                provider: super::rights_table::RuntimeProviderId::Model,
-                admitted,
-                executable,
-                args: Vec::new(),
-                stdio,
+            super::model_plan::start_where_possible(&mut plan, |plan| {
+                super::child::start(super::child::ChildSpec {
+                    model: Some(plan),
+                    engine: None,
+                    root: plan.root(),
+                    provider: super::rights_table::RuntimeProviderId::Model,
+                    admitted: admit()?,
+                    executable: executable.duplicate(),
+                    args: Vec::new(),
+                    stdio: Self::protocol_pipes().map_err(|error| error.to_string())?,
+                })
             })
         })
         .await
@@ -7300,6 +7325,12 @@ int main(void) {
         );
         assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
         assert_eq!(inherited["provider_pid"].parse::<u32>().unwrap(), pid);
+        // Its own network space, wherever this host gives one.
+        let space = |of: &str| std::fs::read_link(format!("/proc/{of}/ns/net")).unwrap();
+        let restricted =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .is_ok_and(|value| value.trim() == "1");
+        assert_eq!(space(&pid.to_string()) != space("self"), !restricted);
         assert_eq!(inherited.get("inet_socket"), Some(&"EACCES"), "{report:?}");
         assert_eq!(sockets.len(), 1);
         assert!(sockets["fixture-local"].ends_with("/0.sock"));

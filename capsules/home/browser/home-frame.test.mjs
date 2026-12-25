@@ -631,6 +631,102 @@ test("a frame that answers after an app switch is dropped", async () => {
   }
 });
 
+test("opening another app does not wait behind the first app's unanswered read", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => {
+      asked.push(panel.dataset.app);
+      if (panel.dataset.app === "AppA") return new Promise(() => {});
+      return Promise.resolve({
+        nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second app" }] }],
+      });
+    },
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  try {
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA"], "the same app is not asked twice at once");
+    panel.dataset.app = "AppB";
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA", "AppB"]);
+    assert.ok(texts(panel).includes("second app"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("a newly opened app never shows what was painted before it", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const words = (text) => ({ nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => new Promise((answer) => asked.push(answer)),
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  try {
+    asked[0](words("first app"));
+    await settle();
+    assert.ok(texts(panel).includes("first app"));
+
+    // Another app opens and has painted nothing yet.
+    panel.dataset.app = "AppB";
+    refresh();
+    assert.ok(!texts(panel).includes("first app"));
+    await settle();
+
+    // The same app is opened again while its old read is out.
+    panel.dataset.opening = "second";
+    refresh();
+    await settle();
+    assert.equal(asked.length, 3);
+    asked[1](words("old document"));
+    await settle();
+    assert.ok(!texts(panel).includes("old document"));
+    asked[2](words("new document"));
+    await settle();
+    assert.ok(texts(panel).includes("new document"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("what is on screen is asked at the moment of painting, without any notice", async () => {
+  for (const change of ["opening", "background"]) {
+    const panel = root();
+    panel.dataset.app = "documents";
+    panel.dataset.opening = "one";
+    let answer;
+    let background = false;
+    const timer = startHomeFrame(
+      panel,
+      () => new Promise((resolve) => { answer = resolve; }),
+      60000,
+      { deadlineMs: 60000, hidden: () => background },
+    );
+    try {
+      if (change === "opening") panel.dataset.opening = "two";
+      else background = true;
+      answer({ revision: 1, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "late words" }] }] });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.ok(!texts(panel).includes("late words"), change);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+});
+
 test("button blocks render as native buttons with action, spans and disabled state", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
@@ -1567,6 +1663,62 @@ test("the Home picker browses owner folders and pages without settling the reque
   assert.deepEqual(w.sent, []);
 });
 
+test("a picture that Home sent before the window was hidden is not shown after it", async () => {
+  const { panel } = widgets();
+  let hidden = false, poll;
+  const waiting = [];
+  startHomeFrame(panel, () => new Promise((resolve) => waiting.push(resolve)), 2000, {
+    hidden: () => hidden, setInterval: (tick) => { poll = tick; return 0; }, setTimeout: () => 0, clearTimeout: () => {} });
+  const turn = () => new Promise(setImmediate);
+  const answer = async () => {
+    waiting.shift()({ revision: 7, nodes: [
+      { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] }] });
+    await turn();
+  };
+  const pictures = (item) => [item, ...(item.children || []).flatMap(pictures)].filter((node) => node.tag === "iframe");
+  await turn();
+  // Hidden and shown again, both while Home answers.
+  hidden = true;
+  poll();
+  hidden = false;
+  await answer();
+  assert.equal(pictures(panel).length, 0);
+  assert.equal(waiting.length, 1, "it asks again at once");
+  await answer();
+  assert.equal(pictures(panel).length, 1);
+});
+
+test("an open confirmation closes when the tab goes to the background", async () => {
+  const w = widgets();
+  const tab = { hidden: false, listeners: [] };
+  globalThis.document = {
+    get hidden() { return tab.hidden; },
+    addEventListener: (type, fn) => { if (type === "visibilitychange") tab.listeners.push(fn); },
+  };
+  let timer;
+  try {
+    timer = startHomeFrame(w.panel, () => Promise.resolve({ revision: 7, nodes: [confirmBlock] }), 60000, {
+      deadlineMs: 60000,
+      press: async (body) => { w.sent.push(body); return { ok: true, status: 204, text: "" }; },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const opener = w.find((n) => n["aria-haspopup"] === "dialog");
+    const dialog = w.find((n) => n.tag === "dialog");
+    opener.focus();
+    opener.onclick();
+    assert.equal(dialog.open, true);
+    tab.hidden = true;
+    for (const fn of tab.listeners) fn();
+    assert.equal(dialog.open, false);
+    assert.equal(w.panel.inert, true);
+    await w.find((n) => n.textContent === "Confirm").onclick();
+    assert.deepEqual(w.sent, []);
+  } finally {
+    clearInterval(timer);
+    delete globalThis.document;
+  }
+});
+
 for (const change of ["reorder", "remove earlier"]) {
   test(`a confirmation follows its action when openers change (${change})`, () => {
     const w = widgets();
@@ -1915,4 +2067,57 @@ test("while media is visible Home watches the revision and clears without waitin
   assert.deepEqual(asked, [undefined, 7]);
   assert.equal(panel.children[1].children[0].tag, "p");
   assert.equal(ready.length, 0);
+});
+
+test("Home copies a shown code only for the apps it chose, and tells nobody", async () => {
+  const panel = root();
+  panel.dataset = { app: "people" };
+  const nodes = [{ kind: "code", text: "did:key:z6MkOwner" }];
+  const copied = [];
+  const sent = [];
+  let works = true;
+  const copy = async (text) => {
+    copied.push(text);
+    if (!works) throw new Error("not allowed");
+  };
+  const paint = (copyFrom) =>
+    paintFrame(panel, { revision: 1, nodes }, null, async (press) => sent.push(press), () => true, null, null, null, copyFrom);
+  const find = (node, tag) => [
+    ...(node.tag === tag ? [node] : []), ...node.children.flatMap((child) => find(child, tag))];
+  paint(copy);
+  const [button] = find(panel, "button");
+  assert.equal(button.textContent, "Copy");
+  await button.onclick();
+  assert.deepEqual(copied, ["did:key:z6MkOwner"]);
+  assert.ok(texts(panel).includes("Copied."));
+  works = false;
+  await button.onclick();
+  assert.ok(texts(panel).some((text) => text.startsWith("Could not be copied.")));
+  assert.equal(button.disabled, false);
+  assert.deepEqual(sent, [], "the app does not hear of it");
+  // Without Home's leave the code is as before.
+  paint(undefined);
+  assert.deepEqual(find(panel, "button"), []);
+  assert.equal(find(panel, "code")[0].textContent, "did:key:z6MkOwner");
+});
+
+test("the panel asks which app may be copied from, by the shown app", async () => {
+  for (const [app, buttons] of [["people", 1], ["documents", 0]]) {
+    const panel = root();
+    panel.dataset = { app };
+    const asked = [];
+    startHomeFrame(panel, async () => ({ revision: 1, nodes: [{ kind: "code", text: "x" }] }), 2000, {
+      hidden: () => false,
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      copyFrom: (name) => {
+        asked.push(name);
+        return name === "people" ? async () => {} : undefined;
+      },
+    });
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    assert.deepEqual(asked, [app]);
+    assert.equal(texts(panel).filter((text) => text === "Copy").length, buttons, app);
+  }
 });

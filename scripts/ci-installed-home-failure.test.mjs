@@ -97,6 +97,9 @@ test("Stop failures name the exact assertion and bounded observed values", () =>
     ["create_status", "error", "ok"], ["create_run_id", false, true],
     ["events_http_ok", false, true], ["engine_running_status", "failed", "passed"],
     ["engine_stopped_status", "failed", "passed"],
+    ["crash_terminal_status", "settlement_unknown", "failed"], ["crash_create_terminal", true, false],
+    ["busy_terminal_status", "completed", "failed"], ["running_turn_status", "prepared", "running"],
+    ["ended_turn_status", "failed", "completed"],
   ]) {
     assert.throws(() => assertJourneyEqual(check, actual, expected), error => {
       assert.deepEqual(publicJourneyFailure(error, "model_stop_get_different", "stop_real_stream"), {

@@ -202,6 +202,13 @@ fn places() -> Vec<Place> {
             1,
             "B3 S10: admitted rights, checked root identity, bound executable",
         ),
+        place(
+            "elastos-server/src/api/browser_front.rs",
+            "start",
+            "spawn()".to_string(),
+            1,
+            "the running elastos program itself as browser front; no capsule bytes",
+        ),
         // The macOS watcher re-execs the running elastos binary itself; the
         // child runs only CheckedExecutable bytes under the admitted Seatbelt plan.
         place(
@@ -217,20 +224,6 @@ fn places() -> Vec<Place> {
             spawn.clone(),
             1,
             "chain path allow-list; same checked binary and inputs",
-        ),
-        place(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "attach_home_terminal_shell_identity",
-            "libc::fexecve".to_string(),
-            1,
-            "P2-8 row 3: OS-owned shell held open through exec",
-        ),
-        place(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "attach_home_terminal_shell_identity",
-            "libc::execve".to_string(),
-            1,
-            "P2-8 row 3: OS-owned shell held open through exec",
         ),
         place(
             "elastos-server/src/setup/verified_executable.rs",
@@ -274,13 +267,6 @@ fn places() -> Vec<Place> {
             "spawn()".to_string(),
             1,
             "held signed executable and owned update child process",
-        ),
-        place(
-            "elastos-server/src/api/gateway_home_terminal.rs",
-            "start_home_terminal_session",
-            "spawn()".to_string(),
-            1,
-            "terminal start: policy and host binding checked at process gate",
         ),
         place(
             "elastos-server/src/main.rs",
@@ -856,13 +842,6 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "run_v2_guest",
         1,
         "the name the worker program uses",
-    ),
-    (
-        "elastos-server/src/api/gateway_home_terminal.rs",
-        "start_home_terminal_session",
-        "prepare",
-        1,
-        "no app: Home's own checked program",
     ),
     (
         "elastos-server/src/chat_cmd.rs",
@@ -1671,7 +1650,11 @@ fn every_way_to_a_compiler_is_listed_with_its_gate() {
         ),
         (
             "check_admitted_app",
-            &["refuse_paid(", "validate_component_imports_for_manifest("],
+            &[
+                "refuse_paid(",
+                ".check_pass(",
+                "validate_component_imports_for_manifest(",
+            ],
             ".check_startable(",
         ),
         (

@@ -2,6 +2,7 @@
 //! acquisition, protection activation, parent policy and the mutation lock.
 use crate::auth::{self, PrincipalRootObjectExpectation, PrincipalRootObjectFileClass};
 use anyhow::{anyhow, Context};
+use elastos_common::held_path::HeldName;
 use elastos_common::localhost::rooted_localhost_fs_path;
 use rand::RngCore;
 use std::{fs::File, io::Read, path::Path};
@@ -561,10 +562,28 @@ impl ObjectStore<'_> {
         }
     }
 
+    /// The regular file itself, reached through held folders. A file outside
+    /// the data folder (a recovery backup) has no such folders to hold.
+    fn open_file(&self) -> anyhow::Result<(File, u64)> {
+        let Ok(relative) = self.path.strip_prefix(self.data_dir) else {
+            return auth::open_principal_root_object_file(self.path);
+        };
+        let failed = || format!("failed to read {:?}", self.path);
+        let file = HeldName::hold(self.data_dir, relative)
+            .and_then(|held| held.open())
+            .with_context(failed)?;
+        let metadata = file.metadata().with_context(failed)?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "principal-root object must be a regular file"
+        );
+        Ok((file, metadata.len()))
+    }
+
     pub(crate) fn read_plaintext(&self) -> anyhow::Result<Vec<u8>> {
         self.guard_read()?;
         let path = self.path;
-        let (mut file, _) = auth::open_principal_root_object_file(path)?;
+        let (mut file, _) = self.open_file()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .with_context(|| format!("failed to read {path:?}"))?;
@@ -593,7 +612,7 @@ impl ObjectStore<'_> {
     fn probe_protected(&self, max_bytes: u64) -> anyhow::Result<Option<ProtectedRead<'_>>> {
         self.guard_read()?;
         let path = self.path;
-        let (mut file, len) = auth::open_principal_root_object_file(path)?;
+        let (mut file, len) = self.open_file()?;
         if len > max_bytes {
             return Err(ProtectedObjectTooLarge.into());
         }
@@ -637,7 +656,7 @@ impl ObjectStore<'_> {
     /// defer full content and authenticity checks to the viewer's open path.
     pub(crate) fn validate_viewer_header(&self) -> anyhow::Result<()> {
         self.guard_read()?;
-        let (mut file, len) = auth::open_principal_root_object_file(self.path)?;
+        let (mut file, len) = self.open_file()?;
         let mut no_whole_reads = 0;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -656,7 +675,7 @@ impl ObjectStore<'_> {
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
         self.guard_read()?;
         let path = self.path;
-        let (mut file, len) = auth::open_principal_root_object_file(path)?;
+        let (mut file, len) = self.open_file()?;
         let mut no_whole_reads = 0;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -688,7 +707,7 @@ impl ObjectStore<'_> {
                 ),
             )
         };
-        let (file, len) = auth::open_principal_root_object_file(path)?;
+        let (file, len) = self.open_file()?;
         if len > auth::MAX_MIGRATION_OBJECT_BYTES {
             return Err(too_large());
         }
@@ -793,19 +812,26 @@ impl ProtectedRead<'_> {
 }
 
 impl ObjectWrite<'_> {
-    pub(crate) fn create(self) -> anyhow::Result<()> {
+    fn hold(&self) -> anyhow::Result<HeldName> {
         self.store.guard_path()?;
-        let path = self.store.path;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        auth::write_owner_only_new_file(path, &self.bytes)?;
-        crate::auth_state_files::sync_parent_directory(path)
+        let relative = self.store.path.strip_prefix(self.store.data_dir)?;
+        Ok(HeldName::hold_making_folders(
+            self.store.data_dir,
+            relative,
+        )?)
+    }
+
+    pub(crate) fn create(self) -> anyhow::Result<()> {
+        Ok(self.hold()?.create_file(&self.bytes)?)
     }
 
     pub(crate) fn replace(self) -> anyhow::Result<()> {
-        self.store.guard_path()?;
-        auth::atomic_write(self.store.path, &self.bytes)
+        let held = self.hold()?;
+        held.replace_file(&self.bytes, || {
+            #[cfg(all(test, unix))]
+            auth::run_object_commit_test_hook(self.store.path);
+        })?;
+        Ok(())
     }
 }
 

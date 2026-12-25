@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -198,7 +198,7 @@ pub fn acquire_host_process_lock(
     addr: &str,
 ) -> anyhow::Result<FileLock> {
     // Managed serve shares the gateway executable. The gateway alone owns
-    // the installation journal and provider copies. Take the child host lock
+    // the installation journal and the copies under its root. Take the child host lock
     // before any slot lock. Both attempts are nonblocking.
     let child = role == "serve" && crate::runtime_control::is_managed_child_root(data_dir);
     if !child && !matches!(role, "update" | "update-recovery") {
@@ -206,9 +206,17 @@ pub fn acquire_host_process_lock(
     }
     let lock = acquire_host_process_lock_inner(data_dir, role, addr)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if !child {
-        if let Err(reason) = elastos_runtime::provider::recover_verified_copies(data_dir) {
-            tracing::warn!("provider copy recovery skipped: {reason}");
+    {
+        // A managed Runtime keeps its copies under its own root. It clears what
+        // its last run left there, and so does the Home that starts it.
+        let mut roots = vec![data_dir.to_path_buf()];
+        if !child {
+            roots.extend(crate::runtime_control::managed_child_data_dirs(data_dir));
+        }
+        for root in roots {
+            if let Err(reason) = elastos_runtime::provider::recover_verified_copies(&root) {
+                tracing::warn!("provider copy recovery skipped: {reason}");
+            }
         }
     }
     if let Err(reason) = crate::enclave::recover_abandoned_enclaves(data_dir) {
@@ -302,6 +310,8 @@ fn write_host_process_meta(mut file: &fs::File, meta: &HostProcessMeta) -> anyho
 }
 
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    crate::update_controller::leave_old_place(data_dir)?;
     crate::install_transaction::authorize_running_host_start(data_dir)
 }
 
@@ -567,22 +577,11 @@ fn metadata_stamp(path: &Path) -> anyhow::Result<BinaryFileStamp> {
 }
 
 fn sha256_file_streaming(path: &Path) -> anyhow::Result<BinarySnapshot> {
-    use sha2::Digest as _;
-
     let mut file = fs::File::open(path)?;
     let stamp = metadata_stamp_from_file(&file)?;
-    let mut sha = sha2::Sha256::new();
-    let mut buf = [0_u8; 16 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        sha.update(&buf[..read]);
-    }
     Ok(BinarySnapshot {
         stamp,
-        sha256: hex::encode(sha.finalize()),
+        sha256: crate::running_executable::sha256_of_all(&mut file)?,
     })
 }
 
@@ -849,6 +848,31 @@ mod tests {
         assert!(copy.exists(), "SIGKILL leaves the copy for recovery");
         let _lock = acquire_host_process_lock(home.path(), "serve", "fixture").unwrap();
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    /// Apps run in the managed Runtime, which keeps its copies under its own
+    /// root. Home's next start clears that root too, before any app is opened.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn home_start_removes_the_copies_its_crashed_managed_runtime_left() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().canonicalize().unwrap();
+        let child = crate::runtime_control::managed_child_data_dirs(&data);
+        assert!(child.is_empty(), "none yet");
+        let (_, child) = crate::runtime_control::managed_runtime_data_dirs(&data).remove(0);
+        let root = child.join("provider-copies");
+        let left = root.join("elastos-provider-ABC123");
+        fs::create_dir_all(&left).unwrap();
+        for private in [&child, &root, &left] {
+            fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let marker = left.join(".copy-live.lock");
+        fs::write(&marker, b"").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let _lock = acquire_host_process_lock(&data, "gateway", "fixture").unwrap();
+        assert!(!left.exists() && root.exists());
     }
 
     #[cfg(target_os = "macos")]

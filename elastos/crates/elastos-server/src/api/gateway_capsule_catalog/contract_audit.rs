@@ -1174,8 +1174,8 @@ mod tests {
     #[tokio::test]
     async fn audit_fails_unresolved_capsule_requirements() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_components(data_dir.path(), &["archive-manager"]);
-        install_manifest(data_dir.path(), "archive-manager");
+        write_components(data_dir.path(), &["library"]);
+        install_manifest(data_dir.path(), "library");
 
         let report = capsule_contract_audit_summary(&gateway_state(
             data_dir.path(),

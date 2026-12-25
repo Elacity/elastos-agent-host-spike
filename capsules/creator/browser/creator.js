@@ -1,3 +1,4 @@
+import "./yes-no-sheet.js?v=yes-no-sheet-1";
 // Creator — uploads a file through the Library transport, protects it, and
 // lists copies at a price, in one flow.
 //
@@ -970,7 +971,7 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     const row = doc.createElement("li");
     const line = doc.createElement("p");
     line.className = "unfinished-line";
-    line.textContent = item.line;
+    line.textContent = elastosSheet.clean(item.line);
     row.append(line);
     if (item.termsText) {
       const terms = doc.createElement("p");

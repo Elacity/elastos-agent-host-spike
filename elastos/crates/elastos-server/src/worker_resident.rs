@@ -427,7 +427,9 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
             Some(pump) => (std::mem::take(&mut pump.frame), pump.written),
             None => (Vec::new(), 0),
         };
-        // A stop that waits goes next. A worker that ended is still read.
+        // A Stop that waits for its turn goes before more reading and before an
+        // answer to the app. Once it is sent, or the app ends in the same turn,
+        // the worker's end is read.
         let held = live && stop_at.is_some();
         let into = (!eof && !held).then(|| &mut buf[pos..]);
         let from = (!out.is_empty() && !held).then(|| &out[written..]);

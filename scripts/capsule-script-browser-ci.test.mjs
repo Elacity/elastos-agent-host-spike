@@ -9,8 +9,8 @@ const agents = workflow.split('\n  test-elastos-agents:\n')[1].split('\n  test-c
 // Named steps of this fork select on purpose, beside the shared workspace build:
 // the elastos-server lib-test pre-build (memory: it builds alone, then is reused) and the
 // B4-R rows run by exact name. Every other Cargo test in the job reuses the workspace build.
-// The prototype-agents feature suite and the custody suite with product-bundle off run in
-// test-elastos-agents.
+// test-elastos-agents runs the other half of the elastos-server suite, which is the same test
+// program, and the custody suite with product-bundle off. One list gives each test to one job.
 const PREBUILD = 'build the elastos-server lib-test alone';
 // Before that pre-build, whose one rustc peaks at 14.5 GB of the runner's 16 GB, swap goes on
 // and a 12 GB cgroup with swap allowed takes the sccache daemon; each compile step joins it.
@@ -19,14 +19,15 @@ const REMOVE = 'remove the lib-test swap';
 const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
 // In the merge queue the script repeats a failed test once, alone. Elsewhere it only starts the command.
 const REPEAT = 'python3 -I ../scripts/repeat-failed-test.py ';
+const HALVES = 'bash ../scripts/server-suite-halves.sh';
+const WORKSPACE = `${REPEAT}cargo test --workspace --no-fail-fast -- $(${HALVES} skips)`;
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
-  'cargo test': `${REPEAT}cargo test --workspace --no-fail-fast`,
+  'cargo test': WORKSPACE,
 };
 const AGENTS_CAPPED = {
-  'build the programs of the two-Home test':
-    'cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker',
-  'cargo test with prototype-agents': `${REPEAT}cargo test --locked -p elastos-server --lib --features prototype-agents`,
+  'cargo test with prototype-agents':
+    `${REPEAT}cargo test --locked -p elastos-server --lib --features prototype-agents -- $(${HALVES} names)`,
 };
 const separateSelections = [
   PREBUILD,
@@ -61,10 +62,10 @@ function assertCapStep(source, { daemon }) {
   ];
   let last = -1;
   for (const command of [
-    'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL',
+    'bash scripts/ci-free-disk.sh 60\n',
     'if test -e /ci-swapfile || test -L /ci-swapfile; then',
     'exit 0',
-    'elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \\',
+    'elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \\',
     '&& sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then',
     'echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"',
     'sudo swapoff /ci-swapfile 2>/dev/null || true',
@@ -114,6 +115,7 @@ function assertReports(source, names) {
       'for f in memory.peak memory.swap.peak; do',
       'cat "$cg/memory.events" "$cg/memory.swap.events"',
       "grep -E '^(zswap|zswapped|zswpout|zswpin) ' \"$cg/memory.stat\"",
+      'bash scripts/ci-swap-room.sh "$cg"',
     ]) {
       assert.ok(reportLive.includes(command), `${name} runs ${command}`);
     }
@@ -159,7 +161,7 @@ function assertWorkspaceSelection(source) {
 test('capsule browser CI and recipe reuse the workspace test build', () => {
   assertWorkspaceSelection(shared);
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf(`\n          ${REPEAT}cargo test --workspace --no-fail-fast\n`);
+  const unit = job.indexOf(`\n          ${WORKSPACE}\n`);
   const install = job.indexOf('- name: install content boundary browser fixture');
   const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
@@ -176,7 +178,7 @@ test('only the two named separate selections leave the shared build', () => {
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
   assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${REPEAT}cargo test --workspace --no-fail-fast\n`),
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${WORKSPACE}\n`),
     'the pre-build runs before the workspace step');
   assertMemoryCap(job);
   assertSwapRemoval(job);
@@ -202,6 +204,17 @@ test('only the two named separate selections leave the shared build', () => {
   const renamed = job.replace('name: B4-R named localhost decision tests\n', 'name: another feature suite\n');
   assert.notEqual(renamed, job);
   assert.throws(() => assertWorkspaceSelection(withoutSeparate(renamed)), /reuse the workspace feature graph/);
+});
+
+test('every elastos-server test runs in one of the two jobs, and the lists are compared', () => {
+  const list = stepsNamed(job, 'list workspace tests');
+  assert.equal(list.length, 1);
+  assert.match(list[0], /\n {10}set -euo pipefail\n(?: {10}#[^\n]*\n)* {10}bash \.\.\/scripts\/server-suite-halves\.sh check \| tee -a "\$\{GITHUB_STEP_SUMMARY\}"/);
+  assert.doesNotMatch(commands(list[0]), /\n        (?:if|continue-on-error):/, 'the comparison always runs, and its failure counts');
+  // Outside these three calls no step of either job leaves a test out.
+  const calls = [...commands(job + agents).matchAll(/server-suite-halves\.sh (\w+)/g)].map(match => match[1]);
+  assert.deepEqual(calls.sort(), ['check', 'names', 'skips']);
+  assert.doesNotMatch(commands(job + agents), /--skip|--exclude/);
 });
 
 test('the feature suites run in a job of their own, inside the same memory cap', () => {

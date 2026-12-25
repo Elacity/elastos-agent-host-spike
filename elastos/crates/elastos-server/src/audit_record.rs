@@ -32,7 +32,7 @@ const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
 /// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
 /// Only a deliberate change here can take a file out of the review.
-const REVIEWED: &str = "7be2358b5d9f815f11d557d946858ff7a9e3eb46cf7e93161be10723480c8031";
+const REVIEWED: &str = "11acb04996c4412d770dc06ac3f1383e8e4c07e74c360a3481dd3d020b2be540";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -656,6 +656,7 @@ fn coverage(
          server/src/agent_admission server/src/runtime.rs server/src/loader_census
          server/src/app_catalog server/src/app_install server/src/third_party_install
          server/src/marketplace_capsule server/src/carrier_bundle_transfer
+         server/src/connection_module server/src/carrier_module server/src/api/gateway_home_connection
          server/src/api/gateway_marketplace_capsules",
         "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
          compute/src/providers/component/worker.rs server/src/server_infra

@@ -107,7 +107,7 @@ async fn yield_until_cleanup_obligation_count(state: &GatewayState, expected: us
 // The outer 600s real guard allows registry waits longer than two minutes.
 const MANUAL_TEST_CLOCK_HANG_GUARD: Duration = Duration::from_secs(600);
 
-async fn with_manual_test_clock(test: impl std::future::Future<Output = ()>) {
+pub(super) async fn with_manual_test_clock(test: impl std::future::Future<Output = ()>) {
     with_manual_test_clock_guarded(MANUAL_TEST_CLOCK_HANG_GUARD, test).await;
 }
 

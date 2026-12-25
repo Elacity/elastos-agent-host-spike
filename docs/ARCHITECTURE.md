@@ -16,9 +16,8 @@ Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
 Providers run as native operating-system processes with the Runtime user's
 rights. The did, wallet and model providers are confined as SECURITY.md states.
 The others are not. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+also runs as a native host process. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
 Passkeys and added wallets control sign-in; passkeys approve changes. Stored data
@@ -82,9 +81,9 @@ full boundary. See [CARRIER.md](CARRIER.md) and
 [BROWSER_CAPSULE.md](BROWSER_CAPSULE.md) for their concrete contracts.
 
 This is the implemented contract shape, not a claim that every product App has
-migrated substrates. In the current source, the Component runner is exercised
-by a conformance fixture and authoring template; all shipped first-party UI Apps
-remain `elastos.runtime-projection/v1` web projections.
+migrated substrates. In the current source, Documents and Archive are Components
+with typed frames; the other shipped first-party UI Apps remain
+`elastos.runtime-projection/v1` web projections.
 
 A verified signed collaboration-network profile supplies the Runtime's bounded
 bootstrap peers and authenticates the content-addressed default-conversation
@@ -248,6 +247,15 @@ shell projections. A shell role is descriptive; it grants no authority.
 Runtime admits installed identities and checks each requested effect. See
 [HOME_SHELL_HOST_CONTRACT.md](HOME_SHELL_HOST_CONTRACT.md) for the current
 identity, lifecycle, and intent contract.
+
+`elastos home --browser` puts a process of its own before Home. The browser front
+(`elastos-server/src/api/browser_front.rs`) accepts the browser's connections,
+reads its requests and passes a clean copy of each to Home over a private
+socket. It holds no key, and the operating system lets it open no file, start no
+program and reach nothing but that socket. Home answers only this child and
+makes every decision. Home still holds the keys beside the code of all pages,
+and what a browser sends, such as a session's cookie, passes through the front.
+The operators' commands `elastos gateway` and `elastos serve` keep one process.
 
 Interaction equality is part of the same rule: a visible human action and an
 agent request must reach the same capability-scoped Runtime operation.

@@ -386,6 +386,350 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     recovery_kit_touch(&heavy, &object_bin).await;
 }
 
+/// A link leads neither helper out of the place that a request names: not into
+/// Home's own files and not into another person's. The link itself can go, and
+/// what it leads to stays. Both real programs run inside their fences.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn a_link_leads_no_helper_out_of_the_place_a_request_names() {
+    use base64::Engine as _;
+    use std::os::unix::fs::symlink;
+    let heavy = crate::test_support::enter_heavy_test().await;
+
+    let (hold, data) = helper_data_root();
+    std::fs::create_dir_all(data.join("ElastOS/System")).unwrap();
+    std::fs::write(data.join("ElastOS/System/state.json"), b"home state").unwrap();
+    std::fs::create_dir_all(data.join("Public/pages")).unwrap();
+    std::fs::write(data.join("Public/pages/mine.txt"), b"mine").unwrap();
+    symlink("../ElastOS/System", data.join("Public/way")).unwrap();
+    symlink(
+        "../ElastOS/System/state.json",
+        data.join("Local/state.json"),
+    )
+    .unwrap();
+    symlink("pages", data.join("Public/short")).unwrap();
+    let confined = spawn_confined_for_test(
+        &heavy,
+        std::slice::from_ref(&hold),
+        "localhost-provider",
+        &helper_authority(),
+        &pinned_helper(&provider_binary("localhost-provider"), &data),
+        &data,
+        elastos_runtime::provider::BridgeProviderConfig {
+            base_path: data.display().to_string(),
+            allowed_paths: elastos_common::localhost::file_backed_prefixes(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|err| panic!("localhost init failed: {err}"));
+    let bridge = confined.bridge().clone();
+    for path in [
+        "localhost://Public/way/state.json",
+        "localhost://Local/state.json",
+    ] {
+        for request in [
+            serde_json::json!({"op": "read", "path": path}),
+            serde_json::json!({"op": "stat", "path": path}),
+            serde_json::json!({"op": "write", "path": path, "content": [1], "append": false}),
+        ] {
+            let answer = exchange_ok(&bridge, request.clone()).await;
+            assert_eq!(answer["status"], "error", "{request}: {answer}");
+        }
+    }
+    for request in [
+        serde_json::json!({"op": "read", "path": "localhost://Public/short/mine.txt"}),
+        serde_json::json!({"op": "list", "path": "localhost://Public"}),
+        serde_json::json!({"op": "mkdir", "path": "localhost://Public/new/inner", "parents": true}),
+        serde_json::json!({"op": "write", "path": "localhost://Public/new/a", "content": [1], "append": false}),
+        serde_json::json!({"op": "delete", "path": "localhost://Public/new", "recursive": true}),
+        serde_json::json!({"op": "delete", "path": "localhost://Public/way", "recursive": true}),
+    ] {
+        let answer = exchange_ok(&bridge, request.clone()).await;
+        assert_eq!(answer["status"], "ok", "{request}: {answer}");
+    }
+    assert!(!data.join("Public/new").exists());
+    assert!(std::fs::symlink_metadata(data.join("Public/way")).is_err());
+    assert_eq!(
+        std::fs::read(data.join("ElastOS/System/state.json")).unwrap(),
+        b"home state"
+    );
+    bridge.shutdown().await.unwrap();
+
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root_uri = crate::auth::store_test_human_principal(&data, principal).localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let mine = elastos_common::localhost::rooted_localhost_fs_path(&data, &root_uri).unwrap();
+    let theirs = data.join("Users/other/Documents");
+    std::fs::create_dir_all(mine.join(".Trash")).unwrap();
+    std::fs::create_dir_all(mine.join("Documents")).unwrap();
+    std::fs::create_dir_all(theirs.join("album")).unwrap();
+    std::fs::write(theirs.join("note.txt"), b"theirs").unwrap();
+    std::fs::write(theirs.join("album/one"), b"theirs").unwrap();
+    symlink(&theirs, mine.join(".Trash/way")).unwrap();
+    symlink(&theirs, mine.join("Documents/way")).unwrap();
+    symlink(theirs.join("note.txt"), mine.join("Documents/end")).unwrap();
+    let object = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let bridge = object.bridge().clone();
+    let mut archive = tar::Builder::new(Vec::new());
+    for name in ["way/note.txt", "way/album"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append_data(&mut header, name, &b"new"[..]).unwrap();
+    }
+    let archive = base64::engine::general_purpose::STANDARD.encode(archive.into_inner().unwrap());
+    let ask = |mut request: serde_json::Value| {
+        request["principal_id"] = serde_json::json!(principal);
+        // As Home asks: the Runtime finishes what the helper may not do.
+        let home = crate::library::installed_object_provider(bridge.clone(), &data);
+        async move { home.send_raw(&request).await.unwrap() }
+    };
+    let untouched = || {
+        assert_eq!(std::fs::read(theirs.join("note.txt")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(theirs.join("album/one")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 2);
+    };
+    let saved = ask(serde_json::json!({
+        "op": "write", "uri": format!("{root_uri}/Documents/a.tar"), "data": archive,
+    }))
+    .await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    for request in [
+        serde_json::json!({"op": "delete_permanently", "uri": format!("{root_uri}/.Trash/way/note.txt")}),
+        serde_json::json!({"op": "delete_permanently", "uri": format!("{root_uri}/.Trash/way/album")}),
+        serde_json::json!({"op": "mkdir", "parent_uri": format!("{root_uri}/Documents/way"), "name": "new"}),
+        serde_json::json!({"op": "list", "uri": format!("{root_uri}/Documents/way")}),
+        serde_json::json!({"op": "stat", "uri": format!("{root_uri}/Documents/way/note.txt")}),
+        serde_json::json!({"op": "read", "uri": format!("{root_uri}/Documents/end")}),
+        serde_json::json!({
+            "op": "copy", "uri": format!("{root_uri}/Documents/end"),
+            "target_parent_uri": format!("{root_uri}/Pictures"),
+        }),
+        serde_json::json!({"op": "trash", "uri": format!("{root_uri}/Documents/way/album")}),
+        serde_json::json!({
+            "op": "archive_extract_entries",
+            "uri": format!("{root_uri}/Documents/a.tar"),
+            "destination_uri": format!("{root_uri}/Documents"),
+            "entries": ["way/note.txt", "way/album"],
+            "conflict_policy": "replace",
+        }),
+    ] {
+        let answer = ask(request.clone()).await;
+        assert_eq!(answer["status"], "error", "{request}: {answer}");
+        untouched();
+    }
+    // A link is shown as a link, and tells nothing about where it leads.
+    for name in ["way", "end"] {
+        let uri = format!("{root_uri}/Documents/{name}");
+        for op in ["stat", "status"] {
+            let answer = ask(serde_json::json!({"op": op, "uri": uri})).await;
+            assert_eq!(answer["status"], "ok", "{answer}");
+            let text = answer.to_string();
+            assert!(text.contains(r#""kind":"link""#), "{text}");
+            assert!(
+                text.contains(r#""size":0"#) && !text.contains("other"),
+                "{text}"
+            );
+        }
+    }
+    let listed =
+        ask(serde_json::json!({"op": "list", "uri": format!("{root_uri}/Documents")})).await;
+    assert_eq!(listed["status"], "ok", "{listed}");
+    let objects = listed["data"]["objects"].as_array().unwrap();
+    let shown = |name: &str| {
+        let found = objects.iter().find(|object| object["name"] == name);
+        found.unwrap_or_else(|| panic!("{name}: {listed}"))["kind"].clone()
+    };
+    assert_eq!(objects.len(), 3, "{listed}");
+    assert_eq!(
+        [shown("a.tar"), shown("way"), shown("end")],
+        ["file", "link", "link"]
+    );
+    let emptied = ask(serde_json::json!({"op": "empty_trash"})).await;
+    assert_eq!(emptied["status"], "ok", "{emptied}");
+    assert_eq!(emptied["data"]["deleted_count"], 1, "{emptied}");
+    assert!(std::fs::symlink_metadata(mine.join(".Trash/way")).is_err());
+    untouched();
+
+    // A folder takes its links along as they are, to Trash and back. A copy
+    // leaves them out and says how many.
+    let album = mine.join("Documents/album");
+    std::fs::create_dir_all(album.join("inner")).unwrap();
+    symlink("../a.tar", album.join("near")).unwrap();
+    symlink(&theirs, album.join("inner/far")).unwrap();
+    symlink("nowhere", album.join("inner/lost")).unwrap();
+    let photo = format!("{root_uri}/Documents/album/photo.txt");
+    let wrote = ask(serde_json::json!({"op": "write", "uri": photo, "data": "cGhvdG8="})).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let album_uri = format!("{root_uri}/Documents/album");
+    let copied = ask(serde_json::json!({
+        "op": "copy", "uri": album_uri, "target_parent_uri": format!("{root_uri}/Pictures"),
+    }))
+    .await;
+    assert_eq!(copied["status"], "ok", "{copied}");
+    assert_eq!(copied["data"]["links_left_out"], 3, "{copied}");
+    let copy = mine.join("Pictures/album");
+    assert!(copy.join("photo.txt").is_file() && copy.join("inner").is_dir());
+    assert_eq!(std::fs::read_dir(copy.join("inner")).unwrap().count(), 0);
+    let as_they_were = |album: &Path| {
+        let says = |link: &str| std::fs::read_link(album.join(link)).unwrap();
+        assert_eq!(says("near"), Path::new("../a.tar"));
+        assert_eq!(says("inner/far"), theirs);
+        assert_eq!(says("inner/lost"), Path::new("nowhere"));
+    };
+    let trashed = ask(serde_json::json!({"op": "trash", "uri": album_uri})).await;
+    assert_eq!(trashed["status"], "ok", "{trashed}");
+    assert!(!trashed.to_string().contains("_left"), "{trashed}");
+    assert!(std::fs::symlink_metadata(&album).is_err(), "{trashed}");
+    as_they_were(&mine.join(".Trash/album"));
+    let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+    let restored = ask(serde_json::json!({"op": "restore", "uri": in_trash})).await;
+    assert_eq!(restored["status"], "ok", "{restored}");
+    as_they_were(&album);
+    let renamed = ask(serde_json::json!({"op": "rename", "uri": album_uri, "name": "tour"})).await;
+    assert_eq!(renamed["status"], "ok", "{renamed}");
+    as_they_were(&mine.join("Documents/tour"));
+
+    // Home stops after the helper has answered and before the links are placed.
+    // They stay in the old folder, and the restore brings all together again.
+    let tour = format!("{root_uri}/Documents/tour");
+    let request = serde_json::json!({"op": "trash", "uri": tour, "principal_id": principal});
+    let trashed = exchange_ok(&bridge, request.clone()).await;
+    assert_eq!(trashed["status"], "ok", "{trashed}");
+    as_they_were(&mine.join("Documents/tour"));
+    assert!(!mine.join("Documents/tour/photo.txt").exists());
+    let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+    let restored = ask(serde_json::json!({"op": "restore", "uri": in_trash})).await;
+    assert_eq!(restored["status"], "ok", "{restored}");
+    assert_eq!(restored["data"]["object"]["uri"], tour, "{restored}");
+    as_they_were(&mine.join("Documents/tour"));
+    assert!(mine.join("Documents/tour/photo.txt").is_file());
+    assert_eq!(std::fs::read_dir(mine.join(".Trash")).unwrap().count(), 0);
+    // Only what the stop left is joined: another link or a file at the old place,
+    // links with the same names after a finished move, and a folder of links
+    // that meets another folder, each make the restore take another name.
+    let make = |place: &str, links: &[&str]| {
+        for link in links {
+            let link = mine.join(place).join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink("elsewhere", link).unwrap();
+        }
+    };
+    let restore_of = |uri: &str| ask(serde_json::json!({"op": "restore", "uri": uri}));
+    for (case, stop, has_file, at_the_old_place) in [
+        ("another link", true, true, Some("more")),
+        ("a file", true, true, None),
+        ("the same links later", false, true, Some("way")),
+        ("only links", false, false, None),
+    ] {
+        make("Documents/case", &["way", "inner/way"]);
+        if has_file {
+            let wrote = ask(serde_json::json!({
+                "op": "write", "uri": format!("{root_uri}/Documents/case/photo.txt"), "data": "eA==",
+            }));
+            assert_eq!(wrote.await["status"], "ok");
+        }
+        let request = serde_json::json!({
+            "op": "trash", "uri": format!("{root_uri}/Documents/case"), "principal_id": principal,
+        });
+        let trashed = match stop {
+            true => exchange_ok(&bridge, request).await,
+            false => ask(request).await,
+        };
+        assert_eq!(trashed["status"], "ok", "{case}: {trashed}");
+        let old = mine.join("Documents/case");
+        match at_the_old_place {
+            Some(link) => make("Documents/case", &[link]),
+            None => {
+                std::fs::create_dir_all(&old).unwrap();
+                std::fs::write(old.join("other.txt"), b"another").unwrap();
+            }
+        }
+        let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+        let restored = restore_of(in_trash).await;
+        let place = restored["data"]["object"]["uri"].as_str().unwrap();
+        let another = format!("{root_uri}/Documents/case (");
+        assert!(place.starts_with(&another), "{case}: {restored}");
+        assert!(!old.join("photo.txt").exists(), "{case}");
+        let restored = mine.join(place.strip_prefix(&format!("{root_uri}/")).unwrap());
+        assert_eq!(restored.join("photo.txt").is_file(), has_file, "{case}");
+        std::fs::remove_dir_all(&old).unwrap();
+        std::fs::remove_dir_all(restored).unwrap();
+    }
+    // A restore under another name that Home did not finish ends there too.
+    make("Documents/case", &["way"]);
+    let photo = format!("{root_uri}/Documents/case/photo.txt");
+    let wrote = ask(serde_json::json!({"op": "write", "uri": photo, "data": "eA=="})).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let case = format!("{root_uri}/Documents/case");
+    let trashed = ask(serde_json::json!({"op": "trash", "uri": case})).await;
+    let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+    std::fs::create_dir(mine.join("Documents/case")).unwrap();
+    std::fs::write(mine.join("Documents/case/other.txt"), b"another").unwrap();
+    let restore = serde_json::json!({"op": "restore", "uri": in_trash, "principal_id": principal});
+    let first = exchange_ok(&bridge, restore.clone()).await;
+    let second = ask(restore).await;
+    let place = first["data"]["object"]["uri"].as_str().unwrap();
+    assert_eq!(second["data"]["object"]["uri"], place, "{second}");
+    let place = mine.join(place.strip_prefix(&format!("{root_uri}/")).unwrap());
+    assert!(place.join("photo.txt").is_file());
+    assert_eq!(
+        std::fs::read_link(place.join("way")).unwrap(),
+        Path::new("elsewhere")
+    );
+    assert_eq!(std::fs::read_dir(mine.join(".Trash")).unwrap().count(), 0);
+    std::fs::remove_dir_all(place).unwrap();
+    std::fs::remove_dir_all(mine.join("Documents/case")).unwrap();
+    // The same stop during the restore itself: a second restore ends it.
+    let trashed = ask(serde_json::json!({"op": "trash", "uri": tour})).await;
+    let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+    let restore = serde_json::json!({"op": "restore", "uri": in_trash, "principal_id": principal});
+    assert_eq!(exchange_ok(&bridge, restore.clone()).await["status"], "ok");
+    as_they_were(&mine.join(".Trash/tour"));
+    let restored = ask(restore).await;
+    assert_eq!(restored["status"], "ok", "{restored}");
+    as_they_were(&mine.join("Documents/tour"));
+    assert!(mine.join("Documents/tour/photo.txt").is_file());
+    assert_eq!(std::fs::read_dir(mine.join(".Trash")).unwrap().count(), 0);
+
+    // One link alone goes to Trash and away; what it leads to stays.
+    let far = format!("{root_uri}/Documents/tour/inner/far");
+    let trashed = ask(serde_json::json!({"op": "trash", "uri": far})).await;
+    assert_eq!(trashed["data"]["object"]["kind"], "link", "{trashed}");
+    let in_trash = trashed["data"]["object"]["uri"].as_str().unwrap();
+    let gone = ask(serde_json::json!({"op": "delete_permanently", "uri": in_trash})).await;
+    assert_eq!(gone["status"], "ok", "{gone}");
+    assert_eq!(std::fs::read_dir(mine.join(".Trash")).unwrap().count(), 0);
+    untouched();
+
+    // The Trash folder itself may not be a link either.
+    std::fs::remove_dir(mine.join(".Trash")).unwrap();
+    symlink(&theirs, mine.join(".Trash")).unwrap();
+    let emptied = ask(serde_json::json!({"op": "empty_trash"})).await;
+    assert_eq!(emptied["status"], "error", "{emptied}");
+    untouched();
+    bridge.shutdown().await.unwrap();
+}
+
 /// An old data directory has no helper capsule.json. The helpers still start
 /// from the manifest in the binary, and a file that was already there stays
 /// readable with the same mode and owner.
@@ -972,26 +1316,10 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
     .unwrap();
     let capsule = data.join("capsules/documents");
     std::fs::create_dir_all(&capsule).unwrap();
-    std::fs::write(
-        capsule.join("index.html"),
-        "<!doctype html><title>Documents</title>",
-    )
-    .unwrap();
-    std::fs::write(
-        capsule.join("capsule.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema": "elastos.capsule/v1",
-            "name": "documents",
-            "version": "0.1.0",
-            "description": "Documents",
-            "author": "elastos",
-            "role": "viewer",
-            "type": "data",
-            "entrypoint": "index.html"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    // Documents as it ships: a sealed app.
+    let manifest = include_str!("../../../../capsules/documents/capsule.json");
+    std::fs::write(capsule.join("capsule.json"), manifest).unwrap();
+    std::fs::write(capsule.join("documents.component.wasm"), b"\0asm").unwrap();
     std::fs::write(
         data.join("components.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -1159,7 +1487,7 @@ fn argument_is_object(head: &str) -> bool {
 }
 
 /// Release musl helpers, started by `spawn_path_allow` on Linux. The CI step
-/// sets `ELASTOS_MUSL_HELPER_FENCE` and the three binary paths. A normal
+/// sets `ELASTOS_MUSL_HELPER_FENCE` and the five binary paths. A normal
 /// `cargo test` leaves the flag unset and does not look for those binaries.
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -1206,6 +1534,8 @@ async fn musl_release_helpers_start_under_the_fence() {
     let localhost_bin = binary("ELASTOS_MUSL_LOCALHOST");
     let object_bin = binary("ELASTOS_MUSL_OBJECT");
     let chain_bin = binary("ELASTOS_MUSL_CHAIN");
+    let did_bin = binary("ELASTOS_MUSL_DID");
+    let wallet_bin = binary("ELASTOS_MUSL_WALLET");
 
     let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let data = std::fs::canonicalize(home.path()).unwrap();
@@ -1604,6 +1934,89 @@ async fn musl_release_helpers_start_under_the_fence() {
     chain.bridge().shutdown().await.unwrap();
     eprintln!("musl helper fence: object recovery kit");
     recovery_kit_round_trip(&heavy, &object_bin).await;
+
+    // The two helpers with one storage folder of their own. Each reads back what
+    // an earlier run left there, and both write.
+    let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    heavy.keep_until_released([home.clone()]);
+    let data = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = async |component: &str, binary: &Path, storage: &Path, config| {
+        let confined = crate::test_support::on_provider_runtime(
+            elastos_runtime::provider::ProviderBridge::spawn_confined(
+                component,
+                &authority(),
+                &pinned(binary, &data),
+                storage,
+                config,
+            ),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("musl {component} init failed: {err}"));
+        let bridge = confined.bridge().clone();
+        heavy.on_release(async move {
+            bridge.shutdown().await.expect("confined provider cleanup");
+        });
+        confined
+    };
+
+    eprintln!("musl helper fence: did");
+    let did_config = || elastos_runtime::provider::BridgeProviderConfig {
+        base_path: data.display().to_string(),
+        encryption_key: hex::encode(elastos_identity::derive_storage_key(&[7; 32])),
+        extra: serde_json::json!({
+            "signing_seed": hex::encode(elastos_identity::derive_did_seed(&[7; 32])),
+        }),
+        ..Default::default()
+    };
+    let did = start("did-provider", &did_bin, &data.join("did"), did_config()).await;
+    let named = serde_json::json!({"op": "set_nickname", "nickname": "Ada"});
+    let named = exchange(did.bridge(), named).await;
+    assert_eq!(named["status"], "ok", "{named}");
+    did.bridge().shutdown().await.unwrap();
+    let did = start("did-provider", &did_bin, &data.join("did"), did_config()).await;
+    let kept = exchange(did.bridge(), serde_json::json!({"op": "get_nickname"})).await;
+    assert_eq!(
+        kept["data"]["nickname"], "Ada",
+        "the name after a new start: {kept}"
+    );
+    did.bridge().shutdown().await.unwrap();
+
+    eprintln!("musl helper fence: wallet");
+    let storage = data.join("ElastOS/SystemServices/Wallet");
+    for folder in ["ElastOS", "ElastOS/SystemServices"] {
+        std::fs::create_dir(data.join(folder)).unwrap();
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(data.join(folder), private).unwrap();
+    }
+    let wallet_config = || elastos_runtime::provider::BridgeProviderConfig {
+        base_path: data.display().to_string(),
+        ..Default::default()
+    };
+    let wallet = start("wallet-provider", &wallet_bin, &storage, wallet_config()).await;
+    let status = exchange(wallet.bridge(), serde_json::json!({"op": "status"})).await;
+    assert_eq!(status["status"], "ok", "{status}");
+    wallet.bridge().shutdown().await.unwrap();
+    // A question from before version 2 waits in the store. The next start reads
+    // it, refuses it and puts the new store in the old one's place.
+    let store = storage.join("wallet-state.json");
+    let waiting = serde_json::json!({"approval_requests": [{
+        "schema": "elastos.wallet.approval_request/v1", "request_id": "old", "kind": "approval",
+        "status": "pending", "principal_id": "person:local:ada", "account_id": "account",
+        "proof_binding_id": "proof", "chain_namespace": "eip155:20", "address": "0x01",
+        "intent": "transaction_intent", "requested_by_actor": "wallet", "resource": "wallet",
+        "reason": "test", "payload": {}, "payload_hash": "00", "created_at": 1,
+        "expires_at": 4_102_444_800_u64,
+    }]});
+    std::fs::write(&store, waiting.to_string()).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let wallet = start("wallet-provider", &wallet_bin, &storage, wallet_config()).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(
+        saved["approval_requests"][0]["status"], "rejected",
+        "the store after a new start: {saved}"
+    );
+    wallet.bridge().shutdown().await.unwrap();
     eprintln!("musl helper fence: started");
 }
 

@@ -1694,6 +1694,7 @@ async fn a_stopped_plan_is_not_minted() {
         guest: None,
         requested: std::sync::atomic::AtomicBool::new(true),
         cancelled: std::sync::atomic::AtomicBool::new(false),
+        ..Default::default()
     });
     let step = json!({"scheme": "localhost", "operation": "read", "request": {"path": "note"}});
     let ctx = crate::resource_bridge::BridgeContext {
@@ -2608,6 +2609,31 @@ fn account_removal(data: &Path, token: &str, target: &str) -> (String, String) {
     (step_up, body)
 }
 
+/// An admin makes the account behind `target` an admin, with the passkey.
+async fn make_admin(addr: &str, data: &Path, token: &str, target: &str) -> (u16, String) {
+    let proof = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        data,
+        token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.promote",
+        &json!({ "proof_binding_id": target }),
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{addr}/api/auth/passkeys/{target}/promote-admin"
+        ))
+        .header("host", addr)
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .header("x-elastos-step-up-token", proof)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
 /// Sends an account removal `account_removal` prepared. Answers the status,
 /// whether a cookie was set, and the body.
 async fn post_account_removal(
@@ -3222,6 +3248,32 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
         })
         .expect("the pending plan");
     assert_eq!(stored["status"], "pending");
+}
+
+/// An agent that does not end keeps its Runtime and the context of its plan on
+/// record. A Home that ends lets go of both.
+#[tokio::test]
+async fn a_home_that_ends_keeps_nothing_of_an_agent_that_did_not_end() {
+    let home = Home::open();
+    let storage = home.data.join("not-ended");
+    std::fs::create_dir_all(&storage).unwrap();
+    let storage = elastos_storage::providers::LocalFSProvider::new(storage);
+    let runtime = Arc::new(crate::runtime::Runtime::new(
+        Arc::new(storage.await.unwrap()),
+        Arc::new(IdleCompute),
+    ));
+    crate::api::agent_plane::plant_retiring_runtime(&home.data, Arc::clone(&runtime));
+    let (agent, capsule, session) = ("agent:requester", "capsule:agent-host", "session:agent-1");
+    let bridge = crate::resource_bridge::tests::plan_wait_bridge_for_test(
+        &home.data, agent, capsule, session,
+    );
+    let step = serde_json::json!({"scheme": "availability", "operation": "status", "request": {}});
+    let plan = "plan:not-ended";
+    crate::resource_bridge::retain_agent_plan_dispatch_authority(plan, &home.owner, &bridge, &step)
+        .unwrap();
+    super::super::gateway_agents::finish_gateway_stop(&home.data).await;
+    assert_eq!(Arc::strong_count(&runtime), 1);
+    assert!(!crate::resource_bridge::agent_plan_authority_is_held(plan));
 }
 
 fn passkey_context(auth: &super::TestPasskeyAuthority) -> HomeLaunchTokenContext {
@@ -6715,14 +6767,11 @@ async fn a_failed_stop_is_not_retried_against_a_later_run() {
     assert_ne!(status, 200, "{body}");
     crate::api::agent_plane::clear_task_fault(&home.data);
     assert_eq!(stopped_rows(&home.data)[0].result, "failed");
-    let (status, body) = home_http(
+    let (status, body) = make_admin(
         &gateway.addr,
+        &home.data,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!(
-            "/api/auth/passkeys/{}/promote-admin",
-            owner.proof_binding_id
-        ),
+        &owner.proof_binding_id,
     )
     .await;
     assert_eq!(status, 200, "{body}");

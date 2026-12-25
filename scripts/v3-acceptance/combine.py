@@ -7,6 +7,7 @@
 run") and never counts as a pass. A pass counts only from a run of what a release ships (V3_BUILD=shipped) that
 started Home as a person does (V3_START=home). Any other pass reads "quick only", and the row says why. For a check
 of run.TWO_HOMES a second Home may use the gateway; the last lines name these checks and what stays unproven.
+A journey (run.JOURNEYS) is never better than its worst step; the last lines name every step that does not pass.
 A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
 person does; the last lines say which half proves what.
 
@@ -15,6 +16,12 @@ counts, so nobody can repeat a run until it passes. One exception: NO RESULT for
 port was taken before the start, a public service was down, a test tool was missing) is set aside when a run of the
 same commit passed as above. The check's row names every such run. A hang, a time-out, a crash or a program that was
 left running is never set aside.
+
+A run may be divided into parts that several machines make at the same time (run.PARTS). Give all of them. The last lines
+name a part that has no result, with its paths that no other result of that system tried either (a quick one does not
+stand in for a shipped one); when nothing of a part is left, it is not named. All parts of one system must have tried the
+same programs: parts of two runs that are both whole may stand beside each other, but a part of one never fills a gap in
+the other.
 
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
@@ -79,6 +86,13 @@ def inspect(path, result):
         refuse(f"does not say what was tested ({result['commit']})")
     if not re.fullmatch(r"[0-9a-f]{64}", result.get("program_sha256") or ""):
         refuse("does not say which program was tested")
+    if not re.fullmatch(r"[0-9a-f]{64}", result.get("programs_sha256") or ""):
+        refuse("does not say which programs lay beside it")
+    part = result.get("part")
+    if part is not None and (not isinstance(part, dict) or part not in [
+            {"number": number, "of": len(run.PARTS)} for number in run.PARTS] or
+            any(row["ran"] and row["path"] not in run.PARTS[part["number"]] for row in result["rows"])):
+        refuse("does not say truly which part of a divided run it is")
 
     def told(start):
         """Whether a row or a half says how its Homes were started, in words that fit this run."""
@@ -100,10 +114,19 @@ def inspect(path, result):
         if row["ran"] not in (True, False) or (row.get("test_file") or row["state"] == "PASS") and \
                 not re.fullmatch(own, row.get("test_file") or ""):
             refuse(f"says that {row['check']} was tested by {row.get('test_file')}, not by a test of its path")
+        if row["ran"] and not (isinstance(row.get("helpers"), dict) and all(
+                name.startswith("scripts/") and ".." not in name and re.fullmatch(r"[0-9a-f]{64}", sha256 or "")
+                for name, sha256 in row["helpers"].items())):
+            refuse(f"does not say which helper files the test of {row['check']} used")
+        if row["state"] == "PASS" and SHARED not in (row.get("helpers") or {}):
+            refuse(f"does not say which helper files the test of {row['check']} used: every test uses {SHARED}")
         kinds = row.get("outside")
         if kinds is not None and (row["state"] != "NO RESULT" or not isinstance(kinds, list) or not kinds or
                                   not set(kinds) <= set(run.OUTSIDE)):
             refuse(f"gives a reason outside Home for {row['check']} that nobody knows")
+        if kinds and any(isinstance(half, dict) and half.get("state") not in ("PASS", "NO RESULT")
+                         for half in (row.get("halves") or {}).values()):
+            refuse(f"would set {row['check']} aside although one half of it found something out")
         # Both halves or no result at all, and never a better word than the worse one of them.
         halves, two = row.get("halves"), row["ran"] and row["check"] in run.HALVES
         if two and (not isinstance(halves, dict) or set(halves) != {row["check"], run.HALVES[row["check"]][0]} or
@@ -113,11 +136,40 @@ def inspect(path, result):
                     ORDER.index(row["state"]) > min(ORDER.index(half["state"]) for half in halves.values())) or \
                 halves and not two:
             refuse(f"does not say truly how the two halves of {row['check']} ended")
+        # A journey names each of its steps, and is never better than the worst one.
+        steps, many = row.get("steps"), row["ran"] and row["check"] in run.JOURNEYS
+        if many and (not isinstance(steps, dict) or set(steps) != set(run.JOURNEYS[row["check"]]) or
+                     not set(steps.values()) <= set(ORDER) or
+                     ORDER.index(row["state"]) > min(map(ORDER.index, steps.values()))) or steps and not many:
+            refuse(f"does not say truly how the steps of {row['check']} ended")
     passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
     if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
         refuse("has a PASS that its own runner did not count")
 
 
+def gaps_of(results):
+    """{system: {part without a result: its paths that nobody tried}} of the divided runs. Parts are one run only with the same
+    programs, the same build and the same start. Beside parts of another run nothing may be missing: together two runs with
+    gaps look whole. Another result tried a path as well when it can close a check, or has the build and start of the parts."""
+    runs, tried, gaps = {}, {}, {}
+    for result in results:
+        tried.setdefault((SYSTEMS[result["platform"]], result["build"], result["start"]), set()).update(
+            row["path"] for row in result["rows"] if row["ran"])
+        if result.get("part"):
+            of = tuple(result[name] for name in ("program_sha256", "programs_sha256", "build", "start"))
+            runs.setdefault(SYSTEMS[result["platform"]], {}).setdefault(of, set()).add(result["part"]["number"])
+    for system, made in runs.items():
+        if len(made) > 1 and any(there != set(run.PARTS) for there in made.values()):
+            raise SystemExit(f"refused: the parts from {system} are not one run, with the same programs, build and start: " + " and ".join(sorted(
+                f"{', '.join(map(str, sorted(there)))} with programs {of[1][:12]}, {of[2]}, {of[3]}" for of, there in made.items())))
+        there = tried.get((system, "shipped", "home"), set()).union(*(tried[system, of[2], of[3]] for of in made))
+        left = {part: [path for path in paths if path not in there] for part, paths in run.PARTS.items()
+                if part not in set.union(*made.values())}
+        gaps[system] = {part: paths for part, paths in left.items() if paths}
+    return gaps
+
+
+SHARED = "scripts/v3-acceptance/v3home.py"
 GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "elastos/perf-budgets.json"
 HELPER = "elastos-component-worker"
 
@@ -148,8 +200,11 @@ def perf(receipts, commit):
         if machine not in found or receipt["source"] != source or not all(limits.values()) or \
                 not {BROWSER, BUDGETS} <= set(measured_by) or \
                 not all(same(commit, path, sha256) for path, sha256 in measured_by.items()) or \
-                not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt.get("runtime_sha256") or ""):
-            found.get(machine, []).append("NO RESULT")  # measured, but not this commit with its own gate
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt.get("runtime_sha256") or "") or \
+                receipt.get("build") != "shipped" or receipt.get("start") != "home" or \
+                any(row.get("start") != "home" for row in rounds):
+            # Measured, but not this commit with its own gate, or not what a person gets.
+            found.get(machine, []).append("NO RESULT")
             continue
         read = {"package": list(receipt["packages"].values()),
                 "open": [row.get("open_ms") for row in rounds],
@@ -187,6 +242,7 @@ def main(argv=None):
     if len(commits) != 1:
         raise SystemExit(f"refused: these results are for different commits: {', '.join(sorted(commits))}")
     commit = commits.pop()
+    absent = {system: parts for system, parts in gaps_of(results).items() if parts}
     # Every check is in the table, also one that no result names.
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
     seen["PERF-1"], second, reasons, unknown, found = {}, {}, {}, [], {}
@@ -198,9 +254,12 @@ def main(argv=None):
                 # The same test on every system, and a shared one must be the file beside this script.
                 files, _ = run.test_files(row["path"], run.HERE, Path("/nowhere"))
                 known = [run.digest(files[0])] if len(files) == 1 else []
+                # A test that ended early used fewer files than one that passed, but never another version of one.
+                used = dict(row["helpers"], test=row["test_sha256"])
                 if row["test"] == "shared" and row["test_sha256"] not in known or \
-                        tests.setdefault(row["check"], row["test_sha256"]) != row["test_sha256"]:
-                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test; run it again")
+                        any(tests.setdefault((row["check"], name), sha256) != sha256 for name, sha256 in used.items()):
+                    raise SystemExit(f"refused: {row['check']} was tested by another version of its test or of a helper "
+                                     "file; run it again")
             states = seen[row["check"]]
             if row["ran"]:
                 as_a_person = result["start"] == "home" and (
@@ -222,8 +281,11 @@ def main(argv=None):
     runner = all(same(commit, f"scripts/{name}", run.digest(run.HERE.parent / name)) for name in (
         "v3-acceptance/run.py", "v3-acceptance/v3home.py", "v3-acceptance/combine.py",
         "v3-installed-binary-acceptance.sh"))
-    ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
-            for result in results for row in result["rows"] if row["ran"]}
+    # What a test asks is also in its helper files, so those must be the commit's own as well.
+    ours = {}
+    for row in (row for result in results for row in result["rows"] if row["ran"]):
+        ours[row["check"]] = ours.get(row["check"], True) and same(commit, row["test_file"], row["test_sha256"]) and \
+            all(same(commit, name, sha256) for name, sha256 in row["helpers"].items())
     seen["PERF-1"], notes = perf([json.loads(path.read_text()) for path in options.perf], commit)
     ours["PERF-1"] = True  # perf() compares it with the commit itself
     rows = []
@@ -242,7 +304,7 @@ def main(argv=None):
     closed = sorted(row["check"] for row in rows if row["closed"])
     every = sum(row["state"] == "PASS" for row in rows)
     combined = {"schema": "elastos.v3-acceptance-combined/v5", "commit": commit, "newest_on_main": on_main,
-                "closed": closed, "rows": rows}
+                "closed": closed, "parts_without_result": {system: list(parts) for system, parts in absent.items()}, "rows": rows}
     lines = [f"{'check':<10} {'all 3 systems':<16}" + "".join(f"{system:<15}" for system in SYSTEMS.values())]
     for row in rows:
         word = "closed" if row["closed"] else "passes on all 3" if row["state"] == "PASS" else row["state"]
@@ -260,12 +322,21 @@ def main(argv=None):
         lines.append("Not closed although it passes: " + (
             "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
-            "the test that ran is not the one in this commit."))
+            "the test that ran, or a helper file of it, is not the one in this commit."))
+    lines += [f"{system}: part {part} of {len(run.PARTS)} has no result (paths {', '.join(map(str, paths))})."
+              for system, parts in absent.items() for part, paths in parts.items()]
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
     lines += [f"{check}: {what}." for check, (_, what) in run.HALVES.items() if any(
         row["check"] == check and row["ran"] for result in results for row in result["rows"])]
+    for check, steps in run.JOURNEYS.items():
+        told = [(SYSTEMS[result["platform"]], row["steps"]) for result in results for row in result["rows"]
+                if row["check"] == check and row["ran"]]
+        for step, why in steps.items():
+            ended = sorted({f"{ended[step]} on {system}" for system, ended in told if ended[step] != "PASS"})
+            if ended:
+                lines.append(f"{check}, {step}: {', '.join(ended)}{f' ({why})' if why else ''}.")
     lines.append(run.WITHOUT_ROW)
     print("\n".join(lines))
     if options.out:

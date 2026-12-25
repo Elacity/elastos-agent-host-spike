@@ -12,6 +12,7 @@ const VZ_TRANSPORT_AUTHORITY_SCHEMA =
   "elastos.browser.vz-transport-authority/v1";
 const VZ_TRANSPORT_SECRET_SCHEMA =
   "elastos.browser.vz-transport-secret/v1";
+const VZ_LAUNCH_SETTLE_SCHEMA = "elastos.browser.vz-launch-settle/v1";
 const VZ_LAUNCH_SETTLEMENT_SCHEMA =
   "elastos.browser.vz-launch-settlement/v1";
 
@@ -459,7 +460,7 @@ function validateVzTurnAuthority(turn, expiresAtUnixMs) {
   }
 }
 
-function validateVzTransportAuthority(authority) {
+function validateVzTransportAuthority(authority, requireLive = true) {
   if (
     !exactObjectKeys(authority, [
       "schema",
@@ -484,7 +485,7 @@ function validateVzTransportAuthority(authority) {
     authority.bootstrap_vsock_port < 1 ||
     authority.bootstrap_vsock_port > 0xffffffff ||
     !Number.isSafeInteger(authority.expires_at_unix_ms) ||
-    authority.expires_at_unix_ms <= Date.now() ||
+    (requireLive && authority.expires_at_unix_ms <= Date.now()) ||
     authority.expires_at_unix_ms > Date.now() + 24 * 60 * 60 * 1000
   ) {
     throw new Error("invalid or stale Browser VZ transport authority");
@@ -621,6 +622,11 @@ function validateOpenRequest(request) {
   ) {
     throw new Error("remote VZ transport launch binding is invalid");
   }
+  bindLaunch(authority);
+  return launch;
+}
+
+function bindLaunch(authority) {
   launchIdentity = {
     binding_hash: authority.binding_hash,
     generation: authority.generation,
@@ -633,7 +639,6 @@ function validateOpenRequest(request) {
     host: authority.turn.listen_host,
     port: authority.turn.listen_port,
   };
-  return launch;
 }
 
 function cloneForRemote(request, remoteDataDir) {
@@ -883,9 +888,15 @@ async function startLocalTcpToUnixBridge(localUnixPath, effect) {
   return address.port;
 }
 
+// Names the launch in the arguments of a connection that otherwise shows only
+// ports. ssh sends no such variable, because there is none.
+const launchTag = (authority) => `SendEnv=ELASTOS_VZ_${bindingDigest(authority)}`;
+
 function startTcpRemoteForward(localTcpPort, remoteTcpPort, effect) {
   const child = spawnTracked(sshBin, [
     ...sshBaseArgs(),
+    "-o",
+    launchTag(launchIdentity),
     "-N",
     "-R",
     `127.0.0.1:${remoteTcpPort}:127.0.0.1:${localTcpPort}`,
@@ -905,6 +916,8 @@ function startTcpLocalForward(host, port) {
   }
   const child = spawnTracked(sshBin, [
     ...sshBaseArgs(),
+    "-o",
+    launchTag(launchIdentity),
     "-N",
     "-L",
     `${host}:${port}:${host}:${port}`,
@@ -2180,9 +2193,110 @@ async function cleanupAndExit(signal, error = null) {
   process.stderr.write(`${JSON.stringify(settlement)}\n`, () => process.exit(1));
 }
 
+// The places on both computers that belong to one launch.
+function launchPlaces(authority) {
+  const suffix = `bvm-${bindingDigest(authority)}`;
+  return {
+    suffix,
+    socketPaths: boundSocketPaths(authority),
+    localSessionDir: path.join(localRoot, suffix),
+    pidPaths: [
+      path.join(remoteRoot, `relay-${suffix}.pid`),
+      path.join(remoteRoot, `media-relay-${suffix}.pid`),
+      path.join(remoteRoot, `supervisor-${suffix}.pid`),
+    ],
+    relayTcpPorts: [
+      portForSuffix(suffix, "relay"),
+      portForSuffix(`${suffix}-media`, "relay"),
+    ],
+  };
+}
+
+// The connections of an ended launcher live on without it. Each one names its
+// launch by its binding or a file of the launch; a port alone could be another
+// launch's by now.
+async function endLeftConnections(authority, places) {
+  const names = [
+    authority.binding_hash,
+    launchTag(authority),
+    ...places.pidPaths,
+    places.socketPaths.remote_control,
+  ];
+  const left = () => {
+    const list = spawnSync("/bin/ps", ["-axww", "-o", "uid=,pid=,command="], {
+      encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+    });
+    if (list.status !== 0) throw new Error("the process list is unavailable");
+    return list.stdout.split("\n").flatMap((line) => {
+      const [, uid, pid, command] = /^\s*(\d+)\s+(\d+) (.*)$/.exec(line) || [];
+      return command && Number(uid) === process.getuid() && Number(pid) !== process.pid && command.includes(` ${sshHost} `.trimEnd()) &&
+        names.some((name) => command.includes(name)) ? [Number(pid)] : [];
+    });
+  };
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const pids = left();
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      try { process.kill(pid, attempt < 20 ? "SIGTERM" : "SIGKILL"); } catch {}
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("a connection of the ended launch is still open");
+}
+
+// Answers for a launch whose launcher ended without its receipt: ends what it
+// left on both computers, lets the other computer's own program prove its part,
+// and says "terminal" only when every part is proven.
+async function settleEndedLaunch(request) {
+  const authority = validateVzTransportAuthority(request.transport_authority, false);
+  bindLaunch(authority);
+  const places = launchPlaces(authority);
+  const remoteDataDir = resolveRemoteDataDir();
+  const native = path.posix.join(remoteDataDir, "bin/browser-vz-engine-supervisor");
+  for (const effect of Object.keys(launchEffects)) launchEffects[effect] = true;
+  firstEffectOccurred = true;
+  await endLeftConnections(authority, places);
+  const [relayPid, mediaPid, supervisorPid] = places.pidPaths;
+  runSsh(remoteSupervisorCleanupCommand(supervisorPid, authority.binding_hash, native), { timeoutMs: 35_000 });
+  cleanupCommands.push(
+    remoteRelayCleanupCommand(relayPid, authority.egress.runtime_socket_path),
+    remoteRelayCleanupCommand(mediaPid, authority.media.runtime_socket_path),
+  );
+  localCleanupDirs.add(places.socketPaths.local_directory);
+  localCleanupDirs.add(places.localSessionDir);
+  remoteAbsenceChecks.push(...remoteTransportAbsenceChecks(
+    authority, places.socketPaths, places.pidPaths, places.relayTcpPorts,
+  ));
+  const answer = JSON.parse(runSsh([
+    "set -euo pipefail",
+    `export ELASTOS_BROWSER_VM_DATA_DIR=${shellQuote(remoteDataDir)}`,
+    `export ELASTOS_BROWSER_VM_ROOT=${shellQuote(remoteRoot)}`,
+    `export ELASTOS_BROWSER_VM_SOCKET_ROOT=${shellQuote(remoteSocketRoot)}`,
+    `exec ${shellQuote(native)}`,
+  ].join("\n"), {
+    input: `${JSON.stringify({
+      schema: VZ_LAUNCH_SETTLE_SCHEMA,
+      transport_authority: authority,
+      profile: { ...request.profile, disk_path: remoteProfileDiskPath(request.profile, remoteDataDir) },
+    })}\n`,
+    timeoutMs: 40_000,
+  }));
+  const proven = settlementMatchesLaunchIdentity(answer) &&
+    answer.state === "terminal_post_effect_cleanup";
+  routeAbsenceProved = proven;
+  nativeVmAbsenceProved = proven;
+  const absence = await cleanupOwnedResources();
+  return launchSettlement(
+    absenceIsTerminal(absence) ? "terminal_post_effect_cleanup" : "cleanup_pending",
+    "Browser launcher ended before its launch was settled",
+    absence,
+  );
+}
+
 async function main() {
   const request = readOpenRequest();
-  const launch = validateOpenRequest(request);
+  const settle = request.schema === VZ_LAUNCH_SETTLE_SCHEMA;
+  const launch = settle ? null : validateOpenRequest(request);
   sshBin = resolveExecutable(configuredSshBin, "remote VZ SSH client");
   if (!sshHost || /[\r\n\0]/.test(sshHost)) {
     throw new Error("ELASTOS_BROWSER_REMOTE_VZ_SSH must name the configured remote macOS Browser Engine SSH target");
@@ -2199,31 +2313,22 @@ async function main() {
     "ELASTOS_BROWSER_REMOTE_VZ_REMOTE_SOCKET_ROOT",
   );
 
+  if (settle) {
+    const settlement = await settleEndedLaunch(request);
+    process.stdout.write(`${JSON.stringify(settlement)}\n`, () => process.exit(0));
+    return;
+  }
+
   const remoteDataDir = resolveRemoteDataDir();
   const transportAuthority = launch.transport_authority;
   const remoteVmEnv = remoteLaunchTurnProgramEnv();
-  const suffix = `bvm-${bindingDigest(transportAuthority)}`;
-  const socketPaths = boundSocketPaths(transportAuthority);
-  const localSessionDir = path.join(localRoot, suffix);
+  const { suffix, socketPaths, localSessionDir, pidPaths, relayTcpPorts } =
+    launchPlaces(transportAuthority);
   localCleanupDirs.add(localSessionDir);
   const localControlPath = socketPaths.local_control;
   const remoteRelayPath = transportAuthority.egress.runtime_socket_path;
-  const remoteRelayPidPath = path.join(remoteRoot, `relay-${suffix}.pid`);
   const remoteMediaRelayPath = transportAuthority.media.runtime_socket_path;
-  const remoteMediaRelayPidPath = path.join(
-    remoteRoot,
-    `media-relay-${suffix}.pid`,
-  );
-  const remoteSupervisorPidPath = path.join(remoteRoot, `supervisor-${suffix}.pid`);
-  const relayTcpPorts = [
-    portForSuffix(suffix, "relay"),
-    portForSuffix(`${suffix}-media`, "relay"),
-  ];
-  const pidPaths = [
-    remoteRelayPidPath,
-    remoteMediaRelayPidPath,
-    remoteSupervisorPidPath,
-  ];
+  const [remoteRelayPidPath, remoteMediaRelayPidPath, remoteSupervisorPidPath] = pidPaths;
   validateUnixSocketPathBudget(localControlPath, "local control socket path");
   validateUnixSocketPathBudget(remoteRelayPath, "remote relay socket path");
   validateUnixSocketPathBudget(

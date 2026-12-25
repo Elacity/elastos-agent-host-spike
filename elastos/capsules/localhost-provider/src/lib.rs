@@ -405,7 +405,11 @@ mod scan {
 pub use scan::{envelope_version, reads_as_plain_bytes};
 
 pub fn is_plain_localhost_file(path: &Path) -> io::Result<bool> {
-    let mut file = std::fs::File::open(path)?;
+    is_plain_open_file(&mut std::fs::File::open(path)?)
+}
+
+/// The same question for a file that is open already. It moves the file's place.
+pub fn is_plain_open_file(mut file: &mut std::fs::File) -> io::Result<bool> {
     let len = file.metadata()?.len();
     let mut header = [0u8; ENVELOPE_HEADER];
     let n = file.read(&mut header)?;
@@ -437,8 +441,16 @@ pub fn read_plain_localhost_range(
     offset: u64,
     length: Option<u64>,
 ) -> io::Result<Vec<u8>> {
+    read_plain_open_range(std::fs::File::open(path)?, name, offset, length)
+}
+
+pub fn read_plain_open_range(
+    mut file: std::fs::File,
+    name: &str,
+    offset: u64,
+    length: Option<u64>,
+) -> io::Result<Vec<u8>> {
     use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if offset >= len {
         return Ok(Vec::new());
@@ -500,8 +512,17 @@ pub fn read_sealed_localhost_file_bounded(
     name: &str,
     max_bytes: u64,
 ) -> io::Result<Vec<u8>> {
+    read_sealed_open_file(key, std::fs::File::open(path)?, name, max_bytes)
+}
+
+/// The same for a file that is open already and stands at its start.
+pub fn read_sealed_open_file(
+    key: &[u8; 32],
+    mut file: std::fs::File,
+    name: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
     let max_bytes = max_bytes.min(SEALED_READ_HARD_LIMIT);
-    let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len > max_bytes {
         return Err(hard_limit_refusal(name));

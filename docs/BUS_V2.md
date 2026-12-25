@@ -22,17 +22,23 @@ are outside the agreed capsule scope.
 
 ## Versions of the app interface
 
-`elastos/wit-bus-v2/elastos-bus-v2.wit` is the source. An app names it by the
-SHA-256 of the whole file, so every change means that every app is built again.
-The packages under `elastos/wit/packages/` carry their own digests and say the
-same as the source. The file may change until ElastOS 3.0 is released. After
-that release it is frozen: a change gets a new version beside it.
+An app names the packages under `elastos/wit/packages/` that it uses, each by its
+own version and SHA-256, in `wit_interfaces` of its manifest
+(see [Capsule authoring](CAPSULE_AUTHORING.md#the-interfaces-an-app-names)). Home
+gives it exactly those. A change to one package leaves an app that does not name
+it as it is.
+
+`elastos/wit-bus-v2/elastos-bus-v2.wit` is the source; the packages say the same.
+An app can still name that whole file by one SHA-256 (`wit_world_sha256`), and
+then every change to it means that the app is built again. The files may change
+until ElastOS 3.0 is released. After that release they are frozen: a change gets
+a new version beside them.
 
 ## Files and pictures
 
 An app asks for a file with `file-picker-intent`. Home shows the person's own
 files and the person chooses one or cancels. The app gets `file-picked` with a
-grant for that one file, read through `elastos://picker/selection`. It never
+grant for that one file, read through `localhost://picker/selection`. It never
 gets a name, a folder or a path. The right to read ends when it is revoked, when
 the app stops, when the app has been handed 32 newer files, and when the person
 who shared the file signs out.
@@ -75,6 +81,10 @@ name. The field says none until the person allows it in Inbox, again after they
 take it back, and always when they have no Profile. It is never this computer's
 identity, which is `device`. The other WIT details (`type did = string` and the
 refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
+
+In Assistant and in Library an app acts for the person it runs for. A request
+for `localhost://assistant/…` or `localhost://object/…` is shown to that person,
+guest or administrator, and to nobody else.
 
 ## An app's own folder
 
@@ -194,6 +204,10 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | carrier | Messaging service for a person; the Runtime names the sender and picks the verified device | messaging | Message | send next_event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
+| mapped | internal | Home answers its own People app with the person's contacts and requests. The generic provider builder refuses this operation. | people | Read | summary |
+| mapped | internal | Home changes the person's name, contacts and requests, for its own People app. The generic provider builder refuses this operation. | people | Write | profile public refresh request add remove |
+| mapped | internal | Home answers its own Sharing app with what the person shares. The generic provider builder refuses this operation. | services | Read | list |
+| mapped | internal | Home changes what the person shares, for its own Sharing app. The generic provider builder refuses this operation. | services | Write | change |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |

@@ -233,7 +233,7 @@ impl CustodyPair {
     }
 
     async fn use_carrier(&self, invoker: Option<Arc<UnreachableCarrier>>) {
-        let registry = self.owner.inner.registry.clone();
+        let registry = self.owner.inner.registry.held().unwrap();
         match invoker {
             Some(invoker) => registry.set_carrier_invoker(invoker).await,
             None => {

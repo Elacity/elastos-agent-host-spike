@@ -9,6 +9,7 @@ import { assertPhoneDrawer, DRAWER_SETTLE_MS, PHONE_VIEWPORT, setPhoneFormFactor
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const browserRoot = join(repoRoot, "capsules/marketplace/browser");
+let homeMarks = 0;
 const homeNavigationClientPath = join(repoRoot, "capsules/home/browser/home-navigation-client.js");
 const { chromium } = requireProductSmokePlaywright();
 
@@ -648,8 +649,10 @@ async function serveFile(response, pathname) {
 async function serveCapsuleIcon(response, pathname) {
   const match = pathname.match(/^\/apps\/([A-Za-z0-9_.-]+)\/icons\/(icon-(?:32|64|128|256)\.png)$/);
   assert(match, "invalid capsule icon path", { pathname });
-  const path = join(repoRoot, "capsules", match[1], "browser", "icons", match[2]);
-  const body = await readFile(path);
+  // A sealed app has no browser folder and keeps its icons beside its manifest.
+  const app = join(repoRoot, "capsules", match[1]);
+  const body = await readFile(join(app, "browser", "icons", match[2]))
+    .catch(() => readFile(join(app, "icons", match[2])));
   response.writeHead(200, {
     "access-control-allow-origin": "null",
     "content-length": body.length,
@@ -1802,8 +1805,15 @@ async function clickSettledControl(resolveLocator, {
 }
 
 async function readHomeMessages(page) {
+  // Messages arrive in order. When the page's own mark is here, so is all that it sent before.
+  const mark = `smoke-mark-${homeMarks += 1}`;
+  const frame = page.frames().find((entry) => entry.url().includes("/apps/marketplace/"));
+  if (frame) {
+    await frame.evaluate((type) => window.top.postMessage({ type }, "*"), mark);
+    await page.waitForFunction((type) => window.homeMessages.some((entry) => entry.message?.type === type), mark);
+  }
   return page.evaluate(() =>
-    window.homeMessages.map((entry) => ({
+    window.homeMessages.filter((entry) => !String(entry.message?.type).startsWith("smoke-mark-")).map((entry) => ({
       origin: entry.origin,
       type: entry.message?.type || "",
       target: entry.message?.target || "",

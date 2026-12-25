@@ -23,7 +23,7 @@
           "risk": "launch",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://example/view",
+          "resource": "localhost://example/view",
           "operation": "open"
         }
       ]

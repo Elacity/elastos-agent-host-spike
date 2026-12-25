@@ -161,7 +161,7 @@ class PlatformInputTest(unittest.TestCase):
         self.write_json(source_root / "components.json", self.template)
         (source_root / "elastos").mkdir()
         install_shell_source(source_root)
-        (source_root / "elastos/CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.7.1]\n")
+        (source_root / "elastos/CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.7.1]\n- Fixture change.\n")
         source = json.loads((next(iter(self.bundles.values())) / "platform-input.json").read_text())["source"]
         for context in (patch.object(inputs, "SOURCE_ROOT", source_root),
                         patch.object(inputs, "source_identity", return_value=source)):
@@ -1566,6 +1566,15 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         with self.assertRaisesRegex(ValueError, r"no \[0\.7\.1\] section"):
             self.prepare_signing_fixture(fixture)
         self.assertFalse(fixture.output.exists())
+
+    def test_unsigned_handoff_refuses_a_section_that_says_nothing(self):
+        fixture = self.signing_fixture()
+        for notes in ("", "\nIntroduction only.\n", "\n### Known limits\n- A limit.\n"):
+            with self.subTest(notes=notes):
+                (inputs.SOURCE_ROOT / "elastos/CHANGELOG.md").write_text("## [0.7.1]\n" + notes + "\n## [0.7.0]\n- Older.\n")
+                with self.assertRaisesRegex(ValueError, r"\[0\.7\.1\] says nothing"):
+                    self.prepare_signing_fixture(fixture)
+                self.assertFalse(fixture.output.exists())
 
     def test_unsigned_handoff_refuses_changelog_outside_runtime_bounds(self):
         fixture = self.signing_fixture()

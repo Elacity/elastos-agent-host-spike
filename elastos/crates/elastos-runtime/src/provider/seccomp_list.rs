@@ -30,6 +30,12 @@ pub(super) const BASELINE: &str = concat!(
 pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq connect getpid getsockopt readlink recvfrom rt_sigprocmask sendto";
 
 /// The engine accepts Runtime connections and has no outbound socket authority.
+///
+/// An idle engine sits in a wait with a time limit. A stop (SIGSTOP, a tracer)
+/// interrupts it, and after it the kernel goes on with that same wait through
+/// `restart_syscall`, with the arguments it kept. Refused, glibc ends the engine:
+/// "The futex facility returned an unexpected error code." The call has no
+/// arguments, and without an interrupted wait it does nothing.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -38,7 +44,7 @@ pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll
     ),
     test
 ))]
-pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq getpid readlink rt_sigprocmask shutdown";
+pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap restart_syscall rseq getpid readlink rt_sigprocmask shutdown";
 
 /// Names the provider declares, before an unlisted name is dropped.
 ///
@@ -94,7 +100,7 @@ mod tests {
     const MODEL_PROBE_NAMES: &str = "set_tid_address open stat lstat accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
 
     // Normalization: only LAB_BASELINE is subtracted from the crate side. The pin set stays as derived.
-    // `did` has none. A mismatch prints the symmetric difference. The baseline check does not apply that delta.
+    // A mismatch prints the symmetric difference. The baseline check does not apply that delta.
 
     fn pin(path: &str) -> String {
         let spec = format!("d0dd5693:{path}");
@@ -178,8 +184,12 @@ mod tests {
         names
     }
 
-    /// Post-pin calls. Each row names the lab commit that added it. `did` has none.
+    /// Post-pin calls. Each row names the lab commit that added it, or why.
     const LAB_BASELINE: &[(&str, AuditArch, &str, &str)] = &[
+        ("did", AuditArch::X86_64, "lstat", "release musl"),
+        ("did", AuditArch::X86_64, "stat", "release musl"),
+        ("wallet", AuditArch::X86_64, "lstat", "release musl"),
+        ("wallet", AuditArch::X86_64, "stat", "release musl"),
         ("wallet", AuditArch::X86_64, "rename", "51c503fe7"),
         ("wallet", AuditArch::Aarch64, "renameat", "51c503fe7"),
         ("model", AuditArch::X86_64, "rename", "6244ee894+b2451e091"),
@@ -300,7 +310,8 @@ mod tests {
         assert!(!local_x86.contains(&"open"), "open is argument-checked, not unconditional");
         assert!(object_x86.contains(&"stat") && chain_x86.contains(&"lstat"));
         assert!(!chain_arm.contains(&"stat") && !chain_arm.contains(&"lstat"));
-        assert!(!did_x86.contains(&"stat") && !did_x86.contains(&"lstat") && !did_x86.contains(&"open"));
+        assert!(did_x86.contains(&"stat") && did_x86.contains(&"lstat"));
+        assert!(!did_x86.contains(&"open"), "open is argument-checked, not unconditional");
         assert!(local_x86.contains(&"rmdir"));
         assert!(local_x86.contains(&"readlink"), "x86_64 realpath uses syscall readlink");
         assert!(local_x86.contains(&"readlinkat"));

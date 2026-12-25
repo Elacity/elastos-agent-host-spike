@@ -1,5 +1,5 @@
 import {installWalletConnectStorage} from './walletconnect-storage.mjs';
-import {createWalletConnectClient} from './walletconnect-client.mjs';
+import {createWalletConnectClient,walletConnectMessages} from './walletconnect-client.mjs';
 import {connectionView,reduceSummary,mountConnection, captureConnectionPresentation, connectionKey} from './wallet-connection-view.mjs';
 import {windowPresentation, walletConnectView, errorStage, baseActions, signableRequest, connectorId, sameAccount} from './walletconnect-window-state.mjs';
 import {createHomeClipboardClient} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -22,6 +22,7 @@ let connectionPage, homeReadFailed=false;
 const requestOutcomes=new Map();
 let unrecordedHash,proofAccount;
 let dispatchedRequestId;
+let shownError;
 let outcome, activeRequest, selectedId, deadline, qrData, qrControls, currentView, renderKey;
 let showPicker = false, addingAccount = false;
 let copying=false;
@@ -170,7 +171,7 @@ function draw() {
   const now = Math.floor(Date.now()/1000),payment=unresolvedPayment();
   const samePayment=!payment||payment.request_id===activeRequest?.request_id;
   const presentation = windowPresentation({loading:!accountsLoaded || !connectionState && !outcome && !hostEffectInFlight && !homeReadFailed && !launchExpired,connection:connectionState,accounts:linkedAccounts,requests:connectionPage ? [] : requests,busy:hostEffectInFlight && !outcome,
-    phase:currentPhase,checking:currentPhase==='checking',effectPhase,permission:permissionStatus,cleanupPending:connectionState?.permission?.cleanup_pending===true,pending:pendingEffect,ownerNeeded:ownerConsentNeeded,expired:launchExpired,
+    phase:currentPhase,checking:currentPhase==='checking',effectPhase,permission:permissionStatus,cleanupPending:connectionState?.permission?.cleanup_pending===true,updateFinishing:connectionState?.permission?.update_finishing===true,pending:pendingEffect,ownerNeeded:ownerConsentNeeded,expired:launchExpired,
     outcome:!samePayment?requestOutcomes.get(payment.request_id)?.outcome:homeReadFailed&&!knownOutcome()&&!hostEffectInFlight ? 'home-read-unavailable' : outcome,qrData,selectedId,activeRequest:payment||activeRequest,deadline,homeOrigin,action:recoveryAction,unrecordedHash,proofAccount,walletChanged,walletChange,dispatchedRequestId,connectionPage,resultWalletName:outcome?activeRequest?.walletName:undefined,
     paymentPending:Boolean(payment)},now);
   if (connectionPage === 'add-account' && presentation.input.stage === 'linked') {presentation.input.stage='add-account';presentation.input.localReturn=false;}
@@ -281,18 +282,18 @@ async function loadWalletState(revision) {
   return true;
 }
 function copyFeedbackKey() {return `${renderKey}:${currentView?.account?.accounts[0]?.address || ''}`;}
-function resetFeedback() {homeReadFailed=false;connectionPage=undefined;showPicker=false;proofAccount=undefined;unrecordedHash=undefined;dispatchedRequestId=undefined;walletChanged=false;walletChange=undefined;outcome=undefined;clipboardFeedback='';deadline=undefined;}
+function resetFeedback() {shownError=undefined;homeReadFailed=false;connectionPage=undefined;showPicker=false;proofAccount=undefined;unrecordedHash=undefined;dispatchedRequestId=undefined;walletChanged=false;walletChange=undefined;outcome=undefined;clipboardFeedback='';deadline=undefined;}
 async function onConnect({fresh=true}={}) {
   if (hostEffectInFlight || launchExpired || unresolvedPayment()) return;
   resetFeedback();if(addingAccount)connectionPage='adding-account';activeRequest=undefined;connectionNeedsReplacement=false;
   const epoch=++actionEpoch;currentPhase='starting';effectPhase='starting';
   try {
-    const result=await requestCapsuleWalletEffect({kind:'link',fresh,addAccount:addingAccount});
+    await requestCapsuleWalletEffect({kind:'link',fresh,addAccount:addingAccount});
     if (epoch !== actionEpoch) return;
-    notifyHomeSummaryChanged();await refreshWalletState();
-    outcome=result.status === 'already-linked' ? 'account-already-linked' : undefined;
-    if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
-  } catch (error) {if (epoch === actionEpoch && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
+    notifyHomeSummaryChanged();
+    // Home's own list replaces the finished link. A failed read is not a failed link.
+    await refreshWalletState().then(()=>{if(epoch===actionEpoch&&outcome==='linked')outcome=undefined;},()=>{});
+  } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {if (epoch === actionEpoch) {draw();checkConnection().catch(()=>{});}}
 }
 async function onRequestClick(approvalRequestId=currentView?.request?.id || selectedId) {
@@ -304,15 +305,15 @@ async function onRequestClick(approvalRequestId=currentView?.request?.id || sele
   try {
     await requestCapsuleWalletEffect({kind:'approve',approvalRequestId:request.request_id,intent:request.intent});
     if (epoch !== actionEpoch) return;
-    notifyHomeSummaryChanged();await refreshWalletState();
-  } catch (error) {if (epoch === actionEpoch && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
+    notifyHomeSummaryChanged();await refreshWalletState().catch(()=>{});
+  } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {draw();}
 }
 async function disconnect() {
   if (hostEffectInFlight || launchExpired) return;
   addingAccount=false;resetFeedback();const epoch=++actionEpoch;currentPhase='disconnecting';effectPhase='disconnecting';
-  try {await requestCapsuleWalletEffect({kind:'disconnect'});if(epoch===actionEpoch){connectionState=undefined;outcome='disconnected';}}
-  catch(error){if(epoch===actionEpoch&&!launchExpired)outcome=errorStage(error,{kind:'disconnect'},'disconnecting');}
+  try {await requestCapsuleWalletEffect({kind:'disconnect'});}
+  catch(error){if(epoch===actionEpoch&&error!==shownError&&!launchExpired)outcome=errorStage(error,{kind:'disconnect'},'disconnecting');}
   finally{draw();checkConnection().catch(()=>{});}
 }
 async function cancelWalletWait() {
@@ -349,12 +350,18 @@ async function requestCapsuleWalletEffect(action) {
     if (epoch === actionEpoch) {
       if (action.kind === 'approve') {outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done';activeRequest.status='completed';}
       else outcome=action.kind === 'link' ? result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked' : 'disconnected';
+      if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
+      if(action.kind === 'disconnect')connectionState={};
       draw();
     }
     return result;
   } catch(error) {
     if (epoch === actionEpoch && /^0x[0-9a-fA-F]{64}$/.test(error?.transactionHash || '')) unrecordedHash=error.transactionHash;
-    if (epoch === actionEpoch && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,action,effectPhase);draw();}
+    // The person can leave a result while the reads below still run. Callers
+    // must not bring it back over the page or request they chose, also when
+    // access was missing here and arrives before those reads end.
+    if (epoch === actionEpoch) shownError=error;
+    if (epoch === actionEpoch && (action.kind === 'disconnect' || !awaitingAccess())) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,action,effectPhase);draw();}
     throw error;
   } finally {
     if (epoch === actionEpoch) {
@@ -380,11 +387,12 @@ async function fetchJson(url,init) {
   if (!response.ok) {
     const detail=await response.text().catch(()=>'');
     let code;
-    try {code=JSON.parse(detail).code;} catch {}
+    try {const body=JSON.parse(detail);code=body.code||body.error;} catch {}
     if (code === 'walletconnect_admin_required') {
       ownerConsentNeeded=true;permissionStatus='off';pendingEffect=undefined;draw();watchConnection();
       throw Object.assign(new Error('An admin of this Home can allow WalletConnect internet access in Inbox.'),{tone:'muted'});
     }
+    if (code === 'walletconnect_update_finishing') throw Object.assign(new Error(walletConnectMessages.updateFinishing),{tone:'muted'});
     if (response.status === 403) {launchExpired=true;draw();watchConnection();}
     throw new Error(response.status === 403 ? 'This wallet window expired. Close it and open WalletConnect again.' : detail.trim() || 'ElastOS could not complete this request. Try again.');
   }

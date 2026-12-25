@@ -15,6 +15,20 @@ pub struct EngineInputs {
     pub weight: PathBuf,
     pub bind_dir: PathBuf,
     pub netns: Netns,
+    pub graphics: Option<Graphics>,
+}
+
+/// One start's own folder for the graphics code that macOS compiles for the engine.
+#[derive(Clone, Debug)]
+pub struct Graphics {
+    pub dir: PathBuf,
+    /// This start only makes that code. It gets no model file and no socket.
+    pub making: bool,
+}
+
+impl Graphics {
+    /// macOS keeps the compiled code in this folder of `dir`, and nothing else.
+    pub const FOLDER: &'static str = "com.apple.metal";
 }
 
 /// Linux policy for the engine's private network namespace. Abstract Unix
@@ -80,6 +94,14 @@ pub enum NetworkIsolation {
     NotApplicable,
     /// The engine is alone in its own network namespace.
     Private,
+}
+
+/// Whether a start was refused because this host gives no private namespace.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn host_gives_no_namespace(reason: &str) -> bool {
+    reason.contains(NETWORK_ISOLATION_UNAVAILABLE)
+        || reason.contains("namespace could not be created")
+        || reason.contains("namespace id maps could not be written")
 }
 
 /// The named refusal when the host forbids the engine's private namespace.
@@ -160,12 +182,15 @@ pub(super) fn with_copy(
             copies.insert(*index, dest);
         }
     }
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check(copies.into_values());
     Ok(EngineInputs {
         copy: binary.into(),
         lib_dir: lib_dir.into(),
         weight: inputs.weight.clone(),
         bind_dir: inputs.bind_dir.clone(),
         netns: inputs.netns,
+        graphics: inputs.graphics.clone(),
     })
 }
 
@@ -251,6 +276,16 @@ fn checked_inputs(inputs: &EngineInputs, expected_weight: &Path) -> Result<(), S
         let entry = entry.map_err(|err| format!("engine start refused: ENGINE_LIB_DIR: {err}"))?;
         checked_path("ENGINE_LIB_DIR copy", &entry.path(), false)?;
     }
+    if let Some(Graphics { dir, .. }) = &inputs.graphics {
+        for folder in [dir.clone(), dir.join(Graphics::FOLDER)] {
+            let meta = checked_path("graphics folder", &folder, true)?;
+            if meta.mode() & 0o7777 != 0o700 || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(
+                    "engine start refused: graphics folder is not the owner's alone".into(),
+                );
+            }
+        }
+    }
     ensure_bind_dir(&inputs.bind_dir)
 }
 
@@ -293,7 +328,12 @@ pub fn render_macos(
         "(deny default)".into(),
         "(deny network*)".into(),
     ];
+    let making = inputs.graphics.as_ref().is_some_and(|kept| kept.making);
+    let unmade = |rule: &str| rule.contains("ENGINE_WEIGHT") || rule.contains("ENGINE_SOCKET");
     for rule in engine_row(&admitted).rules {
+        if making && unmade(rule) {
+            continue;
+        }
         let mut rule = (*rule).to_string();
         for (name, path) in bindings(inputs) {
             rule = rule.replace(&format!("(param \"{name}\")"), &literal(path)?);
@@ -306,10 +346,39 @@ pub fn render_macos(
     }
     // Seatbelt checks accept separately from bind/listen. The engine accepts
     // connections only at the Runtime-owned socket admitted by its engine row.
-    lines.push(format!(
-        "(allow network-inbound (literal {}))",
-        literal(&socket_path(&inputs.bind_dir)?)?
-    ));
+    if !making {
+        lines.push(format!(
+            "(allow network-inbound (literal {}))",
+            literal(&socket_path(&inputs.bind_dir)?)?
+        ));
+    }
+    if let Some(Graphics { dir, .. }) = &inputs.graphics {
+        // macOS names the cache folder by its owner's user ID and asks this service for it.
+        // The service answers more than that: the ID of any user number and back, whether a
+        // user is in a group, and whether a user may use a service such as ssh. It gives no
+        // names, no home folders and no list, and it makes and changes nothing.
+        // No way without it was found; docs/MODEL_PROVIDER.md says what was tried.
+        // The service that also makes folders stays closed: it would make one with any
+        // name the engine asks for.
+        let membership = "com.apple.system.opendirectoryd.membership";
+        lines.push(format!(
+            "(allow mach-lookup (global-name \"{membership}\"))"
+        ));
+        // The engine may ask whether its own folder is there, and may make, write and remove
+        // files in one folder of it. It may not change a mode, a flag or an owner, so Runtime
+        // can always remove it.
+        let (own, code) = (literal(dir)?, literal(&dir.join(Graphics::FOLDER))?);
+        lines.push(format!(
+            "(allow file-read-metadata (literal \"/var\") (literal {own}))"
+        ));
+        lines.push(format!("(allow file-read* file-write-create file-write-data file-write-unlink (subpath {code}))"));
+        // The folder itself stays: the engine cannot put a link in its place.
+        lines.push(format!(
+            "(deny file-write-create file-write-unlink (literal {code}))"
+        ));
+        // It writes its own files there, and gives no other file a name in it.
+        lines.push("(deny file-link file-clone)".into());
+    }
     for row in provider_rights
         .rows()
         .iter()

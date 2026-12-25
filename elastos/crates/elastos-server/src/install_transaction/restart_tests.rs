@@ -280,6 +280,23 @@ fn assert_no_transaction_scratch(writer: &InstallTransaction) {
     }
 }
 
+/// Only a computer that is known to have restarted ends a claimed start that has
+/// no process number; a start with one is judged by its process.
+#[test]
+fn a_claim_ends_only_with_a_known_restart_of_the_computer() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    let mut claim = writer.claim_start(false).unwrap();
+    let (then, other) = (claim.boot.clone(), Some("another start".to_owned()));
+    assert!(then.is_some() && claim.start_may_run_unrecorded());
+    assert!(claim.start_may_run_unrecorded_in(then));
+    assert!(claim.start_may_run_unrecorded_in(None));
+    assert!(!claim.start_may_run_unrecorded_in(other.clone()));
+    claim.boot = None;
+    assert!(claim.start_may_run_unrecorded_in(other));
+    assert!(claim.start_may_run_unrecorded_in(None));
+}
+
 #[test]
 fn pre_restart_recovery_consumes_unchanged_v3_staging_and_prepared_state() {
     for phase in [Phase::Staging, Phase::Prepared] {
@@ -949,6 +966,15 @@ fn restart_journal_refuses_malformed_identity_and_phase_before_any_file_change()
         }),
         ("empty running birth", |v| {
             v["restart"]["process_start"] = json!("")
+        }),
+        ("empty start of the computer", |v| {
+            v["restart"]["phase"] = json!("candidate_start_claimed");
+            v["restart"]["pid"] = Value::Null;
+            v["restart"]["process_start"] = Value::Null;
+            v["restart"]["boot"] = json!("");
+        }),
+        ("start of the computer beside a process", |v| {
+            v["restart"]["boot"] = json!("another start")
         }),
         ("oversized running birth", |v| {
             v["restart"]["process_start"] = json!("a".repeat(129))
@@ -2167,6 +2193,62 @@ fn staged_support_ready_cleanup_can_resume_after_its_scratch_was_removed() {
         fs::read(fixture.data.join("bin/fixture-provider")).unwrap(),
         b"candidate provider"
     );
+}
+
+/// Power goes at every step of the last clean-up of an update that replaced one
+/// app folder. The next start checks the frozen support and finishes.
+#[test]
+fn a_stop_at_any_step_of_the_last_cleanup_is_finished_by_the_next_start() {
+    use elastos_common::durable_file::stop_after;
+    for steps in 0.. {
+        assert!(steps < 40, "the clean-up has no place to stop it");
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let apps = fixture.data.join("capsules");
+        for name in ["probe", "other"] {
+            stage_test_capsule(&apps, name).unwrap();
+        }
+        let next = stage_test_capsule(&fixture.root.path().join("next"), "probe").unwrap();
+        fs::write(next.join("index.html"), b"new").unwrap();
+        prepare_release(&writer);
+        writer
+            .prepare_support(&[("capsules/probe".into(), next)])
+            .unwrap();
+        let mut plan = restart_plan();
+        plan.support_paths = std::collections::BTreeSet::from([PathBuf::from("capsules")]);
+        plan.support_sha256 = crate::update::support_paths_snapshot(
+            &writer.data_dir,
+            &plan.support_paths,
+            &writer.excluded_paths(),
+        )
+        .unwrap();
+        writer.prepare_restart(plan).unwrap();
+        writer.commit_checked(|| Ok(())).unwrap();
+        let record = started(&writer, false);
+        record_good(&writer, &record.generation);
+        let done = stop_after(steps, || writer.finish_restart());
+        drop(writer);
+
+        let writer = fixture.writer();
+        if writer.journal_path().exists() {
+            assert!(done.is_none(), "step {steps}");
+            writer.repair_restart_support(false).unwrap();
+            crate::update::verify_restart_support(&writer).unwrap();
+            writer.finish_restart().unwrap();
+        }
+        assert_no_transaction_scratch(&writer);
+        let probe = fixture.data.join("capsules/probe");
+        assert_eq!(fs::read(probe.join("index.html")).unwrap(), b"new");
+        assert_eq!(
+            crate::setup::recorded_install_cid(&fixture.data, &probe),
+            Some(crate::stage_cmd::bundle_cid(&probe).unwrap())
+        );
+        if let Some(done) = done {
+            done.unwrap();
+            assert!(steps >= 8);
+            break;
+        }
+    }
 }
 
 #[test]

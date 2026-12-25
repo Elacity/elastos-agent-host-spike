@@ -856,11 +856,13 @@ fn public_inbox_card_states_public_metadata() {
         proof_type: "managed_evm".to_string(),
         connector_id: None,
         review: None,
+        review_hash: None,
         created_at: 10,
         expires_at: 20,
         completed_at: None,
         approved_at: None,
         transaction_hash: None,
+        signed_transaction_hash: None,
     };
     let mut notifications = HomeNotificationsSummary::default();
     append_wallet_approval_notifications(
@@ -906,11 +908,13 @@ fn public_inbox_line_only_when_offered() {
             proof_type: "managed_evm".to_string(),
             connector_id: None,
             review: None,
+            review_hash: None,
             created_at: 10,
             expires_at: 20,
             completed_at: None,
             approved_at: None,
             transaction_hash: None,
+            signed_transaction_hash: None,
         }],
         false,
     );

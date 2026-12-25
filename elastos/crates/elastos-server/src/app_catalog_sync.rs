@@ -14,9 +14,11 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 const FILE: &str = "ElastOS/System/Auth/publisher-catalog-cursors.json";
@@ -234,17 +236,72 @@ async fn fetch(
     Ok(file)
 }
 
-pub async fn refresh_publisher_catalog(
+/// Where Home asks for this publisher's catalog: the source that its owner
+/// added, or else the address that an installed app came from.
+pub fn publisher_catalog_source(dir: &Path, publisher_did: &str) -> Result<TrustedSource> {
+    let named = crate::sources::load_trusted_sources(dir)?
+        .sources
+        .into_iter()
+        .find(|source| source.publisher_dids.iter().any(|did| did == publisher_did));
+    match named {
+        Some(source) => Ok(source),
+        None => app_install::publisher_source(dir, publisher_did)?
+            .context("No trusted source for this publisher"),
+    }
+}
+
+/// How long a running Home waits before it asks for withdrawals again.
+pub(crate) const WITHDRAWALS_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How many publishers Home asks at the same time. One that is offline does not
+/// keep the news of the others back.
+const PUBLISHERS_AT_ONCE: usize = 8;
+
+/// Home learns by itself what the publishers of its installed apps withdrew:
+/// at once when it starts, and then after each wait. Nothing is updated here.
+/// A new version stays the owner's own step.
+pub(crate) async fn watch_withdrawals(data_dir: PathBuf, every: Duration) {
+    loop {
+        if let Err(error) = ask_for_withdrawals(&data_dir).await {
+            tracing::warn!("Home could not ask what publishers withdrew: {error:#}");
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+async fn ask_for_withdrawals(data_dir: &Path) -> Result<()> {
+    use futures_util::StreamExt;
+    let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let apps = app_install::list_installed_apps(&dir)?;
+    let publishers: BTreeSet<_> = apps.into_iter().map(|app| app.publisher_did).collect();
+    if publishers.is_empty() {
+        return Ok(());
+    }
+    let runtime = &crate::api::gateway::app_admission_runtime(&dir).await?;
+    let dir = &dir;
+    futures_util::stream::iter(publishers)
+        .for_each_concurrent(PUBLISHERS_AT_ONCE, |did| async move {
+            let learned = async {
+                let source = publisher_catalog_source(dir, &did)?;
+                Box::pin(learn_withdrawals(runtime, dir, &did, &source)).await
+            };
+            if let Err(error) = learned.await {
+                tracing::info!(publisher = %did, "Withdrawals not read, Home asks again later: {error:#}");
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// Read the publisher's catalog, keep what it withdrew and stop those apps.
+async fn learn_withdrawals(
     runtime: &Runtime,
-    data_dir: &Path,
+    dir: &Path,
     publisher_did: &str,
     source: &TrustedSource,
-) -> Result<u64> {
-    ensure!(cfg!(unix), "Catalog refresh unsupported");
+) -> Result<(AppCatalogPayload, Cursor)> {
     trusted(runtime, publisher_did).await?;
-    let dir = shared_home_bundle_and_trust_dir(data_dir);
     let mut file = fetch(
-        &dir,
+        dir,
         source,
         "app-catalog.json",
         carrier::FileSize::AtMost(MAX_CATALOG_BYTES),
@@ -262,22 +319,34 @@ pub async fn refresh_publisher_catalog(
         last_verified_sequence: catalog.sequence,
         sha256: hex::encode(Sha256::digest(&bytes)),
     };
-    let (lock, store) = lock_cursor(&dir, cursor.clone()).await?;
+    let (lock, store) = lock_cursor(dir, cursor.clone()).await?;
     trusted(runtime, publisher_did).await?;
     // The gateway records the batch before sweeping the managed Home and
     // watched agents. Sweep the caller too, even if a managed stop failed.
     let managed = Box::pin(crate::api::gateway::record_home_revocations(
-        &dir,
+        dir,
         &catalog.revocations,
     ))
     .await;
-    let local = runtime.stop_revoked_bundles(&dir).await;
+    let local = runtime.stop_revoked_bundles(dir).await;
     managed.context(RefreshError::Unavailable)?;
     local.context(RefreshError::Unavailable)?;
     custody::write_secret_json_atomic(&dir.join(FILE), &store)
         .context(RefreshError::Unavailable)?;
     drop(lock);
+    Ok((catalog, cursor))
+}
 
+pub async fn refresh_publisher_catalog(
+    runtime: &Runtime,
+    data_dir: &Path,
+    publisher_did: &str,
+    source: &TrustedSource,
+) -> Result<u64> {
+    ensure!(cfg!(unix), "Catalog refresh unsupported");
+    let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let learned = Box::pin(learn_withdrawals(runtime, &dir, publisher_did, source));
+    let (catalog, cursor) = learned.await?;
     let revoked = bundle_revocation::load_revocations(&dir).context(RefreshError::Unavailable)?;
     let mut held_back = Ok(());
     for app in app_install::list_installed_apps(&dir)
@@ -327,12 +396,22 @@ pub async fn refresh_publisher_catalog(
         }
         // A newer refresh may have completed while this one downloaded.
         let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
-        Box::pin(app_install::offer_staged_update(
+        let offered = Box::pin(app_install::offer_staged_update(
             runtime,
             &dir,
             &entry.bundle_cid,
         ))
-        .await?;
+        .await;
+        // Nobody with the pass asks here. The publisher's other apps go on.
+        let refusal = offered.as_ref().err().and_then(|e| e.downcast_ref());
+        if matches!(
+            refusal,
+            Some(admission::BundleRefusal::PaidAppNotInstallable)
+        ) {
+            held_back = Err(anyhow::anyhow!(app_install::PAID_UPDATE));
+            continue;
+        }
+        offered?;
     }
     held_back?;
     Ok(catalog.sequence)

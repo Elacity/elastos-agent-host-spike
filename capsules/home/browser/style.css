@@ -1017,8 +1017,11 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   transform: translateX(-50%);
 }
 
+/* A question that the app has open lies over every prompt and takes each press, so
+   it stays in sight until it is answered. A locked Home shows nothing of an app. */
 #home-v2-frame[hidden],
-.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame,
+.home-host-shell:has(> .home-unlock:not([hidden])) > #home-v2-frame,
+.home-host-shell:has(.shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame:not(:has(dialog[open])),
 .home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame-status {
   display: none;
 }
@@ -1040,7 +1043,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   margin: 0;
 }
 
-#home-v2-frame button {
+:is(#home-v2-frame, #home-view-frame) button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1058,40 +1061,40 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   cursor: pointer;
 }
 
-#home-v2-frame button:hover:not(:disabled) {
+:is(#home-v2-frame, #home-view-frame) button:hover:not(:disabled) {
   border-color: var(--brand-border);
   background: var(--brand-ring);
 }
 
-#home-v2-frame button:disabled {
+:is(#home-v2-frame, #home-view-frame) button:disabled {
   cursor: default;
   opacity: 0.45;
 }
 
-#home-v2-frame button:focus-visible {
+:is(#home-v2-frame, #home-view-frame) button:focus-visible {
   outline: 2px solid var(--brand-focus);
   outline-offset: 3px;
 }
 
-#home-v2-frame :is(p, li, label, blockquote, td, th, article, [role="tabpanel"]) {
+:is(#home-v2-frame, #home-view-frame) :is(p, li, label, blockquote, td, th, article, [role="tabpanel"]) {
   font-size: 15px;
   line-height: 1.5;
 }
 
 /* What an app shows lies apart, also when two boxes follow each other. */
-#home-v2-frame > [data-frame-part="body"] > :is(div, article, form, img) {
+:is(#home-v2-frame, #home-view-frame) > [data-frame-part="body"] > :is(div, article, form, img) {
   margin-block: 12px;
 }
 
-#home-v2-frame form,
-#home-v2-frame label:has(> select) {
+:is(#home-v2-frame, #home-view-frame) form,
+:is(#home-v2-frame, #home-view-frame) label:has(> select) {
   display: block;
   margin: 12px 0;
 }
 
 /* 16px keeps a phone from zooming into the field. */
-#home-v2-frame textarea,
-#home-v2-frame select {
+:is(#home-v2-frame, #home-view-frame) textarea,
+:is(#home-v2-frame, #home-view-frame) select {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -1106,17 +1109,17 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   font-size: 16px;
 }
 
-#home-v2-frame textarea {
+:is(#home-v2-frame, #home-view-frame) textarea {
   min-height: 88px;
   resize: vertical;
 }
 
-#home-v2-frame select option {
+:is(#home-v2-frame, #home-view-frame) select option {
   background: #16181d;
   color: var(--text);
 }
 
-#home-v2-frame label:has(> input[type="checkbox"]) {
+:is(#home-v2-frame, #home-view-frame) label:has(> input[type="checkbox"]) {
   display: inline-flex;
   flex-direction: row-reverse;
   align-items: center;
@@ -1127,7 +1130,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   cursor: pointer;
 }
 
-#home-v2-frame input[type="checkbox"] {
+:is(#home-v2-frame, #home-view-frame) input[type="checkbox"] {
   flex: none;
   width: 24px;
   height: 24px;
@@ -1135,24 +1138,24 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   accent-color: var(--brand);
 }
 
-#home-v2-frame :is(textarea, select, input, [role="tabpanel"], [role="region"]):focus-visible {
+:is(#home-v2-frame, #home-view-frame) :is(textarea, select, input, [role="tabpanel"], [role="region"]):focus-visible {
   outline: 2px solid var(--brand-focus);
   outline-offset: 2px;
 }
 
-#home-v2-frame :is(textarea, select, input):disabled {
+:is(#home-v2-frame, #home-view-frame) :is(textarea, select, input):disabled {
   opacity: 0.45;
 }
 
-#home-v2-frame [role="tab"][aria-selected="true"] {
+:is(#home-v2-frame, #home-view-frame) [role="tab"][aria-selected="true"] {
   border-color: var(--brand-border);
 }
 
-#home-v2-frame [role="tabpanel"] {
+:is(#home-v2-frame, #home-view-frame) [role="tabpanel"] {
   padding: 12px 0;
 }
 
-#home-v2-frame dialog {
+:is(#home-v2-frame, #home-view-frame) dialog {
   box-sizing: border-box;
   width: min(420px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
@@ -1163,11 +1166,11 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   color: var(--text);
 }
 
-#home-v2-frame dialog::backdrop {
+:is(#home-v2-frame, #home-view-frame) dialog::backdrop {
   background: rgba(0, 0, 0, 0.55);
 }
 
-#home-v2-frame pre {
+:is(#home-v2-frame, #home-view-frame) pre {
   overflow-x: auto;
   padding: 12px;
   border-radius: 12px;
@@ -1175,24 +1178,69 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   font-size: 13px;
 }
 
-#home-v2-frame blockquote {
+:is(#home-v2-frame, #home-view-frame) blockquote {
   margin: 12px 0;
   padding-inline-start: 14px;
   border-inline-start: 3px solid var(--line-strong);
 }
 
 /* A picture of an app lies in a page of its own, without any rights. */
-#home-v2-frame iframe {
+:is(#home-v2-frame, #home-view-frame) iframe {
   display: block;
   margin: 12px 0;
   border: 0;
   background: #fff;
 }
-#home-v2-frame img {
+:is(#home-v2-frame, #home-view-frame) img {
   display: block;
   max-width: 100%;
   height: auto;
   border-radius: 12px;
+}
+
+/* A view that is a sealed app fills Home. Its words keep a readable width. */
+#home-view-frame {
+  box-sizing: border-box;
+  height: 100%;
+  overflow-y: auto;
+  padding: calc(env(safe-area-inset-top, 0px) + 24px) max(24px, calc(50% - 380px))
+    max(env(safe-area-inset-bottom, 0px) + 24px, var(--home-keyboard-inset, 0px) + 12px);
+  color: var(--text);
+}
+
+/* The empty desktop frame gives its place to the view. It keeps its size while
+   the desktop loads, so the desktop is laid out once. */
+.active-shell-root:has(> #home-view-frame:not([hidden])) > .active-shell-frame {
+  display: none;
+}
+
+#home-view-frame > h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+#home-view-frame textarea {
+  min-height: 44px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+#home-view-frame table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+#home-view-frame :is(th, td) {
+  padding: 8px 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+
+#home-view-frame[hidden],
+.active-shell-root:has(> .shell-host-recovery:not([hidden])) > :is(#home-view-frame, #home-view-frame-status) {
+  display: none;
 }
 
 /* The phone list of docs/HOME_MOBILE.md. */
@@ -1205,7 +1253,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   }
 }
 
-#home-v2-frame-status {
+:is(#home-v2-frame-status, #home-view-frame-status) {
   position: fixed;
   left: 50%;
   bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
@@ -1225,6 +1273,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 }
 
 #home-v2-frame-status:empty,
+#home-view-frame-status:empty,
 #home-v2-frame-status[hidden] {
   display: none;
 }

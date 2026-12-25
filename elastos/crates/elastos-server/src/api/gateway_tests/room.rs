@@ -1795,6 +1795,117 @@ async fn test_chat_room_shell_can_kick_guest_without_exposing_session_token() {
     assert_eq!(payload["active_session_count"], 0);
 }
 
+/// Refusing and ending a web guest, and a room that has no owner yet, are for
+/// an Admin, like approving a web guest.
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_room_moderation_and_first_ownership_need_an_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let admin = passkey_authority_with_profile(dir.path(), "owner");
+    let guest = passkey_authority_with_profile_role_credential(
+        dir.path(),
+        "visitor",
+        crate::auth::RuntimePrincipalRole::Guest,
+        "credential-room-guest",
+    );
+    let admin_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &admin);
+    let guest_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &guest);
+    let send = |method: &'static str, token: String, path: String, body: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    test_browser_request("localhost:61180", "null")
+                        .method(method)
+                        .uri(format!("/api/apps/chat-room/{path}"))
+                        .header("x-elastos-home-token", token)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let ask = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .header(COOKIE, signed_home_cookie_for_room_test(&admin))
+                    .method("POST")
+                    .uri("/api/browser/session/request")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"display_name":"Guest","device_label":"Browser","capabilities":["room.access"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        payload["request_id"].as_str().unwrap().to_string()
+    };
+
+    let admitted = ask().await;
+    let approve = format!("requests/{admitted}/approve");
+    let (status, body) = send("POST", admin_token.clone(), approve, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, summary) = send("GET", admin_token.clone(), "summary".into(), "").await;
+    let summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    let session_id = summary["active_sessions"][0]["session_id"]
+        .as_str()
+        .unwrap();
+    let deny = format!("requests/{}/deny", ask().await);
+    let kick = format!("guests/{session_id}/kick");
+    let policy = r#"{"allow_guest_invites":true,"allow_member_invites":true,"allow_members_to_host_guests":true}"#;
+    let calls = [
+        (deny, ""),
+        (kick, ""),
+        ("access-policy".to_string(), policy),
+        ("invites/create-link".to_string(), "{}"),
+    ];
+
+    let before = room_store_snapshot(dir.path());
+    for (path, body) in &calls {
+        let (status, text) = send("POST", guest_token.clone(), path.clone(), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {text}");
+        assert!(text.contains("admin passkey required"), "{path}: {text}");
+    }
+    assert_eq!(room_store_snapshot(dir.path()), before);
+    assert!(crate::room_service::load_room_control(dir.path())
+        .unwrap()
+        .owner_did
+        .is_none());
+
+    for (path, body) in &calls[..3] {
+        let (status, text) = send("POST", admin_token.clone(), path.clone(), body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+    }
+    let owner = crate::room_service::load_room_control(dir.path())
+        .unwrap()
+        .owner_did;
+    assert_eq!(
+        owner.as_deref(),
+        Some(
+            load_profile_for_authority(dir.path(), &admin)
+                .document()
+                .profile_did
+                .as_str()
+        )
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_chat_room_cookie_auth_prefers_home_room_session_over_browser_session() {

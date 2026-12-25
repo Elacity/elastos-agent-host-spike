@@ -161,5 +161,7 @@ export async function openInstalledHomeKeys(page, action = "Set passphrase", tim
   const reloaded = page.waitForEvent("domcontentloaded", { timeout });
   await button.click();
   await reloaded;
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout });
+  // The page of a locked Home is ready and signed too, and shows its question again.
+  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed"
+    && !document.querySelector("#home-keys")?.open, null, { timeout });
 }

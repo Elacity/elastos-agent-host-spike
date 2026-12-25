@@ -4,6 +4,7 @@ import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
 import {observeWindowErrors,walletWindowLifetime} from './lib/walletconnect-phone-window-fixture.mjs';
+import {refreshWalletWindow} from './lib/walletconnect-window-refresh.mjs';
 import {windowResources,windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 const output=process.env.WALLETCONNECT_WINDOW_SCREENS;
 for(const engine of ['chromium','webkit'])for(const change of ['supported network','unsupported network','empty accounts'])test(`selection notice says only the true sentence for ${change} in ${engine}`,windowTestOptions(engine,60000),async t=>{
@@ -536,6 +537,87 @@ for(const engine of ['chromium','webkit'])test(`a pre-send failure can be review
  await r.click('send-request');await r.state('request-unavailable');assert.equal(r.fixture.state.approvals[0].status,'pending');assert.equal(r.peer.trace.filter(e=>e.kind==='request').length,1,'only the completed account proof reached the phone');
  await r.page.unroute('**/wallet/approvals/retry-unsent/approve');await r.click('back-to-connection');await r.state('linked');await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:retry-unsent"]').click();assert.equal(await r.frame.locator('main').getAttribute('data-state'),'request-waiting','a pending unsent request is reviewed from current Home facts');await r.capture('unsent-request-reviewed-again');
  await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.equal(r.fixture.state.verified,1,'retry does not reconnect or relink');
+});
+
+// Held reads count as open, so zero means the late one has ended.
+const readsEnded=r=>r.frame.waitForFunction(()=>{const life=window.__walletFixtureLifetime;return !life.fetches&&!life.bodies;});
+// The window reads Home again after a failure. The person may act before that
+// read ends; holding it here makes the order certain instead of rare.
+for(const engine of ['chromium','webkit'])for(const next of ['returns to the connection','opens the request again','leaves a failed link'])test(`a failure already left stays left when the person ${next} before Home answers in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine),linking=next==='leaves a failed link',failing=linking?'**/api/auth/evm/verify':'**/wallet/approvals/left-early/approve';
+ if(!linking){await r.link();await r.approval('left-early');}
+ let release,entered,failed=false;const held=new Promise(resolve=>release=resolve),reading=new Promise(resolve=>entered=resolve);t.after(()=>release());
+ await r.page.route('**/wallet/approvals',async route=>{if(failed){entered();await held;}await route.continue();});
+ await r.page.route(failing,route=>{failed=true;return route.fulfill({status:503,body:'Home unavailable'});});
+ if(linking){r.peer.choose({proposal:'approve',request:'sign'});await r.qr();await r.pair();await r.state('link-error');}
+ else{await r.click('send-request');await r.state('request-unavailable');}
+ await reading;await r.click('back-to-connection');const left=linking?'saved-unlinked':'linked';await r.state(left);
+ if(next==='opens the request again'){await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:left-early"]').click();await r.state('request-waiting');}
+ const chosen=await r.frame.locator('main').getAttribute('data-state');
+ release();await readsEnded(r);await r.page.unroute(failing);
+ assert.deepEqual(r.errors,[],'the late end of the failed action draws no request that is gone');await refreshWalletWindow(r.frame);
+ assert.equal(await r.frame.locator('main').getAttribute('data-state'),chosen,'the late end of the failed action keeps the page the person chose');
+ if(linking)return;
+ if(next==='returns to the connection'){await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:left-early"]').click();await r.state('request-waiting');}
+ await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.equal(r.fixture.state.verified,1);
+});
+
+// The same order for the other results: each is shown, left, and only then does
+// the window's read of Home end.
+for(const engine of ['chromium','webkit'])for(const result of ['failed disconnect','duplicate address','answered request','finished link','finished link with a failed read','finished disconnect','request without access'])test(`a ${result} already left stays left when Home answers late in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine),linking=result.startsWith('finished link'),disconnecting=result==='finished disconnect';if(!linking)await r.link();
+ if(result==='answered request')await r.approval('answered-early');
+ if(result==='request without access')await r.approval('access-early');
+ if(disconnecting){await r.approval('chosen-early');await r.state('request-waiting');await r.click('back-to-connection');await r.state('linked');}
+ let release,entered,again,holding=false,released=false;const held=new Promise(resolve=>release=resolve),reading=new Promise(resolve=>entered=resolve),rereading=new Promise(resolve=>again=resolve);t.after(()=>release());
+ await r.page.route('**/wallet/approvals',async route=>{
+  if(!holding)return route.continue();if(released)again();entered();await held;
+  // An answered request and a finished link are read once more after their
+  // result. That read fails here: Home's silence is not a failed action.
+  return ['answered request','finished link with a failed read'].includes(result)?route.fulfill({status:503,body:'Home unavailable'}):route.continue();
+ });
+ if(result==='failed disconnect'){holding=true;r.fixture.state.deleteFails=true;await r.click('disconnect');await r.state('disconnect-error');}
+ else if(result==='duplicate address'){await r.click('add-account');await r.click('start-over');await r.state('qr-shown');holding=true;await r.pair();await r.state('account-already-linked');}
+ else if(linking){r.peer.choose({proposal:'approve',request:'sign'});await r.qr();holding=true;await r.pair();await r.state('linked');}
+ else if(result==='request without access'){
+  // Home asks for an admin first; the next status read already says granted.
+  await r.page.route('**/internet',route=>{if(route.request().method()!=='POST')return route.continue();holding=true;return route.fulfill({status:500,headers:{'access-control-allow-origin':'*'},contentType:'application/json',body:JSON.stringify({code:'walletconnect_admin_required',message:'Fixture wording'})});});
+  await r.click('send-request');await reading;await r.state('request-waiting');
+ }
+ else if(disconnecting){holding=true;await r.click('disconnect');await r.state('disconnected');}
+ else{await r.page.route('**/wallet/approvals/answered-early/complete',route=>{holding=true;return route.continue();});await r.click('send-request');await r.state('request-done');}
+ await reading;
+ if(linking)await r.click('add-account');
+ else if(disconnecting){await r.click('view-requests');await r.frame.locator('[data-focus-key="select-request:chosen-early"]').click();}
+ else await r.click('back-to-connection');
+ await r.frame.locator('main:not([data-state="disconnect-error"]):not([data-state="account-already-linked"]):not([data-state="request-done"]):not([data-state="disconnected"]):not([data-state="request-list"]):not([data-state="request-waiting"]:not([data-request-id="chosen-early"]))').waitFor();
+ // Add address can only be drawn once Home's list has arrived.
+ const chosen=linking?'add-account':await r.frame.locator('main').getAttribute('data-state');
+ if(disconnecting)assert.equal(await r.frame.locator('main').getAttribute('data-request-id'),'chosen-early','the person opened the request');
+ released=true;release();if(!result.endsWith('disconnect')&&result!=='request without access')await rereading;
+ await readsEnded(r);await r.page.unroute('**/wallet/approvals');
+ assert.deepEqual(r.errors,[],'the late end of a finished action draws no request that is gone');await refreshWalletWindow(r.frame);
+ assert.equal(await r.frame.locator('main').getAttribute('data-state'),chosen,'the late end of a finished action keeps the page the person chose');
+});
+
+for(const engine of ['chromium','webkit'])test(`an older link's late read leaves the newer link's result in ${engine}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine);
+ // Three gates: the first link's own read, its caller's read, and all later reads.
+ const gates=[0,1,2].map(()=>{let open,enter;return {count:0,held:new Promise(resolve=>open=resolve),entered:new Promise(resolve=>enter=resolve),open:()=>open(),enter:()=>enter()};});t.after(()=>gates.forEach(gate=>gate.open()));
+ let current;await r.page.route('**/wallet/approvals',async route=>{const gate=current;if(gate){gate.count++;gate.enter();await gate.held;}await route.continue();});
+ r.peer.choose({proposal:'approve',request:'sign'});await r.qr();current=gates[0];await r.pair();await r.state('linked');await gates[0].entered;
+ current=gates[1];gates[0].open();await gates[1].entered;
+ await r.click('add-account');await r.click('start-over');await r.state('qr-shown');current=gates[2];r.peer.selectAccount();await r.pair();await r.state('linked');assert.equal(r.fixture.state.verified,2);
+ // A newer read has started, so the older one can no longer bring Home's list.
+ await gates[2].entered;
+ await r.frame.evaluate(()=>{window.settledReads=[];document.addEventListener('elastos-walletconnect-connection-settled',event=>window.settledReads.push(event.detail.applied));});
+ gates[1].open();await r.frame.waitForFunction(count=>window.settledReads.length>=count,gates[1].count);
+ assert.deepEqual(await r.frame.evaluate(()=>window.settledReads),Array(gates[1].count).fill(false),'the older reads end without bringing a list');
+ // A lost phone connection redraws the window while Home's new list is still on its way.
+ assert.ok(r.fixture.setRelayAvailable(false)>0);await r.frame.getByText(/WalletConnect is reconnecting/).waitFor();
+ assert.equal(await r.frame.locator('main').getAttribute('data-state'),'linked','the older link does not clear the newer result');
+ assert.equal((await r.frame.locator('.connection-account code').innerText()).toLowerCase(),r.peer.address.toLowerCase().replace(/^(.{6}).*(.{4})$/,'$1…$2'),'the page shows the second address');
+ r.fixture.setRelayAvailable(true);gates[2].open();await readsEnded(r);assert.deepEqual(r.errors,[]);
 });
 
 for(const engine of ['chromium','webkit'])test(`request picker capability follows refused access and window expiry in ${engine}`,windowTestOptions(engine,60000),async t=>{

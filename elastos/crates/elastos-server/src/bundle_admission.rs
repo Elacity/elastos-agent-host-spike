@@ -222,6 +222,12 @@ impl BundleRefusal {
             // folder of its own, and there the saved data looks lost.
             BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
             BundleRefusal::PaidAppNotInstallable => Some("Home cannot install a paid app yet.".into()),
+            BundleRefusal::AccessDenied(_) => Some("You need the pass for this app. Add the wallet that holds it to Home, then install the app.".into()),
+            BundleRefusal::AccessUnavailable(why) => Some(match crate::access_gate::AccessDenial::from_text(why).code() {
+                "access_not_supported" => "This Home cannot check the pass for this app. The app was not installed.",
+                "access_web" => "Home may not ask for your pass yet. The app was not installed. An owner can allow it in System > Models > Web access.",
+                _ => "Home could not check your pass right now. The app was not installed. Try again.",
+            }.into()),
             BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
             _ => None,
         }
@@ -513,8 +519,9 @@ pub(crate) fn canonical_signature_path(data_dir: &Path, text: &str) -> Option<Pa
 
 /// Read a signature file of at most [`MAX_SIGNATURE_FILE_BYTES`]. The read
 /// takes one byte more than that, which is how it learns that a file is over
-/// the cap; no more of such a file is read. Only [`check_bundle_signature`]
-/// calls this, at its place in the order.
+/// the cap; no more of such a file is read. [`check_bundle_signature`] calls
+/// this after the trust set is asked. [`verified_bundle_signer`] calls it
+/// only to tell a missing approval from a bad signature, and admits nothing.
 fn read_signature_file(path: &Path) -> Result<Vec<u8>, BundleRefusal> {
     let unread = |error: std::io::Error| {
         BundleRefusal::SignatureUnparsed(format!("could not read the signature file: {error}"))
@@ -732,7 +739,30 @@ fn check_signature_text(
         return Err(BundleRefusal::TrustSetEmpty);
     }
     let bytes = read_signature_file(file)?;
-    let parsed: BundleSignatureFile = serde_json::from_slice(&bytes)
+    let computed = cid.to_string();
+    let (parsed, key, named_key, verified) = verified_signature_bytes(&bytes, &computed)?;
+    // From here the three ways this check can fail take the same steps and
+    // end in the one refusal: the signer's key is read (one that does not
+    // decode stands as fixed key material), the signature is checked
+    // uncached, and every trusted key and every approved publisher are read.
+    // Nothing below leaves early.
+    record_work("trust scan");
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
+        return Err(not_accepted(&computed));
+    }
+    Ok(AcceptedSignature {
+        signer_did: parsed.signer_did,
+        file: bytes,
+    })
+}
+
+/// Parse `bytes` and check the signature over `cid`. Trust is not asked.
+fn verified_signature_bytes(
+    bytes: &[u8],
+    cid: &str,
+) -> Result<(BundleSignatureFile, VerifyingKey, bool, bool), BundleRefusal> {
+    let parsed: BundleSignatureFile = serde_json::from_slice(bytes)
         .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
     if parsed.schema != BUNDLE_SIGNATURE_SCHEMA {
         return Err(BundleRefusal::SignatureUnparsed(format!(
@@ -746,18 +776,12 @@ fn check_signature_text(
             "signature is not 128 lower-case hex characters".into(),
         ));
     }
-    let computed = cid.to_string();
-    if parsed.cid != computed {
+    if parsed.cid != cid {
         return Err(BundleRefusal::SignatureNamesAnotherCid {
             file: parsed.cid,
-            computed,
+            computed: cid.to_string(),
         });
     }
-    // From here the three ways this check can fail take the same steps and
-    // end in the one refusal: the signer's key is read (one that does not
-    // decode stands as fixed key material), the signature is checked
-    // uncached, and every trusted key and every approved publisher are read.
-    // Nothing below leaves early.
     let decoded = crate::crypto::decode_did_key(&parsed.signer_did).ok();
     record_work("signer key");
     let key = decoded.unwrap_or(*REFUSAL_KEY);
@@ -765,19 +789,25 @@ fn check_signature_text(
     let signature_bytes =
         hex::decode(&parsed.signature).expect("the format check admitted 128 hex characters");
     let signature = Signature::from_slice(&signature_bytes).expect("64 signature bytes");
-    let digest =
-        crate::crypto::domain_separated_digest(BUNDLE_SIGNATURE_DOMAIN, computed.as_bytes());
+    let digest = crate::crypto::domain_separated_digest(BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes());
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
-    record_work("trust scan");
-    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && accepted_key) {
-        return Err(not_accepted(&computed));
+    Ok((parsed, key, named_key, verified))
+}
+
+/// The signer of a signature that verifies over `cid`. Trust is not asked.
+/// A command uses this only to tell a missing approval from a bad signature.
+pub fn verified_bundle_signer(file: &Path, cid: &LabCid) -> Result<String, BundleRefusal> {
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    if matches!(std::fs::metadata(file), Err(error) if missing(&error)) {
+        return Err(BundleRefusal::Unsigned);
     }
-    Ok(AcceptedSignature {
-        signer_did: parsed.signer_did,
-        file: bytes,
-    })
+    let bytes = read_signature_file(file)?;
+    let (parsed, _, named_key, verified) = verified_signature_bytes(&bytes, &cid.to_string())?;
+    if !(named_key && verified) {
+        return Err(BundleRefusal::SignatureNotAccepted);
+    }
+    Ok(parsed.signer_did)
 }
 
 pub(crate) struct SignedBundle<'a> {
@@ -808,7 +838,8 @@ pub(crate) fn signed_bundle<'a>(
 }
 
 /// The release a signed root answers to. A provider always answers to it. An
-/// app does unless [`release_for_app`] finds the owner's approval.
+/// app does unless [`release_for_app`] finds the owner's approval, and so does
+/// a connection module: the owner approves that one by itself before its use.
 #[cfg(unix)]
 pub(crate) fn release_for_root<'p>(
     pins: Option<&'p crate::capsule_record::ReleasePins>,
@@ -816,7 +847,10 @@ pub(crate) fn release_for_root<'p>(
     signer_did: &str,
     root: &CheckedBundle,
 ) -> Option<&'p crate::capsule_record::ReleasePins> {
-    if root.manifest_role() == "provider" {
+    let module = || {
+        admit_bundle_manifest(root).is_ok_and(|bundle| bundle.kind == BundleKind::CarrierLibrary)
+    };
+    if root.manifest_role() == "provider" && !(pins.is_some() && module()) {
         return pins;
     }
     release_for_app(pins, verifier, signer_did, root.manifest_name())
@@ -2012,7 +2046,7 @@ pub(crate) const MODULE_RECORD_FILE: &str = "record.json";
 pub(crate) const RECORD_TWICE: &str =
     "the app has its signed record inside; remove record.json and sign again";
 
-fn provides_is_carrier(provides: &str) -> bool {
+pub(crate) fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
 }
 
@@ -4536,7 +4570,11 @@ pub(crate) mod tests {
             asked < read,
             "the file is read before the trust set is asked"
         );
-        assert_eq!(code.matches("read_signature_file(").count(), 2, "one call");
+        assert_eq!(
+            code.matches("read_signature_file(").count(),
+            3,
+            "the admission check and the signer check"
+        );
     }
 
     #[test]

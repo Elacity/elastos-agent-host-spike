@@ -1366,6 +1366,19 @@ pub fn verify_installed_component_start(
     Ok(prepared)
 }
 
+/// The guest kernel in Home's folder is a part of the signed release, as the
+/// machine program that starts it is.
+pub fn verify_guest_kernel(kernel: &Path) -> Result<(), String> {
+    let data_dir = crate::sources::default_data_dir();
+    verify_guest_kernel_in(&data_dir, kernel).map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn verify_guest_kernel_in(data_dir: &Path, kernel: &Path) -> anyhow::Result<()> {
+    verify_installed_component_start(data_dir, "vmlinux", kernel)
+        .map(drop)
+        .context("the guest kernel is not from the signed release")
+}
+
 /// The digest this Home's signed release names for an installed program, or
 /// `None` for a source Home in `dev_mode` without a release. It does not read
 /// the program: the caller pins this digest, and the start checks it on the
@@ -3469,6 +3482,17 @@ pub(crate) fn install_cid_record(dir: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
+/// Whether an install writes this file about the folders beside it: the CID
+/// beside a folder, the Home's list of them, its lock, or a copy of one that a
+/// stop left behind. The last step of an update writes them again from the
+/// folders it placed, so they are not part of the support that it freezes. A
+/// start does read the Home's list, but only beside a fresh walk of the folder.
+pub(crate) fn is_install_record(name: &str) -> bool {
+    let list = name.strip_prefix('.').unwrap_or(name);
+    list.starts_with("install-cids.")
+        || (name.starts_with('.') && name.contains(".elastos-install-cid"))
+}
+
 /// The last name of `dir`, with `.` and a trailing separator resolved, so a
 /// folder named as the current directory still has one.
 fn folder_name(dir: &Path) -> Option<std::ffi::OsString> {
@@ -3878,15 +3902,8 @@ fn file_matches_checksum(path: &Path, expected: &str) -> anyhow::Result<bool> {
     let mut buf = [0u8; 8192];
 
     if let Some(expected_sha256) = expected.strip_prefix("sha256:") {
-        let mut hasher = sha2::Sha256::new();
-        loop {
-            let read = file.read(&mut buf)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buf[..read]);
-        }
-        return Ok(hex::encode(hasher.finalize()) == expected_sha256.to_lowercase());
+        let digest = crate::running_executable::sha256_of_all(&mut file)?;
+        return Ok(digest == expected_sha256.to_lowercase());
     }
 
     if let Some(expected_sha512) = expected.strip_prefix("sha512:") {
@@ -3996,16 +4013,10 @@ fn platform_aliases(platform: &str) -> impl Iterator<Item = &'static str> + '_ {
 
 fn compute_sha256_checksum(path: &Path) -> anyhow::Result<String> {
     let mut file = fs::File::open(path)?;
-    let mut buf = [0u8; 8192];
-    let mut hasher = sha2::Sha256::new();
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    Ok(format!(
+        "sha256:{}",
+        crate::running_executable::sha256_of_all(&mut file)?
+    ))
 }
 
 fn stamp_installed_file_metadata(
@@ -4424,7 +4435,71 @@ pub(crate) async fn installed_support_is_whole(
     }
     let replaced = std::collections::BTreeSet::new();
     verify_kept_release_closures(data_dir, None, &manifest, &replaced, &records).await?;
-    Ok(true)
+    Ok(unlisted_release_apps(data_dir, &manifest, &records.next).is_empty())
+}
+
+/// The apps of this release that run in the app Runtime and that this Home's list
+/// of installed folders lacks, or holds with another CID. A start refuses such an
+/// app. Release 2.0.2 has no such list, so its updater places them and notes none.
+/// Only a folder that is the signed one counts.
+#[cfg(unix)]
+fn unlisted_release_apps(
+    data_dir: &Path,
+    manifest: &ComponentsManifest,
+    admission: &crate::capsule_record::Admission,
+) -> Vec<PathBuf> {
+    let Some(pins) = admission.pins.as_deref() else {
+        return Vec::new();
+    };
+    let unlisted = |name: &String| {
+        let row = pins.resolve(name, false).ok()?;
+        let folder = data_dir.join(row.info().install_path.as_deref()?);
+        let signed = &pins.record(&row).ok()?.bundle_cid;
+        (recorded_install_cid(data_dir, &folder).as_ref() != Some(signed)
+            && unlisted_app(data_dir, &folder).as_ref() == Some(signed))
+        .then_some(folder)
+    };
+    manifest.external.keys().filter_map(unlisted).collect()
+}
+
+/// The CID of an app that runs in the app Runtime, when a start would refuse it
+/// because this Home's list of installed folders does not name the folder with it.
+#[cfg(unix)]
+pub(crate) fn unlisted_app(data_dir: &Path, folder: &Path) -> Option<String> {
+    let app = elastos_common::capsule_manifest_file::read(&folder.join("capsule.json")).ok()?;
+    let app = crate::bundle_admission::ordinary_manifest(&app).ok()?;
+    if !app.is_component_capsule() {
+        return None;
+    }
+    let cid = walk_install_bundle(folder).ok()?.cid().to_string();
+    (recorded_install_cid(data_dir, folder).as_ref() != Some(&cid)).then_some(cid)
+}
+
+/// Apps whose files are whole and that Home could not write into its list of
+/// installed folders. They stay closed, and the repair is not finished.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct AppsNotListed(String);
+
+#[cfg(unix)]
+impl std::fmt::Display for AppsNotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "These apps do not open, because Home could not write them into its list of installed apps: {}", self.0)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for AppsNotListed {}
+
+/// Home opens, updates and goes back to its earlier version also with apps that
+/// it could not list. It says so, and its next start tries again.
+pub(crate) fn go_on_without_listed_apps(error: anyhow::Error) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    if error.is::<AppsNotListed>() {
+        eprintln!("  {error:#}");
+        return Ok(false);
+    }
+    Err(error)
 }
 
 /// Completes the installed release's own support before admission: an older updater
@@ -4487,6 +4562,18 @@ pub(crate) async fn repair_installed_support(
             "  Repaired installed support from this release: {}",
             repaired.join(", ")
         );
+    }
+    #[cfg(unix)]
+    {
+        let mut failed = Vec::new();
+        for folder in unlisted_release_apps(data_dir, &manifest, &records.next) {
+            if let Err(error) = write_install_cid(data_dir, &folder, &folder) {
+                failed.push(format!("{} ({error:#})", folder.display()));
+            }
+        }
+        if !failed.is_empty() {
+            return Err(AppsNotListed(failed.join(", ")).into());
+        }
     }
     #[cfg(unix)]
     return Ok(repaired
@@ -7169,21 +7256,41 @@ impl std::fmt::Display for InputsChanged {
 #[cfg(unix)]
 impl std::error::Error for InputsChanged {}
 
-/// A page can wait for the next check, so say why. The line names only the app.
+/// The person sees an app page fail, so say why. The line names the app, and the input by its
+/// place in Home's folder.
 #[cfg(unix)]
 fn report_inputs_changed(error: &anyhow::Error) {
     if let Some(changed) = error.downcast_ref::<InputsChanged>() {
-        tracing::warn!("Home did not serve an app page yet: {changed}.");
+        let input = error.root_cause();
+        if CHECKS_AGAIN.try_with(|()| ()).is_ok() {
+            tracing::info!(%input, "Home did not serve an app page yet: {changed}.");
+        } else {
+            tracing::warn!(%input, "Home did not serve an app page: {changed}. Reload the page.");
+        }
     }
 }
 
-/// Home answers before the update that started it has ended. The updater still
+#[cfg(unix)]
+tokio::task_local! {
+    /// Set while a page request checks its app. The request itself reports its last refusal.
+    static CHECKS_AGAIN: ();
+}
+
+/// How often one page request checks its app when somebody writes to the inputs meanwhile.
+#[cfg(unix)]
+const PAGE_CHECKS: usize = 3;
+
+/// Somebody else's write can fall into any check. `check` is a whole page request, from the
+/// check to the read that the check allows. After such a change it starts again from the
+/// beginning, twice at most, and nothing of the failed one is used.
+///
+/// Home also answers before the update that started it has ended. The updater still
 /// writes its last records and then clears its journal and backups. Until then a
 /// page's check can find changed inputs, or a record that admits no start. The
-/// page that asked is gone by then and cannot ask again, so Home does: each pass
-/// is a whole check of what is there now, and any other refusal ends it.
-/// Something else can change the inputs too, such as an app that is installed
-/// now. That page waits in the same way, as an empty page would help nobody.
+/// page that asked is gone by then and cannot ask again, so Home does, for as long as
+/// the update has not ended and a page may wait. Any other refusal ends it at once.
+/// Something else can change the inputs too, such as an app that is installed now.
+/// Home pauses before each new check, whoever wrote.
 #[cfg(unix)]
 pub(crate) async fn check_page_until_update_ends<T, F>(
     data_dir: &Path,
@@ -7194,12 +7301,14 @@ where
 {
     use crate::install_transaction::UpdateEnding;
     use crate::update_controller::{
-        page_wait_deadline, wait_until_update_ends, SIGNED_ARCHIVE_REPAIR_POLL,
+        page_wait_deadline, update_has_not_ended, wait_until_update_ends,
+        SIGNED_ARCHIVE_REPAIR_POLL,
     };
 
     let mut deadline = None;
+    let mut checks_left = PAGE_CHECKS;
     loop {
-        let error = match check().await {
+        let error = match CHECKS_AGAIN.scope((), check()).await {
             Err(error) if error.is::<InputsChanged>() || error.is::<UpdateEnding>() => error,
             result => return result,
         };
@@ -7207,11 +7316,17 @@ where
         if error.is::<UpdateEnding>() {
             wait_until_update_ends(data_dir, deadline).await;
         } else {
-            // Only a pause: pages can open while an update still runs.
-            tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            if !update_has_not_ended(data_dir) {
+                checks_left -= 1;
+            }
+            if checks_left > 0 {
+                // Only a pause: pages can open while an update still runs.
+                tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            }
         }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!("Home did not serve an app page: {error}. Reload the page.");
+        if checks_left == 0 || tokio::time::Instant::now() >= deadline {
+            let input = error.root_cause();
+            tracing::warn!(%input, "Home did not serve an app page: {error}. Reload the page.");
             return Err(error);
         }
     }
@@ -7247,6 +7362,8 @@ impl BrowserCapsuleAdmission {
     pub(crate) async fn read_asset(self, path: PathBuf) -> anyhow::Result<Vec<u8>> {
         #[cfg(unix)]
         {
+            #[cfg(test)]
+            note_browser_asset_read(&self.data_dir);
             tokio::task::spawn_blocking(move || {
                 use std::os::unix::fs::OpenOptionsExt;
                 let _cutover = self.cutover;
@@ -7269,6 +7386,11 @@ impl BrowserCapsuleAdmission {
                         .get(&path)
                         .and_then(Option::as_ref)
                         .context("asset is outside the admitted capsule files")?;
+                    // The same change as one of another input, so the request checks again.
+                    let changed = |how| {
+                        anyhow::Error::msg(named_input(&self.data_dir, &path, how))
+                            .context(InputsChanged(self.snapshot.app.clone()))
+                    };
                     let mut file = fs::OpenOptions::new()
                         .read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -7278,7 +7400,7 @@ impl BrowserCapsuleAdmission {
                     anyhow::ensure!(
                         meta.is_file()
                             && &catalogue_release_cache::FileState::from(meta) == expected,
-                        "asset changed after browser admission"
+                        changed("asset changed after browser admission")
                     );
                     let mut bytes = Vec::new();
                     (&mut file)
@@ -7288,7 +7410,7 @@ impl BrowserCapsuleAdmission {
                         bytes.len() as u64 == len
                             && &catalogue_release_cache::FileState::from(file.metadata()?)
                                 == expected,
-                        "asset changed while reading"
+                        changed("asset changed while reading")
                     );
                     let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
                     let admitted = self
@@ -7305,7 +7427,7 @@ impl BrowserCapsuleAdmission {
                     fs::read(path)?
                 };
                 if !self.snapshot.is_current() {
-                    return Err(InputsChanged(self.snapshot.app.clone()).into());
+                    return Err(self.snapshot.inputs_changed(&self.data_dir));
                 }
                 Ok(bytes)
             })
@@ -7361,6 +7483,26 @@ pub(crate) fn during_next_browser_check(data: &Path, action: impl FnOnce() + Sen
     actions.insert(data, Box::new(action));
 }
 
+#[cfg(all(unix, test))]
+static DURING_BROWSER_READ: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, DuringCheck>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Run `action` once after admission and before the next asset read of this Home.
+#[cfg(all(unix, test))]
+pub(crate) fn during_next_browser_read(data: &Path, action: impl FnOnce() + Send + 'static) {
+    let data = fs::canonicalize(data).unwrap();
+    let mut actions = DURING_BROWSER_READ.lock().unwrap();
+    actions.insert(data, Box::new(action));
+}
+
+#[cfg(all(unix, test))]
+fn note_browser_asset_read(data: &Path) {
+    let action = DURING_BROWSER_READ.lock().unwrap().remove(data);
+    if let Some(action) = action {
+        action();
+    }
+}
+
 /// Run `action` once inside the next look at every component of this Home.
 #[cfg(all(unix, test))]
 pub(crate) fn during_next_installed_support_check(
@@ -7392,16 +7534,10 @@ fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     anyhow::ensure!(file.metadata()?.is_file(), "content identity is not a file");
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher.finalize().into())
+    let digest = crate::running_executable::sha256_of_all(&mut file)?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(digest, &mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(unix)]
@@ -7430,6 +7566,17 @@ fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
     }
 }
 
+/// An input by its place in Home's folder, and what happened to it, for the log.
+#[cfg(unix)]
+fn named_input(data: &Path, path: &Path, how: &str) -> String {
+    let name = path
+        .strip_prefix(data)
+        .map_or("a file outside Home's folder".into(), |name| {
+            format!("{:?}", name.display().to_string())
+        });
+    format!("{name}: {how}")
+}
+
 #[cfg(unix)]
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
@@ -7442,7 +7589,7 @@ struct BrowserAdmissionSnapshot {
     /// The folders above the revocation file, bound by identity and access.
     state_folders: Vec<(PathBuf, Option<catalogue_release_cache::FileState>)>,
     // Anonymous, verified copies expire with the gateway that fetched them.
-    restart_archives: Vec<std::sync::Weak<fs::File>>,
+    restart_archives: Vec<(PathBuf, std::sync::Weak<fs::File>)>,
     /// Content of each captured file, and the names in each captured directory.
     digests: HashMap<PathBuf, [u8; 32]>,
     /// A symlink or unreadable release input cannot be cached. Admission still runs.
@@ -7491,43 +7638,63 @@ impl BrowserAdmissionSnapshot {
         Ok(())
     }
 
-    fn metadata_current(&self) -> bool {
-        self.restart_archives
+    /// The first input that no longer has the state the check saw, and how it differs. The
+    /// check and its log both ask here, so the log names what the check refused.
+    fn changed_state(&self) -> Option<(&PathBuf, &'static str)> {
+        use catalogue_release_cache::{file_state, FileState};
+        let archive = self
+            .restart_archives
             .iter()
-            .all(|file| file.upgrade().is_some())
-            && self.linked_inputs.iter().all(|(link, target)| {
-                fs::canonicalize(link).is_ok_and(|current| current == *target)
+            .find(|(_, file)| file.upgrade().is_none())
+            .map(|(path, _)| (path, "missing"));
+        archive
+            .or_else(|| {
+                self.linked_inputs
+                    .iter()
+                    .find_map(|(link, target)| match fs::canonicalize(link) {
+                        Ok(current) if current == *target => None,
+                        Ok(_) => Some((link, "replaced")),
+                        Err(_) => Some((link, "missing")),
+                    })
             })
-            && self.state_folders.iter().all(|(path, state)| {
-                catalogue_release_cache::file_state(path).is_some_and(|current| {
-                    catalogue_release_cache::FileState::same_folder(state, &current)
+            .or_else(|| {
+                self.state_folders.iter().find_map(|(path, state)| {
+                    Some((path, FileState::folder_change(state, &file_state(path))?))
                 })
             })
-            && self.paths.iter().all(|(path, state)| {
-                catalogue_release_cache::file_state(path).as_ref() == Some(state)
+            .or_else(|| {
+                self.paths.iter().find_map(|(path, state)| {
+                    Some((path, FileState::change(state, &file_state(path))?))
+                })
             })
-    }
-
-    fn release_key_current(&self) -> bool {
-        self.release.as_ref().is_none_or(|(_, key)| {
-            key.as_ref()
-                .is_none_or(|release_key| release_key.is_current())
-        })
+            .or_else(|| self.release.as_ref()?.1.as_ref()?.changed_input())
     }
 
     /// Check metadata without rereading the closure after an asset read.
     fn is_current(&self) -> bool {
-        self.metadata_current() && self.release_key_current()
+        self.changed_state().is_none()
     }
 
-    fn digests_match(&self) -> bool {
+    fn changed_content(&self) -> Option<(&PathBuf, &'static str)> {
         self.digests
             .iter()
-            .all(|(path, digest)| captured_digest(path).ok().flatten().as_ref() == Some(digest))
+            .find(|(path, digest)| captured_digest(path).ok().flatten().as_ref() != Some(*digest))
+            .map(|(path, _)| (path, "content"))
+    }
+
+    /// The refusal of this check. Its cause says which input changed and how, for the log.
+    fn inputs_changed(&self, data: &Path) -> anyhow::Error {
+        let changed = self
+            .changed_state()
+            .or_else(|| self.changed_content())
+            .map_or("it changed back".into(), |(path, how)| {
+                named_input(data, path, how)
+            });
+        anyhow::Error::msg(changed).context(InputsChanged(self.app.clone()))
     }
 
     fn inputs_match(&self) -> bool {
-        self.is_current() && self.digests_match() && self.is_current()
+        self.is_current() && self.changed_content().is_none() && self.is_current()
     }
 
     /// A stamp in the current one-second tick can hide a same-size write.
@@ -7621,7 +7788,8 @@ impl BrowserAdmissionSnapshot {
             self.capture(&archive)?;
             if self.paths[&archive].is_none() {
                 if let Some(copy) = crate::release_closure::restart_copy(&archive) {
-                    self.restart_archives.push(std::sync::Arc::downgrade(&copy));
+                    let copy = std::sync::Arc::downgrade(&copy);
+                    self.restart_archives.push((archive, copy));
                 }
             }
             if let Some(path) =
@@ -7713,6 +7881,8 @@ pub(crate) fn browser_stamp_in_current_coarse_tick(path: &Path) -> bool {
 }
 
 /// Block until every stamp under `root` is outside the current coarse tick.
+/// A clock that was set back takes as long to pass a stamp from before. Such a
+/// file gets the time that the clock shows now.
 #[cfg(all(test, unix))]
 pub(crate) fn wait_until_browser_stamps_are_stable(root: &Path) {
     use std::time::{Duration, Instant};
@@ -7732,14 +7902,20 @@ pub(crate) fn wait_until_browser_stamps_are_stable(root: &Path) {
 
 #[cfg(all(test, unix))]
 fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut coarse = false;
     let mut stack = vec![root.to_path_buf()];
     while let Some(current) = stack.pop() {
-        if browser_stamp_in_current_coarse_tick(&current) {
-            return true;
-        }
+        coarse |= browser_stamp_in_current_coarse_tick(&current);
         let Ok(meta) = fs::symlink_metadata(&current) else {
             continue;
         };
+        let now = std::time::SystemTime::now();
+        let second = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        if !meta.is_symlink() && meta.mtime().max(meta.ctime()) > second {
+            let file = fs::File::open(&current).unwrap();
+            file.set_modified(now).unwrap();
+        }
         if !meta.is_dir() {
             continue;
         }
@@ -7750,7 +7926,7 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
             stack.push(entry.path());
         }
     }
-    false
+    coarse
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
@@ -7862,7 +8038,7 @@ async fn admit_present_browser_capsule_folder(
                 anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
             }
             if !snapshot.inputs_match() {
-                return Err(InputsChanged(app).into());
+                return Err(snapshot.inputs_changed(&data));
             }
             let snapshot = Arc::new(snapshot);
             if snapshot.admits_cache_reuse() {
@@ -8391,13 +8567,13 @@ fn sibling_scratch(dest: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
 }
 
 #[cfg(unix)]
-fn sync_path(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_path(path: &Path) -> std::io::Result<()> {
     fs::File::open(path)?.sync_all()
 }
 
 /// Flushes a staged tree, files before their directories, before it is published.
 #[cfg(unix)]
-fn sync_tree(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_tree(path: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
@@ -10143,7 +10319,7 @@ pub(crate) mod tests {
         let selected = resolve_components(&manifest, Some("home"), &[], &[]).unwrap();
         assert!(selected.iter().any(|name| name == "model-provider"));
         // Home lists only installed capsules; Home installs its apps.
-        for app in ["chat-room", "people", "inbox"] {
+        for app in ["chat-room", "people", "inbox", "services"] {
             assert!(
                 selected.iter().any(|name| name == app),
                 "home must install {app}"
@@ -10189,7 +10365,6 @@ pub(crate) mod tests {
         // Hidden in 0.8.0: a fresh Home does not install them (no ffmpeg
         // download either); each stays installable with `setup --with`.
         let hidden = [
-            "services",
             "content-block-graph-provider",
             "elacity-player",
             "protected-content-protect-provider",
@@ -12451,6 +12626,32 @@ pub(crate) mod tests {
         assert!(err.contains("missing checksum"));
     }
 
+    /// A list on the disk that names the digest of a kernel is not the release.
+    #[test]
+    fn a_guest_kernel_outside_the_signed_release_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let kernel = home.path().join("bin/vmlinux");
+        fs::create_dir(home.path().join("bin")).unwrap();
+        fs::write(&kernel, b"ext4 virtio_blk virtio_pci").unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(fs::read(&kernel).unwrap()));
+        let platform = detect_platform();
+        let list = serde_json::json!({
+            "external": {"vmlinux": {"install_path": "bin/vmlinux", "platforms": {platform: {
+                "checksum": format!("sha256:{digest}"),
+                "url": "https://example.invalid/vmlinux",
+            }}}},
+            "capsules": {}, "profiles": {},
+        });
+        fs::write(home.path().join("components.json"), list.to_string()).unwrap();
+        verify_installed_component_binary(home.path(), "vmlinux", &kernel)
+            .expect("the list on the disk names this file");
+        let refusal = verify_guest_kernel_in(home.path(), &kernel).unwrap_err();
+        assert!(
+            refusal.to_string().contains("signed release"),
+            "{refusal:#}"
+        );
+    }
+
     #[test]
     fn test_verify_installed_component_binary_verifies_checksum() {
         let tmp = tempfile::tempdir().unwrap();
@@ -12630,6 +12831,40 @@ pub(crate) mod tests {
         assert!(status().is_err(), "symlinked binary");
         fs::remove_file(&binary).unwrap();
         assert!(status().is_err(), "missing binary");
+    }
+
+    /// Release 2.0.2 does not install Sharing. A Home that updates from it gets
+    /// the app, and one that added the old web version gets that replaced.
+    #[test]
+    fn a_home_from_2_0_2_gets_the_sharing_app_with_the_update() {
+        let app = crate::api::gateway::SHARING_APP;
+        let release = |archive: &str, listed: bool| -> ComponentsManifest {
+            let mut list: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../components.json")).unwrap();
+            let row = &mut list["external"][app]["platforms"]["*"];
+            row["checksum"] = serde_json::json!(format!("sha256:{}", archive.repeat(64)));
+            let home = list["profiles"]["home"]["components"].as_array_mut();
+            let home = home.unwrap();
+            assert!(home.contains(&serde_json::json!(app)), "every Home has it");
+            home.retain(|name| listed || name != app);
+            serde_json::from_value(list).unwrap()
+        };
+        let (old, new) = (release("a", false), release("b", true));
+        let gets_it = |data_dir: &Path, new: &ComponentsManifest| {
+            let records = crate::capsule_record::UpdateRecords::default();
+            let platform = detect_platform();
+            let plan = plan_update_support(data_dir, &old, new, &platform, true, &records);
+            let plan = plan.expect("support plan");
+            plan.iter().any(|item| item.name == app && item.artifact)
+        };
+        let home = tempfile::tempdir().unwrap();
+        assert!(gets_it(home.path(), &new));
+        assert!(!gets_it(home.path(), &release("b", false)));
+        let page = home.path().join("capsules").join(app);
+        fs::create_dir_all(page.join("browser")).unwrap();
+        fs::write(page.join("capsule.json"), "{}").unwrap();
+        fs::write(page.join("browser/index.html"), "the old page").unwrap();
+        assert!(gets_it(home.path(), &new));
     }
 
     #[cfg(unix)]

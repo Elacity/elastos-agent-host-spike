@@ -23,8 +23,12 @@ mod abi;
 mod backends;
 mod config;
 mod lifecycle;
+#[path = "../../../elastos/crates/elastos-server/src/named_addresses.rs"]
+mod named_addresses;
 mod outbound_tls;
 mod protocol;
+#[path = "../../../elastos/crates/elastos-common/src/public_ip.rs"]
+mod public_ip;
 mod rpc;
 mod validation;
 
@@ -245,11 +249,23 @@ fn build_http_client(
     tls_config: rustls::ClientConfig,
     timeout: Duration,
 ) -> reqwest::blocking::Client {
+    http_client_with_lookup(tls_config, timeout, named_addresses::system_lookup)
+}
+
+fn http_client_with_lookup(
+    tls_config: rustls::ClientConfig,
+    timeout: Duration,
+    lookup: named_addresses::Lookup,
+) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .use_preconfigured_tls(tls_config)
         // Runtime allowed the configured address, not one an answer names.
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .dns_resolver(std::sync::Arc::new(named_addresses::CheckedNames {
+            is_public: public_ip::is_public_ip,
+            lookup,
+        }))
         .timeout(timeout)
         .build()
         .expect("chain-provider HTTP client should initialize")

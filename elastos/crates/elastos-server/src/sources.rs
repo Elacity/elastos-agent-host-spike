@@ -145,8 +145,37 @@ pub fn save_trusted_sources(
 fn write_trusted_sources(data_dir: &Path, config: &TrustedSourcesConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let json = serde_json::to_string_pretty(config)?;
-    std::fs::write(trusted_sources_path(data_dir), json)?;
-    Ok(())
+    // Every start of Home reads this file. A linked one stays a link.
+    let path = trusted_sources_path(data_dir);
+    let path = path.canonicalize().unwrap_or(path);
+    Ok(elastos_common::durable_file::replace(
+        &path,
+        json.as_bytes(),
+        None,
+    )?)
+}
+
+/// An older version wrote the list in place, so a power cut could leave a part
+/// of it. The publisher's installer writes a new one.
+#[cfg(unix)]
+fn only_zeros(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| bytes.iter().all(|byte| *byte == 0))
+}
+
+#[cfg(unix)]
+fn explain_cut_sources(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    // Only content that ends too early counts. A file that was refused for its
+    // owner, its rights or a link keeps that reason.
+    let cut = error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|error| error.is_eof() || error.is_syntax() && only_zeros(path));
+    if !cut {
+        return error;
+    }
+    error.context(format!(
+        "The file {} was not saved completely, so Home cannot tell which version is installed. Your own files are not affected. Move the elastos program to another place, then run install.sh again.",
+        path.display()
+    ))
 }
 
 pub fn load_trusted_sources(data_dir: &std::path::Path) -> anyhow::Result<TrustedSourcesConfig> {
@@ -172,7 +201,8 @@ fn load_trusted_sources_with_policy(
         };
         #[cfg(unix)]
         let mut config: TrustedSourcesConfig = serde_json::from_value(
-            elastos_runtime::provider::installed_release::read_sources(&path)?,
+            elastos_runtime::provider::installed_release::read_sources(&path)
+                .map_err(|error| explain_cut_sources(&path, error))?,
         )?;
         #[cfg(windows)]
         let mut config: TrustedSourcesConfig = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -804,6 +834,63 @@ pub enum SourceCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Power goes at every step of a channel change. The next start reads the
+    /// old list or the new one, also when the name is a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_during_a_channel_change_leaves_a_whole_source_list() {
+        use elastos_common::durable_file::stop_after;
+        for steps in 0.. {
+            assert!(steps < 20, "the list has no place to stop it");
+            let home = tempfile::tempdir().unwrap();
+            let mut config = TrustedSourcesConfig::empty();
+            config.default_source = "old".into();
+            write_trusted_sources(home.path(), &config).unwrap();
+            config.default_source = "new".into();
+            let done = stop_after(steps, || write_trusted_sources(home.path(), &config));
+            let now = load_trusted_sources(home.path()).unwrap().default_source;
+            assert!(now == "new" || (done.is_none() && now == "old"), "{now}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps >= 4);
+                break;
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("elsewhere.json");
+        std::fs::write(&target, "the old list").unwrap();
+        std::os::unix::fs::symlink(&target, trusted_sources_path(home.path())).unwrap();
+        write_trusted_sources(home.path(), &TrustedSourcesConfig::empty()).unwrap();
+        assert!(std::fs::read(&target).unwrap().starts_with(b"{"));
+        assert!(trusted_sources_path(home.path()).is_symlink());
+    }
+
+    /// What an older version could leave. The sentence says what to do.
+    #[cfg(unix)]
+    #[test]
+    fn a_cut_source_list_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        for cut in ["", "\0\0\0\0", "{\"schema\": \"elastos.trusted"] {
+            std::fs::write(trusted_sources_path(home.path()), cut).unwrap();
+            let error = load_trusted_sources(home.path()).unwrap_err().to_string();
+            assert!(error.contains("was not saved completely"), "{error}");
+            assert!(error.contains("run install.sh again"), "{error}");
+        }
+        // An empty file that everybody may write is refused for that.
+        use std::os::unix::fs::PermissionsExt;
+        let path = trusted_sources_path(home.path());
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let error = load_trusted_sources(home.path()).unwrap_err().to_string();
+        assert!(!error.contains("was not saved completely"), "{error}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for changed_by_hand in ["[]", "{\"schema\" \"elastos\"}"] {
+            std::fs::write(trusted_sources_path(home.path()), changed_by_hand).unwrap();
+            let error = load_trusted_sources(home.path()).unwrap_err().to_string();
+            assert!(!error.contains("was not saved completely"), "{error}");
+        }
+    }
 
     #[test]
     fn file_pins_require_canonical_content_identity_and_bounded_bytes() {

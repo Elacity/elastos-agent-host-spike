@@ -19,8 +19,9 @@ use crate::access_gate::PaidLaunch;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
-    build_capability_resource, ensure_generic_wallet_capability, provider_operation_action,
-    request_target, RequestTarget, BROWSER_INTERNET_DENIAL, WALLET_STATUS_RESOURCE,
+    build_capability_resource, ensure_generic_wallet_capability, is_opened_archive_operation,
+    provider_operation_action, request_target, RequestTarget, BROWSER_INTERNET_DENIAL,
+    OPENED_ARCHIVE_DENIAL, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 #[cfg(unix)]
@@ -387,6 +388,11 @@ impl BridgePrincipal {
             })
     }
 
+    /// The sign-in that opened this app: its session and its grant.
+    pub(crate) fn sign_in(&self) -> Option<(String, String)> {
+        self.1.clone()
+    }
+
     pub(crate) fn from_admission(actor: &crate::agent_admission::AdmittedActor) -> Self {
         let (id, did) = actor.identity();
         Self(id.to_string(), None, Some(did.to_string()))
@@ -460,6 +466,11 @@ pub struct ActivationStopFlag {
     pub(crate) guest: Option<Arc<crate::enclave::bridge::Guest>>,
     pub requested: std::sync::atomic::AtomicBool,
     pub cancelled: std::sync::atomic::AtomicBool,
+    /// The app's name, when it came with this Home's own release. An app from a
+    /// bundle that somebody published has none here, whatever it is called.
+    pub(crate) release_app: Option<String>,
+    /// The model runs it has open. They end with it.
+    pub(crate) model_runs: Arc<crate::model_runs::ModelRuns>,
 }
 
 /// Resources needed by the bridge to handle requests.
@@ -505,9 +516,13 @@ pub struct BridgeContext {
 
 /// The admitted context that submitted a plan stays available until its one
 /// claim. A process restart loses it and safely refuses an approved record.
+/// It outlives the call that made it, so it does not keep Home's providers:
+/// Home ends only when nobody does.
 struct AgentPlanDispatchAuthority {
     owner_id: String,
+    /// With no providers in it. The claim adds those of `registry`.
     context: BridgeContext,
+    registry: Weak<ProviderRegistry>,
     scheme: String,
     operation: String,
     body_hash: Vec<u8>,
@@ -605,6 +620,9 @@ pub(crate) fn retain_agent_plan_dispatch_authority(
     step: &serde_json::Value,
 ) -> Result<()> {
     let body_hash = Sha256::digest(serde_json::to_vec(&step["request"])?).to_vec();
+    let registry = Arc::downgrade(&context.provider_registry);
+    let mut context = context.clone();
+    context.provider_registry = Arc::default();
     let mut authorities = plan_authorities()
         .lock()
         .map_err(|_| anyhow::anyhow!("agent plan authority lock is poisoned"))?;
@@ -612,7 +630,8 @@ pub(crate) fn retain_agent_plan_dispatch_authority(
         request_id.to_string(),
         AgentPlanDispatchAuthority {
             owner_id: owner_id.to_string(),
-            context: context.clone(),
+            context,
+            registry,
             scheme: step["scheme"].as_str().unwrap_or_default().to_string(),
             operation: step["operation"].as_str().unwrap_or_default().to_string(),
             body_hash,
@@ -1034,6 +1053,110 @@ async fn answer_message_call(
         stopped,
     )
     .await
+}
+
+/// Whether this is the app of Home's own release that shows a person what they
+/// share. Opening it is the person's yes to its one name, and no other app can
+/// ask for that name.
+fn is_the_sharing_app(ctx: &BridgeContext) -> bool {
+    ctx.stop
+        .as_ref()
+        .and_then(|stop| stop.release_app.as_deref())
+        .is_some_and(|app| app == crate::api::gateway::SHARING_APP)
+}
+
+/// The Sharing app's `list` or `change`. The process that runs apps has no
+/// contacts and keeps nobody's choices, so Home itself answers.
+async fn answer_sharing_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    let unavailable = |code: &str, message: &str| serde_json::json!({"status": "error", "code": code, "message": message});
+    if !is_the_sharing_app(ctx) {
+        return unavailable("denied", SHARING_IS_HOMES);
+    }
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, HomeCall};
+        let Some(call) =
+            crate::api::gateway::SharingCall::read(&dispatch.operation, &dispatch.request)
+        else {
+            return unavailable("invalid", "this change is not complete");
+        };
+        let stopped = || instance_has_ended(ctx);
+        ask_home(&ctx.session_id, HomeCall::Sharing(call), stopped).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dispatch;
+        unavailable("unavailable", "sharing is not available on this system")
+    }
+}
+
+const SHARING_IS_HOMES: &str = "only the Sharing app that comes with this Home can ask for this";
+
+/// What Home's own People app asks. Home knows which app it opened as People,
+/// and for whom. The call names neither. Without an app's `asked`, the bridge
+/// itself asks whether this is that app.
+async fn ask_people(
+    ctx: &BridgeContext,
+    asked: Option<&ResourceInvokeDispatch>,
+) -> serde_json::Value {
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_here, ask_home, home_is_elsewhere, HomeCall};
+        use crate::api::people_app::PeopleCall;
+        let Some(call) = asked.map_or(Some(PeopleCall::Opened {}), people_call) else {
+            return serde_json::json!({
+                "status": "error", "code": "invalid", "message": "Home could not read what People asked.",
+            });
+        };
+        let (call, stopped) = (HomeCall::People(call), || instance_has_ended(ctx));
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, call, stopped).await;
+        }
+        let home = principal_data_dir(ctx.data_dir.as_deref()).unwrap_or_default();
+        ask_here(&home, &ctx.session_id, call, stopped).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ctx, asked);
+        serde_json::json!({
+            "status": "error", "code": "unavailable", "message": "People is not available on this system.",
+        })
+    }
+}
+
+/// The call in `dispatch`, without the `op` that the bridge adds.
+#[cfg(unix)]
+fn people_call(dispatch: &ResourceInvokeDispatch) -> Option<crate::api::people_app::PeopleCall> {
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
+    crate::api::people_app::PeopleCall::read(&dispatch.operation, request)
+}
+
+/// What Archive asks about the file its person opened. Home has the file and
+/// the record of who opened it, so the call goes on to Home.
+async fn answer_archive_call(
+    ctx: &BridgeContext,
+    dispatch: &ResourceInvokeDispatch,
+) -> serde_json::Value {
+    let refused = |message: &str| serde_json::json!({"status": "error", "code": "rejected", "message": message});
+    #[cfg(unix)]
+    {
+        use crate::api::{home_door::ask_about_archive, opened_archives::ArchiveAsk};
+        let person = ctx.principal_id.as_deref().unwrap_or_default();
+        let ask = ArchiveAsk::of(&dispatch.operation, person, &dispatch.request);
+        let Some((ask, home)) = ask.zip(principal_data_dir(ctx.data_dir.as_deref())) else {
+            return refused("The question about this archive is not complete.");
+        };
+        ask_about_archive(&home, &ctx.session_id, ask, || instance_has_ended(ctx)).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ctx, dispatch);
+        refused("Archives are not available on this system.")
+    }
 }
 
 /// `localhost://did` in a process that Home started: the identity Home gave
@@ -2430,10 +2553,12 @@ pub(crate) async fn dispatch_agent_plan_step(
         .lock()
         .ok()
         .and_then(|mut authorities| authorities.remove(request_id));
-    let Some(held) = held else {
+    let held = held.and_then(|held| Some((held.registry.upgrade()?, held)));
+    let Some((registry, held)) = held else {
         return resource_error_response("admission_missing", "agent plan admission is unavailable");
     };
-    let ctx = held.context;
+    let mut ctx = held.context;
+    ctx.provider_registry = registry;
     if let Some(book) = ctx.plan_book.as_ref() {
         crate::runtime::wire_home_runtime(data_dir, book);
     }
@@ -3975,8 +4100,17 @@ fn resource_invoke_dispatch(
             return Err("Invalid Assistant workspace URI".into());
         }
         uri
+    } else if scheme == "services" {
+        // Home answers this one name. No provider has it.
+        if uri != crate::provider_resource::SHARING_OFFERS {
+            return Err("Invalid sharing URI".into());
+        }
+        uri
     } else {
         let resource = build_capability_resource(&scheme, &operation, &body)?;
+        if scheme == "people" && uri != resource {
+            return Err("this is not a name of the People app".into());
+        }
         body["op"] = serde_json::Value::String(operation.clone());
         resource
     };
@@ -4410,6 +4544,26 @@ async fn dispatch_admitted_effect(
     // name a sender.
     let from_home = match dispatch.scheme.as_str() {
         "messaging" => Some(answer_message_call(bridge_ctx, &dispatch).await),
+        "services" => Some(answer_sharing_call(bridge_ctx, &dispatch).await),
+        "people" => {
+            let asked = Some(&dispatch);
+            Some(ask_people(bridge_ctx, asked).await)
+        }
+        "object" if is_opened_archive_operation(&dispatch.operation) => {
+            // Archive holds a right to exactly this call. A wider right to a
+            // person's files is another app's, and does not reach it.
+            match request_target(token.resource().as_str()) {
+                RequestTarget::OpenedArchive => {
+                    Some(answer_archive_call(bridge_ctx, &dispatch).await)
+                }
+                _ => {
+                    let refusal = resource_error_response("denied", OPENED_ARCHIVE_DENIAL);
+                    return finish_component_invoke(
+                        bridge_ctx, audit_id, &dispatch, "denied", refusal,
+                    );
+                }
+            }
+        }
         "did" => answer_identity_call(
             crate::api::gateway::identity_home_gave(),
             &dispatch.operation,
@@ -4527,6 +4681,11 @@ async fn dispatch_admitted_effect(
 
     let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
         await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
+    } else if let Some(runs) = model_runs_of(bridge_ctx)
+        .filter(|_| dispatch.scheme == "model" && dispatch.operation == "runs_create")
+    {
+        let registry = bridge_ctx.provider_registry.clone();
+        runs.create(registry, dispatch.request.clone()).await
     } else {
         bridge_ctx
             .provider_registry
@@ -4538,6 +4697,12 @@ async fn dispatch_admitted_effect(
             if dispatch.scheme == "object" {
                 if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
                     crate::library::fill_fenced_library_fields(data_dir, &mut result);
+                }
+            }
+            if dispatch.scheme == "model" {
+                let run = dispatch.request["run_id"].as_str();
+                if let (Some(runs), Some(run)) = (model_runs_of(bridge_ctx), run) {
+                    runs.note(run, &result);
                 }
             }
             if dispatch.scheme == "model" && dispatch.operation == "offers_list" {
@@ -5365,6 +5530,15 @@ impl ModelBudgetRefusal {
     }
 }
 
+/// Where a run of this app goes on record. An app in a machine has no stop of
+/// its own here, so its runs end when Home locks, as those of a page.
+fn model_runs_of(ctx: &BridgeContext) -> Option<Arc<crate::model_runs::ModelRuns>> {
+    match (&ctx.stop, ctx.data_dir.as_deref()) {
+        (Some(stop), _) => Some(stop.model_runs.clone()),
+        (None, home) => home.map(crate::model_runs::of_pages),
+    }
+}
+
 const AGENT_ACCOUNT_UNAVAILABLE: &str = "model_budget_exceeded: agent account unavailable";
 
 /// An admitted agent whose launch holds neither a ceiling nor an account.
@@ -5974,6 +6148,80 @@ async fn handle_request_with_launch(
                     return Ok(serde_json::json!({"id": id, "response": response}));
                 }
 
+                // The person opened the app that shows what they share, so nobody
+                // is asked again. Nothing else can ask for that name, not even
+                // with a pattern that covers it.
+                let sharing = crate::provider_resource::SHARING_OFFERS;
+                if crate::principal_did::covers(resource, sharing) {
+                    use elastos_runtime::capability::Action::{Read, Write};
+                    let its_own = is_the_sharing_app(ctx)
+                        && resource == sharing
+                        && matches!(action, Read | Write);
+                    let response = match its_own {
+                        true => {
+                            let token = ctx.capability_manager.grant_for_principal_did(
+                                &ctx.capsule_id,
+                                ctx.principal_did.clone(),
+                                resource_id,
+                                action,
+                                elastos_runtime::capability::TokenConstraints::default(),
+                                None,
+                            );
+                            capability_token_response(&token)
+                        }
+                        false => resource_error_response("denied", SHARING_IS_HOMES),
+                    };
+                    return Ok(serde_json::json!({"id": id, "response": response}));
+                }
+
+                // Home answers these for the file the person opened, and only
+                // then. So the person is not asked again, and no other app
+                // gets one.
+                if target == RequestTarget::OpenedArchive {
+                    let app = elastos_common::CapsuleId(ctx.capsule_id.clone());
+                    let archive = match component {
+                        Some(component) => component.runs_as(&app, "archive-manager").await,
+                        None => false,
+                    };
+                    let response = match archive {
+                        true => {
+                            let token = ctx.capability_manager.grant_for_principal_did(
+                                &ctx.capsule_id,
+                                ctx.principal_did.clone(),
+                                resource_id,
+                                action,
+                                elastos_runtime::capability::TokenConstraints::default(),
+                                None,
+                            );
+                            capability_token_response(&token)
+                        }
+                        false => resource_error_response("denied", OPENED_ARCHIVE_DENIAL),
+                    };
+                    return Ok(serde_json::json!({"id": id, "response": response}));
+                }
+
+                // Nor is this. Opening Home's own People app is the person's yes,
+                // and nobody can say yes for another app.
+                if target == RequestTarget::PeopleApp {
+                    use elastos_runtime::capability::Action::{Read, Write};
+                    let named = resource == crate::provider_resource::PEOPLE_APP_PATTERN
+                        && (action == Read || action == Write && !visits);
+                    if !named || ask_people(ctx, None).await["status"] != "ok" {
+                        let why = "only Home's own People app can ask for this";
+                        return Ok(bridge_error_envelope(id, "denied", why));
+                    }
+                    let token = ctx.capability_manager.grant_for_principal_did(
+                        &ctx.capsule_id,
+                        ctx.principal_did.clone(),
+                        resource_id,
+                        action,
+                        elastos_runtime::capability::TokenConstraints::default(),
+                        None,
+                    );
+                    let response = capability_token_response(&token);
+                    return Ok(serde_json::json!({"id": id, "response": response}));
+                }
+
                 if let (Some(dir), Some(principal)) =
                     (auth_dir.as_deref(), ctx.principal_id.as_deref())
                 {
@@ -6410,6 +6658,8 @@ pub async fn handle_remote_request_with_audit_dir(
                     "principal_context_required",
                     "Open Assistant on the Home that stores your workspace.",
                 ))
+            } else if dispatch.scheme == "services" {
+                Some(resource_error_response("denied", SHARING_IS_HOMES))
             } else if dispatch.scheme == "model" && dispatch.operation != "offers_list" {
                 // The HTTP route refuses runs too, as plain text; answer here
                 // in the Bus shape and never post the guest's body.
@@ -6508,9 +6758,16 @@ pub async fn handle_remote_request_with_audit_dir(
             if target == RequestTarget::BrowserInternet {
                 return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
             }
+            if target == RequestTarget::OpenedArchive {
+                return Ok(bridge_error_envelope(id, "denied", OPENED_ARCHIVE_DENIAL));
+            }
             if target == RequestTarget::Launch {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
+            }
+            if target == RequestTarget::PeopleApp {
+                let why = "only Home's own People app can ask for this";
+                return Ok(bridge_error_envelope(id, "denied", why));
             }
 
             let data_dir = audit_data_dir;
@@ -7196,6 +7453,32 @@ pub(crate) mod tests {
         plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
     }
 
+    /// A call that Home cannot read, and Home's own question from an app, stop
+    /// here. Neither becomes the question that opens People for an app.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_hears_no_call_that_home_cannot_read() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = plan_wait_bridge(home.path(), "person:a", "own-1", "own-1");
+        let ask = async |operation: &str, request: serde_json::Value| {
+            let asked = ResourceInvokeDispatch {
+                scheme: "people".into(),
+                operation: operation.into(),
+                request,
+                resource: format!("localhost://people/app/{operation}"),
+                required_action: Action::Read,
+                use_spent: false,
+            };
+            ask_people(&ctx, Some(&asked)).await["code"].clone()
+        };
+        let read = serde_json::json!({"op": "summary"});
+        assert_eq!(ask("summary", read).await, "denied");
+        let other = serde_json::json!({"op": "summary", "launch": "own-2"});
+        assert_eq!(ask("summary", other).await, "invalid");
+        let homes = serde_json::json!({"op": "opened"});
+        assert_eq!(ask("opened", homes).await, "invalid");
+    }
+
     /// The one way in for apps and agents answers nothing while Home is locked,
     /// so it holds for an app that a lock could not stop.
     #[cfg(all(unix, feature = "passphrase-unlock"))]
@@ -7224,6 +7507,34 @@ pub(crate) mod tests {
         for call in &calls {
             assert_eq!(code(call).await, "home_locked", "{call}");
         }
+    }
+
+    /// A plan waits for its decision longer than the call that handed it in, and
+    /// can be handed in after Home let go of all others. Home ends all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_that_waits_does_not_keep_the_providers() {
+        let home = tempfile::tempdir().unwrap();
+        let (plan, owner, agent) = ("plan:waits", "person:owner", "agent:waits");
+        let ctx = plan_wait_bridge(home.path(), agent, "capsule:waits", "session:waits");
+        let step =
+            serde_json::json!({"scheme": "availability", "operation": "status", "request": {}});
+        retain_agent_plan_dispatch_authority(plan, owner, &ctx, &step).unwrap();
+        let kept = Arc::downgrade(&ctx.provider_registry);
+        drop(ctx);
+        assert_eq!(kept.strong_count(), 0);
+        assert!(super::agent_plan_authority_is_held(plan));
+        let answer = super::dispatch_agent_plan_step(
+            plan,
+            owner,
+            agent,
+            "capsule:waits",
+            "session:waits",
+            home.path(),
+            &step,
+        )
+        .await;
+        assert_eq!(answer["code"], "admission_missing", "{answer}");
     }
 
     #[cfg(unix)]
@@ -10040,6 +10351,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// Another app can neither ask for what Archive may do with an opened file
+    /// nor reach it with a right to all files.
+    #[tokio::test]
+    async fn only_archive_looks_into_an_opened_archive() {
+        let mut ctx = bridge_context();
+        let wide = "elastos://object/*";
+        ctx.manifest_capabilities = any_action(vec![wide.to_string()]);
+        ctx.principal_id = Some("person:local:reader".into());
+        let app = Some(ctx.clone());
+        for (operation, action) in [
+            ("archive_entries", Action::Read),
+            ("archive_preview_entry", Action::Read),
+            ("archive_extract_entries", Action::Write),
+        ] {
+            let resource = format!("elastos://object/{operation}");
+            let ask = serde_json::json!({
+                "id": 1,
+                "request": {"type": "request_capability", "resource": resource,
+                    "action": action.to_string()},
+            });
+            let ask = ask.to_string();
+            let told = handle_request(&ask, &app);
+            let told = tokio::time::timeout(std::time::Duration::from_secs(5), told)
+                .await
+                .expect("nobody is asked")
+                .unwrap();
+            assert_eq!(told["response"]["message"], OPENED_ARCHIVE_DENIAL, "{told}");
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+
+            let call = async |name: &str| {
+                let right = ctx.capability_manager.grant_for_principal_did(
+                    &ctx.capsule_id,
+                    ctx.principal_did.clone(),
+                    ResourceId::new(canonical_resource_name(name).unwrap()),
+                    action,
+                    TokenConstraints::default(),
+                    None,
+                );
+                let call = serde_json::json!({
+                    "id": 2,
+                    "request": {"type": "resource_invoke", "uri": resource, "operation": operation,
+                        "body": {}, "token": encode_bridge_capability_token(&right)},
+                });
+                let mut told = handle_request(&call.to_string(), &app).await.unwrap();
+                told["response"].take()
+            };
+            let told = call(wide).await;
+            assert_eq!(told["message"], OPENED_ARCHIVE_DENIAL, "{told}");
+            // Archive's own right is let in. Then the question must be whole.
+            let told = call(&resource).await;
+            assert_eq!(told["result"]["code"], "rejected", "{told}");
+        }
+    }
+
     /// The person allows a document, and nothing else. The app gets an id for
     /// that, reads with it, and finds the person's identity in nothing it got.
     #[tokio::test]
@@ -12088,6 +12453,71 @@ pub(crate) mod tests {
         assert_eq!(decoded["id"], 44);
         assert_eq!(decoded["response"]["type"], "error");
         assert_eq!(decoded["response"]["code"], "response_too_large");
+    }
+
+    /// The one name of Sharing is granted at once to that app of Home's own
+    /// release. Any other app is refused before anybody is asked, also with a
+    /// manifest and a pattern that would cover the name.
+    #[tokio::test]
+    async fn only_homes_own_sharing_app_gets_its_name() {
+        let own = |app: Option<&str>| {
+            let mut ctx = bridge_context();
+            ctx.manifest_capabilities = ["localhost://services/*", "localhost://*"]
+                .into_iter()
+                .map(|resource| AuthorityBound {
+                    resource: resource.into(),
+                    actions: None,
+                })
+                .collect();
+            ctx.stop = Some(Arc::new(ActivationStopFlag {
+                release_app: app.map(str::to_owned),
+                ..Default::default()
+            }));
+            ctx
+        };
+        let ask = async |ctx: &BridgeContext, resource: &str, action: &str| {
+            let line = serde_json::json!({"id": 1, "request": {
+                "type": "request_capability", "resource": resource, "action": action}});
+            let answer = handle_request(&line.to_string(), &Some(ctx.clone())).await;
+            answer.unwrap()["response"].clone()
+        };
+        let sharing = own(Some("services"));
+        for action in ["read", "write"] {
+            for name in ["localhost://services/offers", "elastos://services/offers"] {
+                let answer = ask(&sharing, name, action).await;
+                assert_eq!(answer["type"], "capability_token", "{name}: {answer}");
+            }
+        }
+        for (ctx, resource, action) in [
+            (&sharing, "localhost://services/*", "read"),
+            (&sharing, "localhost://services/offers", "admin"),
+            (
+                &own(Some("documents")),
+                "localhost://services/offers",
+                "read",
+            ),
+            (&own(None), "localhost://services/offers", "read"),
+            (&own(None), "localhost://services/offers", "write"),
+            (&own(None), "localhost://services/*", "write"),
+        ] {
+            let answer = ask(ctx, resource, action).await;
+            assert_eq!(answer["code"], "denied", "{resource}: {answer}");
+            assert!(ctx.pending_store.list_pending().await.is_empty());
+        }
+
+        // Without Home on the other side there is nobody who could answer.
+        let answer = ask(&sharing, "localhost://services/offers", "read").await;
+        let call = |ctx: &BridgeContext, uri: &str| {
+            let line = serde_json::json!({"id": 2, "request": {"type": "resource_invoke",
+                "uri": uri, "operation": "list", "token": answer["token"], "body": {}}});
+            let ctx = Some(ctx.clone());
+            async move { handle_request(&line.to_string(), &ctx).await.unwrap()["response"].clone() }
+        };
+        let said = call(&sharing, "localhost://services/offers").await;
+        let expected = if cfg!(unix) { "unavailable" } else { "denied" };
+        assert_eq!(said["result"]["code"], expected, "{said}");
+        let said = call(&sharing, "localhost://services/other").await;
+        assert_eq!(said["type"], "error", "{said}");
     }
 
     #[tokio::test]
@@ -15615,7 +16045,7 @@ pub(crate) mod tests {
         agent: &str,
         alias: &str,
         plan: &serde_json::Value,
-    ) -> (serde_json::Value, String, String, String) {
+    ) -> (serde_json::Value, String, BridgeContext) {
         let (ctx, provider) = submit_plan_bridge(data_dir, agent).await;
         let scoped = scope_current_user_alias(alias, Some(agent), Some(data_dir)).unwrap();
         assert!(scoped.starts_with("localhost://UsersAI/"));
@@ -15651,7 +16081,7 @@ pub(crate) mod tests {
             "{response}"
         );
         assert!(provider.requests().await.is_empty());
-        (response, scoped, ctx.capsule_id, ctx.session_id)
+        (response, scoped, ctx)
     }
 
     /// The submission is refused for `reason`; no record is written and no
@@ -17141,7 +17571,9 @@ fn after() {
         assert_eq!(
             production_counts_ignoring_cfg_test("require_home_token_context("),
             expected_counts(&[
-                ("elastos-server/src/api/auth_gateway.rs", 3),
+                // The passkey launch, Sign Out and the refresh. A new sign-in
+                // only asks which session of this browser it ends.
+                ("elastos-server/src/api/auth_gateway.rs", 4),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
                 // Active-shell token and background image remain in this file.
@@ -17171,7 +17603,7 @@ fn after() {
             expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
-        // The common launch gate has eight exclusions. Home key changes
+        // The common launch gate has seven exclusions. Home key changes
         // require owner admission before the match. Wallet routes check their
         // own launch-token binding and refuse agent principals.
         assert_eq!(
@@ -17190,10 +17622,10 @@ fn after() {
         let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             one_line.contains(
-                "if !public && !home_keys && !sign_in && !wallet_attempt && !ticket \
+                "if !public && !home_keys && !sign_in && !wallet_attempt \
                  && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its eight exclusions"
+            "the front-door match keeps its seven exclusions"
         );
         assert!(
             one_line.contains(

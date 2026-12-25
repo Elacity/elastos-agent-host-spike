@@ -1107,6 +1107,10 @@ export function createAssistantApp({
       return;
     }
     if (disposed || run.terminal) return;
+    if (payload?.code === "home_locked") {
+      stopPollingUnavailable(run, "Home is locked and is ending this answer.");
+      return;
+    }
     if (!response.ok || payload?.status === "error") {
       run.pollErrorCount += 1;
       if (

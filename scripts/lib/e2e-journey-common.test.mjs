@@ -60,7 +60,10 @@ test("assertPlainUserSurface refuses plural transport jargon nodes, relays, and 
     assert.throws(() => assertPlainUserSurface(line), /node|relay|network|jargon/);
   }
   assert.doesNotThrow(() => assertPlainUserSurface("Your notes stay on this Home."));
-  assert.doesNotThrow(() => assertPlainUserSurface("This app cannot reach the internet."));
+  for (const line of ["This app cannot reach the internet.", "Internet access", "A private carrier", "Copy your DID"]) {
+    assert.throws(() => assertPlainUserSurface(line), /jargon|DID/, line);
+  }
+  assert.doesNotThrow(() => assertPlainUserSurface("Your friend did not answer yet."));
   assert.doesNotThrow(() => assertPlainUserSurface("A networking note stays on this Home."));
 });
 
@@ -107,7 +110,7 @@ test("assertPlainUserSurface refuses a raw 40-hex account string", () => {
 
 test("assertPlainUserSurface accepts everyday first-run copy", () => {
   assert.doesNotThrow(() => assertPlainUserSurface(
-    "Create your personal Home. Choose a display name. This app cannot reach the internet. A private carrier stays in Home.",
+    "Create your personal Home. Choose a display name. This app reaches nothing outside your Home.",
   ));
 });
 

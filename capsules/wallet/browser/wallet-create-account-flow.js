@@ -2,6 +2,7 @@ export function createWalletCreateAccountFlow({
   MANAGED_CHAIN_NAMESPACES,
   buildViewAccounts,
   closeModal,
+  currentSheet = () => ({ live: () => true }),
   fetchJson,
   flowRow,
   modalButton,
@@ -34,7 +35,7 @@ export function createWalletCreateAccountFlow({
       rows.push(
         flowRow(
           "EVM",
-          "One passkey-controlled address for ESC, Base, and supported EVM networks.",
+          "One address for Elastos Smart Chain, Base and other EVM chains. Your passkey controls it.",
           () => openCreateAccountTypeForm("evm"),
         ),
       );
@@ -73,12 +74,22 @@ export function createWalletCreateAccountFlow({
       "Create address",
       accountType === "bitcoin"
         ? "Create a native Bitcoin address."
-        : "Create an EVM address for supported networks.",
+        : "Create an address for Elastos Smart Chain, Base and other EVM chains.",
       [form],
       [
         modalButton("Back", openCreateAccountFlow, true),
         modalButton("Create", () => form.requestSubmit()),
       ],
+    );
+  }
+
+  // Each address has its own key, so this stays until the person closes it.
+  function askForNewRecoveryKit(holds) {
+    openFlowModal(
+      "Save a new Recovery Kit",
+      `A Recovery Kit you saved before ${holds} this address. Without a new kit, you can lose the address and its money if this computer breaks. Open System and download the kit now.`,
+      [],
+      [modalButton("Done", closeModal)],
     );
   }
 
@@ -117,7 +128,7 @@ export function createWalletCreateAccountFlow({
           }),
         });
       }
-      closeModal();
+      askForNewRecoveryKit("does not hold");
       showStatus(
         accountType === "bitcoin"
           ? `${label} created.`
@@ -183,6 +194,7 @@ export function createWalletCreateAccountFlow({
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
     setBusy(submit, true);
+    const sheet = currentSheet();
     try {
       const intent = {
         recovery_key: recoveryKey,
@@ -192,6 +204,10 @@ export function createWalletCreateAccountFlow({
         "wallet.recovery-key.import",
         intent,
       );
+      if (!sheet.live()) {
+        showStatus("Nothing was imported.", "muted");
+        return;
+      }
       await fetchJson("/api/apps/wallet/wallet/accounts/import-recovery-key", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
@@ -200,7 +216,7 @@ export function createWalletCreateAccountFlow({
           ...intent,
         }),
       });
-      closeModal();
+      askForNewRecoveryKit("may not hold");
       showStatus("Wallet recovery key imported.", "success");
       notifyHomeSummaryChanged();
       await refreshWalletState();

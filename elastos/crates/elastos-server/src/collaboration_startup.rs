@@ -3101,7 +3101,7 @@ mod tests {
         let history = CollaborationHistoryService::new(
             chat.clone(),
             presence.clone(),
-            registry,
+            registry.clone(),
             temp.path().to_path_buf(),
         )
         .await
@@ -3293,7 +3293,7 @@ mod tests {
             let history = CollaborationHistoryService::new(
                 chat.clone(),
                 presence.clone(),
-                registry,
+                registry.clone(),
                 temp.path().to_path_buf(),
             )
             .await
@@ -3782,6 +3782,58 @@ mod tests {
         let stopped_count = carrier.requests().len();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(carrier.requests().len(), stopped_count);
+    }
+
+    /// The registry holds the Community services. If one of them held the
+    /// registry, the two would keep every helper program and Home would not end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn community_lets_go_of_the_registry_when_home_ends() {
+        // A stop can also come during the start, which is then dropped.
+        for whole_start in [true, false] {
+            let (temp, _) = configured_root(true);
+            let configuration =
+                load_and_accept_collaboration_startup_configuration(temp.path()).unwrap();
+            let carrier = FakeCarrier::new([]);
+            let joined = [FakeReply::Pending, FakeReply::JoinEcho].into_iter();
+            carrier.push_for("gossip_join_exact", joined.skip(usize::from(whole_start)));
+            let registry = Arc::new(ProviderRegistry::new());
+            let start = start_collaboration_runtime_service(
+                temp.path(),
+                generate_keypair().0,
+                configuration,
+                Some(carrier),
+                registry.clone(),
+                None,
+            );
+            if whole_start {
+                let mut service = start.await.unwrap().unwrap();
+                assert!(
+                    registry
+                        .has_runtime_provider_target_registration("collaboration.shared")
+                        .await
+                );
+                service.shutdown().await.unwrap();
+            } else {
+                let cut = tokio::time::timeout(Duration::from_secs(1), start).await;
+                assert!(cut.is_err());
+            }
+            assert!(
+                registry
+                    .has_runtime_provider_target_registration("collaboration.history")
+                    .await
+            );
+            for name in [
+                "collaboration-direct",
+                "collaboration-profile",
+                "collaboration-custody",
+            ] {
+                assert!(registry.has_provider(name).await, "{name}");
+            }
+            let left = Arc::downgrade(&registry);
+            drop(registry);
+            assert_eq!(left.strong_count(), 0, "whole start: {whole_start}");
+        }
     }
 
     #[cfg(unix)]

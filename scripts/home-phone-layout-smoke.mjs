@@ -50,7 +50,7 @@ const principalId = "did:elastos:fixture-phone-layout";
 
 // Apps the default `elastos setup` home profile installs and a person can
 // open from Home. The fixture serves real capsule chrome for iframe apps.
-// Documents uses Home's typed frame and opens a selected file from Library.
+// Documents and Archive use Home's typed frame and open a selected file from Library.
 const FIRST_PARTY_APPS = [
   ["library", "Library", "Browse files and folders"],
   ["documents", "Documents", "Read Markdown and text documents."],
@@ -60,7 +60,7 @@ const FIRST_PARTY_APPS = [
   ["services", "Services", "Offers this Home can use"],
   ["wallet", "Wallet", "Keys, chains and approvals"],
   ["inbox", "Inbox", "Requests that need a look"],
-  ["archive-manager", "Archive", "Open and create ZIP archives"],
+  ["archive-manager", "Archive", "Look into archives and copy files out"],
   ["elacity-player", "Elacity Player", "Protected video viewer"],
   ["assistant", "Assistant", "Typed model access"],
   ["browser", "Browser", "Private Runtime Browser"],
@@ -145,20 +145,22 @@ const LIBRARY_FIXTURE_ROOTS = Object.freeze([
   { id: "documents", uri: "localhost://Users/fixture/Documents", name: "Documents", label: "Documents" },
   { id: "downloads", uri: "localhost://Users/fixture/Downloads", name: "Downloads", label: "Downloads" },
 ]);
-const PHONE_DOCUMENT = Object.freeze({
+const libraryFile = (name, mime, id, label) => Object.freeze({
   schema: "elastos.library.object/v1",
-  uri: `${LIBRARY_FIXTURE_ROOTS[0].uri}/phone-notes.md`,
-  name: "phone-notes.md",
+  uri: `${LIBRARY_FIXTURE_ROOTS[0].uri}/${name}`,
+  name,
   kind: "file",
-  mime: "text/markdown",
+  mime,
   size: 21,
-  revision: "phone-notes",
-  viewers: [{ id: "documents", label: "Documents" }],
+  revision: name.split(".")[0],
+  viewers: [{ id, label }],
   capabilities: [],
 });
+const PHONE_DOCUMENT = libraryFile("phone-notes.md", "text/markdown", "documents", "Documents");
+const PHONE_ARCHIVE = libraryFile("phone-trip.zip", "application/zip", "archive-manager", "Archive");
 
-// Fixture payload for Home's typed-frame renderer. The smoke exercises the
-// product launch UI, but does not run the Documents component.
+// Fixture payloads for Home's typed-frame renderer. The smoke exercises the
+// product launch UI, but does not run the components.
 function documentsFrame(revision) {
   const plain = (text) => [{ style: "plain", text }];
   return {
@@ -171,6 +173,44 @@ function documentsFrame(revision) {
     ],
   };
 }
+
+// The list that Archive shows of an archive with more than one page of items.
+function archiveFrame(revision) {
+  const plain = (text) => [{ style: "plain", text }];
+  const button = (kind, action, label, more = {}) => ({ kind, action, spans: plain(label), disabled: false, ...more });
+  const rows = revision === 1
+    ? [["1", "day one/plan.txt", "19 bytes"], ["2", "day one/a picture with a long name from the first day of the trip.jpg", "2.4 MB, chosen"]]
+    : [["16", "notes.md", "14 bytes"]];
+  return {
+    revision,
+    nodes: [
+      { kind: "heading", level: 1, spans: plain("phone-trip.zip") },
+      { kind: "paragraph", spans: plain(`16 items in this archive. You see ${revision === 1 ? "1 to 15" : "16 to 16"}.`) },
+      button("composer", "archive.find", "Find items by name"),
+      { kind: "table", headers: ["Number", "Name", "Size"], rows },
+      button("button", revision === 1 ? "archive.next" : "archive.previous", revision === 1 ? "Next items" : "Previous items"),
+      button("select", "archive.item", "Open an item, to see it or to choose it", { options: ["none", ...rows.map(([id]) => id)], selected: "none" }),
+      button("select", "archive.folder", "Copy to: the folder of this archive", { options: ["archive-folder", "documents"], selected: "archive-folder" }),
+      button("modal-confirm", "archive.extract", "Extract the 1 item you chose", { prompt: plain("Copy the 1 item you chose from phone-trip.zip to Documents?") }),
+    ],
+  };
+}
+
+// The apps that open a selected file in Home's typed frame, and what a person
+// sees there first and after one press. `targets` counts Close and the controls
+// that every screen shows without scrolling.
+const FRAME_APPS = {
+  documents: {
+    title: "Documents", file: PHONE_DOCUMENT, frame: documentsFrame, targets: 3,
+    heading: "Phone notes", text: "Read this on a phone.",
+    action: "view.outline", press: "Outline", then: { heading: "Document outline" },
+  },
+  "archive-manager": {
+    title: "Archive", file: PHONE_ARCHIVE, frame: archiveFrame, targets: 3,
+    heading: "phone-trip.zip", text: "16 items in this archive. You see 1 to 15.",
+    action: "archive.next", press: "Next items", then: { text: "16 items in this archive. You see 16 to 16." },
+  },
+};
 
 function releaseHeldSummaries() {
   fixture.holdSummaries = false;
@@ -227,7 +267,7 @@ function contentType(path) {
 const STATIC_ROOTS = [
   ["/apps/home/", join(repoRoot, "capsules/home/browser")],
   ["/apps/home-gui/", join(repoRoot, "capsules/home-gui/browser")],
-  ...FIRST_PARTY_APPS.filter(([id]) => id !== "documents").map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
+  ...FIRST_PARTY_APPS.filter(([id]) => !FRAME_APPS[id]).map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
 ];
 
 function staticPath(pathname) {
@@ -272,8 +312,8 @@ function appTarget([id, title, description]) {
     target: id,
     title,
     description,
-    route: id === "documents" ? "" : `/apps/${id}/`,
-    attach_kind: id === "documents" ? "component" : "iframe",
+    route: FRAME_APPS[id] ? "" : `/apps/${id}/`,
+    attach_kind: FRAME_APPS[id] ? "component" : "iframe",
     role: "app",
     target_kind: "app",
     icon: iconVariants(id),
@@ -534,12 +574,12 @@ async function handleApi(req, res, url) {
       json(res, 404, { error: "fixture target not found", target });
       return true;
     }
-    if (target === "documents") {
-      if (!fixture.documents || input.query?.uri !== PHONE_DOCUMENT.uri) {
+    if (FRAME_APPS[target]) {
+      if (fixture.opened?.app !== target || input.query?.uri !== FRAME_APPS[target].file.uri) {
         json(res, 400, { error: "Open a file from Library." });
         return true;
       }
-      fixture.documents.revision = 1;
+      fixture.opened.revision = 1;
     }
     if (target === "documents" || target === "people") await fixture.holdLaunch?.(target);
     const origin = String(input?.query?.home_origin || "");
@@ -549,26 +589,28 @@ async function handleApi(req, res, url) {
     json(res, 200, {
       target,
       title,
-      attach_kind: target === "documents" ? "component" : "iframe",
+      attach_kind: FRAME_APPS[target] ? "component" : "iframe",
       capsule_id: target,
       launch_status: "launched",
-      route: target === "documents" ? "" : launchRoute(origin, target, input?.query || {}),
+      route: FRAME_APPS[target] ? "" : launchRoute(origin, target, input?.query || {}),
     });
     return true;
   }
   if (url.pathname === "/api/apps/home/frame" && req.method === "GET" &&
-      url.searchParams.get("app") === "documents") {
+      FRAME_APPS[url.searchParams.get("app")]) {
     if (!requireToken(req, homeAuthorityToken, res)) return true;
-    const revision = fixture.documents?.revision;
-    json(res, 200, revision ? documentsFrame(revision) : { revision: 0, nodes: [] });
+    const app = url.searchParams.get("app");
+    const revision = fixture.opened?.app === app ? fixture.opened.revision : 0;
+    json(res, 200, revision ? FRAME_APPS[app].frame(revision) : { revision: 0, nodes: [] });
     return true;
   }
-  if (url.pathname === "/api/apps/home/press" && req.method === "POST" && fixture.documents) {
+  if (url.pathname === "/api/apps/home/press" && req.method === "POST" && fixture.opened) {
     if (!requireToken(req, homeAuthorityToken, res)) return true;
     const press = await readBody(req);
-    assert(fixture.documents.revision === 1 && press?.app === "documents" &&
-      press.revision === 1 && press.action === "view.outline", "unexpected Documents frame press", press);
-    fixture.documents.revision = 2;
+    const { app, revision } = fixture.opened;
+    assert(revision === 1 && press?.app === app &&
+      press.revision === 1 && press.action === FRAME_APPS[app].action, `unexpected ${FRAME_APPS[app].title} frame press`, press);
+    fixture.opened.revision = 2;
     res.writeHead(204);
     res.end();
     return true;
@@ -579,20 +621,20 @@ async function handleApi(req, res, url) {
     json(res, 200, { saved: true });
     return true;
   }
-  // Keep the regular Library layout fixture unchanged. The Back and Documents
-  // journeys need roots, and only the Documents journey needs a file.
-  if ((fixture.libraryRoots || fixture.documents) &&
+  // Keep the regular Library layout fixture unchanged. The Back journey and
+  // those of the typed-frame apps need roots, and only the latter need a file.
+  if ((fixture.libraryRoots || fixture.opened) &&
       url.pathname === "/api/provider/object/roots" && req.method === "POST") {
     await readBody(req);
     json(res, 200, { status: "ok", data: { roots: LIBRARY_FIXTURE_ROOTS } });
     return true;
   }
-  if (fixture.documents && url.pathname === "/api/provider/object/list" && req.method === "POST") {
+  if (fixture.opened && url.pathname === "/api/provider/object/list" && req.method === "POST") {
     const { uri } = await readBody(req);
     const root = LIBRARY_FIXTURE_ROOTS.find((item) => item.uri === uri);
     json(res, 200, { status: "ok", data: {
       uri,
-      objects: uri === LIBRARY_FIXTURE_ROOTS[0].uri ? [PHONE_DOCUMENT] : [],
+      objects: uri === LIBRARY_FIXTURE_ROOTS[0].uri ? [PHONE_DOCUMENT, PHONE_ARCHIVE] : [],
       object: root ? { ...root, kind: "directory" } : null,
     } });
     return true;
@@ -999,7 +1041,7 @@ async function runLaunchProgress(browser, engine, origin, { id, ...profile }) {
   let release, timer;
   try {
     const { page, frame } = await bootHome(context, origin);
-    fixture.documents = { revision: 0 };
+    fixture.opened = { app: "documents", revision: 0 };
     // The 5 s progress notices appear inside the fixture's 20 s safety limit.
     const held = new Promise(resolve => { release = resolve; });
     timer = setTimeout(release, BOOT_TIMEOUT_MS);
@@ -1065,55 +1107,59 @@ async function runLaunchProgress(browser, engine, origin, { id, ...profile }) {
     clearTimeout(timer);
     release?.();
     delete fixture.holdLaunch;
-    delete fixture.documents;
+    delete fixture.opened;
     await context.close();
   }
 }
 
-async function probeDocumentsFrame(page, frame, dir, surfaces) {
-  fixture.documents = { revision: 0 };
+async function probeAppFrame(page, frame, dir, surfaces, app) {
+  const { title, file: selected, heading, text, press, then, targets } = FRAME_APPS[app];
+  fixture.opened = { app, revision: 0 };
   try {
     await openWindow(frame, "library");
     const library = frame.frameLocator('.window[data-target="library"] iframe');
-    const file = library.locator("#content .item").filter({ hasText: PHONE_DOCUMENT.name });
+    const file = library.locator("#content .item").filter({ hasText: selected.name });
     const [launchResponse] = await Promise.all([
       page.waitForResponse((response) =>
         new URL(response.url()).pathname === "/api/apps/home/launch" &&
         response.request().method() === "POST" &&
-        response.request().postDataJSON()?.target === "documents", { timeout: BOOT_TIMEOUT_MS }),
+        response.request().postDataJSON()?.target === app, { timeout: BOOT_TIMEOUT_MS }),
       file.dblclick({ timeout: BOOT_TIMEOUT_MS }),
     ]);
     const launch = await launchResponse.json();
-    assert(launchResponse.ok() && launch.capsule_id === "documents" && launch.attach_kind === "component" &&
-      launchResponse.request().postDataJSON()?.query?.uri === PHONE_DOCUMENT.uri,
-      "Library launches the Documents component for the selected file");
+    assert(launchResponse.ok() && launch.capsule_id === app && launch.attach_kind === "component" &&
+      launchResponse.request().postDataJSON()?.query?.uri === selected.uri,
+      `Library launches the ${title} component for the selected file`);
 
-    const panelSelector = '#home-v2-frame[role="region"][data-app="documents"]';
+    const panelSelector = `#home-v2-frame[role="region"][data-app="${app}"]`;
     const panel = page.locator(panelSelector);
-    await panel.getByRole("heading", { name: "Phone notes", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
-    await panel.getByText("Read this on a phone.", { exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
-    assert(await frame.locator('.window[data-target="documents"]').count() === 0,
-      "Documents opens in Home's typed frame");
+    await panel.getByRole("heading", { name: heading, exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    await panel.getByText(text, { exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    assert(await frame.locator(`.window[data-target="${app}"]`).count() === 0,
+      `${title} opens in Home's typed frame`);
     const bounds = await panel.evaluate((node) => {
       const { left, top, right, bottom } = node.getBoundingClientRect();
       return { left, top, right, bottom, width: innerWidth, height: innerHeight };
     });
     assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= bounds.width && bounds.bottom <= bounds.height,
-      "Documents frame fits the Home viewport", bounds);
+      `${title} frame fits the Home viewport`, bounds);
     const surface = await measure(page, "window", panelSelector);
-    assert(surface.targetCount >= 3, "Documents layout measures Close, Outline and Document", surface);
-    surfaces.push({ ...surface, target: "documents" });
-    await screenshot(page, dir, "window-documents");
+    assert(surface.targetCount >= targets, `${title} layout measures Close and the controls of the app`, surface);
+    surfaces.push({ ...surface, target: app });
+    await screenshot(page, dir, `window-${app}`);
 
-    await pressTopPageControl(panel.getByRole("button", { name: "Outline", exact: true }));
-    await panel.getByRole("heading", { name: "Document outline", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    await pressTopPageControl(panel.getByRole("button", { name: press, exact: true }));
+    const next = then.heading
+      ? panel.getByRole("heading", { name: then.heading, exact: true })
+      : panel.getByText(then.text, { exact: true });
+    await next.waitFor({ timeout: BOOT_TIMEOUT_MS });
 
     await pressTopPageControl(panel.getByRole("button", { name: "Close", exact: true }));
     await panel.waitFor({ state: "hidden", timeout: BOOT_TIMEOUT_MS });
     await closeWindow(frame, "library");
-    return { bounds, outlineOpened: true, closed: true };
+    return { bounds, pressed: press, closed: true };
   } finally {
-    delete fixture.documents;
+    delete fixture.opened;
   }
 }
 
@@ -2483,7 +2529,7 @@ async function runProfile(browser, engineId, profile, origin) {
   let backRacesProbe = null;
   let welcomeReachProbe = null;
   let viewportMeta = null;
-  let documentsProbe = null;
+  const appFrameProbes = {};
   try {
     const { page, frame } = await bootHome(context, origin);
     viewportMeta = await settledHostViewportMeta(page, profile.id.startsWith("phone"));
@@ -2537,8 +2583,8 @@ async function runProfile(browser, engineId, profile, origin) {
         // The Assistant opens as the face, measured above, never as a window.
         continue;
       }
-      if (target === "documents") {
-        documentsProbe = await probeDocumentsFrame(page, frame, dir, surfaces);
+      if (FRAME_APPS[target]) {
+        appFrameProbes[target] = await probeAppFrame(page, frame, dir, surfaces, target);
         continue;
       }
       await openWindow(frame, target);
@@ -2561,7 +2607,7 @@ async function runProfile(browser, engineId, profile, origin) {
   } finally {
     await context.close();
   }
-  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, documents: documentsProbe, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin) };
+  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, appFrames: appFrameProbes, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin) };
 }
 
 // The link probe opens a real new tab, so it runs on its own Home: the layout
@@ -4009,8 +4055,8 @@ function shellFailures(run) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    // The Documents window is the capsule's typed frame, not an iframe.
-    const capsule = surface.target === "documents" ? surface : surface.capsule;
+    // The window of a typed-frame app is Home's own page, not an iframe.
+    const capsule = FRAME_APPS[surface.target] ? surface : surface.capsule;
     const capsuleSmall = capsule?.smallTargets.length ?? 0;
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);

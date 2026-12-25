@@ -1,18 +1,38 @@
-//! The one place that joins an app to the Bus v2 interface of its project.
+//! The one place that joins an app to the interface packages of its project.
 
-/// Make `$app` the program Home starts. The app's project has the interface in
-/// `wit/` and `wit-bindgen` in its `Cargo.toml`, as `elastos capsule init`
-/// writes them. `$app` has [`App`](crate::App) and `Default`.
+/// Make `$app` the program Home starts. The app's project has the interface
+/// packages in `wit/` and `wit-bindgen` in its `Cargo.toml`, as `elastos capsule
+/// init` writes them. The built app asks for the packages it calls and no other;
+/// `wit_interfaces` in its `capsule.json` names them, and Home gives it exactly
+/// those. `$app` has [`App`](crate::App) and `Default`.
+///
+/// An app of Home's own release can name the folder of the whole interface
+/// instead, as the apps of Home do whose `capsule.json` names it by one digest.
 #[macro_export]
 macro_rules! export_app {
     ($app:ty) => {
+        $crate::export_app!(@app $app; {
+            path: ["wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1"],
+            inline: "package elastos:app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; }",
+            world: "elastos:app/app",
+            generate_all,
+        }; elastos::core, elastos::ui::ui, elastos::modules::modules, exports::elastos::core);
+    };
+    ($app:ty, $wit:literal) => {
+        $crate::export_app!(@app $app; { path: $wit, world: "product-capsule-v2" };
+            elastos::bus, elastos::bus::ui, elastos::bus::modules, exports::elastos::bus);
+    };
+    (@app $app:ty; { $($wit:tt)* };
+        $($core:ident)::+, $($ui:ident)::+, $($modules:ident)::+, $($exports:ident)::+) => {
         type ElastosExportedApp = $app;
 
         mod elastos_exported_app {
-            wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
+            wit_bindgen::generate!({ $($wit)* });
 
-            use elastos::bus::types::{BusError, Event as BusEvent, InvokeRequest};
-            use elastos::bus::{capabilities, clock, identity, modules, providers, random, runtime, ui};
+            use $($core)::+::types::{BusError, Event as BusEvent, InvokeRequest};
+            use $($core)::+::{capabilities, clock, identity, providers, random, runtime};
+            use $($modules)::+;
+            use $($ui)::+;
             use $crate::{Block, Choice, Control, Document, Event, HostError, Item, Span};
 
             /// Bytes asked for in one piece of a read.
@@ -25,7 +45,7 @@ macro_rules! export_app {
             }
             struct Incoming(wit_bindgen::StreamReader<BusEvent>);
 
-            impl exports::elastos::bus::lifecycle::Guest for Program {
+            impl $($exports)::+::lifecycle::Guest for Program {
                 async fn run(events: wit_bindgen::StreamReader<BusEvent>) -> Result<(), BusError> {
                     let mut app = super::ElastosExportedApp::default();
                     let mut home = Home { grants: Vec::new() };
@@ -67,6 +87,27 @@ macro_rules! export_app {
                 }
             }
 
+            /// Every byte of one answer, or none.
+            async fn whole(
+                request: InvokeRequest,
+                mut read: $crate::WholeRead,
+            ) -> Result<Vec<u8>, HostError> {
+                let answer = providers::invoke(request, None).await;
+                let (_, mut stream, ending) = answer.map_err(to_host_error)?;
+                loop {
+                    let (result, piece) = stream.read(Vec::with_capacity(PIECE)).await;
+                    read.push(&piece)?;
+                    match result {
+                        wit_bindgen::StreamResult::Complete(_) => {}
+                        wit_bindgen::StreamResult::Dropped => break,
+                        wit_bindgen::StreamResult::Cancelled => {
+                            return Err(HostError::Unavailable("the read was cut short".into()));
+                        }
+                    }
+                }
+                read.finish(ending.await.map_err(to_host_error))
+            }
+
             impl $crate::Bus for Home {
                 async fn request_grant<'a>(
                     &'a mut self,
@@ -91,7 +132,7 @@ macro_rules! export_app {
                     grant: &'a str,
                     max_bytes: usize,
                 ) -> Result<Vec<u8>, HostError> {
-                    let mut read = $crate::WholeRead::new(max_bytes)?;
+                    let read = $crate::WholeRead::new(max_bytes)?;
                     // A grant this run did not ask for is a file the person
                     // handed over, or none at all. Home knows which.
                     let held = self.grants.iter().find(|(id, _)| id == grant);
@@ -105,20 +146,28 @@ macro_rules! export_app {
                         grant: Some(grant.into()),
                         params: format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes(),
                     };
-                    let answer = providers::invoke(request, None).await;
-                    let (_, mut stream, ending) = answer.map_err(to_host_error)?;
-                    loop {
-                        let (result, piece) = stream.read(Vec::with_capacity(PIECE)).await;
-                        read.push(&piece)?;
-                        match result {
-                            wit_bindgen::StreamResult::Complete(_) => {}
-                            wit_bindgen::StreamResult::Dropped => break,
-                            wit_bindgen::StreamResult::Cancelled => {
-                                return Err(HostError::Unavailable("the read was cut short".into()));
-                            }
-                        }
-                    }
-                    read.finish(ending.await.map_err(to_host_error))
+                    whole(request, read).await
+                }
+
+                fn call(
+                    &mut self,
+                    call: $crate::Call,
+                ) -> impl std::future::Future<Output = Result<Vec<u8>, HostError>> + 'static {
+                    let request = InvokeRequest {
+                        resource: call.resource,
+                        operation: call.operation,
+                        grant: Some(call.grant),
+                        params: call.params,
+                    };
+                    async move { whole(request, $crate::WholeRead::new($crate::ANSWER_MAX)?).await }
+                }
+
+                fn sleep(
+                    &mut self,
+                    ms: u64,
+                ) -> impl std::future::Future<Output = ()> + 'static {
+                    let until = clock::now_ms().saturating_add(ms);
+                    async move { clock::sleep_until_ms(until).await }
                 }
 
                 async fn present<'a>(&'a mut self, document: &'a Document) -> Result<(), HostError> {

@@ -64,7 +64,7 @@ for (const surface of surfaces) {
   }
 }
 
-const commandContract = JSON.parse(read("capsules/home-cli/browser/commands.json"));
+const commandContract = JSON.parse(read("capsules/home-cli/src/commands.json"));
 const homeCliMain = [
   "main.rs",
   "runtime_io.rs",
@@ -106,11 +106,8 @@ function visibleHtml(path, { stripTechnicalDetails = false } = {}) {
 for (const [path, options] of [
   ["capsules/home/browser/index.html", {}],
   ["capsules/home-gui/browser/index.html", {}],
-  ["capsules/home-cli/browser/index.html", {}],
   ["capsules/system/browser/index.html", { stripTechnicalDetails: true }],
   ["capsules/marketplace/browser/index.html", {}],
-  ["capsules/people/browser/index.html", {}],
-  ["capsules/services/browser/index.html", {}],
   ["capsules/inbox/browser/index.html", {}],
   ["capsules/library/browser/index.html", {}],
   ["elastos/crates/elastos-server/src/documents-static.html", {}],
@@ -254,7 +251,19 @@ assert(
 
 const homeHost = read("capsules/home/browser/home-shell-host.js");
 const homeWindows = read("capsules/home-gui/browser/shell-windows.js");
-const peopleApp = read("capsules/people/browser/people.js");
+// People draws its screens from these texts, and Home words its refusals.
+const peopleWords = ["view.rs", "lib.rs", "summary.rs"]
+  .map((file) => read(`capsules/people/src/${file}`))
+  .join("\n")
+  .replace(/^\s*\/\/.*$/gm, "")
+  .match(/"(?:[^"\\]|\\.)*"/g)
+  .filter((text) => / /.test(text));
+assert(peopleWords.length > 30, "People's texts were not found");
+for (const words of peopleWords) {
+  assertPlain("People", words);
+  assert(!/\b(internet|network|carrier)\b/i.test(words) && !/\bDID\b/.test(words), "People names a technical word", words);
+}
+const peopleAnswers = read("elastos/crates/elastos-server/src/api/gateway_people_app.rs");
 assert(
   !homeHost.includes("Home event channel returned an invalid schema")
     && !homeHost.includes("Switching shells requires an explicit shell launch token")
@@ -265,18 +274,20 @@ assert(
   !homeWindows.includes("Home asked the runtime to open this item")
     && !homeWindows.includes('subjectLabel: "Item ID"')
     && !homeWindows.includes("/api/apps/people/")
-    && peopleApp.includes("function publicError(error, fallback)"),
+    && peopleAnswers.includes("match for_the_person && !technical(&words)"),
   "Home GUI restored raw launch or People errors",
 );
 
-const services = read("capsules/services/browser/services.js");
+// Sharing has no page: Home paints what the app says. The app's own test
+// `no_page_uses_a_word_that_people_do_not_know` reads its screens.
+const sharing = read("capsules/services/src/sharing.rs");
+assertPlain("Sharing's words", (sharing.split("#[cfg(test)]")[0].match(/"[^"\\]*"/g) ?? []).join("\n"));
 assert(
-  !services.includes("provider grant")
-    && !services.includes("private route ticket")
-    && !services.includes("missing an offer id")
-    && services.includes("function publicServicesError(")
-    && services.includes('publicServicesError(text, "Services could not be updated.")'),
-  "Services restored provider implementation copy",
+  !sharing.includes("provider grant")
+    && !sharing.includes("private route ticket")
+    && !sharing.includes("missing an offer id")
+    && sharing.includes("fn no_page_uses_a_word_that_people_do_not_know()"),
+  "Sharing restored provider implementation copy",
 );
 
 const inbox = read("capsules/inbox/browser/index.html") +

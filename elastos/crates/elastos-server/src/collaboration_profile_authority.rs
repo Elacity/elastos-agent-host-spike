@@ -748,17 +748,12 @@ pub(crate) fn export_profile_authority_bundle_for_recovery(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-/// Writes a recovered profile authority bundle back under the restored
-/// protected root, verifying it first. Returns the verified head so the
-/// caller can rebind the current device against it.
-pub(crate) fn restore_profile_authority_bundle_for_recovery(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
+/// The verified head of a recovered profile authority bundle, whose signing
+/// seed controls that Profile. Writes nothing.
+pub(crate) fn verify_profile_authority_bundle_for_recovery(
     bundle_value: &serde_json::Value,
 ) -> anyhow::Result<VerifiedCollaborationProfileDocument> {
-    let bytes = serde_json::to_vec_pretty(bundle_value)?;
-    let bundle = decode_profile_authority_bundle(&bytes)?;
+    let bundle = decode_profile_authority_bundle(&serde_json::to_vec_pretty(bundle_value)?)?;
     let verified = verify_signed_profile_document(&bundle.signed_profile)?;
     let seed_key = SigningKey::from_bytes(&decode_profile_signing_seed(
         &bundle.profile_signing_seed_hex,
@@ -766,11 +761,36 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
     if crate::crypto::encode_signing_key_did(&seed_key) != verified.document().profile_did {
         anyhow::bail!("recovered profile signing seed does not control the recovered Profile DID");
     }
+    Ok(verified)
+}
+
+/// Writes a recovered profile authority bundle back under the restored
+/// protected root, verifying it first. A Kit is a copy from an earlier day: the
+/// same Profile that is here already, and is not older, stays. Returns the
+/// verified head that is here now, so the caller can rebind the current device
+/// against it, and whether that is the one that stayed.
+pub(crate) fn restore_profile_authority_bundle_for_recovery(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    bundle_value: &serde_json::Value,
+) -> anyhow::Result<(VerifiedCollaborationProfileDocument, bool)> {
+    let verified = verify_profile_authority_bundle_for_recovery(bundle_value)?;
+    let bytes = serde_json::to_vec_pretty(bundle_value)?;
     let path = profile_authority_path(data_dir, localhost_root)?;
     if crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
         .is_none()
     {
         anyhow::bail!("protected principal root is required for profile authority");
+    }
+    let _guard = profile_authority_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("profile authority mutation lock poisoned"))?;
+    if let Ok(Some(here)) = load_profile_authority(data_dir, principal_id, localhost_root) {
+        let (ours, theirs) = (here.document(), verified.document());
+        if ours.profile_did == theirs.profile_did && ours.revision >= theirs.revision {
+            return Ok((here, true));
+        }
     }
     prepare_profile_authority_parent_for_write(data_dir, &path)?;
     crate::auth::write_protected_principal_root_object(
@@ -781,7 +801,7 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
         &path,
         &bytes,
     )?;
-    Ok(verified)
+    Ok((verified, false))
 }
 
 fn prepare_profile_authority_parent_for_write(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
@@ -1794,13 +1814,14 @@ pub(crate) mod tests {
         crate::auth::store_test_principal_root_protection(fresh.path(), principal_id);
         let fresh_binding =
             store_passkey_principal(fresh.path(), principal_id, "credential-custody-2", None);
-        restore_profile_authority_bundle_for_recovery(
+        let (_, stayed) = restore_profile_authority_bundle_for_recovery(
             fresh.path(),
             principal_id,
             &localhost_root,
             &bundle,
         )
         .unwrap();
+        assert!(!stayed);
         let rotated = update_profile_authority(
             fresh.path(),
             principal_id,

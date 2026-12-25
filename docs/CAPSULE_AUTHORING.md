@@ -41,9 +41,8 @@ localhost, object, chain, DID, wallet and model providers and the local AI
 engine inside an operating-system box. Each box holds only the rights compiled
 into the signed Runtime. The other native providers, such as IPFS and WebSpace,
 still have the Runtime user's rights. The trusted shell helper
-also runs as a native host process. The web Terminal is disabled by default;
-host developer mode and closed guest registration are required to enable it.
-An enabled Terminal runs commands with the host user's rights.
+also runs as a native host process. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
 Passkeys control sign-in; stored data and keys remain accessible to the Runtime
@@ -89,7 +88,7 @@ three layers:
 | Execution validation | Component and web-projection fields must match the exact contracts listed below. |
 
 `description` and `author` are optional at the base-schema layer. So are
-`runtime_abi`, `bus_contract`, `wit_world_sha256`, `execution`, `projections`,
+`runtime_abi`, `bus_contract`, `wit_world_sha256`, `wit_interfaces`, `execution`, `projections`,
 `requires`, `capabilities`, `interfaces`, `resources`, `permissions`,
 `microvm`, `providers`, `viewer`, and `signature`. Optional does not mean
 appropriate for every role; the validator rejects combinations that cross an
@@ -116,7 +115,42 @@ Compute it with:
 node scripts/check-elastos-bus-wit.mjs
 ```
 
-The Component imports only `elastos:bus@v1`. It receives no WASI, environment,
+#### The interfaces an app names
+
+A new app names each interface package it uses, by the package's own version and
+the SHA-256 of its file, and no `bus_contract`:
+
+```json
+{
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "wit_interfaces": {
+    "elastos:core@0.1": "<SHA-256 of wit/core-0.1/package.wit>",
+    "elastos:ui@0.2": "<SHA-256 of wit/ui-0.2/package.wit>"
+  }
+}
+```
+
+| Package | What it brings |
+| --- | --- |
+| `elastos:core@0.1` | Every app names it: the start function, permissions, calls, the clock, random bytes, and facts about the app and the person |
+| `elastos:ui@0.2` | The app's screen |
+| `elastos:modules@0.1` | The parts an app brings along |
+| `elastos:messaging@0.1` | Messages to a person |
+
+`elastos capsule init` writes the manifest and puts all four files into `wit/`.
+The build, the install and every start hold the app to the names in its signed
+manifest: an app that uses an interface it does not name is refused, and so is
+another version or another digest. When the build misses a name, it prints the
+line to add. A change to one package leaves apps that do not name it as they are.
+
+An app made for ElastOS 2.0.2 names its one interface with `bus_contract` and
+`wit_world_sha256`, as shown above. It still installs and runs; see the date
+below. An app may also name the whole Bus v2 file that way, and one that asks for
+a proof while it runs (`elastos:access/proof`) has to.
+
+A Bus v1 Component imports only `elastos:bus@v1`. It receives no WASI, environment,
 filesystem preopens, FIFO, raw socket, or gateway authority. Runtime validates
 Bus requests, chooses providers, and records audit events.
 
@@ -289,8 +323,11 @@ show how long something took.
 `lib/VERSION` names the elastos version that the copy came from. When another
 elastos builds the app and has another library, `build` says so and still uses
 the project's copy. `elastos capsule renew` replaces the copy, together with the
-interface in `wit/` and its digest in `capsule.json`. It refuses when somebody
-changed `lib/` or the interface by hand, and then changes nothing.
+interfaces in `wit/` and their digests in `capsule.json`. A project that names the
+whole Bus v2 file gets the packages, and its manifest names the ones it uses.
+`renew` refuses when somebody changed `lib/` or an interface by hand, and then
+changes nothing. It also refuses, and changes nothing, when a source file in `src/`
+uses that whole file itself with `wit_bindgen` and not through the app library.
 
 #### An app with a part of its own
 
@@ -566,7 +603,7 @@ runs on its app's fuel and memory, and ends when the app stops.
 An app can ask for one file with the `file-picker-intent` block. Name in
 `asks` the folders it may be given files from. The person chooses a file or
 cancels, and the app hears `file-picked` or `cancelled`. It reads the file
-through `elastos://picker/selection` with the grant from the event. It never
+through `localhost://picker/selection` with the grant from the event. It never
 learns the file's name or folder. The grant ends when it is revoked, when the
 app stops, and when the person who shared the file signs out.
 
@@ -597,9 +634,31 @@ admission, and install receipts remain required distribution work.
 
 `elastos catalog publish <folder>` adds or updates an app in `entries`.
 `elastos catalog revoke <cid> --reason <text>` records a signed withdrawal in
-`revocations`. The publisher signs both lists together with its DID, sequence
+`revocations`. From then on this Home hands the app to nobody. A copy that
+somebody installed goes on working until their Home reads the new catalog.
+The publisher signs both lists together with its DID, sequence
 number and publication time. `GET /app-catalog.json` serves the signed envelope
 for the `elastos.capsule.catalog/v1` payload.
+
+A Home learns by itself what the publishers of its installed apps withdrew. It
+asks each of them when it starts, and then once an hour while it runs. If a
+publisher cannot be reached, it asks again an hour later. Home stops a withdrawn
+app and refuses to open it. It installs no new version this way: the owner
+presses **Update** in Marketplace, or runs
+`elastos catalog refresh --publisher <did>`. The publisher's Home can see the
+internet address of each Home that asks.
+
+`revoke` takes the ID that publishing gave the app. That can be another one than
+the build printed, because publishing signs the app. For an ID that this Home
+does not offer, the command withdraws nothing and lists what you offer. Add
+`--unlisted` to withdraw an earlier version that the list no longer names.
+
+Keep a private copy of the whole `publisher` folder of this Home's data
+directory, and make a new one after each app that you publish or withdraw. No
+Recovery Kit contains it. It holds your publisher key, without which you can
+never update or withdraw your apps, and the state of your catalog: other Homes
+refuse one that does not go on from the last they read. On another computer, put
+the folder back before you sign anything, then publish your apps again.
 
 The catalog holds up to **48 apps** and **64 withdrawals**. The complete
 signed envelope can contain up to **64 KiB (65,536 bytes)**. Long entries or

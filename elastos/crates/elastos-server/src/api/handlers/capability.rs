@@ -21,6 +21,7 @@ use elastos_runtime::session::{Session, SessionId};
 
 use crate::provider_resource::{
     ensure_generic_wallet_capability, request_target, RequestTarget, BROWSER_INTERNET_DENIAL,
+    OPENED_ARCHIVE_DENIAL,
 };
 use crate::resource_bridge::reject_localhost_user_area_root;
 
@@ -141,12 +142,17 @@ pub async fn request_capability(
         ));
     }
 
-    if target == RequestTarget::BrowserInternet {
+    let denial = match target {
+        RequestTarget::BrowserInternet => Some(BROWSER_INTERNET_DENIAL),
+        RequestTarget::OpenedArchive => Some(OPENED_ARCHIVE_DENIAL),
+        _ => None,
+    };
+    if let Some(denial) = denial {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
             token: None,
-            reason: Some(BROWSER_INTERNET_DENIAL.into()),
+            reason: Some(denial.into()),
         }));
     }
     if is_system_only_backend_resource(&resource) {

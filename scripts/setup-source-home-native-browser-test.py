@@ -180,7 +180,7 @@ class NativeSourceHomeTest(unittest.TestCase):
     def save_manifest(self):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
-    def run_setup(self, overrides=None):
+    def run_setup(self, overrides=None, umask=-1):
         # Keep the default inside the CI release-proofs 15-minute job budget while
         # letting loaded local runners raise the bound via env override.
         try:
@@ -193,7 +193,7 @@ class NativeSourceHomeTest(unittest.TestCase):
             raise ValueError(f'{SETUP_TIMEOUT_ENV} must be an integer from 1 to {MAX_SETUP_TIMEOUT_SECONDS}')
         return subprocess.run(['bash', str(self.repo / 'scripts/setup-source-home.sh')],
                               env={**self.env, **(overrides or {})},
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, timeout=timeout, umask=umask)
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -256,6 +256,42 @@ class NativeSourceHomeTest(unittest.TestCase):
         self.assertFalse(Path(events[-1]['stage']).exists())
         self.assertFalse((self.data / 'bin/browser-vm-local-crosvm-launcher').exists())
         self.assertFalse((self.data / 'scripts/browser-vm-prepare-rootfs-pool.mjs').exists())
+
+    def clone_for_the_group(self):
+        """The modes that `git clone` gives a checkout under umask 0002, as Ubuntu sets it."""
+        for path in (self.repo, *self.repo.rglob('*')):
+            path.chmod(0o775 if path.is_dir() or path.stat().st_mode & 0o100 else 0o664)
+
+    def test_a_checkout_made_with_umask_0002_installs_and_restarts(self):
+        # The restart script's own check of the pages it starts.
+        restart = (ROOT / 'scripts/linux-source-home-restart.sh').read_text().split("<<'PY'\n", 1)[1].rsplit('\ntry:\n    main()\n', 1)[0]
+        checks = {}
+        exec(compile(restart, 'linux-source-home-restart.sh', 'exec'), checks)
+        for umask in (0o002, 0o077):
+            with self.subTest(umask=oct(umask)):
+                self.clone_for_the_group()
+                self.assert_ok(self.run_setup(umask=umask))
+                self.assertTrue((self.data / 'receipts/source-home-installation.json').is_file())
+                self.assertEqual(self.repo.stat().st_mode & 0o777, 0o755)
+                writable = [str(path.relative_to(self.data)) for path in (self.data, *self.data.rglob('*'))
+                            if not path.is_symlink() and path.stat().st_mode & 0o022]
+                self.assertEqual(writable, [], 'Home may be changed by the group')
+                self.assertEqual((self.data / 'capsules/home/capsule.json').stat().st_mode & 0o777, 0o644)
+                self.assertEqual(set(checks['validate_asset_parity'](self.repo, self.data)), {
+                    f'{name}_{side}_index_sha256' for name in ('home', 'system') for side in ('source', 'installed')})
+
+    def test_a_checkout_that_everybody_can_write_is_refused_before_the_build(self):
+        for name in ('', 'capsules/home/browser/index.html', 'capsules/system/browser/index.html'):
+            with self.subTest(path=name):
+                self.clone_for_the_group()
+                path = self.repo / name
+                path.chmod(path.stat().st_mode | 0o002)
+                before = {each: each.stat().st_mode for each in (self.repo, *self.repo.rglob('*'))}
+                result = self.run_setup(umask=0o002)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('chmod o-w ' + shlex.quote(str(path)), result.stderr)
+                self.assertFalse(self.events.exists(), 'refused only after a build')
+                self.assertEqual({each: each.stat().st_mode for each in before}, before)
 
     def test_canonical_setup_status_and_identity_bound_stage_cleanup(self):
         for replacement in ('', 'directory', 'symlink'):

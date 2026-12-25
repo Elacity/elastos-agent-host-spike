@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
 use super::time::SecureTimestamp;
@@ -276,7 +276,6 @@ const MAX_MEMORY_EVENTS: usize = 1000;
 /// Audit log manager
 pub struct AuditLog {
     writer: Option<Mutex<BufWriter<File>>>,
-    log_path: Option<PathBuf>,
     /// Also write to stdout (for development)
     echo_stdout: bool,
     /// In-memory buffer of recent events (ring buffer)
@@ -290,7 +289,6 @@ impl AuditLog {
     pub fn new() -> Self {
         Self {
             writer: None,
-            log_path: None,
             echo_stdout: false,
             memory_buffer: RwLock::new(VecDeque::with_capacity(MAX_MEMORY_EVENTS)),
             unnamed: RwLock::default(),
@@ -299,20 +297,19 @@ impl AuditLog {
 
     /// Create an audit log that writes to the given path
     pub fn with_file(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
 
         // Create parent directories if needed
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
 
         let writer = BufWriter::new(file);
 
         Ok(Self {
             writer: Some(Mutex::new(writer)),
-            log_path: Some(path),
             echo_stdout: false,
             memory_buffer: RwLock::new(VecDeque::with_capacity(MAX_MEMORY_EVENTS)),
             unnamed: RwLock::default(),
@@ -397,6 +394,7 @@ impl AuditLog {
     }
 
     /// Emit a runtime start event
+    #[cfg(test)]
     pub fn runtime_start(&self, version: &str) {
         self.emit(AuditEvent::RuntimeStart {
             timestamp: SecureTimestamp::now(),
@@ -405,6 +403,7 @@ impl AuditLog {
     }
 
     /// Emit a runtime stop event
+    #[cfg(test)]
     pub fn runtime_stop(&self) {
         self.emit(AuditEvent::RuntimeStop {
             timestamp: SecureTimestamp::now(),
@@ -544,6 +543,7 @@ impl AuditLog {
     }
 
     /// Record an inter-capsule message
+    #[cfg(test)]
     pub fn message_sent(&self, from: &str, to: &str, size_bytes: usize) {
         self.emit(AuditEvent::MessageSent {
             timestamp: SecureTimestamp::now(),
@@ -616,11 +616,6 @@ impl AuditLog {
             shadow,
             rationale: rationale.to_string(),
         });
-    }
-
-    /// Get the log file path (if configured)
-    pub fn log_path(&self) -> Option<&Path> {
-        self.log_path.as_deref()
     }
 
     /// Get recent events from memory buffer

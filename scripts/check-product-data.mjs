@@ -136,7 +136,7 @@ const methodContracts = [
   ["browser", "elastos.browser.page", "exit.select", "write", "runtime_policy", "event", "localhost://browser/exit", "select"],
   ["wallet", "elastos.wallet.accounts", "approval.sign", "payment", "user", "full", "localhost://wallet/sign", "sign"],
   ["inbox", "elastos.inbox.approvals", "request.approve", "privileged", "user", "full", "localhost://inbox/request", "approve"],
-  ["services", "elastos.services.offers", "browser.exit.select", "write", "runtime_policy", "event", "localhost://browser/exit", "select"],
+  ["services", "elastos.services.offers", "offer.change", "write", "runtime_policy", "event", "localhost://services/offers", "change"],
   ["people", "elastos.people.contacts", "people.summary", "read", "runtime_policy", "summary", "localhost://people", "read"],
   ["system", "elastos.system.shell", "shell.switch", "privileged", "user", "event", "localhost://home/shell", "switch"],
   ["library", "elastos.library.objects", "object.choose", "read", "user", "event"],
@@ -179,12 +179,14 @@ export function validateContracts(manifests) {
   for (const name of ["home-cli", "home-gui"]) {
     const shell = manifests[name];
     same(shell.role, "shell", `${name}: shell role`);
-    same(shell.execution, "web-projection", `${name}: execution`);
     same(shell.permissions, { storage: [], messaging: [] }, `${name}: Runtime owns storage and messaging`);
   }
-  for (const key of ["runtime_abi", "bus_contract", "execution", "resources", "permissions"]) {
-    same(manifests["home-gui"][key], manifests["home-cli"][key], `Home shells: ${key}`);
-  }
+  same(manifests["home-gui"].execution, "web-projection", "Desktop: execution");
+  // Terminal is sealed: it asks for nothing and has no page that could.
+  const terminal = manifests["home-cli"];
+  for (const [key, value] of [["runtime_abi", "elastos.component/v1"], ["bus_contract", "elastos:bus@2.0.0"],
+    ["execution", "component"], ["entrypoint", "home-cli.component.wasm"], ["requires", []]]) same(terminal[key], value, `Terminal: ${key}`);
+  for (const key of ["asks", "capabilities", "authority", "providers", "access"]) assert(terminal[key] === undefined, `Terminal: ${key} would be a right`);
   const commonMethods = (shell) => shell.interfaces.flatMap((iface) => iface.methods)
     .filter((entry) => ["capsule.open", "shell.switch"].includes(entry.id))
     .map(({ description, ...entry }) => entry).sort((a, b) => a.id.localeCompare(b.id));
@@ -226,13 +228,13 @@ const homeCore = [
   "shell", "localhost-provider", "did-provider", "chain-provider", "net-provider", "exit-provider",
   "browser-engine-adapter", "browser-local-exit",
   "webspace-provider", "object-provider", "wallet-provider", "model-provider",
-  "home", "home-cli", "home-gui", "system", "people", "browser", "documents", "library", "marketplace", "archive-manager", "inbox", "chat-room",
+  "home", "home-cli", "home-gui", "system", "services", "people", "browser", "documents", "library", "marketplace", "archive-manager", "inbox", "chat-room",
 ];
 const protectedProviders = ["protected-content-protect-provider", "media-provider", "custody-provider", "protected-content-decrypt-provider"];
 const obsolete = ["browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider", "drm-provider", "rights-provider", "key-provider", "decrypt-provider"];
 const archiveAssets = ["home", "system", "services", "people", "documents", "library", "marketplace", "archive-manager", "inbox"];
 // Hidden in 0.8.0: fresh Homes do not install them; they stay published for `setup --with` and updates.
-const hiddenFromHome = ["services", "content-block-graph-provider", "creator", "custody", "elacity-player", "elacity-reader", "protected-content-protect-provider", "protected-content-decrypt-provider", "media-provider", "media-tools"];
+const hiddenFromHome = ["content-block-graph-provider", "creator", "custody", "elacity-player", "elacity-reader", "protected-content-protect-provider", "protected-content-decrypt-provider", "media-provider", "media-tools"];
 
 export function parsePublishData(shellSource, rustSource) {
   const shell = (name) => {

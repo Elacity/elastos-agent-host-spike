@@ -9,6 +9,8 @@ pub(crate) mod agent_plane;
 pub mod auth_gateway;
 pub mod browser_capsules;
 pub mod browser_engine_protocol;
+#[cfg(unix)]
+pub mod browser_front;
 mod browser_profile_reset;
 pub mod browser_sessions;
 pub(crate) mod capsule_inventory;
@@ -21,6 +23,8 @@ pub use capsule_inventory::preparation::{
     settle_pending_model_startup,
 };
 pub mod gateway;
+#[cfg(unix)]
+pub(crate) use gateway::people_app;
 pub(crate) mod gateway_local_control;
 pub mod handlers;
 #[cfg(unix)]
@@ -48,6 +52,8 @@ pub(crate) use model_provider_config::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use model_provider_egress_decision::{approved_for_owner, plant_offer_approval};
+#[cfg(unix)]
+pub(crate) mod opened_archives;
 pub mod routes;
 pub mod server;
 pub mod viewer_gateway;

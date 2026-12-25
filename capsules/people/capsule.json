@@ -1,18 +1,18 @@
 {
   "schema": "elastos.capsule/v1",
   "name": "people",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Manage profile details and contacts, and view signed online presence",
   "author": "elastos",
   "role": "app",
   "window_policy": "single",
   "type": "wasm",
-  "runtime_abi": "elastos.runtime-projection/v1",
-  "bus_contract": "elastos.runtime-projection/v1",
-  "execution": "web-projection",
-  "projections": ["web", "facts", "affordances", "gates"],
-  "entrypoint": "browser/index.html",
-  "icon": "browser/icons",
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "execution": "component",
+  "entrypoint": "people.component.wasm",
+  "icon": "icons",
+  "capabilities": ["localhost://people/app/*"],
   "interfaces": [
     {
       "id": "elastos.people.contacts",
@@ -61,5 +61,6 @@
   "resources": {
     "memory_mb": 16,
     "gpu": false
-  }
+  },
+  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
 }

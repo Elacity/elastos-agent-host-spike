@@ -1,0 +1,295 @@
+//! What a built-in Wallet account would sign, read from the stored request that
+//! Wallet signs. A request that cannot be read completely has no review, and
+//! Home then refuses to approve it.
+
+use super::*;
+use elastos_protected_content_contracts::RightsRequestAnyV1;
+use serde_json::{json, Map, Value};
+
+/// More rows than a person can read in one request.
+const MAX_TYPED_DATA_ROWS: usize = 1_000;
+
+/// The hash of the stored payload, when it is the one Wallet signs under.
+pub(in crate::api::gateway) fn stored_payload_hash(record: &Value) -> Option<String> {
+    let bytes = serde_json::to_vec(record.get("payload")?).ok()?;
+    let hash = format!("0x{:x}", Sha256::digest(bytes));
+    (record["payload_hash"] == hash).then_some(hash)
+}
+
+pub(in crate::api::gateway) fn managed_signing_review(record: &Value) -> Option<Value> {
+    stored_payload_hash(record)?;
+    let payload = record.get("payload")?;
+    let text = |field: &str| payload.get(field)?.as_str();
+    let account = record.get("address")?.as_str()?;
+    let own = |field: &str| text(field).is_some_and(|a| a.eq_ignore_ascii_case(account));
+    match record.get("intent")?.as_str()? {
+        "transaction_intent" => {
+            let chain = payload.get("chain_id")?.as_u64()?;
+            if !own("from")
+                || text("transaction_type")? != "eip155_legacy"
+                || record["chain_namespace"] != format!("eip155:{chain}")
+            {
+                return None;
+            }
+            let transaction =
+                gateway_transaction_effects::checked_tx_fields(payload, chain, None).ok()?;
+            Some(json!({"kind": "payment", "transaction": transaction}))
+        }
+        "browser_personal_sign" => {
+            if !own("address") || text("method")? != "personal_sign" {
+                return None;
+            }
+            let message = text("message").filter(|message| !message.is_empty())?;
+            Some(message_review(message))
+        }
+        "browser_typed_data_sign" => {
+            if !own("address") {
+                return None;
+            }
+            typed_data_review(&serde_json::from_str(text("typed_data_canonical")?).ok()?)
+        }
+        "bitcoin_bip322_proof" => {
+            let message = text("message").filter(|message| !message.is_empty())?;
+            Some(json!({"kind": "message", "text": message}))
+        }
+        elastos_wallet_contract::PROTECTED_CONTENT_RIGHTS_SIGNATURE_INTENT => {
+            let bytes = hex::decode(text("canonical_rights_request_hex")?).ok()?;
+            let request = RightsRequestAnyV1::from_canonical_bytes(&bytes).ok()?;
+            Some(json!({"kind": "message", "text": request.signing_message().ok()?}))
+        }
+        _ => None,
+    }
+}
+
+/// Wallet signs the bytes of a hex message, not its letters. They are shown as
+/// text only when all of them are text.
+fn message_review(message: &str) -> Value {
+    let hex = message
+        .strip_prefix("0x")
+        .or_else(|| message.strip_prefix("0X"));
+    let Some(bytes) = hex.and_then(|hex| hex::decode(hex).ok()) else {
+        return json!({"kind": "message", "text": message});
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.is_empty() => json!({"kind": "message", "text": text, "from_hex": true}),
+        _ => json!({"kind": "message", "hex": message}),
+    }
+}
+
+/// The declared fields, in the order they are signed. Whatever else the site
+/// put into the data is not signed, so it is not shown as if it were.
+fn typed_data_review(data: &Value) -> Option<Value> {
+    let types = data.get("types")?.as_object()?;
+    let primary = data.get("primaryType")?.as_str()?;
+    let mut unsigned = false;
+    let mut rows = |name: &str, value: &Value| {
+        let mut rows = Vec::new();
+        typed_struct_rows(types, name, value, &[], &mut rows, &mut unsigned)?;
+        Some(rows)
+    };
+    let domain = rows("EIP712Domain", data.get("domain")?)?;
+    let fields = rows(primary, data.get("message")?)?;
+    Some(json!({
+        "kind": "typed_data",
+        "primary_type": primary,
+        "domain": domain,
+        "fields": fields,
+        "unsigned_fields": unsigned,
+    }))
+}
+
+fn typed_struct_rows(
+    types: &Map<String, Value>,
+    name: &str,
+    value: &Value,
+    path: &[String],
+    rows: &mut Vec<Value>,
+    unsigned: &mut bool,
+) -> Option<()> {
+    let value = value.as_object()?;
+    let fields = types.get(name)?.as_array()?;
+    let mut names = Vec::with_capacity(fields.len());
+    for field in fields {
+        let field_name = field.get("name")?.as_str()?;
+        let field_type = field.get("type")?.as_str()?;
+        names.push(field_name);
+        let mut path = path.to_vec();
+        path.push(field_name.to_string());
+        let item = value.get(field_name)?;
+        typed_value_rows(types, field_type, item, &path, rows, unsigned)?;
+    }
+    if fields.is_empty() && !path.is_empty() {
+        rows.push(json!({"path": path, "type": name, "value": {}}));
+    }
+    *unsigned |= value.keys().any(|key| !names.contains(&key.as_str()));
+    Some(())
+}
+
+fn typed_value_rows(
+    types: &Map<String, Value>,
+    field_type: &str,
+    value: &Value,
+    path: &[String],
+    rows: &mut Vec<Value>,
+    unsigned: &mut bool,
+) -> Option<()> {
+    // Checked for every value, so data that names one field many times ends here.
+    if rows.len() >= MAX_TYPED_DATA_ROWS {
+        return None;
+    }
+    let base = field_type.split('[').next().unwrap_or(field_type);
+    let mut leaf = |value: &Value| {
+        rows.push(json!({"path": path, "type": field_type, "value": value}));
+        Some(())
+    };
+    if base != field_type {
+        let items = value.as_array()?;
+        if items.is_empty() {
+            return leaf(&json!([]));
+        }
+        for (index, item) in items.iter().enumerate() {
+            let mut path = path.to_vec();
+            path.push((index + 1).to_string());
+            typed_value_rows(types, base, item, &path, rows, unsigned)?;
+        }
+        return Some(());
+    }
+    if types.contains_key(base) {
+        return typed_struct_rows(types, base, value, path, rows, unsigned);
+    }
+    match value {
+        Value::String(_) | Value::Bool(_) | Value::Number(_) => leaf(&match value {
+            // A page would round a long number, so every number is sent as text.
+            Value::Number(number) => json!(number.to_string()),
+            value => value.clone(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+
+    fn record(intent: &str, payload: Value) -> Value {
+        let hash = format!(
+            "0x{:x}",
+            Sha256::digest(serde_json::to_vec(&payload).unwrap())
+        );
+        json!({"intent": intent, "address": ADDRESS, "chain_namespace": "eip155:20",
+            "payload_hash": hash, "payload": payload})
+    }
+
+    fn message(message: &str) -> Value {
+        json!({"method": "personal_sign", "address": ADDRESS, "message": message})
+    }
+
+    fn payment() -> Value {
+        json!({"transaction_type": "eip155_legacy", "chain_id": 20, "from": ADDRESS,
+            "to": "0x2222222222222222222222222222222222222222", "value": "0xde0b6b3a7640000",
+            "data": "0x", "nonce": "0x7", "gas_limit": "0x5208", "gas_price": "0x3b9aca00"})
+    }
+
+    #[test]
+    fn a_payment_shows_every_signed_field_or_nothing() {
+        let review = managed_signing_review(&record("transaction_intent", payment())).unwrap();
+        assert_eq!(review["kind"], "payment");
+        for field in ["to", "value", "data", "nonce", "gas_limit", "gas_price"] {
+            assert_eq!(review["transaction"][field], payment()[field], "{field}");
+            let mut missing = payment();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                managed_signing_review(&record("transaction_intent", missing)).is_none(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("chain_id", json!(1)),
+            ("from", json!("0x3333333333333333333333333333333333333333")),
+            ("transaction_type", json!("eip1559")),
+        ] {
+            let mut other = payment();
+            other[field] = value;
+            assert!(managed_signing_review(&record("transaction_intent", other)).is_none());
+        }
+        let mut changed = record("transaction_intent", payment());
+        changed["payload"]["value"] = json!("0x1");
+        assert!(managed_signing_review(&changed).is_none());
+        assert!(managed_signing_review(&record("publish_envelope", json!({}))).is_none());
+    }
+
+    #[test]
+    fn a_hex_message_is_text_only_when_all_of_it_is_text() {
+        let review =
+            |text| managed_signing_review(&record("browser_personal_sign", message(text))).unwrap();
+        assert_eq!(review("Hello"), json!({"kind": "message", "text": "Hello"}));
+        assert_eq!(
+            review("0x48c3a9"),
+            json!({"kind": "message", "text": "H\u{e9}", "from_hex": true})
+        );
+        assert_eq!(
+            review("0x48ff"),
+            json!({"kind": "message", "hex": "0x48ff"})
+        );
+        assert_eq!(review("0x"), json!({"kind": "message", "hex": "0x"}));
+        // Wallet signs these letters as they are.
+        assert_eq!(review("0x123"), json!({"kind": "message", "text": "0x123"}));
+    }
+
+    #[test]
+    fn typed_data_shows_the_signed_fields_and_names_the_rest() {
+        let mut data = json!({
+            "types": {
+                "EIP712Domain": [{"name": "name", "type": "string"}],
+                "Permit": [{"name": "to", "type": "Who[]"}, {"name": "amount", "type": "uint256"}],
+                "Who": [{"name": "address", "type": "address"}],
+            },
+            "primaryType": "Permit",
+            "domain": {"name": "Shop"},
+            "message": {"to": [{"address": ADDRESS}], "amount": 18446744073709551615u64},
+        });
+        let review = |data: &Value| {
+            let payload = json!({"address": ADDRESS, "typed_data_canonical": data.to_string()});
+            managed_signing_review(&record("browser_typed_data_sign", payload))
+        };
+        let shown = review(&data).unwrap();
+        assert_eq!(
+            shown["fields"],
+            json!([
+                {"path": ["to", "1", "address"], "type": "address", "value": ADDRESS},
+                {"path": ["amount"], "type": "uint256", "value": "18446744073709551615"},
+            ])
+        );
+        assert_eq!(shown["domain"][0]["value"], "Shop");
+        assert_eq!(shown["unsigned_fields"], false);
+
+        data["message"]["note"] = json!("nothing is spent");
+        let shown = review(&data).unwrap();
+        assert_eq!(shown["unsigned_fields"], true);
+        assert!(!shown.to_string().contains("nothing is spent"));
+
+        data["message"].as_object_mut().unwrap().remove("amount");
+        assert!(review(&data).is_none(), "a missing field cannot be shown");
+
+        // One value named over and over ends at the limit.
+        let twice = |name: &str| json!([{"name": "x", "type": name}, {"name": "x", "type": name}]);
+        let mut deep = json!({"types": {"EIP712Domain": [], "T20": [{"name": "x", "type": "bool"}]},
+            "primaryType": "T0", "domain": {}, "message": true});
+        for level in (0..20).rev() {
+            deep["types"][format!("T{level}")] = twice(&format!("T{}", level + 1));
+            deep["message"] = json!({"x": deep["message"].take()});
+        }
+        deep["message"] = json!({"x": deep["message"].take()});
+        assert!(review(&deep).is_none());
+        deep["types"]["T20"] = json!([]);
+        let depth = 20;
+        let mut empty = json!({});
+        for _ in 0..depth {
+            empty = json!({ "x": empty });
+        }
+        deep["message"] = empty;
+        assert!(review(&deep).is_none());
+    }
+}

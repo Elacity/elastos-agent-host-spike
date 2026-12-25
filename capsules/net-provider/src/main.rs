@@ -10,6 +10,9 @@ use std::io::{self, BufRead, Write};
 use std::net::IpAddr;
 use url::Url;
 
+#[path = "../../../elastos/crates/elastos-common/src/public_ip.rs"]
+mod public_ip;
+
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Deserialize)]
@@ -323,31 +326,7 @@ fn validate_host_shape(host: &str) -> Result<(), String> {
 }
 
 fn validate_public_ip(ip: IpAddr) -> Result<(), ()> {
-    match ip {
-        IpAddr::V4(ip) => {
-            if ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-            {
-                Err(())
-            } else {
-                Ok(())
-            }
-        }
-        IpAddr::V6(ip) => {
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-            {
-                Err(())
-            } else {
-                Ok(())
-            }
-        }
-    }
+    public_ip::is_public_ip(ip).then_some(()).ok_or(())
 }
 
 fn default_method() -> String {

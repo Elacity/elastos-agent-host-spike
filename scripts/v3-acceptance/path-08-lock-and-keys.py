@@ -1,5 +1,6 @@
 """Path 8: lock, unlock and setup keys (SEC-NSU)."""
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -8,16 +9,22 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 
-from app_workers import workers
-from v3home import LIMIT, ROOT, Case, NoResult, Passkey, one_line, said
+import people_app
+import terminal_view
+import v3home
+from app_workers import lasting, workers
+from on_disk import Disk, holds, made_of, windows
+from v3home import LIMIT, ROOT, Case, NoResult, Passkey, one_line, said, script
 
 PHRASE = b"a long home passphrase\n"
 KEY_FILES = ("recovery-archive.key", "wallet-key.hex")
+WRAPPED = ("recovery-archive.key.enc", "wallet-key.enc")
 NOTE = b"only for the owner"  # what the private file holds from first to last
 STREAM_LIMIT = 60  # seconds, by the clock: a stream that goes on sending signs of life does not move it
 PRESSES = ("/api/apps/home/press", "/api/apps/home/frame/press")  # Home's page uses the first
@@ -25,44 +32,66 @@ PRESSES = ("/api/apps/home/press", "/api/apps/home/frame/press")  # Home's page 
 
 def with_library(home):
     """Add People and Library to the release before it is signed: a Profile and a private file need them."""
+    people_app.lay_out(home)
     shipped = json.loads((ROOT / "components.json").read_text())["external"]
     installed = json.loads((home.data / "components.json").read_text())
-    for name in ("people", "library"):
-        folder = home.data / "capsules" / name
-        shutil.copytree(ROOT / "capsules" / name, folder,
-                        ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
-        # This release signs its providers as programs, not as app folders.
-        card = json.loads((folder / "capsule.json").read_text())
-        card.pop("requires", None)
-        (folder / "capsule.json").write_text(json.dumps(card))
-        installed["external"][name] = shipped[name]
+    folder = home.data / "capsules/library"
+    shutil.copytree(ROOT / "capsules/library", folder,
+                    ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
+    # This release signs its providers as programs, not as app folders.
+    card = json.loads((folder / "capsule.json").read_text())
+    card.pop("requires", None)
+    (folder / "capsule.json").write_text(json.dumps(card))
+    installed["external"]["library"] = shipped["library"]
     (home.data / "components.json").write_text(json.dumps(installed, sort_keys=True) + "\n")
 
 
-def with_terminal(home):
-    """A release with the web terminal, on a Home whose owner allows it. The test's own program runs in it."""
-    folder = home.data / "capsules/home-cli"
-    shutil.copytree(ROOT / "capsules/home-cli", folder,
-                    ignore=shutil.ignore_patterns("*.test.mjs", "src", "tests", "target", "Cargo.*"))
-    (folder / "bin").mkdir()
-    (folder / "bin/home-cli").write_text("#!/bin/sh\nexit 1\n")  # nothing here draws the terminal's own screen
-    (folder / "bin/home-cli").chmod(0o755)
-    installed = json.loads((home.data / "components.json").read_text())
-    installed["external"]["home-cli"] = json.loads((ROOT / "components.json").read_text())["external"]["home-cli"]
-    (home.data / "components.json").write_text(json.dumps(installed, sort_keys=True) + "\n")
-    config = home.data / "config.toml"
-    config.write_text("developer_mode = true\n" + config.read_text())
+def library_home(home):
+    home.install(with_library)
+    people_app.record(home)
+    return home
 
 
 def with_old_keys(home):
-    """Give this Home its two keys without a passphrase, as an update finds them."""
-    for name, key in zip(KEY_FILES, (os.urandom(32), (os.urandom(32).hex() + "\n").encode())):
+    """Give this Home its two keys without a passphrase, as an update finds them. Returns the two keys themselves."""
+    keys = os.urandom(32), os.urandom(32)
+    for name, key in zip(KEY_FILES, (keys[0], (keys[1].hex() + "\n").encode())):
         folder = home.data / ("ElastOS/System/Auth" if name.endswith(".key") else "ElastOS/SystemServices/Wallet")
         for part in (home.data / "ElastOS", folder.parent, folder):
             part.mkdir(exist_ok=True)
             part.chmod(0o700)
         (folder / name).write_bytes(key)
         (folder / name).chmod(0o600)
+    return keys
+
+
+def fingerprints(home):
+    """{wrapped key file: SHA-256 of the key in it}: Home writes that beside each key that it wraps."""
+    return {str(path.relative_to(home.data)): json.loads(path.read_text())["key_fingerprint"]
+            for path in home.data.rglob("*.enc") if path.name in WRAPPED}
+
+
+def engine_inputs():
+    """The engine and the small model that path 14 uses, or None on a machine without them."""
+    found = [Path(os.environ.get(variable) or Path(os.environ["V3_SAFE"]) / "inputs" / name) for variable, name in (
+        ("V3_ENGINE_ARCHIVE", "llama-server.tar.gz"), ("V3_ENGINE_MODEL", "model.gguf"))]
+    return found if all(path.is_file() for path in found) else None
+
+
+def with_model(home):
+    """A release with Assistant and one local model, as path 14 has it."""
+    entry, _ = script("installed-engine-box").add_engine(home.data, *engine_inputs())
+    # One thread and no graphics processor, so that an answer still grows when the lock comes.
+    config = home.data / "providers/model-provider/config.json"
+    slow = json.loads(config.read_text())
+    slow["offers"][0]["adapter"]["settings"].update(threads=1, batch_threads=1, gpu_layers=0)
+    config.write_text(json.dumps(slow, sort_keys=True, separators=(",", ":")))
+    installed = json.loads((home.data / "components.json").read_text())
+    installed["external"]["llama-server"] = entry
+    installed["external"]["assistant"] = json.loads((ROOT / "components.json").read_text())["external"]["assistant"]
+    shutil.copytree(ROOT / "capsules/assistant", home.data / "capsules/assistant",
+                    ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
+    (home.data / "components.json").write_text(json.dumps(installed, sort_keys=True) + "\n")
 
 
 def complete_release(home):
@@ -89,6 +118,9 @@ def port_answers(port):
 
 def start_as_a_person(home):
     """`elastos home --browser`, the start that a person uses: Home then runs from a private copy of its program."""
+    if v3home.PERSON:  # every Home of this run is started so, and the result says it
+        home.start()
+        return
     home.port = 8090  # fixed for this start
     # The port is one for a whole machine, and a Studio also gets the ports of its Linux machine.
     if not home.until(lambda: not port_answers(home.port)):
@@ -218,11 +250,11 @@ def stream_rule():
             "an end without this lock's approval does not count": end(b"", approve=False) != ""}
 
 
-def recovery_code(home):
-    """The one-use code that the owner of this computer asks for in a terminal, after losing every passkey."""
+def code_in_a_terminal(home, command, origin, name):
+    """The one-use code that this command shows to the person at the computer, and only in a terminal."""
     screen, terminal = pty.openpty()
-    process = subprocess.Popen([str(home.elastos), "identity", "arm-owner-recovery", "--origin", home.origin,
-                                "--rp-id", "localhost"], stdin=subprocess.DEVNULL, stdout=terminal,
+    process = subprocess.Popen([str(home.elastos), "identity", command, "--origin", origin,
+                                "--rp-id", name], stdin=subprocess.DEVNULL, stdout=terminal,
                                stderr=subprocess.PIPE, env=home.env, cwd=home.folder)
     os.close(terminal)
     shown = b""
@@ -234,7 +266,7 @@ def recovery_code(home):
     os.close(screen)
     _, error = process.communicate(timeout=LIMIT)
     codes = re.findall(r"^[0-9a-f]{64}\s*$", shown.decode(errors="replace"), re.M)
-    assert process.returncode == 0 and codes, f"no recovery code: {said(error.decode(errors='replace'))}"
+    assert process.returncode == 0 and codes, f"`{command}` shows no code: {said(error.decode(errors='replace'))}"
     return codes[0].strip()
 
 
@@ -246,9 +278,27 @@ def of_path_6():
     return names
 
 
+def on_the_page(home):
+    """The same in a real browser, with clicks and typed text on Home's own page: what the owner does there."""
+    real, node = os.environ.get("V3_REAL_HOME", os.path.expanduser("~")), v3home.browser_node()
+    if not node:
+        raise NoResult("no node or no browser library here, so nobody used Home's own page")
+    done = subprocess.run([node, str(ROOT / "scripts/home-keys-installed-browser.mjs"), home.origin,
+                           PHRASE.decode().strip()], capture_output=True, text=True, timeout=LIMIT,
+                          env=dict(os.environ, HOME=real))
+    print(done.stderr, file=sys.stderr)  # for the private log: what the page showed and which answers it got
+    told = " ".join(line.strip() for line in (done.stderr or done.stdout).splitlines()[:8])
+    return (done.returncode == 0 and done.stdout.startswith("sets the passphrase"),
+            told.replace("AssertionError [ERR_ASSERTION]: ", "").replace("Expected values to be strictly equal: ", ""))
+
+
 with Case("SEC-NSU") as case:
     with case.check("SEC-NSU") as proven:
         good, bad, unsure = [], [], []
+        # Home's temporary files belong to what is searched, so they get a folder of this test.
+        temporary = Path(os.environ["V3_WORK"]) / "tmp"
+        temporary.mkdir(mode=0o700)
+        os.environ["TMPDIR"] = str(temporary)
 
         def expect(name, truth, why=""):
             (good if truth else bad).append(name if truth else f"{name}{': ' + one_line(why, 90) if why else ''}")
@@ -257,6 +307,20 @@ with Case("SEC-NSU") as case:
             """The key files on disk that need no passphrase: a direct look, no journey."""
             found = [path for path in home.data.rglob("*") if path.name in KEY_FILES and path.is_file()]
             return sorted(f"{path.name} ({len(path.read_bytes())} bytes)" for path in found)
+
+        def nothing_readable(home, disk, when, keys=None):
+            """No copy of Home's two keys, nor the passphrase, under any name and in any form. The keys of a new Home
+            are never shown, so there every 32 bytes that were written are compared with the fingerprints."""
+            marks = fingerprints(home)
+            expect(f"both keys of Home are wrapped {when}", sorted(Path(name).name for name in marks) == sorted(WRAPPED),
+                   str(sorted(marks)))
+            if keys:
+                expect(f"the wrapped files name the keys by their fingerprints {when}", set(marks.values()) == {
+                    hashlib.sha256(key).hexdigest() for key in keys}, str(sorted(marks)))
+            found = disk.find("keys", holds(*keys) if keys else windows(made_of(marks.values())))
+            expect(f"no copy of a key under any name or in another form {when}", not found, str(found))
+            found = disk.find("passphrase", holds(PHRASE.strip()))
+            expect(f"the passphrase is in no file {when}", not found, str(found))
 
         def find(value, tail):
             """The first address of this person in an answer that ends with `tail`."""
@@ -274,8 +338,10 @@ with Case("SEC-NSU") as case:
 
         def private_file(home):
             """Save one private note in Library: a function that reads it, with Library opened again if asked."""
-            profile = home.app("/api/apps/people/profile", {"display_name": "Owner"}, token=home.open_app("people"))
-            assert profile.status == 200, f"the Profile was not saved: {profile}"
+            people = people_app.People(home)
+            people.contacts()
+            people.press("view.profile", "Your name")
+            people.type("name", "Owner", "Profile saved.")
             token = home.open_app("library")
             folder = find(home.app("/api/provider/object/roots", {}, token=token).json, "/Documents")
             assert folder, "Library shows no Documents folder"
@@ -287,12 +353,32 @@ with Case("SEC-NSU") as case:
             return lambda again=False: home.app("/api/provider/object/read", note,
                                                 token=home.open_app("library") if again else token)
 
+        def unfinished_upload(home, uri):
+            """Library sends the first part of a large file and no other. Returns where Home keeps it."""
+            library = home.open_app("library")
+            started = home.app("/api/provider/object/upload/start",
+                               {"uri": uri, "mime": "text/plain", "size_bytes": 1 << 20}, token=library)
+            assert started.status == 200, f"no upload could start: {started}"
+            upload = started.json["data"]["upload_id"]
+            request = urllib.request.Request(
+                f"{home.origin}/api/provider/object/upload/{upload}/chunk", method="PUT", data=NOTE, headers={
+                    "Origin": "null", "Sec-Fetch-Site": "cross-site", "x-elastos-home-token": library,
+                    "content-type": "application/octet-stream", "x-elastos-upload-offset": "0"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
+                assert reply.status == 200, f"Home did not take the first part: {reply.status}"
+            return home.data / "Runtime/ObjectUploadSessions" / upload / "payload.bin"
+
         def updated(home):
             """A Home that already has its two keys, as an update finds it."""
-            with_old_keys(home)
+            disk = Disk(home.folder, temporary)
+            disk.older()
+            keys = with_old_keys(home)
             home.start()
             home.enrol(passphrase=False)
             home.ok("/api/apps/home/runtime/ensure", {})
+            found = disk.find("keys", holds(*keys))
+            expect("before the passphrase only the two old files hold the keys", sorted(
+                Path(name).name for name in found) == sorted(KEY_FILES), str(found))
             status = home.get("/api/auth/home/lock-status").json
             expect("an updated Home works before a passphrase", not status["locked"], str(status))
             read, account = private_file(home), address(wallet(home))
@@ -300,9 +386,16 @@ with Case("SEC-NSU") as case:
             code, _, err = approved_command(home, "security", "wrap-keys", stdin=PHRASE)
             expect("Home asks about the Recovery Kit first", code != 0 and "Recovery Kit" in err, said(err))
             expect("nothing changed until the answer", len(key_files(home)) == 2, str(key_files(home)))
+            staged = home.data / "Runtime/ObjectUploadSessions"
+            waiting = unfinished_upload(home, home.root + "/Documents/half-sent.txt")
+            expect("no part of an upload is readable on the disk", waiting.is_file() and not any(
+                NOTE in path.read_bytes() or b"half-sent" in path.read_bytes()
+                for path in staged.rglob("*") if path.is_file()))
             code, _, err = approved_command(home, "security", "wrap-keys", "--without-recovery-kit", stdin=PHRASE)
             expect("an updated Home sets its passphrase", code == 0, said(err))
+            expect("an unfinished upload ends with the lock", not any(staged.iterdir()), str(list(staged.iterdir())))
             expect("no plain key file left in an updated Home", not key_files(home), str(key_files(home)))
+            nothing_readable(home, disk, "after an updated Home set its passphrase", keys)
             expect("the file of an updated Home refused while locked", read().status == 423)
             code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
             expect("an updated Home unlocks", code == 0, said(err))
@@ -310,10 +403,13 @@ with Case("SEC-NSU") as case:
             expect("an updated Home keeps its account", again.status == 200 and address(again) == account, str(again))
             expect("an updated Home keeps its file", note_in(read(again=True)) == NOTE)
             recovered(home, read, account)
+            nothing_readable(home, disk, "after the owner recovered", keys)
 
         def unfinished(home):
             """An update that Home has not accepted yet: no key moves, in the Home a person really runs."""
-            with_old_keys(home)
+            disk = Disk(home.folder, temporary)
+            disk.older()
+            keys = with_old_keys(home)
             start_as_a_person(home)
             home.enrol(passphrase=False)
             records = home.data / "ElastOS/System/Auth/auth-state.json"
@@ -331,6 +427,7 @@ with Case("SEC-NSU") as case:
             journal.unlink()
             code, _, err = approved_command(home, "security", "wrap-keys", "--without-recovery-kit", stdin=PHRASE)
             expect("the passphrase after the update", code == 0 and not key_files(home), said(err))
+            nothing_readable(home, disk, "after a passphrase that an update held up", keys)
             code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
             expect("this Home unlocks", code == 0, said(err))
             home.stop()
@@ -354,30 +451,79 @@ with Case("SEC-NSU") as case:
             expect("Home starts locked with the file back", home.get("/api/auth/home/lock-status").json["locked"])
 
         def terminal(home):
-            """A terminal that is open in a page ends with the lock: its program and its stream."""
-            home.start(env={"ELASTOS_HOME_CLI_TERMINAL_PROGRAM": "/bin/sh",
-                            "ELASTOS_HOME_CLI_TERMINAL_ARGS_JSON": json.dumps(["-c", "echo ready; exec sleep 98765"])})
+            """The Terminal view that is open in a page ends with the lock: its program and its screen."""
+            terminal_view.record(home)
+            home.start()
             home.enrol(passphrase=False)
             home.ok("/api/apps/home/runtime/ensure", {})
             code, _, err = approved_command(home, "security", "wrap-keys", stdin=PHRASE)
             assert code == 0, f"no passphrase was set: {said(err)}"
             code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
             assert code == 0, f"Home did not unlock: {said(err)}"
-            shell = home.ok("/api/apps/home/launch", {"target": "home-cli", "query": {"shell_mode": "root"}})
-            token = re.search(r"home_token=([^&]+)", shell["route"]).group(1)
-            sessions = "/api/apps/home-cli/terminal/sessions"
-            opened = home.app(sessions, {"cols": 80, "rows": 24}, token=token)
-            assert opened.status == 200, f"no terminal opened: {opened}"
-            stream = Stream(home, opened.json["stream"]["events_url"], token, sealed=True)
-            running = lambda: any("sleep 98765" in command for _, command in home.children())
-            expect("an open terminal runs and streams", stream.open() and home.until(running, 30))
+            view = {"target": "home-cli", "query": {"shell_mode": "root"}}
+            others = set(lasting(home))
+            opened = home.ok("/api/apps/home/launch", view)
+            screen = "/api/apps/home/frame?app=" + opened["capsule_id"]
+            program = set(lasting(home)) - others
+            running = lambda: program & set(workers(home))
+            shown = home.frame(opened["capsule_id"], "Hello, Owner")
+            expect("an open terminal runs and shows its screen", len(program) == 1 and running() and shown["nodes"])
             code, _, err = approved_command(home, "security", "lock")
             assert code == 0, f"Home did not lock: {said(err)}"
-            why = stream.after_the_lock(home)
-            expect("the lock ends the terminal's stream", not why, why)
+            after = home.get(screen)
+            expect("the lock ends the terminal's screen", after.status != 200 or not after.json["nodes"], str(after))
             expect("the lock ends the terminal's program", home.until(lambda: not running(), 30))
-            again = home.app(sessions, {"cols": 80, "rows": 24}, token=token)
+            again = home.post("/api/apps/home/launch", view)
             expect("no new terminal while locked", again.status == 423, f"it answered {again.status}")
+
+        def answering(home):
+            """Assistant is writing an answer when the owner locks Home from its page. The answer ends with the lock,
+            before Home says that it is locked, and Assistant's page reads why."""
+            box = script("installed-engine-box")
+            home.start()
+            home.enrol()
+            page = home.open_app("assistant")
+            model = lambda operation, body: home.app(f"/api/provider/model/{operation}", body, token=page)
+            request = lambda: f"model-v1:{int(time.time() * 1000)}:{os.urandom(8).hex()}"
+            prompt = {"schema": "elastos.model.input.text/v1", "prompt": box.LONG_PROMPT, "max_output_tokens": 1024}
+            create = lambda: model("runs_create", {"offer_id": box.OFFER, "operation": "text.generate",
+                                                   "request_id": request(), "input": prompt})
+            why = "none"
+            for _ in range(8):  # a small model may end its answer before the lock comes; then the next one is watched
+                asked = create()
+                assert asked.status == 200 and asked.json["status"] == "ok", f"the prompt was refused: {asked}"
+                run = asked.json["data"]["run_id"]
+                state = lambda: box.answers(home.data).get(run, (True, 0))
+                deadline = time.monotonic() + LIMIT
+                while state() == (True, 0) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                before = state()
+                if before == (True, 0):
+                    raise NoResult(f"no answer began within {LIMIT} s")
+                if not before[0]:
+                    why = "it ended before the lock"
+                    continue
+                locked = home.post("/api/auth/home/lock")
+                after = state()
+                refused = create()
+                time.sleep(3)
+                later = state()
+                home.open_keys()
+                told = model("runs_get", {"run_id": run, "request_id": request()})
+                view = told.json["data"] if told.status == 200 else {}
+                if view.get("status") != "completed":
+                    break
+                why = "it was complete before the lock reached it"
+            else:
+                raise NoResult(f"no answer was still growing when the lock came: {why}")
+            expect("a lock while Assistant writes an answer", locked.status == 200 and locked.json["locked"], str(locked))
+            expect("the answer has ended when Home says that it is locked", not after[0], f"{before}, then {after}")
+            expect("the answer does not grow after the lock", later == after, f"{after}, then {later}")
+            expect("no new answer while locked", refused.status == 423, f"it answered {refused.status}")
+            expect("Assistant reads why the answer ended", view.get("status") == "cancelled" and
+                   view["terminal"]["error"]["message"] == "This answer ended because Home was locked.", str(told))
+            page = home.open_app("assistant")
+            expect("Assistant gets answers again after the unlock", create().status == 200)
 
         def nobody_and_agents(home):
             """What does not go through Home's page: an app that a program beside Home started for nobody, an agent,
@@ -406,12 +552,17 @@ with Case("SEC-NSU") as case:
             assert started.status == 200, f"the agent does not start: {started}"
             plans = home.data / "inspect-actions"
             six["approve_until"](home, lambda: next(iter(plans.glob("*.json")), None), "the agent's plan")
-            expect("an agent runs before the lock", running() == 1, f"{running()} workers")
+            alone = len(lasting(home))
+            expect("an agent runs before the lock", alone == 1, f"{alone} workers")
             shell, client = six["attached"](home), six["attached"](home, "client")
             start = lambda: shell("/api/capsules", "POST", {"path": str(folder)})
             status, answer = start()
             expect("a program beside Home starts an app for nobody", status == 200 and home.until(lambda: running() == 2),
                    f"{status} {answer}")
+            secret = json.loads((home.data / "home-runtime-coords.json").read_text())["attach_secret"]
+            status, answer = client("/api/auth/attach", "POST", {
+                "secret": secret, "scope": "shell", "principal": home.principal})
+            expect("a program beside Home cannot make itself the owner", status == 403, f"{status} {answer}")
             wish = {"resource": "localhost://MyWebSite/path-8.txt", "action": "read", "reason": "path 8"}
             asked = client("/api/capability/request", "POST", wish)[1]["request_id"]
             six["runtime"](home, "/api/capability/grant", "POST", {"request_id": asked, "duration": "session"})
@@ -450,7 +601,8 @@ with Case("SEC-NSU") as case:
             lost = home.passkey
             home.jar.clear()
             home.token = home.system_token = ""
-            once = {"x-elastos-owner-recovery": recovery_code(home)}
+            once = {"x-elastos-owner-recovery": code_in_a_terminal(
+                home, "arm-owner-recovery", home.origin, "localhost")}
             begin = home.ok("/api/auth/owner-recovery/begin", {}, headers=once)
             home.passkey = Passkey(home.folder / "passkey-replacement.pem")
             done = home.send("/api/auth/owner-recovery/complete", {
@@ -477,7 +629,7 @@ with Case("SEC-NSU") as case:
                 "ceremony_id": begin["ceremony_id"], "response": lost.sign(begin["options"]["publicKey"], home.origin)})
             expect("the lost passkey signs in no more", old.status in (400, 401, 403, 404), f"it answered {old.status}")
 
-        def journey(home):
+        def journey(home, disk):
             # Setting the passphrase leaves Home locked, so the owner unlocks it before the first app.
             state = home.get("/api/apps/home/state")
             expect("Home locked after wrapping", state.status == 423,
@@ -548,10 +700,86 @@ with Case("SEC-NSU") as case:
             expect("Home locked after a restart", state.status == 423, f"Home state answers {state.status}")
             keys = key_files(home)
             expect("no plain key file after the restart", not keys, ", ".join(keys))
+            nothing_readable(home, disk, "after a new Home was used, locked and started again")
 
-        for rule, holds in stream_rule().items():
-            expect(rule, holds)
-        home = case.home().install(with_library).start()
+        def after_the_others(name):
+            """The next Home. The ones before are done, and a person's start has one port for a whole machine."""
+            for earlier in case.homes:
+                earlier.stop()
+            return case.home(name)
+
+        def setup_key(home, address=None):
+            """The key that lets the first person take a new Home works once. It goes away in the page and on the disk, and
+            nobody makes another. Home gives it to the first page on this computer. For a Home with a public address its
+            operator makes it in a terminal, and types it into the page."""
+            kind = "the operator's setup key" if address else "the setup key"
+            disk = Disk(home.folder, temporary)
+            disk.older()
+            another = "identity", "arm-owner", "--origin", "https://home.example", "--rp-id", "home.example"
+            code, _, err = home.command(*another)
+            expect(f"{kind}: a new Home would make one in a terminal", code != 0 and "operator terminal" in err, said(err))
+            if address:
+                home.run("config", "set", "gateway_allowed_hosts", '["home.example"]')
+            home.start()
+            page = address or home.origin
+            home.passkey = Passkey(home.folder / "passkey-owner.pem")
+            intent = {"purpose": "create", "public_name": "Owner"}
+
+            def ask(step, body, held):
+                """What the page at this address sends, over the connection that a web server in front of Home has."""
+                own = {"Host": "home.example", "Origin": page, "Referer": page + "/home/"} if address else {}
+                reply = home.send(f"/api/auth/passkey/register/{step}", body, token="", headers={**own, **held})
+                assert "admitted host" not in reply.text, f"Home did not look at the setup key at all: {reply}"
+                return reply
+
+            if address:
+                key = code_in_a_terminal(home, "arm-owner", address, "home.example")
+                kept = {"x-elastos-owner-enrollment": key}
+                for what, wrong in (("no key", {}), ("a wrong key", {"x-elastos-owner-enrollment": os.urandom(32).hex()})):
+                    refused = ask("begin", {"intent": intent}, wrong)
+                    expect(f"{kind}: nobody begins with {what}", refused.status >= 400 and
+                           refused.text == "owner enrollment unavailable", f"it answered {refused}")
+                begin = ask("begin", {"intent": intent}, kept)
+            else:
+                begin = ask("begin", {"intent": intent}, {})
+                held = [cookie for cookie in home.jar if "owner-claim" in cookie.name and cookie.value]
+                assert len(held) == 1, f"a new Home gives its first page {len(held)} setup keys"
+                key, kept = held[0].value, {"Cookie": f"{held[0].name}={held[0].value}"}
+            assert begin.status == 200, f"nobody can take this new Home: {begin}"
+            complete = {"ceremony_id": begin.json["ceremony_id"], "intent": intent,
+                        "response": home.passkey.create(begin.json["options"]["publicKey"], page)}
+            # Home keeps the SHA-256 of a setup key for as long as it is good, and never the key itself.
+            mark, forms = holds(hashlib.sha256(key.encode()).digest()), holds(key.encode(), bytes.fromhex(key))
+            expect(f"{kind}: the disk holds its mark while it is good", disk.find("mark before", mark))
+            found = disk.find("setup key", forms)
+            expect(f"{kind}: it is in no file", not found, str(found))
+            done = ask("complete", complete, kept if address else {})
+            assert done.status == 200, f"the first person did not become the owner: {done}"
+            left = [cookie.name for cookie in home.jar if "owner-claim" in cookie.name and cookie.value]
+            expect(f"{kind}: the page has lost it after the owner's setup", not left, str(left))
+            found = disk.find("mark after", mark) + disk.find("setup key", forms)
+            expect(f"{kind}: nothing of it is on the disk after the owner's setup", not found, str(found))
+            code, _, err = home.command(*another)
+            expect(f"{kind}: no second one on a Home with an owner", code != 0 and "already has an owner" in err, said(err))
+            # Somebody kept it from before: neither the same answer nor a new passkey gets in with it.
+            again = ask("complete", complete, kept)
+            expect(f"{kind}: it does not work twice", again.status >= 400, f"it answered {again.status}")
+            home.jar = type(home.jar)()
+            second = Passkey(home.folder / "passkey-second.pem")
+            begin = ask("begin", {"intent": intent}, kept)
+            entered = begin.status == 200 and ask("complete", {
+                "ceremony_id": begin.json["ceremony_id"], "intent": intent,
+                "response": second.create(begin.json["options"]["publicKey"], page)}, kept)
+            expect(f"{kind}: nobody else becomes a person here with it", not entered or entered.status >= 400,
+                   f"it answered {entered and entered.status}")
+            home.stop()
+
+        for rule, right in stream_rule().items():
+            expect(rule, right)
+        home = library_home(case.home())
+        disk = Disk(home.folder, temporary)
+        disk.older()
+        home.start()
         home.enrol(passphrase=False)
         home.ok("/api/apps/home/runtime/ensure", {})
         before = key_files(home)
@@ -560,16 +788,28 @@ with Case("SEC-NSU") as case:
         plain = key_files(home)
         expect("no plain key file left after wrapping", not plain, f"{', '.join(plain)}; before: {', '.join(before)}")
         try:  # what was seen on disk counts whatever happens in the journey
-            journey(home)
-            updated(case.home("updated").install(with_library))
-            terminal(case.home("terminal").install(with_terminal))
-            unfinished(case.home("unfinished").install(complete_release))
-            nobody_and_agents(case.home("beside"))
+            nothing_readable(home, disk, "after a new Home set its passphrase")
+            journey(home, disk)
+            updated(library_home(after_the_others("updated")))
+            terminal(after_the_others("terminal").install(terminal_view.lay_out))
+            if engine_inputs():
+                answering(after_the_others("answering").install(with_model))
+            unfinished(after_the_others("unfinished").install(complete_release))
+            nobody_and_agents(after_the_others("beside"))
+            setup_key(after_the_others("setup").install())
+            setup_key(after_the_others("operated").install(), "https://home.example")
+            page = after_the_others("page").install()
+            disk = Disk(page.folder, temporary)
+            disk.older()
+            page.start()
+            used, words = on_the_page(page)
+            expect("the owner sets, locks and unlocks on Home's own page, and signing out locks Home", used, words)
+            nothing_readable(page, disk, "after all this on Home's own page")
         except Exception as error:  # noqa: BLE001
             last = case.homes[-1]
-            log = last.log.read_text(errors="replace").splitlines()[-6:] if getattr(last, "log", None) else []
+            words = last.last_log()
             unsure.append(f"after '{good[-1]}': {type(error).__name__}: {one_line(error, 160)}; "
-                          f"the log of Home '{last.folder.name}' ends: {one_line(' / '.join(log), 420)}")
+                          f"the log of Home '{last.folder.name}' ends: {one_line(words, 420)}")
         assert not bad, f"does not: {'; '.join(bad)}. " + (f"No answer: {unsure[0]}. " if unsure else "") + \
             f"Works: {'; '.join(good) or 'nothing'}"
         if unsure:

@@ -385,6 +385,8 @@ fn fits(apps: &[InstalledAppRecord], did: &str, name: &str, version: &str) -> Re
         };
     }
     ensure!(apps.len() < MAX_INSTALLED_APPS, "install_store_full");
+    let homes_own = crate::runtime::reserved_resident_name(name);
+    ensure!(!homes_own, HOME_NAME);
     // Home opens an app by its name, so two of one name would both stay closed.
     ensure!(!apps.iter().any(|old| old.app_name == name), NAME_TAKEN);
     // A person could not tell the two apart.
@@ -394,7 +396,8 @@ fn fits(apps: &[InstalledAppRecord], did: &str, name: &str, version: &str) -> Re
 }
 
 /// The install check runs the app, and a paid app runs only for a person who
-/// holds its item. So it is refused before any of its code is compiled.
+/// holds its item. An install in which Home knows no person is refused before
+/// any of its code is compiled.
 pub(crate) fn refuse_paid(
     app: &CapsuleManifest,
 ) -> std::result::Result<(), crate::bundle_admission::BundleRefusal> {
@@ -773,11 +776,15 @@ pub(crate) const DOWNGRADE: &str = "Cannot downgrade an installed app";
 pub(crate) const SAME_VERSION: &str = "This version already has an active bundle";
 pub(crate) const NEEDS_HELPER: &str =
     "This app needs a helper program of its own. Home cannot install such apps yet.";
+pub(crate) const PAID_UPDATE: &str =
+    "A paid app has a new version. Whoever holds its pass can update it in Marketplace.";
 const BUSY: &str = "Home is busy with other files. Try again.";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
+pub(crate) const HOME_NAME: &str =
+    "One of Home's own apps has this name. Ask the publisher for this app under another name.";
 pub(crate) const NAME_TAKEN: &str =
     "An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.";
 
@@ -806,7 +813,7 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     Some(match text.as_str() {
         DOWNGRADE => "You have a newer version of this app. It stays.".into(),
         SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
-        SAME_NAME | NAME_TAKEN | NEEDS_HELPER | BUSY => text,
+        SAME_NAME | NAME_TAKEN | HOME_NAME | NEEDS_HELPER | BUSY => text,
         NOT_INSTALLED => "This app is not installed.".into(),
         APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
         _ => return None,

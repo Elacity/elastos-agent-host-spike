@@ -284,9 +284,9 @@ piece; it is not a Browser UI feature and not a direct-network escape hatch.
 explicit binaries and runs `scripts/browser-vm-target-preflight.sh`; it does
 not install Chromium or claim a bootable target without real guest artifacts.
 Gateway hosts without compatible virtualization can pick, in Browser's Engine
-list, a remote Engine a contact has already approved. In 0.8.0 the Services app
-is hidden, so no new remote Engine or Exit can be requested; an approved one
-keeps working until its grant expires, one hour after approval. Carrier
+list, a remote Engine a contact has already approved. System > Sharing asks a
+contact for their Engine or Exit; an approved one keeps working until its grant
+expires, one hour after approval. Carrier
 transports the selected Engine's control and media below the same principal
 and lifecycle authority.
 
@@ -958,6 +958,23 @@ raw transaction broadcast, connector SDK objects, and private keys remain
 unavailable to web pages. Approved message and typed-data signature requests
 resolve back to the page only after Wallet/Inbox approval and managed or
 connector signature completion.
+
+Wallet and Inbox name the site that asks. Runtime takes a payment, message or
+typed-data request only when its origin is the origin of the page address in it.
+One site can have 10 payments waiting for an answer, and one Browser window 20,
+however many sites it names. All requests of sites together can hold 80 of a
+person's 100 active Wallet requests, so the person's own payment and apps still
+find a place.
+
+A payment request that ended before another wallet got it, or that the other
+wallet declined, gives its place in Runtime's list of 128 to the next payment.
+One that the other wallet may have sent stays there as long as Wallet's history
+holds it. Wallet takes no answer to a request that has left its history. When a
+payment that may have been sent leaves the list, Runtime notes its id in a file
+that it never shortens. The same request is then refused with "This payment may
+already have been sent. Check your wallet. To pay again, open this page in a new
+Browser window." A payment in Wallet, a purchase and a publication are refused in
+the same way, each with a sentence of its own.
 
 `scripts/browser-wallet-bridge-smoke.sh` is the browser-level wallet proof. It
 launches an actual page through Runtime proxy/local Exit, calls the injected

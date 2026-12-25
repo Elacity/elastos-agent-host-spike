@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _};
 use base64::Engine as _;
+use elastos_common::held_path::{HeldName, NameKind};
 use elastos_common::localhost::rooted_localhost_fs_path;
 use elastos_runtime::provider::{
     Provider, ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderRegistry,
@@ -31,9 +32,7 @@ mod fs {
 
     #[cfg(unix)]
     pub use std::fs::write;
-    pub use std::fs::{
-        create_dir, create_dir_all, remove_dir, remove_dir_all, remove_file, Metadata,
-    };
+    pub use std::fs::{create_dir, create_dir_all, remove_file, Metadata};
 
     fn note_read(path: &Path) {
         crate::auth::principal_object_io::record_raw_read(path);
@@ -214,6 +213,13 @@ struct LibraryTrashRecord {
     original_uri: String,
     original_name: String,
     trashed_at: u64,
+    /// The links that this move left in the old folder, by their place in it,
+    /// until the Runtime takes them along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_links: Vec<String>,
+    /// Where a restore puts this. It is written before anything moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -879,13 +885,17 @@ struct LoadedRuntimeCustodyPublishInput {
 /// with the Runtime's Publish, Repair, Chat attach and Unpublish.
 pub fn installed_object_provider(
     bridge: Arc<elastos_runtime::provider::ProviderBridge>,
+    data_dir: &Path,
 ) -> Arc<dyn Provider> {
-    Arc::new(InstalledObject(Arc::new(
-        elastos_runtime::provider::CapsuleProvider::with_scheme(bridge, "object"),
-    )))
+    Arc::new(InstalledObject(
+        Arc::new(elastos_runtime::provider::CapsuleProvider::with_scheme(
+            bridge, "object",
+        )),
+        data_dir.to_owned(),
+    ))
 }
 
-struct InstalledObject(Arc<elastos_runtime::provider::CapsuleProvider>);
+struct InstalledObject(Arc<elastos_runtime::provider::CapsuleProvider>, PathBuf);
 
 #[async_trait::async_trait]
 impl Provider for InstalledObject {
@@ -940,11 +950,18 @@ impl Provider for InstalledObject {
         // deadline. Only one admitted write can own the guard. If the caller
         // leaves, keep it until the helper has finished and the reply drains.
         let writer = PUBLICATIONS.lock().await;
-        let provider = self.0.clone();
+        let (provider, data_dir) = (self.0.clone(), self.1.clone());
         let request = request.clone();
         tokio::spawn(async move {
             let _writer = writer;
-            provider.send_raw_fenced(&request, fence).await
+            let mut answer = provider.send_raw_fenced(&request, fence).await?;
+            if answer["data"].get(LEFT_LINKS).is_some() {
+                let done = answer["status"] == "ok";
+                let asked = ObjectProviderRequest::deserialize(&request).ok();
+                let moves = asked.filter(|_| done).as_ref().and_then(LinksMove::asked);
+                place_moved_links(&data_dir, moves, &mut answer["data"]);
+            }
+            Ok(answer)
         })
         .await
         .map_err(|err| ProviderError::Provider(format!("object provider task failed: {err}")))?
@@ -1446,6 +1463,29 @@ fn handle_admitted_object_request(data_dir: &Path, mut raw: Value) -> Value {
     }
 }
 
+const DESTINATION_EXISTS: &str = "library destination already exists";
+
+fn upload_name_is_taken(home: &str, uri: &str) -> anyhow::Error {
+    let (folder, name) = uri.rsplit_once('/').unwrap_or_default();
+    let folder = match folder {
+        folder if folder == home => "Home",
+        folder => folder.rsplit('/').next().unwrap_or_default(),
+    };
+    let (folder, name) = (
+        crate::auth::printable_text(folder),
+        crate::auth::printable_text(name),
+    );
+    anyhow!(
+        "A file or folder named \"{name}\" is already in \"{folder}\", so nothing was uploaded. \
+         Rename one of them, then upload again."
+    )
+}
+
+/// An upload replaces a file only when it names the revision that it replaces.
+fn upload_creates_only(if_revision: Option<&str>) -> bool {
+    if_revision.is_none_or(|revision| revision.trim().is_empty())
+}
+
 pub fn handle_library_upload_bytes(
     data_dir: &Path,
     principal_id: &str,
@@ -1454,8 +1494,30 @@ pub fn handle_library_upload_bytes(
     if_revision: Option<&str>,
     bytes: &[u8],
 ) -> anyhow::Result<Value> {
-    let object =
-        write_library_file_bytes(data_dir, principal_id, uri, mime, if_revision, false, bytes)?;
+    let create_only = upload_creates_only(if_revision);
+    let written = write_library_file_bytes(
+        data_dir,
+        principal_id,
+        uri,
+        mime,
+        if_revision,
+        create_only,
+        bytes,
+    );
+    let object = match written {
+        Err(err) if create_only && err.to_string() == DESTINATION_EXISTS => {
+            // The same file again, as in a second try, is there already.
+            let context = LibraryContext::existing(data_dir, principal_id)?;
+            let target = library_target_in_context(data_dir, &context, uri)?;
+            match read_library_file_bytes_in_context(data_dir, &context, &target) {
+                Ok(there) if there == bytes => {
+                    library_object_in_context(data_dir, &context, &target.uri)?
+                }
+                _ => return Err(upload_name_is_taken(context.root(), &target.uri)),
+            }
+        }
+        written => written?,
+    };
     Ok(provider_ok(json!({
         "object": object,
         "transport": "raw-body",
@@ -1473,6 +1535,9 @@ pub(crate) async fn handle_library_upload_bytes_runtime(
 ) -> anyhow::Result<Value> {
     if is_webspace_uri(uri) {
         let uri = clean_webspace_uri(uri)?;
+        if upload_creates_only(if_revision) && webspace_name_is_taken(&registry, &uri).await? {
+            return Err(upload_name_is_taken("", &uri));
+        }
         let receipt = webspace_write_bytes(&registry, &uri, bytes).await?;
         let object = webspace_stat_object(data_dir, &registry, &uri).await?;
         return Ok(provider_ok(json!({
@@ -1961,7 +2026,10 @@ fn handle_library_request(
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
     let context = LibraryContext::existing(data_dir, request.principal_id())?;
-    handle_library_request_in_context(data_dir, &context, request)
+    let moves = LinksMove::asked(&request);
+    let mut answer = handle_library_request_in_context(data_dir, &context, request)?;
+    place_moved_links(data_dir, moves, &mut answer);
+    Ok(answer)
 }
 
 /// Every arm uses this admitted context. Every arm that can change storage
@@ -2000,18 +2068,14 @@ fn handle_library_request_in_context(
                     err.context(format!("Library list at {uri}"))
                 }
             })?;
-            if !target.path.exists() {
-                return Ok(json!({ "uri": target.uri, "objects": [] }));
-            }
-            if !target.path.is_dir() {
-                bail!("library list target must be a directory");
+            match object_kind(data_dir, &target)? {
+                None => return Ok(json!({ "uri": target.uri, "objects": [] })),
+                Some(NameKind::Folder) => {}
+                Some(NameKind::Link) => return Err(linked_object_refusal()),
+                Some(_) => bail!("library list target must be a directory"),
             }
             let mut objects = Vec::new();
-            for entry in fs::read_dir(&target.path)
-                .with_context(|| format!("failed to list {:?}", target.path))?
-            {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().to_string();
+            for (name, _) in folder_entries(data_dir, &target)? {
                 if target.uri == root && (name == ".AppData" || name == ".Trash") {
                     continue;
                 }
@@ -2025,7 +2089,7 @@ fn handle_library_request_in_context(
                     continue;
                 }
                 // An app's folder is left out the same way.
-                if crate::app_data::in_an_apps_folder(&child_uri, &entry.path()) {
+                if crate::app_data::in_an_apps_folder(&child_uri, &target.path.join(&name)) {
                     continue;
                 }
                 objects.push(library_object_in_context(data_dir, context, &child_uri)?);
@@ -2046,7 +2110,7 @@ fn handle_library_request_in_context(
             uri,
         } => {
             let target = library_target_in_context(data_dir, context, &uri)?;
-            if !target.path.is_file() {
+            if object_kind(data_dir, &target)? != Some(NameKind::File) {
                 bail!("library read target must be a file");
             }
             let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
@@ -2187,7 +2251,7 @@ fn handle_library_request_in_context(
         } => {
             context.guard_mutation()?;
             let parent = library_target_in_context(data_dir, context, &parent_uri)?;
-            if parent.path.exists() && !parent.path.is_dir() {
+            if !is_folder_or_absent(data_dir, &parent)? {
                 bail!("library mkdir parent must be a directory");
             }
             if is_trash_uri(&parent.localhost_root, &parent.uri) {
@@ -2196,7 +2260,7 @@ fn handle_library_request_in_context(
             let child_uri = child_uri(&parent.uri, &name)?;
             let child = library_target_in_context(data_dir, context, &child_uri)?;
             StartWalkRule::new(data_dir, &child.localhost_root).folder(&child.uri)?;
-            fs::create_dir_all(&child.path)?;
+            make_folders(data_dir, &child.path)?;
             let object = library_object_in_context(data_dir, context, &child.uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2233,8 +2297,9 @@ fn handle_library_request_in_context(
             if crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri) {
                 bail!("This folder holds an agent's signing key and cannot be renamed");
             }
-            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
-            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            let left =
+                move_library_object_in_context(data_dir, context, &target.uri, &new_uri, None)?;
+            let object = left.moved_object(data_dir, context, &target.uri, &new_uri)?;
             append_library_event_in_context(
                 data_dir,
                 context,
@@ -2245,7 +2310,7 @@ fn handle_library_request_in_context(
                     "object": object.clone(),
                 }),
             )?;
-            Ok(json!({ "object": object }))
+            Ok(left.answer(&object))
         }
         ObjectProviderRequest::Move {
             principal_id: _,
@@ -2257,7 +2322,7 @@ fn handle_library_request_in_context(
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
-            if parent.path.exists() && !parent.path.is_dir() {
+            if !is_folder_or_absent(data_dir, &parent)? {
                 bail!("library move target parent must be a directory");
             }
             if is_trash_uri(&target.localhost_root, &target.uri)
@@ -2282,8 +2347,9 @@ fn handle_library_request_in_context(
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be moved",
             )?;
-            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
-            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            let left =
+                move_library_object_in_context(data_dir, context, &target.uri, &new_uri, None)?;
+            let object = left.moved_object(data_dir, context, &target.uri, &new_uri)?;
             append_library_event_in_context(
                 data_dir,
                 context,
@@ -2295,7 +2361,7 @@ fn handle_library_request_in_context(
                     "object": object.clone(),
                 }),
             )?;
-            Ok(json!({ "object": object }))
+            Ok(left.answer(&object))
         }
         ObjectProviderRequest::Copy {
             principal_id: _,
@@ -2307,7 +2373,7 @@ fn handle_library_request_in_context(
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
-            if parent.path.exists() && !parent.path.is_dir() {
+            if !is_folder_or_absent(data_dir, &parent)? {
                 bail!("library copy target parent must be a directory");
             }
             if is_trash_uri(&target.localhost_root, &target.uri)
@@ -2339,7 +2405,8 @@ fn handle_library_request_in_context(
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be copied",
             )?;
-            copy_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let left_out =
+                copy_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2352,7 +2419,7 @@ fn handle_library_request_in_context(
                     "object": object.clone(),
                 }),
             )?;
-            Ok(json!({ "object": object }))
+            Ok(json!({ "object": object, "links_left_out": left_out }))
         }
         ObjectProviderRequest::Trash {
             principal_id: _,
@@ -2380,19 +2447,39 @@ fn handle_library_request_in_context(
                 .ok_or_else(|| anyhow!("library trash target has no name"))?;
             let trash_root = format!("{}/.Trash", target.localhost_root);
             let trash_uri = unique_child_uri_in_context(data_dir, context, &trash_root, name)?;
-            move_library_object_in_context(data_dir, context, &target.uri, &trash_uri)?;
-            write_trash_record_in_context(
-                data_dir,
-                context,
-                &LibraryTrashRecord {
-                    schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
-                    trash_uri: trash_uri.clone(),
-                    original_uri: target.uri.clone(),
-                    original_name: name.to_string(),
-                    trashed_at: now_ts(),
-                },
-            )?;
-            let object = library_object_in_context(data_dir, context, &trash_uri)?;
+            // A delete moves a folder file by file, and this helper moves no
+            // link, so the record names the links that it will leave.
+            let left_links = match object_kind(data_dir, &target)? {
+                Some(NameKind::Folder) => every_file_opens_in_context(data_dir, context, &target)?,
+                Some(NameKind::Link) => vec![String::new()],
+                _ => Vec::new(),
+            };
+            // The record is there before the first file moves: what a stopped
+            // move left in Trash can be restored.
+            let mut record = LibraryTrashRecord {
+                schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
+                trash_uri: trash_uri.clone(),
+                original_uri: target.uri.clone(),
+                original_name: name.to_string(),
+                trashed_at: now_ts(),
+                left_links,
+                restored_to: None,
+            };
+            write_trash_record_in_context(data_dir, context, &record)?;
+            let moved =
+                move_library_object_in_context(data_dir, context, &target.uri, &trash_uri, None);
+            let in_trash = library_target_in_context(data_dir, context, &trash_uri)?;
+            if moved.is_err() && object_kind(data_dir, &in_trash)?.is_none() {
+                remove_trash_record_in_context(data_dir, context, &trash_uri)?;
+            }
+            let left = moved?;
+            // A link that came or went meanwhile.
+            let links = left.places_in(&target.uri);
+            if links != record.left_links {
+                record.left_links = links;
+                write_trash_record_in_context(data_dir, context, &record)?;
+            }
+            let object = left.moved_object(data_dir, context, &target.uri, &trash_uri)?;
             append_library_event_in_context(
                 data_dir,
                 context,
@@ -2403,10 +2490,9 @@ fn handle_library_request_in_context(
                     "object": object.clone(),
                 }),
             )?;
-            Ok(json!({
-                "object": object,
-                "original_uri": target.uri,
-            }))
+            let mut answer = left.answer(&object);
+            answer["original_uri"] = json!(target.uri);
+            Ok(answer)
         }
         ObjectProviderRequest::Restore {
             principal_id: _,
@@ -2443,9 +2529,19 @@ fn handle_library_request_in_context(
                 &restore_target.uri,
                 "This folder holds an agent's signing key and cannot be a restore target",
             )?;
-            move_library_object_in_context(data_dir, context, &target.uri, &restore_target.uri)?;
-            remove_trash_record_in_context(data_dir, context, &target.uri)?;
-            let object = library_object_in_context(data_dir, context, &restore_target.uri)?;
+            let restored = &restore_target.uri;
+            let left = move_library_object_in_context(
+                data_dir,
+                context,
+                &target.uri,
+                restored,
+                trash_record.as_ref(),
+            )?;
+            // The record is needed again when the links do not come along.
+            if left.links.is_empty() {
+                remove_trash_record_in_context(data_dir, context, &target.uri)?;
+            }
+            let object = left.moved_object(data_dir, context, &target.uri, restored)?;
             append_library_event_in_context(
                 data_dir,
                 context,
@@ -2457,7 +2553,7 @@ fn handle_library_request_in_context(
                     "object": object.clone(),
                 }),
             )?;
-            Ok(json!({ "object": object }))
+            Ok(left.answer(&object))
         }
         ObjectProviderRequest::DeletePermanently {
             principal_id: _,
@@ -2471,11 +2567,7 @@ fn handle_library_request_in_context(
             }
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
-            if target.path.is_dir() {
-                fs::remove_dir_all(&target.path)?;
-            } else {
-                fs::remove_file(&target.path)?;
-            }
+            held(data_dir, &target.path)?.remove()?;
             remove_trash_record_in_context(data_dir, context, &target.uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2494,22 +2586,14 @@ fn handle_library_request_in_context(
                 .with_context(|| format!("Library empty Trash at {trash_root}"))?;
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let mut deleted_uris = Vec::new();
-            if target.path.exists() {
-                if !target.path.is_dir() {
+            if let Some(kind) = object_kind(data_dir, &target)? {
+                if kind != NameKind::Folder {
                     bail!("library Trash root must be a directory");
                 }
-                for entry in fs::read_dir(&target.path)
-                    .with_context(|| format!("failed to list {:?}", target.path))?
-                {
-                    let entry = entry?;
-                    let name = entry.file_name().to_string_lossy().to_string();
+                for (name, _) in folder_entries(data_dir, &target)? {
                     let child_uri = format!("{}/{}", target.uri, name);
                     let child = library_target_from_root(data_dir, &root, &child_uri)?;
-                    if child.path.is_dir() {
-                        fs::remove_dir_all(&child.path)?;
-                    } else {
-                        fs::remove_file(&child.path)?;
-                    }
+                    held(data_dir, &child.path)?.remove()?;
                     remove_trash_record_in_context(data_dir, context, &child.uri)?;
                     deleted_uris.push(child.uri);
                 }
@@ -3018,12 +3102,11 @@ async fn library_unfinished_protections(
     }
     let mut unfinished = Vec::new();
     let mut archived = 0usize;
-    if folder.path.is_dir() {
-        let mut names = fs::read_dir(&folder.path)
-            .with_context(|| format!("failed to list {:?}", folder.path))?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
+    if object_kind(data_dir, &folder)? == Some(NameKind::Folder) {
+        let mut names = folder_entries(data_dir, &folder)?
+            .into_iter()
+            .filter(|(_, kind)| *kind == NameKind::File)
+            .map(|(name, _)| name)
             .collect::<Vec<_>>();
         names.sort();
         names.truncate(UNFINISHED_PROTECTIONS_MAX_ENTRIES);
@@ -3779,11 +3862,7 @@ fn remove_runtime_file(data_dir: &Path, uri: &str) -> anyhow::Result<()> {
     // A removal mutates the path, so tests record it as a write.
     #[cfg(test)]
     crate::auth::principal_object_io::record_write(data_dir, &path);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    remove_if_there(data_dir, &path)
 }
 
 #[cfg(all(test, unix))]
@@ -3807,9 +3886,7 @@ fn write_runtime_json_with_root_in_context(
 ) -> anyhow::Result<()> {
     let path =
         rooted_localhost_fs_path(data_dir, uri).ok_or_else(|| anyhow!("invalid Library path"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &path)?;
     context.write(
         data_dir,
         uri,
@@ -4998,6 +5075,17 @@ async fn webspace_read_provider_bytes(
         .collect()
 }
 
+/// A Space answers a stat for any path, so its folder's list says what is there.
+async fn webspace_name_is_taken(registry: &ProviderRegistry, uri: &str) -> anyhow::Result<bool> {
+    let list = json!({ "op": "list", "path": library_uri_parent(uri)?, "token": "" });
+    let entries = webspace_provider_data(registry, list, "list").await?;
+    let entries: Vec<WebSpaceDirEntry> =
+        serde_json::from_value(entries).context("webspace-provider list response is invalid")?;
+    Ok(entries
+        .iter()
+        .any(|entry| uri.rsplit('/').next() == Some(&entry.name)))
+}
+
 async fn webspace_write_bytes(
     registry: &ProviderRegistry,
     uri: &str,
@@ -5408,13 +5496,8 @@ fn copy_library_directory(
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
-    copy_library_directory_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        rule,
-        from,
-        to,
-    )
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    copy_library_directory_in_context(data_dir, &context, rule, from, to).map(|_| ())
 }
 
 #[cfg(all(test, unix))]
@@ -5431,6 +5514,7 @@ fn move_library_directory(
         rule,
         from,
         to,
+        &mut LeftLinks::default(),
     )
 }
 
@@ -5663,11 +5747,93 @@ fn library_target_from_root(
     if crate::app_data::in_an_apps_folder(&uri, &path) {
         bail!(crate::app_data::NOT_ITS_FOLDER);
     }
+    // Library works in the person's own folders, never through a link to
+    // another place. The object itself may be a link: it can be deleted.
+    if let Some(parent) = path.parent() {
+        if crate::auth::ensure_no_symlink_components(data_dir, parent).is_err() {
+            return Err(linked_object_refusal());
+        }
+    }
     Ok(LibraryTarget {
         localhost_root: localhost_root.to_string(),
         uri,
         path,
     })
+}
+
+fn linked_object_refusal() -> anyhow::Error {
+    library_unsupported(
+        "link",
+        "This is a link, or it is in a linked folder. Library does not open or copy it.",
+    )
+}
+
+/// What the object is, without following a link; `None` when nothing is there.
+fn object_kind(data_dir: &Path, target: &LibraryTarget) -> anyhow::Result<Option<NameKind>> {
+    let relative = target.path.strip_prefix(data_dir)?;
+    match HeldName::hold(data_dir, relative).and_then(|held| held.kind()) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        found => Ok(found?),
+    }
+}
+
+fn is_folder_or_absent(data_dir: &Path, target: &LibraryTarget) -> anyhow::Result<bool> {
+    let kind = object_kind(data_dir, target)?;
+    Ok(kind.is_none_or(|kind| kind == NameKind::Folder))
+}
+
+/// The object's name in its held folder. Every folder change in Library is made
+/// through this, so no change reaches past a link, also one put there meanwhile.
+fn held(data_dir: &Path, path: &Path) -> anyhow::Result<HeldName> {
+    #[cfg(test)]
+    stop_here_when_armed()?;
+    Ok(HeldName::hold(data_dir, path.strip_prefix(data_dir)?)?)
+}
+
+/// What the object itself is. A link has no answer.
+fn object_metadata(data_dir: &Path, path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    crate::auth::principal_object_io::record_raw_read(path);
+    let relative = path.strip_prefix(data_dir).map_err(std::io::Error::other)?;
+    HeldName::hold(data_dir, relative)?.metadata()
+}
+
+fn make_folders(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    #[cfg(test)]
+    stop_here_when_armed()?;
+    HeldName::hold_making_folders(data_dir, path.strip_prefix(data_dir)?)?
+        .make_folder_if_absent()?;
+    Ok(())
+}
+
+fn make_parent_folders(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    path.parent()
+        .map_or(Ok(()), |parent| make_folders(data_dir, parent))
+}
+
+/// What a folder holds. A link to a folder is not opened.
+fn folder_entries(
+    data_dir: &Path,
+    folder: &LibraryTarget,
+) -> anyhow::Result<Vec<(String, NameKind)>> {
+    #[cfg(test)]
+    crate::auth::principal_object_io::record_raw_read(&folder.path);
+    let folder = held(data_dir, &folder.path)?;
+    if folder.kind()? == Some(NameKind::Link) {
+        return Err(linked_object_refusal());
+    }
+    let entries = folder.entries()?.into_iter();
+    Ok(entries
+        .map(|entry| (entry.name.to_string_lossy().to_string(), entry.kind))
+        .collect())
+}
+
+fn remove_if_there(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    let held = HeldName::hold(data_dir, path.strip_prefix(data_dir)?);
+    match held.and_then(|held| held.remove()) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses an object reached through a link anywhere from the data root down
@@ -5722,15 +5888,17 @@ pub(crate) fn file_picker_entries(
     start: u16,
 ) -> anyhow::Result<Value> {
     let (_, folder) = file_picker_target(data_dir, principal, relative)?;
+    #[cfg(test)]
+    crate::auth::principal_object_io::record_raw_read(&folder);
+    let folder = held(data_dir, &folder)?.entries()?;
     let mut entries = Vec::new();
     let mut next = None;
-    for (index, entry) in fs::read_dir(folder)?.enumerate().skip(usize::from(start)) {
+    for (index, entry) in folder.into_iter().enumerate().skip(usize::from(start)) {
         if index - usize::from(start) == 256 || entries.len() == 16 {
             next = u16::try_from(index).ok();
             break;
         }
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
+        let Ok(name) = entry.name.into_string() else {
             continue;
         };
         let uri = if relative.is_empty() {
@@ -5738,9 +5906,8 @@ pub(crate) fn file_picker_entries(
         } else {
             format!("{relative}/{name}")
         };
-        let kind = entry.file_type()?;
-        if (kind.is_dir() || kind.is_file()) && valid_picker_name(&uri) {
-            entries.push((!kind.is_dir(), name, uri));
+        if matches!(entry.kind, NameKind::File | NameKind::Folder) && valid_picker_name(&uri) {
+            entries.push((entry.kind == NameKind::File, name, uri));
         }
     }
     entries.sort();
@@ -5914,21 +6081,26 @@ impl StartWalkRule {
 
     /// `from` copied or moved to `to_uri`: every file and folder it holds is
     /// checked before anything is written, so a refused copy or move of
-    /// ordinary folders changes nothing. This check does not follow a linked
-    /// folder; the writers do, and they check each path again as they create
-    /// it, which covers a linked folder's contents and a file added to `from`
-    /// after this check (those can stop a copy or move partway).
-    fn tree(&self, from: &Path, to_uri: &str) -> anyhow::Result<()> {
-        if !fs::symlink_metadata(from)?.is_dir() {
-            return self.file(to_uri);
+    /// ordinary folders changes nothing. A link counts as a file and is not
+    /// followed. The writers check each path again as they create it, for a
+    /// file added to `from` after this check (that can stop a copy or move
+    /// partway). Returns how many links there are.
+    fn tree(&self, data_dir: &Path, from: &Path, to_uri: &str) -> anyhow::Result<usize> {
+        let from_here = held(data_dir, from)?;
+        let kind = from_here.kind()?;
+        if kind != Some(NameKind::Folder) {
+            self.file(to_uri)?;
+            return Ok(usize::from(kind == Some(NameKind::Link)));
         }
+        let mut links = 0;
         self.folder(to_uri)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            self.tree(&entry.path(), &format!("{to_uri}/{name}"))?;
+        #[cfg(test)]
+        crate::auth::principal_object_io::record_raw_read(from);
+        for entry in from_here.entries()? {
+            let to_uri = format!("{to_uri}/{}", entry.name.to_string_lossy());
+            links += self.tree(data_dir, &from.join(&entry.name), &to_uri)?;
         }
-        Ok(())
+        Ok(links)
     }
 }
 
@@ -6024,6 +6196,52 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
     }
 }
 
+/// A link as an object of its own: it can be seen, moved and deleted, and says
+/// nothing about where it leads. `shown` is the place it is shown at.
+fn library_link_object(
+    data_dir: &Path,
+    link: &LibraryTarget,
+    shown: &LibraryTarget,
+) -> anyhow::Result<LibraryObject> {
+    use std::hash::{Hash as _, Hasher as _};
+    let text = held(data_dir, &link.path)?.link_text()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    (&shown.uri, text).hash(&mut hasher);
+    let in_trash = is_trash_uri(&shown.localhost_root, &shown.uri);
+    let capabilities = match in_trash {
+        true => vec!["restore", "delete_permanently", "properties"],
+        false => vec!["rename", "move", "trash", "properties"],
+    };
+    let visibility =
+        library_visibility_metadata(&shown.localhost_root, &shown.uri, false, None, None, false);
+    Ok(LibraryObject {
+        schema: LIBRARY_OBJECT_SCHEMA,
+        uri: shown.uri.clone(),
+        name: shown.uri.rsplit('/').next().unwrap_or("link").to_string(),
+        kind: "link",
+        mime: "inode/symlink".to_string(),
+        size: 0,
+        created_at: 0,
+        modified_at: 0,
+        revision: format!("rev:link:{:016x}", hasher.finish()),
+        viewer: None,
+        viewers: Vec::new(),
+        thumbnail_uri: None,
+        availability: record_availability_label(None),
+        blocked_reason: None,
+        content_cid: None,
+        published_cid: None,
+        metadata: Some(json!({
+            "schema": "elastos.library.object-metadata/v1",
+            "visibility": visibility,
+        })),
+        published: None,
+        publication: None,
+        shared: None,
+        capabilities,
+    })
+}
+
 fn library_object_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -6031,9 +6249,12 @@ fn library_object_in_context(
 ) -> anyhow::Result<LibraryObject> {
     let localhost_root = context.root();
     let target = library_target_from_root(data_dir, localhost_root, uri)?;
+    if object_kind(data_dir, &target)? == Some(NameKind::Link) {
+        return library_link_object(data_dir, &target, &target);
+    }
     // A place with no directory yet is the empty folder `list` already shows;
     // its times are unknown (0).
-    let metadata = match fs::metadata(&target.path) {
+    let metadata = match object_metadata(data_dir, &target.path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if library_roots_in_context(data_dir, context)?
@@ -6071,7 +6292,11 @@ fn library_object_in_context(
     let metadata_only = context.store.metadata_only(&context.authority);
     let mut blocked_reason = metadata_only.then(|| "home_locked".to_string());
     let (size, revision, content_cid) = if is_dir {
-        (0, directory_revision(&target.path, &target.uri)?, None)
+        (
+            0,
+            directory_revision(data_dir, &target.path, &target.uri)?,
+            None,
+        )
     } else if metadata_only {
         blocked_object_projection(&target.uri, file_len, modified_at)
     } else {
@@ -6374,9 +6599,7 @@ fn write_library_file_bytes_in_context(
     }
     check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     StartWalkRule::new(data_dir, &target.localhost_root).file(&target.uri)?;
-    if let Some(parent) = target.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &target.path)?;
     let write = context.write(data_dir, &target.uri, &target.path, bytes, create_only);
     match write {
         Ok(()) => {}
@@ -6386,7 +6609,7 @@ fn write_library_file_bytes_in_context(
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
         {
-            bail!("library destination already exists");
+            bail!(DESTINATION_EXISTS);
         }
         Err(err) => return Err(err),
     }
@@ -6411,12 +6634,12 @@ fn library_download_object_in_context(
 ) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
     let target = library_target_in_context(data_dir, context, uri)?;
     let object = library_object_in_context(data_dir, context, &target.uri)?;
-    if target.path.is_file() {
+    if object_kind(data_dir, &target)? == Some(NameKind::File) {
         let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
         let filename = object.name.clone();
         return Ok((object, filename, bytes));
     }
-    if !target.path.is_dir() {
+    if object_kind(data_dir, &target)? != Some(NameKind::Folder) {
         bail!("library download target must be a file or directory");
     }
     let bytes = archive_library_directory(data_dir, context, &target, archive_format)?;
@@ -6480,7 +6703,10 @@ fn compress_library_archive(
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
         bail!("runtime-private Library folders cannot be compressed");
     }
-    if !target.path.is_file() && !target.path.is_dir() {
+    if !matches!(
+        object_kind(data_dir, &target)?,
+        Some(NameKind::File | NameKind::Folder)
+    ) {
         bail!("library compress_archive target must be a file or directory");
     }
     // Before the revision check, which reads the whole object.
@@ -6635,14 +6861,16 @@ fn add_library_archive_source_bytes(
     total: &mut u64,
     largest: &mut u64,
 ) -> anyhow::Result<()> {
-    if !fs::metadata(&target.path)?.is_dir() {
+    if !object_metadata(data_dir, &target.path)?.is_dir() {
         let content = context.content_bound(data_dir, &target.uri, &target.path, data_key_id)?;
         *total = total.saturating_add(content);
         *largest = (*largest).max(content);
         return Ok(());
     }
-    for entry in fs::read_dir(&target.path)? {
-        let name = entry?.file_name().to_string_lossy().to_string();
+    for (name, kind) in folder_entries(data_dir, target)? {
+        if kind == NameKind::Link {
+            continue;
+        }
         let child_uri = format!("{}/{}", target.uri, name);
         let child = library_target_from_root(data_dir, context.root(), &child_uri)?;
         add_library_archive_source_bytes(data_dir, context, data_key_id, &child, total, largest)?;
@@ -6731,7 +6959,10 @@ fn library_selection_archive_targets(
         if is_runtime_private_uri(&target.localhost_root, &target.uri) {
             bail!("runtime-private Library folders cannot be downloaded");
         }
-        if !target.path.is_file() && !target.path.is_dir() {
+        if !matches!(
+            object_kind(data_dir, &target)?,
+            Some(NameKind::File | NameKind::Folder)
+        ) {
             bail!("library selected archive entries must be files or directories");
         }
         let parent = target
@@ -6848,7 +7079,7 @@ fn library_archive_entries(
     context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
-    if !target.path.is_file() {
+    if object_kind(data_dir, target)? != Some(NameKind::File) {
         bail!("library archive listing target must be a file");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
@@ -6873,7 +7104,7 @@ fn archive_preview_entry(
     target: &LibraryTarget,
     entry: &str,
 ) -> anyhow::Result<Value> {
-    if !target.path.is_file() {
+    if object_kind(data_dir, target)? != Some(NameKind::File) {
         bail!("library archive preview target must be a file");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
@@ -7288,11 +7519,15 @@ fn archive_entry_path(name: &str) -> anyhow::Result<String> {
 }
 
 /// `archive_entry_path` for a reader that names one entry (list, preview,
-/// selected extract): the archive root is not an entry.
+/// selected extract): the archive root is not an entry, and neither is a name
+/// that `child_uri` would change, because that is the name of another file.
 fn normalized_archive_entry_path(name: &str) -> anyhow::Result<String> {
     let path = archive_entry_path(name)?;
-    if path.is_empty() {
-        bail!("library archive entry path must not be empty");
+    if path
+        .split('/')
+        .any(|part| clean_object_name(part).ok() != Some(part))
+    {
+        bail!("library archive entry must have a name that Library keeps as it is");
     }
     Ok(path)
 }
@@ -7308,11 +7543,10 @@ fn tar_entry_name<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> anyhow::Result
 /// An archive entry name as shown: on one line and in order (#432), so a
 /// control, format or bidi character cannot forge a line or reverse a name.
 fn archive_entry_display_name(name: &str, index: usize) -> String {
-    let display = name.trim();
-    if display.is_empty() {
+    if name.trim().is_empty() {
         format!("entry-{index}")
     } else {
-        crate::auth::printable_text(display)
+        crate::auth::printable_text(name)
     }
 }
 
@@ -7444,23 +7678,25 @@ impl ArchiveExtractOutcome {
 
     fn mark_matched(&mut self, normalized_path: &str) {
         for selected in &self.requested {
-            if normalized_path == selected
-                || normalized_path
-                    .strip_prefix(selected)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
+            if Self::covers(selected, normalized_path) {
                 self.matched.insert(selected.clone());
             }
         }
     }
 
     fn is_selected(&self, normalized_path: &str) -> bool {
-        self.requested.iter().any(|selected| {
-            normalized_path == selected
-                || normalized_path
-                    .strip_prefix(selected)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        self.requested
+            .iter()
+            .any(|selected| Self::covers(selected, normalized_path))
+    }
+
+    /// An entry covers itself and what is in it; the empty path is the archive.
+    fn covers(selected: &str, normalized_path: &str) -> bool {
+        selected.is_empty()
+            || normalized_path == selected
+            || normalized_path
+                .strip_prefix(selected)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 
     fn finish_missing(&mut self) {
@@ -7508,7 +7744,7 @@ fn extract_library_archive_entries(
     conflict_policy: Option<&str>,
     cancel: bool,
 ) -> anyhow::Result<Value> {
-    if !target.path.is_file() {
+    if object_kind(data_dir, target)? != Some(NameKind::File) {
         bail!("library archive selected extraction target must be a file");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
@@ -7559,7 +7795,7 @@ fn extract_archive_entries_to_local_destination_in_context(
         );
     }
     let destination = library_target_in_context(data_dir, context, request.destination_uri)?;
-    if destination.path.exists() && !destination.path.is_dir() {
+    if !is_folder_or_absent(data_dir, &destination)? {
         bail!("library archive selected extraction destination must be a directory");
     }
     let policy = ArchiveConflictPolicy::parse(request.conflict_policy)?;
@@ -7583,7 +7819,7 @@ fn extract_archive_entries_to_local_destination_in_context(
 
     let rule = StartWalkRule::new(data_dir, &destination.localhost_root);
     rule.folder(&destination.uri)?;
-    fs::create_dir_all(&destination.path)?;
+    make_folders(data_dir, &destination.path)?;
     // Each selected entry is written as it is read: one file in memory.
     read_selected_archive_entries(
         request.archive_name,
@@ -7633,10 +7869,15 @@ fn extract_archive_entries_to_local_destination_in_context(
     Ok(response)
 }
 
+/// Asks for the whole archive. An entry name never starts with `/`.
+const WHOLE_ARCHIVE: &str = "/";
+
 fn selected_archive_entries(entries: &[String]) -> anyhow::Result<BTreeSet<String>> {
+    if entries == [WHOLE_ARCHIVE] {
+        return Ok(BTreeSet::from([String::new()]));
+    }
     let mut selected = BTreeSet::new();
     for entry in entries {
-        let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
@@ -7846,7 +8087,17 @@ fn apply_selected_archive_write_to_local(
         ArchiveExtractWrite::File { path, .. } => (path, false),
     };
     let uri = archive_entry_uri(&destination.uri, Path::new(path))?;
-    let allowed = if folder {
+    // The list may not show every entry of a whole archive, so none of them
+    // goes into Home's own folders unseen.
+    let own = uri[destination.localhost_root.len()..].split('/').nth(1);
+    let own = own.is_some_and(|name| {
+        [".appdata", ".trash"]
+            .iter()
+            .any(|it| crate::provider_resource::folds_to_segment(name.trim(), it))
+    });
+    let allowed = if own && outcome.requested.contains("") {
+        Err(anyhow!("Archive entries do not go into Home's own folders"))
+    } else if folder {
         rule.folder(&uri)
     } else {
         rule.file(&uri)
@@ -8087,7 +8338,7 @@ fn create_selected_archive_directory(
 ) -> anyhow::Result<()> {
     let uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
     let target = library_target_from_root(data_dir, context.root(), &uri)?;
-    fs::create_dir_all(&target.path)?;
+    make_folders(data_dir, &target.path)?;
     Ok(())
 }
 
@@ -8113,9 +8364,7 @@ fn write_selected_archive_file(
         return Ok(());
     };
     let target = library_target_from_root(data_dir, context.root(), &target_uri)?;
-    if let Some(parent) = target.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &target.path)?;
     context.write(data_dir, &target.uri, &target.path, bytes, false)?;
     outcome.written.push(json!({
         "path": normalized_path,
@@ -8136,7 +8385,7 @@ fn selected_archive_conflict_uri(
 ) -> anyhow::Result<Option<String>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     let ancestor = crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri);
-    if !target.path.exists() {
+    if object_kind(data_dir, &target)?.is_none() {
         // Creating a file on the ancestor path would occupy the folder that
         // holds the signing key. Skip and KeepBoth only apply once it exists.
         // Test `library_archive_skip_and_keep_both_preserve_signing_key_ancestors`
@@ -8159,11 +8408,7 @@ fn selected_archive_conflict_uri(
             Ok(None)
         }
         ArchiveConflictPolicy::Replace => {
-            if target.path.is_dir() {
-                fs::remove_dir_all(&target.path)?;
-            } else {
-                fs::remove_file(&target.path)?;
-            }
+            held(data_dir, &target.path)?.remove()?;
             Ok(Some(candidate_uri.to_string()))
         }
         ArchiveConflictPolicy::KeepBoth => {
@@ -8225,7 +8470,7 @@ fn extract_library_archive(
     context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<String> {
-    if !target.path.is_file() {
+    if object_kind(data_dir, target)? != Some(NameKind::File) {
         bail!("library archive extraction target must be a file");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
@@ -8276,7 +8521,7 @@ fn extract_library_archive(
     // a folder is needed) stops the extraction; what was extracted before
     // stays, as removing it could remove what another request saved in the
     // folder meanwhile.
-    if let Err(err) = fs::create_dir(&destination.path) {
+    if let Err(err) = held(data_dir, &destination.path)?.make_folder() {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             bail!(
                 "{} appeared while the archive was being checked, so nothing was extracted. \
@@ -8406,15 +8651,13 @@ impl WholeArchiveExtract<'_> {
             ArchiveEntryKind::Folder => {
                 expansion.pass_over(size)?;
                 if write {
-                    fs::create_dir_all(&entry_target.path)?;
+                    make_folders(self.data_dir, &entry_target.path)?;
                 }
             }
             _ if !write => expansion.admit(&shown, size)?,
             _ => {
                 let entry_bytes = expansion.read(&shown, size, reader)?;
-                if let Some(parent) = entry_target.path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                make_parent_folders(self.data_dir, &entry_target.path)?;
                 self.context.write(
                     self.data_dir,
                     &entry_target.uri,
@@ -8835,12 +9078,13 @@ fn append_library_archive_entry(
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
-    let metadata = fs::metadata(&target.path)?;
+    let metadata = object_metadata(data_dir, &target.path)?;
     if metadata.is_dir() {
         builder.append_dir(archive_path, &target.path)?;
-        for entry in fs::read_dir(&target.path)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
+        for (name, kind) in folder_entries(data_dir, target)? {
+            if kind == NameKind::Link {
+                continue;
+            }
             let child_uri = format!("{}/{}", target.uri, name);
             let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
@@ -8874,14 +9118,15 @@ fn append_library_zip_entry(
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
-    let metadata = fs::metadata(&target.path)?;
+    let metadata = object_metadata(data_dir, &target.path)?;
     if metadata.is_dir() {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         writer.add_directory(zip_archive_entry_name(archive_path, true)?, options)?;
-        for entry in fs::read_dir(&target.path)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
+        for (name, kind) in folder_entries(data_dir, target)? {
+            if kind == NameKind::Link {
+                continue;
+            }
             let child_uri = format!("{}/{}", target.uri, name);
             let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
@@ -9212,11 +9457,10 @@ fn runtime_custody_capsule_uri_for_mint(
         let Ok(folder_target) = library_target(data_dir, principal_id, &folder_uri) else {
             continue;
         };
-        let Ok(entries) = fs::read_dir(&folder_target.path) else {
+        let Ok(entries) = folder_entries(data_dir, &folder_target) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
+        for (name, _) in entries {
             if !name.to_ascii_lowercase().ends_with(".ddrm") {
                 continue;
             }
@@ -9320,7 +9564,7 @@ fn runtime_custody_capsule_identity_metadata(
     if !name.to_ascii_lowercase().ends_with(".ddrm") {
         return None;
     }
-    let metadata = fs::metadata(&target.path).ok()?;
+    let metadata = object_metadata(data_dir, &target.path).ok()?;
     if !metadata.is_file() || metadata.len() > RUNTIME_CUSTODY_CAPSULE_MAX_BYTES {
         return None;
     }
@@ -9963,11 +10207,305 @@ fn root_item_state_in_context(
     let Ok(target) = library_target_in_context(data_dir, context, uri) else {
         return (true, 0);
     };
-    let Ok(entries) = fs::read_dir(&target.path) else {
+    let Ok(entries) = folder_entries(data_dir, &target) else {
         return (true, 0);
     };
-    let count = entries.filter_map(Result::ok).count();
+    let count = entries.len();
     (count == 0, count)
+}
+
+/// The links a move met. The file helper may not make a link, so it leaves
+/// them, and the folders that hold them, where they are; the Runtime takes them
+/// to their new places when the helper has answered ([`place_moved_links`]).
+#[derive(Default)]
+struct LeftLinks {
+    /// Where each link is.
+    links: Vec<String>,
+    /// The old folders that hold nothing but links now, the deepest first.
+    folders: Vec<String>,
+}
+
+const LEFT_LINKS: &str = "_left_links";
+const LEFT_FOLDERS: &str = "_left_folders";
+
+impl LeftLinks {
+    /// The answer of the request, and the moved object in it.
+    fn answer(&self, object: &LibraryObject) -> Value {
+        let mut answer = json!({ "object": object });
+        if !self.links.is_empty() {
+            answer[LEFT_LINKS] = json!(self.links);
+            answer[LEFT_FOLDERS] = json!(self.folders);
+        }
+        answer
+    }
+
+    fn places_in(&self, folder: &str) -> Vec<String> {
+        let place = |link: &String| link.strip_prefix(folder).map(str::to_owned);
+        self.links.iter().filter_map(place).collect()
+    }
+
+    /// The object at its new place. A moved link is described before it is there.
+    fn moved_object(
+        &self,
+        data_dir: &Path,
+        context: &LibraryContext<'_>,
+        from_uri: &str,
+        to_uri: &str,
+    ) -> anyhow::Result<LibraryObject> {
+        if self.links.first().is_some_and(|link| link == from_uri) {
+            let from = library_target_in_context(data_dir, context, from_uri)?;
+            let to = library_target_in_context(data_dir, context, to_uri)?;
+            return library_link_object(data_dir, &from, &to);
+        }
+        library_object_in_context(data_dir, context, to_uri)
+    }
+}
+
+/// More links than this in one folder are not moved at once.
+const MOST_LEFT_LINKS: usize = 4_096;
+
+/// What a request asked to move, kept by the Runtime. The helper's answer names
+/// the links it met, and the new name where the request leaves that open;
+/// everything else follows from the request.
+struct LinksMove {
+    principal_id: String,
+    from: String,
+    restores: bool,
+    /// The new place, or the folder it is directly in.
+    to: MoveTo,
+}
+
+enum MoveTo {
+    Place(String),
+    ChildOf(String),
+    /// `ChildOf` this person's Trash.
+    Trash,
+    /// A restore to where it came from.
+    Anywhere,
+}
+
+impl LinksMove {
+    fn asked(request: &ObjectProviderRequest) -> Option<Self> {
+        let (uri, to) = match request {
+            ObjectProviderRequest::Rename { uri, name, .. } => {
+                let parent = library_uri_parent(uri.trim().trim_end_matches('/')).ok()?;
+                (uri, MoveTo::Place(child_uri(parent, name).ok()?))
+            }
+            ObjectProviderRequest::Move {
+                uri,
+                target_parent_uri,
+                ..
+            } => (uri, MoveTo::ChildOf(target_parent_uri.clone())),
+            ObjectProviderRequest::Trash { uri, .. } => (uri, MoveTo::Trash),
+            ObjectProviderRequest::Restore {
+                uri, target_uri, ..
+            } => match target_uri.as_deref().filter(|uri| !uri.trim().is_empty()) {
+                Some(place) => (uri, MoveTo::Place(place.to_string())),
+                None => (uri, MoveTo::Anywhere),
+            },
+            _ => return None,
+        };
+        Some(Self {
+            principal_id: request.principal_id().to_string(),
+            from: uri.clone(),
+            restores: matches!(request, ObjectProviderRequest::Restore { .. }),
+            to,
+        })
+    }
+
+    /// The old and the new place of the moved object. Neither is this person's
+    /// whole folder or a place of Home's own; Trash only where the request says so.
+    fn places(&self, root: &str, moved: &str) -> anyhow::Result<(String, String)> {
+        let from = clean_library_uri(root, &self.from)?;
+        let to = clean_library_uri(root, moved)?;
+        let own = |uri: &str| {
+            let first = uri.strip_prefix(root).unwrap_or_default();
+            let first = first.split('/').nth(1).unwrap_or_default();
+            first.is_empty()
+                || first.to_lowercase() == ".appdata"
+                || crate::provider_resource::is_agent_signing_custody_ancestor(uri)
+        };
+        let directly_in = |folder: &str| library_uri_parent(&to).is_ok_and(|up| up == folder);
+        let trash = format!("{root}/.Trash");
+        let asked = match &self.to {
+            MoveTo::Place(place) => to == clean_library_uri(root, place)?,
+            MoveTo::ChildOf(folder) => directly_in(&clean_library_uri(root, folder)?),
+            MoveTo::Trash => directly_in(&trash),
+            MoveTo::Anywhere => true,
+        };
+        let into_trash = matches!(self.to, MoveTo::Trash);
+        let in_trash = format!("{to}/")
+            .to_lowercase()
+            .starts_with(&format!("{trash}/").to_lowercase());
+        anyhow::ensure!(
+            asked
+                && !own(&from)
+                && !own(&to)
+                && in_trash == into_trash
+                && is_trash_child_uri(root, &from) == self.restores,
+            "this is not where the request moves to"
+        );
+        Ok((from, to))
+    }
+}
+
+/// Takes the links a move left to where the rest went, each as it is. The new
+/// place of a link follows from its old one. Only links and folders of the moved
+/// object are touched, and nothing is replaced.
+fn place_moved_links(data_dir: &Path, moves: Option<LinksMove>, answer: &mut Value) {
+    let Some(answer) = answer.as_object_mut() else {
+        return;
+    };
+    let (Some(links), folders) = (answer.remove(LEFT_LINKS), answer.remove(LEFT_FOLDERS)) else {
+        return;
+    };
+    let count = links.as_array().map_or(1, Vec::len);
+    let mut placed = 0;
+    let place = || -> anyhow::Result<()> {
+        let moves = moves.context("the request moves nothing")?;
+        let links: Vec<String> = serde_json::from_value(links)?;
+        let folders: Vec<String> = serde_json::from_value(folders.unwrap_or_default())?;
+        anyhow::ensure!(
+            links.len() <= MOST_LEFT_LINKS && folders.len() <= links.len() * MAX_LINK_DEPTH,
+            "too many links"
+        );
+        let root =
+            crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &moves.principal_id)?;
+        let root = root.localhost_root();
+        let moved = answer
+            .get("object")
+            .and_then(|object| object["uri"].as_str());
+        let (from, to) = moves.places(root, moved.context("no moved object")?)?;
+        let at = |uri: &str| {
+            let target = library_target_from_root(data_dir, root, uri)?;
+            held(data_dir, &target.path)
+        };
+        // What comes after the moved object's own name, for each of them.
+        let below = |uri: &String| -> anyhow::Result<String> {
+            let uri = clean_library_uri(root, uri)?;
+            let rest = uri.strip_prefix(&from).map(str::to_owned);
+            rest.filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                .context("not in the moved object")
+        };
+        let links: Vec<_> = links.iter().map(below).collect::<anyhow::Result<_>>()?;
+        let folders: Vec<_> = folders.iter().map(below).collect::<anyhow::Result<_>>()?;
+        for rest in &links {
+            let link = at(&format!("{from}{rest}"))?;
+            anyhow::ensure!(link.kind()? == Some(NameKind::Link), "not a link");
+            link.move_link(&at(&format!("{to}{rest}"))?)?;
+            placed += 1;
+        }
+        for rest in &folders {
+            at(&format!("{from}{rest}"))?.remove_empty_folder()?;
+        }
+        if is_trash_child_uri(root, &from) {
+            let record = trash_record_uri(root, &from);
+            let record = rooted_localhost_fs_path(data_dir, &record).context("no record path")?;
+            remove_if_there(data_dir, &record)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = place() {
+        tracing::warn!(%error, "Library left links of a moved folder at their old place");
+    }
+    if placed < count {
+        answer.insert("links_left_behind".into(), (count - placed).into());
+    }
+}
+
+/// How deep folders in a Library go at most.
+const MAX_LINK_DEPTH: usize = crate::auth::MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH;
+
+/// Whether `at` is what an interrupted move of this very object left there: a
+/// folder with nothing in it but folders and links, each of them a `known` one.
+fn only_left_links(
+    data_dir: &Path,
+    at: &LibraryTarget,
+    known: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let mut folders = vec![String::new()];
+    let mut links = 0;
+    while let Some(folder) = folders.pop() {
+        let path = at.path.join(folder.trim_start_matches('/'));
+        let held = held(data_dir, &path)?;
+        if held.kind()? != Some(NameKind::Folder) || folder.matches('/').count() > MAX_LINK_DEPTH {
+            return Ok(false);
+        }
+        for entry in held.entries()? {
+            let place = format!("{folder}/{}", entry.name.to_string_lossy());
+            match entry.kind {
+                NameKind::Folder => folders.push(place),
+                NameKind::Link if known(&place)? => links += 1,
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(links > 0)
+}
+
+/// Whether everything of `from` has a free place in `to`. A folder joins a folder,
+/// and a file that is there already is the same one: a stop came before the old
+/// one was removed. So is a link that says the same. A link in a folder has its
+/// own rule and replaces nothing.
+fn nothing_is_in_the_way(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<bool> {
+    let mut places = vec![String::new()];
+    while let Some(place) = places.pop() {
+        let at = |target: &LibraryTarget| {
+            library_target_in_context(data_dir, context, &format!("{}{place}", target.uri))
+        };
+        let (old, new) = (at(from)?, at(to)?);
+        let free = match (object_kind(data_dir, &old)?, object_kind(data_dir, &new)?) {
+            (Some(NameKind::Link), _) if !place.is_empty() => true,
+            (Some(NameKind::Link), Some(NameKind::Link)) => {
+                let says = |link: &LibraryTarget| -> anyhow::Result<PathBuf> {
+                    Ok(held(data_dir, &link.path)?.link_text()?)
+                };
+                says(&old)? == says(&new)?
+            }
+            (Some(_), None) => true,
+            (Some(NameKind::Folder), Some(NameKind::Folder)) => {
+                let entries = folder_entries(data_dir, &old)?.into_iter();
+                places.extend(entries.map(|(name, _)| format!("{place}/{name}")));
+                true
+            }
+            (Some(NameKind::File), Some(NameKind::File)) => {
+                let read = |file| read_library_file_bytes_in_context(data_dir, context, file);
+                matches!((read(&old), read(&new)), (Ok(old), Ok(new)) if old == new)
+            }
+            _ => false,
+        };
+        if !free {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether restoring `from` to `to` finishes an interrupted move of this object.
+fn finishes_a_move(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    record: Option<&LibraryTrashRecord>,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<bool> {
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    // A link that did come along is in Trash. One with its name is another one.
+    let left = |place: &str| -> anyhow::Result<bool> {
+        let along = held(data_dir, &from.path.join(place.trim_start_matches('/')))
+            .and_then(|link| Ok(link.kind()?));
+        Ok(record.left_links.iter().any(|link| link == place) && !matches!(along, Ok(Some(_))))
+    };
+    Ok((record.restored_to.as_ref() == Some(&to.uri)
+        || (record.original_uri == to.uri && only_left_links(data_dir, to, left)?))
+        && nothing_is_in_the_way(data_dir, context, from, to)?)
 }
 
 fn move_library_object_in_context(
@@ -9975,7 +10513,8 @@ fn move_library_object_in_context(
     context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
-) -> anyhow::Result<()> {
+    trashed: Option<&LibraryTrashRecord>,
+) -> anyhow::Result<LeftLinks> {
     let from = library_target_in_context(data_dir, context, from_uri)?;
     let to = library_target_in_context(data_dir, context, to_uri)?;
     if crate::provider_resource::is_agent_signing_custody_ancestor(&from.uri)
@@ -9983,44 +10522,78 @@ fn move_library_object_in_context(
     {
         bail!("This folder holds an agent's signing key and cannot be moved");
     }
-    if !from.path.exists() {
+    let Some(kind) = object_kind(data_dir, &from)? else {
         bail!("library source object not found");
-    }
-    if to.path.exists() {
+    };
+    // A restore also finishes a move that ended before its links came along.
+    if object_kind(data_dir, &to)?.is_some()
+        && !finishes_a_move(data_dir, context, trashed, &from, &to)?
+    {
         bail!("library destination already exists");
     }
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
-    rule.tree(&from.path, &to.uri)?;
-    if from.path.is_dir() {
-        move_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
-    } else {
-        move_library_file_in_context(data_dir, context, &rule, &from, &to)?;
+    if rule.tree(data_dir, &from.path, &to.uri)? > MOST_LEFT_LINKS {
+        return Err(library_unsupported(
+            "too_many_links",
+            "This folder holds more than 4,096 links. Move the folders in it one by one.",
+        ));
     }
-    Ok(())
+    // Before anything moves, so that a second restore ends at the same place.
+    if let Some(record) = trashed.filter(|one| one.restored_to.as_ref() != Some(&to.uri)) {
+        let mut record = record.clone();
+        record.restored_to = Some(to.uri.clone());
+        write_trash_record_in_context(data_dir, context, &record)?;
+    }
+    let mut left = LeftLinks::default();
+    move_library_entry(data_dir, context, &rule, (&from, &to), kind, &mut left)?;
+    Ok(left)
 }
 
+fn move_library_entry(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    rule: &StartWalkRule,
+    (from, to): (&LibraryTarget, &LibraryTarget),
+    kind: NameKind,
+    left: &mut LeftLinks,
+) -> anyhow::Result<()> {
+    match kind {
+        NameKind::Folder => {
+            move_library_directory_in_context(data_dir, context, rule, from, to, left)
+        }
+        NameKind::Link => {
+            rule.file(&to.uri)?;
+            make_parent_folders(data_dir, &to.path)?;
+            left.links.push(from.uri.clone());
+            Ok(())
+        }
+        _ => move_library_file_in_context(data_dir, context, rule, from, to),
+    }
+}
+
+/// Copies the object. Links are left out; the answer says how many.
 fn copy_library_object_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     let from = library_target_in_context(data_dir, context, from_uri)?;
     let to = library_target_in_context(data_dir, context, to_uri)?;
-    if !from.path.exists() {
-        bail!("library source object not found");
-    }
-    if to.path.exists() {
+    let kind = object_kind(data_dir, &from)?;
+    if object_kind(data_dir, &to)?.is_some() {
         bail!("library destination already exists");
     }
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
-    rule.tree(&from.path, &to.uri)?;
-    if from.path.is_dir() {
-        copy_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
-    } else {
-        copy_library_file_in_context(data_dir, context, &rule, &from, &to)?;
+    match kind {
+        None => bail!("library source object not found"),
+        Some(NameKind::Link) => Err(linked_object_refusal()),
+        Some(NameKind::Folder) => {
+            rule.tree(data_dir, &from.path, &to.uri)?;
+            copy_library_directory_in_context(data_dir, context, &rule, &from, &to)
+        }
+        Some(_) => copy_library_file_in_context(data_dir, context, &rule, &from, &to).map(|()| 0),
     }
-    Ok(())
 }
 
 /// The copy and move writers check every path they create with `rule`, so a
@@ -10032,23 +10605,27 @@ fn copy_library_directory_in_context(
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     rule.folder(&to.uri)?;
-    fs::create_dir_all(&to.path)?;
-    for entry in fs::read_dir(&from.path)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
+    make_folders(data_dir, &to.path)?;
+    let mut links = 0;
+    for (name, kind) in folder_entries(data_dir, from)? {
+        if kind == NameKind::Link {
+            links += 1;
+            continue;
+        }
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
         let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
         let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
-        if child_from.path.is_dir() {
-            copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
+        if kind == NameKind::Folder {
+            links +=
+                copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
         } else {
             copy_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
         }
     }
-    Ok(())
+    Ok(links)
 }
 
 fn copy_library_file_in_context(
@@ -10060,9 +10637,7 @@ fn copy_library_file_in_context(
 ) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
     let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
-    if let Some(parent) = to.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &to.path)?;
     context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
     Ok(())
 }
@@ -10073,24 +10648,62 @@ fn move_library_directory_in_context(
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
+    left: &mut LeftLinks,
 ) -> anyhow::Result<()> {
     rule.folder(&to.uri)?;
-    fs::create_dir_all(&to.path)?;
-    for entry in fs::read_dir(&from.path)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
+    make_folders(data_dir, &to.path)?;
+    let links_before = left.links.len();
+    for (name, kind) in folder_entries(data_dir, from)? {
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
         let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
         let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
-        if child_from.path.is_dir() {
-            move_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
-        } else {
-            move_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
+        let child = (&child_from, &child_to);
+        move_library_entry(data_dir, context, rule, child, kind, left)?;
+    }
+    if left.links.len() > links_before {
+        left.folders.push(from.uri.clone());
+        return Ok(());
+    }
+    held(data_dir, &from.path)?.remove_empty_folder()?;
+    Ok(())
+}
+
+/// A delete moves a folder file by file. A file that Home cannot open stops it
+/// before the first one moves. A link is not followed and not opened: it goes
+/// along as it is. The answer is the place of each link, in the order of the move.
+fn every_file_opens_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    folder: &LibraryTarget,
+) -> anyhow::Result<Vec<String>> {
+    let mut links = Vec::new();
+    for (name, kind) in folder_entries(data_dir, folder)? {
+        let place = format!("/{name}");
+        let child = format!("{}{place}", folder.uri);
+        let child = library_target_in_context(data_dir, context, &child)?;
+        match kind {
+            NameKind::Link => links.push(place),
+            NameKind::Folder => links.extend(
+                every_file_opens_in_context(data_dir, context, &child)?
+                    .into_iter()
+                    .map(|below| format!("{place}{below}")),
+            ),
+            _ => {
+                read_library_file_bytes_in_context(data_dir, context, &child).with_context(
+                    || {
+                        let shown = child.uri[context.root().len()..].trim_start_matches('/');
+                        format!(
+                            "Home cannot open {}, so nothing in this folder was moved to Trash. You can \
+                             still delete the other files one by one.",
+                            crate::auth::printable_text(shown)
+                        )
+                    },
+                )?;
+            }
         }
     }
-    fs::remove_dir(&from.path)?;
-    Ok(())
+    Ok(links)
 }
 
 fn move_library_file_in_context(
@@ -10102,7 +10715,7 @@ fn move_library_file_in_context(
 ) -> anyhow::Result<()> {
     move_publish_record_in_context(data_dir, context, &from.uri, &to.uri, || {
         copy_library_file_in_context(data_dir, context, rule, from, to)?;
-        fs::remove_file(&from.path)?;
+        held(data_dir, &from.path)?.remove()?;
         Ok(())
     })
 }
@@ -10151,10 +10764,11 @@ fn unique_child_uri_in_context(
     name: &str,
 ) -> anyhow::Result<String> {
     let mut candidate = child_uri(parent_uri, name)?;
-    if !library_target_in_context(data_dir, context, &candidate)?
-        .path
-        .exists()
-    {
+    let free = |candidate: &str| -> anyhow::Result<bool> {
+        let target = library_target_in_context(data_dir, context, candidate)?;
+        Ok(object_kind(data_dir, &target)?.is_none())
+    };
+    if free(&candidate)? {
         return Ok(candidate);
     }
     let timestamp = now_ts();
@@ -10171,10 +10785,7 @@ fn unique_child_uri_in_context(
             format!("{stem} ({suffix}).{ext}")
         };
         candidate = child_uri(parent_uri, &fallback)?;
-        if !library_target_in_context(data_dir, context, &candidate)?
-            .path
-            .exists()
-        {
+        if free(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -10221,9 +10832,21 @@ fn restore_uri_from_trash_record_in_context(
     trash_target: &LibraryTarget,
     trash_record: Option<&LibraryTrashRecord>,
 ) -> anyhow::Result<String> {
-    let record =
-        trash_record.ok_or_else(|| anyhow!("library Trash restore metadata is missing"))?;
+    let Some(record) = trash_record else {
+        // Home does not know the old place of a single item from a deleted
+        // folder, or of what an interrupted delete left without a record.
+        let documents = format!("{}/Documents", trash_target.localhost_root);
+        let name = trash_target.uri.rsplit('/').next().unwrap_or_default();
+        return unique_child_uri_in_context(data_dir, context, &documents, name);
+    };
     let original_uri = clean_library_uri(&trash_target.localhost_root, &record.original_uri)?;
+    for place in record.restored_to.iter().chain([&original_uri]) {
+        let place = library_target_in_context(data_dir, context, place)?;
+        let free = object_kind(data_dir, &place)?.is_none();
+        if free || finishes_a_move(data_dir, context, trash_record, trash_target, &place)? {
+            return Ok(place.uri);
+        }
+    }
     let parent_uri = library_uri_parent(&original_uri)?;
     let name = original_uri
         .rsplit('/')
@@ -10260,9 +10883,7 @@ fn write_trash_record_in_context(
     let record_uri = trash_record_uri(&root, &record.trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
-    if let Some(parent) = record_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &record_path)?;
     let bytes = serde_json::to_vec_pretty(record)?;
     context.write(data_dir, &record_uri, &record_path, &bytes, false)
 }
@@ -10279,11 +10900,7 @@ fn remove_trash_record_in_context(
     // A removal mutates the path, so tests record it as a write.
     #[cfg(test)]
     crate::auth::principal_object_io::record_write(data_dir, &record_path);
-    match fs::remove_file(record_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    remove_if_there(data_dir, &record_path)
 }
 
 fn publish_record_uri(localhost_root: &str, object_uri: &str) -> String {
@@ -10864,6 +11481,24 @@ fn move_publish_record_in_context(
 
 #[cfg(test)]
 thread_local! {
+    /// How many more times Library may reach for a file before Home "stops".
+    static STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Once stopped, nothing more is done until the test takes the stop away.
+#[cfg(test)]
+fn stop_here_when_armed() -> anyhow::Result<()> {
+    STOP_AFTER.with(|left| match left.get() {
+        Some(0) => bail!("Home stopped here"),
+        some => {
+            left.set(some.map(|left| left - 1));
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     static MOVE_GAP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -11036,9 +11671,7 @@ fn write_library_events_with_root_in_context(
     let event_uri = library_event_log_uri(root);
     let event_path = rooted_localhost_fs_path(data_dir, &event_uri)
         .ok_or_else(|| anyhow!("invalid library event log path"))?;
-    if let Some(parent) = event_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    make_parent_folders(data_dir, &event_path)?;
     let mut bytes = Vec::new();
     for event in events {
         serde_json::to_writer(&mut bytes, event)?;
@@ -11095,16 +11728,16 @@ fn uri_matches_filter(uri: &str, filter: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn directory_revision(path: &Path, uri: &str) -> anyhow::Result<String> {
+fn directory_revision(data_dir: &Path, path: &Path, uri: &str) -> anyhow::Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(uri.as_bytes());
     if path.exists() {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            hasher.update(entry.file_name().to_string_lossy().as_bytes());
-            let metadata = entry.metadata()?;
-            hasher.update(metadata.len().to_be_bytes());
-            if let Some(modified) = system_time_secs(metadata.modified().ok()) {
+        #[cfg(test)]
+        crate::auth::principal_object_io::record_raw_read(path);
+        for entry in held(data_dir, path)?.entries()? {
+            hasher.update(entry.name.to_string_lossy().as_bytes());
+            hasher.update(entry.size.to_be_bytes());
+            if let Some(modified) = entry.modified {
                 hasher.update(modified.to_be_bytes());
             }
         }
@@ -11863,26 +12496,10 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let capsule = data.path().join("capsules/documents");
         std::fs::create_dir_all(&capsule).unwrap();
-        std::fs::write(
-            capsule.join("index.html"),
-            "<!doctype html><title>Documents</title>",
-        )
-        .unwrap();
-        std::fs::write(
-            capsule.join("capsule.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "documents",
-                "version": "0.1.0",
-                "description": "Documents",
-                "author": "elastos",
-                "role": "viewer",
-                "type": "data",
-                "entrypoint": "index.html"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        // Documents as it ships: a sealed app.
+        let manifest = include_str!("../../../../capsules/documents/capsule.json");
+        std::fs::write(capsule.join("capsule.json"), manifest).unwrap();
+        std::fs::write(capsule.join("documents.component.wasm"), b"\0asm").unwrap();
         std::fs::write(
             data.path().join("components.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -13038,7 +13655,7 @@ mod tests {
                 library_target(dir.path(), principal_id, &format!("{parent}/{writer}")).unwrap();
             fs::create_dir_all(&from.path).unwrap();
             // The empty source lands 15 folders deep: allowed.
-            rule.tree(&from.path, &to.uri).unwrap();
+            rule.tree(dir.path(), &from.path, &to.uri).unwrap();
             // A folder added now would land 16 deep.
             fs::create_dir(from.path.join("late")).unwrap();
             let result = if writer == "copy" {
@@ -13966,9 +14583,359 @@ mod tests {
         assert!(texts > 150, "the requests hold only {texts} addresses");
     }
 
+    /// Home may stop at any moment of a restore, also between the move and the
+    /// answer. The second restore ends in the same place, with everything in it
+    /// and nothing left in Trash. What another folder there holds stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_stopped_anywhere_ends_in_the_same_place() {
+        let principal_id = "did:key:z6MkStoppedRestore";
+        let read_link = |path: PathBuf| std::fs::read_link(path).unwrap();
+        for (occupied, linked, folder) in [
+            (false, true, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+            (false, false, false),
+            (true, false, false),
+        ] {
+            let mut stops_after_the_move = 0;
+            for steps in 0.. {
+                assert!(steps < 1_000, "the restore never ends");
+                let case = format!("occupied {occupied}, links {linked}, folder {folder}, {steps}");
+                let dir = tempfile::tempdir().unwrap();
+                crate::auth::store_test_human_principal(dir.path(), principal_id);
+                let root = crate::auth::principal_localhost_root(principal_id);
+                let place = |below: &str| {
+                    rooted_localhost_fs_path(dir.path(), &format!("{root}/{below}")).unwrap()
+                };
+                let run = |mut request: Value| {
+                    request["principal_id"] = json!(principal_id);
+                    let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                    handle_library_request(dir.path(), request)
+                };
+                let files: &[&str] = match folder {
+                    true => &["/photo.txt", "/inner/note.txt"],
+                    false => &[""],
+                };
+                std::fs::create_dir_all(place("Documents")).unwrap();
+                for file in files {
+                    let uri = format!("{root}/Documents/tour{file}");
+                    run(json!({"op": "write", "uri": uri, "data": "eA=="})).unwrap();
+                }
+                let links: &[&str] = match linked {
+                    true => &["/way", "/inner/way", "/only/way"],
+                    false => &[],
+                };
+                for link in links {
+                    let link = place(&format!("Documents/tour{link}"));
+                    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                    std::os::unix::fs::symlink("elsewhere", link).unwrap();
+                }
+                let tour = format!("{root}/Documents/tour");
+                let trashed = run(json!({"op": "trash", "uri": tour})).unwrap();
+                let in_trash = trashed["object"]["uri"].as_str().unwrap().to_string();
+                if occupied {
+                    std::fs::create_dir(place("Documents/tour")).unwrap();
+                    std::fs::write(place("Documents/tour/other.txt"), b"another").unwrap();
+                }
+
+                let restore = json!({"op": "restore", "uri": in_trash});
+                STOP_AFTER.with(|left| left.set(Some(steps)));
+                let first = run(restore.clone());
+                let stopped = STOP_AFTER.with(|left| left.replace(None)) == Some(0);
+                let trash = || std::fs::read_dir(place(".Trash")).unwrap().count();
+                if trash() > 0 {
+                    assert!(stopped, "{case}: {first:?}");
+                    let gone = |file: &&str| !place(&format!(".Trash/tour{file}")).exists();
+                    stops_after_the_move += usize::from(files.iter().all(gone));
+                    let second = run(restore).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                    assert!(
+                        second.get("links_left_behind").is_none(),
+                        "{case}: {second}"
+                    );
+                }
+                assert_eq!(trash(), 0, "{case}");
+                let entries = std::fs::read_dir(place("Documents")).unwrap();
+                let mut names: Vec<_> = entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                assert_eq!(names.len(), 1 + usize::from(occupied), "{case}: {names:?}");
+                assert_eq!(names[0], "tour", "{case}");
+                if occupied {
+                    let other = std::fs::read_dir(place("Documents/tour")).unwrap();
+                    assert_eq!(other.count(), 1, "{case}");
+                    let other = std::fs::read(place("Documents/tour/other.txt")).unwrap();
+                    assert_eq!(other, b"another", "{case}");
+                }
+                let restored = format!("Documents/{}", names.last().unwrap());
+                for file in files {
+                    let file = place(&format!("{restored}{file}"));
+                    assert_eq!(std::fs::read(file).unwrap(), b"x", "{case}");
+                }
+                for link in links {
+                    let link = read_link(place(&format!("{restored}{link}")));
+                    assert_eq!(link, Path::new("elsewhere"), "{case}");
+                }
+                if !stopped {
+                    break;
+                }
+            }
+            assert!(
+                !linked || stops_after_the_move > 0,
+                "no stop after the move"
+            );
+        }
+    }
+
+    /// The place of a stopped restore is joined only where nothing is in the way:
+    /// a file that the owner wrote there since stays, and so does the one in Trash.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_restore_replaces_nothing_that_is_there_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let principal_id = "did:key:z6MkStoppedRestoreNewer";
+        crate::auth::store_test_human_principal(dir.path(), principal_id);
+        let root = crate::auth::principal_localhost_root(principal_id);
+        let place =
+            |below: &str| rooted_localhost_fs_path(dir.path(), &format!("{root}/{below}")).unwrap();
+        let tour = format!("{root}/Documents/tour");
+        for (index, newer) in ["photo.txt", "a folder", "a link"].into_iter().enumerate() {
+            let run = |mut request: Value| {
+                request["principal_id"] = json!(principal_id);
+                let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                handle_library_request(dir.path(), request).unwrap()
+            };
+            let photo = format!("{tour}/photo.txt");
+            run(json!({"op": "write", "uri": photo, "data": "eA=="}));
+            let trashed = run(json!({"op": "trash", "uri": tour}));
+            let in_trash = trashed["object"]["uri"].as_str().unwrap();
+            let mut record = read_trash_record(dir.path(), principal_id, in_trash).unwrap();
+            record.restored_to = Some(tour.clone());
+            write_trash_record(dir.path(), principal_id, &record).unwrap();
+            let at = place("Documents/tour/photo.txt");
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            match index {
+                0 => std::fs::write(&at, b"newer").unwrap(),
+                1 => std::fs::create_dir(&at).unwrap(),
+                _ => std::os::unix::fs::symlink("elsewhere", &at).unwrap(),
+            }
+            let before = std::fs::symlink_metadata(&at).unwrap().file_type();
+            let restored = run(json!({"op": "restore", "uri": in_trash}));
+            let uri = restored["object"]["uri"].as_str().unwrap();
+            assert!(uri.starts_with(&format!("{tour} (")), "{newer}: {uri}");
+            let copy = place(&format!("{}/photo.txt", &uri[root.len() + 1..]));
+            assert_eq!(std::fs::read(copy).unwrap(), b"x", "{newer}");
+            let after = std::fs::symlink_metadata(&at).unwrap().file_type();
+            assert_eq!(after, before, "{newer}");
+            if index == 0 {
+                assert_eq!(std::fs::read(&at).unwrap(), b"newer");
+            }
+            std::fs::remove_dir_all(place("Documents")).unwrap();
+        }
+    }
+
+    /// A restore of a link that stopped with the link at both places ends at the
+    /// first one. Another link that is there since stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_restore_stopped_keeps_its_name() {
+        let principal_id = "did:key:z6MkStoppedLinkRestore";
+        for (there, same) in [("elsewhere", true), ("another", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            crate::auth::store_test_human_principal(dir.path(), principal_id);
+            let root = crate::auth::principal_localhost_root(principal_id);
+            let place = |below: &str| {
+                rooted_localhost_fs_path(dir.path(), &format!("{root}/{below}")).unwrap()
+            };
+            let run = |mut request: Value| {
+                request["principal_id"] = json!(principal_id);
+                let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                handle_library_request(dir.path(), request)
+            };
+            let way = format!("{root}/Documents/way");
+            std::fs::create_dir_all(place("Documents")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", place("Documents/way")).unwrap();
+            let trashed = run(json!({"op": "trash", "uri": way})).unwrap();
+            let in_trash = trashed["object"]["uri"].as_str().unwrap();
+            let record = || read_trash_record(dir.path(), principal_id, in_trash).unwrap();
+            // The first restore stops when its place is written down.
+            for steps in 0.. {
+                assert!(steps < 1_000, "the restore writes down no place");
+                STOP_AFTER.with(|left| left.set(Some(steps)));
+                let stopped = run(json!({"op": "restore", "uri": in_trash}));
+                STOP_AFTER.with(|left| left.set(None));
+                if record().restored_to.is_some() {
+                    assert_eq!(record().restored_to.as_ref(), Some(&way), "{stopped:?}");
+                    break;
+                }
+            }
+            std::os::unix::fs::symlink(there, place("Documents/way")).unwrap();
+
+            let restored = run(json!({"op": "restore", "uri": in_trash})).unwrap();
+            let uri = restored["object"]["uri"].as_str().unwrap();
+            assert_eq!(uri == way, same, "{uri}");
+            let says = |path: PathBuf| std::fs::read_link(path).unwrap();
+            assert_eq!(says(place("Documents/way")), Path::new(there));
+            assert_eq!(says(place(&uri[root.len() + 1..])), Path::new("elsewhere"));
+            let count = |folder: &str| std::fs::read_dir(place(folder)).unwrap().count();
+            assert_eq!(count("Documents"), if same { 1 } else { 2 });
+            assert_eq!(count(".Trash"), 0);
+        }
+    }
+
     /// An app's saved data is not a Library object, for anybody and in any
     /// spelling. No call lists, reads, changes or takes it, and no archive
     /// unpacks into it.
+    /// The Runtime takes along the links of the moved object and no others,
+    /// whatever the helper's answer names.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_links_of_the_moved_object_are_taken_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let principal_id = "did:key:z6MkLinksOfTheMove";
+        crate::auth::store_test_human_principal(dir.path(), principal_id);
+        let root = crate::auth::principal_localhost_root(principal_id);
+        let place =
+            |below: &str| rooted_localhost_fs_path(dir.path(), &format!("{root}/{below}")).unwrap();
+        for folder in [
+            "Documents/a",
+            "Documents/b",
+            "Pictures",
+            ".AppData/x",
+            ".Trash/a",
+        ] {
+            std::fs::create_dir_all(place(folder)).unwrap();
+        }
+        // Every forged new place is there, so only the rule keeps the link away.
+        let forged = [
+            "Pictures/a",
+            "Pictures/a/Documents/a",
+            "Pictures/x",
+            "Documents/c",
+            "Documents/d",
+            ".AppData/a",
+            ".appdata/a",
+            ".Trash/a",
+        ];
+        for folder in forged {
+            std::fs::create_dir_all(place(folder)).unwrap();
+        }
+        for link in ["Documents/a/way", "Documents/b/way", ".AppData/x/way"] {
+            std::os::unix::fs::symlink("nowhere", place(link)).unwrap();
+        }
+        let there = |below: &str| std::fs::symlink_metadata(place(below)).is_ok();
+        let run = |request: Value, moved: &str, links: Value, folders: Value| {
+            let mut request = request;
+            request["principal_id"] = json!(principal_id);
+            for name in ["uri", "target_parent_uri", "target_uri"] {
+                if let Some(below) = request[name].as_str().map(str::to_owned) {
+                    let uri = format!("{root}/{below}");
+                    request[name] = json!(uri.trim_end_matches('/'));
+                }
+            }
+            let request = ObjectProviderRequest::deserialize(&request).unwrap();
+            let full = |list: Value| -> Vec<String> {
+                let list = list.as_array().unwrap().iter();
+                list.map(|below| format!("{root}/{}", below.as_str().unwrap()))
+                    .map(|uri| uri.trim_end_matches('/').to_string())
+                    .collect()
+            };
+            let mut answer = json!({
+                "object": {"uri": format!("{root}/{moved}")},
+                LEFT_LINKS: full(links), LEFT_FOLDERS: full(folders),
+            });
+            place_moved_links(dir.path(), LinksMove::asked(&request), &mut answer);
+            assert!(answer.get(LEFT_LINKS).is_none() && answer.get(LEFT_FOLDERS).is_none());
+            answer["links_left_behind"].as_u64().unwrap_or(0)
+        };
+        let to_pictures =
+            json!({"op": "move", "uri": "Documents/a", "target_parent_uri": "Pictures"});
+        let rename = json!({"op": "rename", "uri": "Documents/a", "name": "c"});
+        let trash = json!({"op": "trash", "uri": "Documents/a"});
+        let way = json!(["Documents/a/way"]);
+        for (request, moved, links, folders) in [
+            // A link or a folder that is not in the moved object.
+            (
+                &to_pictures,
+                "Pictures/a",
+                json!(["Documents/b/way"]),
+                json!([]),
+            ),
+            (
+                &to_pictures,
+                "Pictures/a",
+                json!([".AppData/x/way"]),
+                json!([]),
+            ),
+            (
+                &to_pictures,
+                "Pictures/a",
+                json!(["Documents/a/way"]),
+                json!(["Documents/b"]),
+            ),
+            (
+                &to_pictures,
+                "Pictures/a",
+                json!(["Documents/a/way"]),
+                json!([""]),
+            ),
+            // A new place that the request does not name.
+            (&to_pictures, "Documents/c", way.clone(), json!([])),
+            (&to_pictures, ".AppData/a", way.clone(), json!([])),
+            (&rename, "Documents/d", way.clone(), json!([])),
+            (&trash, "Pictures/a", way.clone(), json!([])),
+            // Requests that move the whole folder, or Home's own, or nothing.
+            (
+                &json!({"op": "move", "uri": "", "target_parent_uri": "Pictures"}),
+                "Pictures/a",
+                way.clone(),
+                json!([""]),
+            ),
+            (
+                &json!({"op": "move", "uri": ".AppData/x", "target_parent_uri": "Pictures"}),
+                "Pictures/x",
+                json!([".AppData/x/way"]),
+                json!([]),
+            ),
+            (
+                &json!({"op": "move", "uri": "Documents/a", "target_parent_uri": ".appdata"}),
+                ".appdata/a",
+                way.clone(),
+                json!([]),
+            ),
+            (
+                &json!({"op": "delete_permanently", "uri": "Documents/a"}),
+                "Pictures/a",
+                way.clone(),
+                json!(["Documents/a"]),
+            ),
+        ] {
+            assert_eq!(
+                run(request.clone(), moved, links.clone(), folders),
+                1,
+                "{request} {moved}"
+            );
+            for link in ["Documents/a/way", "Documents/b/way", ".AppData/x/way"] {
+                assert!(there(link), "{request} {moved} {links}: {link}");
+            }
+            assert!(there("Documents/b") && there("Documents/a"));
+            for folder in forged {
+                assert!(
+                    !there(&format!("{folder}/way")),
+                    "{request} {moved}: {folder}"
+                );
+            }
+        }
+        let many = json!(vec!["Documents/a/way"; MOST_LEFT_LINKS + 1]);
+        assert_eq!(run(rename.clone(), "Documents/c", many, json!([])), 4_097);
+        assert!(there("Documents/a/way"));
+
+        assert_eq!(run(rename, "Documents/c", way, json!(["Documents/a"])), 0);
+        assert!(there("Documents/c/way") && !there("Documents/a"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_folders_of_apps_are_not_library_objects() {
@@ -15996,6 +16963,8 @@ mod r5a_tests {
                     .into(),
                 original_name: "kept.txt".into(),
                 trashed_at: 1,
+                left_links: Vec::new(),
+                restored_to: None,
             },
         )
         .unwrap();
@@ -16058,6 +17027,8 @@ mod r5a_tests {
                     .into(),
                 original_name: "gone.txt".into(),
                 trashed_at: 1,
+                left_links: Vec::new(),
+                restored_to: None,
             },
         )
         .unwrap();
@@ -16243,6 +17214,8 @@ mod r5a_tests {
             original_uri: format!("{root}/Documents/t.txt"),
             original_name: "t.txt".into(),
             trashed_at: 1,
+            left_links: Vec::new(),
+            restored_to: None,
         }
     }
 

@@ -673,12 +673,11 @@ async function main() {
 
     await runCase("direct-empty-and-error-copy-stays-plain", async (tabId) => {
       const paths = [
-        "/apps/home-cli/",
         "/apps/system/",
         "/apps/marketplace/",
         "/apps/inbox/",
         "/apps/library/",
-        // Documents is a Bus component; removed app routes are checked by the installed typed-frame smoke.
+        // Documents and Terminal are Bus components; removed app routes are checked by the installed smokes.
         "/apps/wallet/",
         "/apps/browser/",
       ];
@@ -710,26 +709,6 @@ async function main() {
         const duplicates = state.headings.filter((heading, index, headings) => headings.indexOf(heading) !== index);
         assert(duplicates.length === 0, `${target} renders duplicate visible headings`, { duplicates, state });
       }
-    });
-
-    await runCase("home-cli-copy-stays-plain", async (tabId) => {
-      const launched = await launchShellTarget(tabId, "home-cli");
-      const route = new URL(launched.route, HOST_ORIGIN).toString();
-      readLaunchToken(launched.route, HOST_ORIGIN, "home-cli");
-      await evaluate(tabId, `(() => { window.location.href = ${JSON.stringify(route)}; return true; })()`);
-      await waitForSelector(tabId, "#xterm-terminal", 20_000);
-      await delay(1200);
-      const state = await evaluate(tabId, `(() => ({
-        text: document.body?.innerText?.replace(/\\s+/g, " ").trim() || "",
-        headings: [...document.querySelectorAll("h1, h2, h3")]
-          .filter((node) => node.offsetParent !== null)
-          .map((node) => node.textContent?.replace(/\\s+/g, " ").trim() || "")
-          .filter(Boolean),
-      }))()`);
-      assert(!BANNED_PUBLIC_COPY.test(state.text), "Home CLI exposes internal narration", state);
-      assert(!/\b(?:400|401|403|500)\b|bad request|request failed|invalid schema|launch token/i.test(state.text), "Home CLI exposes a raw backend error", state);
-      const duplicates = state.headings.filter((heading, index, headings) => headings.indexOf(heading) !== index);
-      assert(duplicates.length === 0, "Home CLI renders duplicate headings", { duplicates, state });
     });
 
     await runCase("launcher-card-opens-system", async (tabId) => {
@@ -1391,44 +1370,6 @@ async function main() {
         state.desktopShortcuts.some((shortcut) => shortcut.target === "inbox" && shortcut.label === "Inbox"),
         "Home desktop did not label inbox as Inbox",
         state,
-      );
-    });
-
-    await runCase("archive-launch-routes-to-library", async (tabId) => {
-      await openShellTarget(tabId, "archive-manager");
-      const archiveReady = await waitFor(async () => {
-        const state = await shellState(tabId);
-        const archiveWindow = state.windows.find((window) => window.target === "archive-manager");
-        if (!archiveWindow || archiveWindow.title !== "Archive") {
-          return false;
-        }
-        const archive = await frameState(tabId, "archive-manager", `({
-          ok: true,
-          title: doc.title,
-          openButton: !!doc.querySelector("#open-existing-archive"),
-        })`);
-        return archive.ok && archive.title === "Archive - ElastOS" && archive.openButton;
-      }, 12000, 500);
-      assert(archiveReady, "Archive launcher did not open the Archive window", await shellState(tabId));
-
-      const clicked = await clickInFrame(tabId, "archive-manager", "#open-existing-archive");
-      assert(clicked.ok, "Archive open-existing action was not clickable", clicked);
-      const openedLibrary = await waitFor(async () => {
-        const state = await shellState(tabId);
-        return state.windows.some((window) => window.target === "library" && window.title === "Library");
-      }, 12000, 500);
-      assert(openedLibrary, "Home rejected Archive open-target handoff to Library", await shellState(tabId));
-      const pickerMode = await frameState(tabId, "library", `({
-        mode: new URL(win.location.href).searchParams.get("mode") || "",
-        returnTarget: new URL(win.location.href).searchParams.get("returnTarget") || "",
-        pickerButton: doc.querySelector("#picker-action-button")?.textContent?.trim() || "",
-      })`);
-      assert(
-        pickerMode.mode === "archive-open" &&
-          pickerMode.returnTarget === "archive-manager" &&
-          pickerMode.pickerButton === "Open in Archive",
-        "Archive handoff must open Library as an Archive picker, not as a generic Library window",
-        pickerMode,
       );
     });
 

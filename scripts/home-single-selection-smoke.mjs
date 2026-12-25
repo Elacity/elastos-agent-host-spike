@@ -26,7 +26,7 @@ function host(target, pending = false) {
   const state = { windows: new Map(pending ? [] : [[target, entry]]) };
   const c = vm.createContext({ shellState: state, SYSTEM_APP_ID: "system", pendingWindowLaunches: new Map(),
     targetById: () => ({ window_policy: "single" }), topBrowserWindowEntryForTarget: () => state.windows.get(target),
-    focusWindow() {}, browserLaunchAuthority: () => ({ homeToken: "token" }),
+    focusWindow() {}, activateWindowEntry: () => true, browserLaunchAuthority: () => ({ homeToken: "token" }),
     async createBrowserTargetWindow() { launches++; await gate; state.windows.set(target, entry); return entry; },
     window: { crypto: { randomUUID: () => `request-${++serial}` },
       addEventListener: (_type, listener) => listeners.add(listener), removeEventListener: (_type, listener) => listeners.delete(listener),
@@ -92,22 +92,10 @@ for (const target of ["inbox", "wallet"]) {
     assert.equal(f.entry.draft, "intentional draft");
   });
 }
-test("People ordinary single reuse leaves the current profile draft alone", async () => {
+test("An app with one window is reused as it is, and two presses open one", async () => {
   const f = host("people");
   await f.c.launchBrowserTargetWindow("people"); await f.c.launchBrowserTargetWindow("people");
   assert.equal(f.launches(), 0); assert.equal(f.messages.length, 0); assert.equal(f.entry.draft, "intentional draft");
-  const people = read("capsules/people/browser/people.js");
-  assert.deepEqual([...people.matchAll(/launchParams\.get\("([^"]+)"\)/g)].map(m => m[1]), ["home_origin", "did"]);
-  const input = { value: "edited name", placeholder: "" };
-  const c = vm.createContext({ objectValue: value => value || {}, readText: value => String(value || ""),
-    profileDraftDirty: true, profileDraftValue: "edited name", document: { activeElement: null }, profileInput: input,
-    profileTitle: null, profileDescription: null, profileSubmit: null, profileForm: null });
-  vm.runInContext(fn(people, "renderProfile"), c);
-  c.renderProfile({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "missing" }, profile_setup_display_name: "suggestion" });
-  assert.equal(input.value, "edited name");
-  c.profileDraftValue = "";
-  for (let i = 0; i < 2; i++) c.renderProfile({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "missing" }, profile_setup_display_name: "suggestion" });
-  assert.equal(input.value, "", "unfocused deliberately blank draft survives repeated refresh");
   const pending = host("people", true);
   const first = pending.c.launchBrowserTargetWindow("people");
   const second = pending.c.launchBrowserTargetWindow("people");
@@ -235,7 +223,8 @@ test("Wallet selection cannot repaint a real approval started during its summary
       requestPasskeyStepUp: () => passkey, shellHeaders: () => ({}), showStatus() {},
       refreshWalletState: () => assert.fail("cancelled approval cannot refresh"), notifyHomeSummaryChanged() {}, openApprovalMethod() {},
     });
-    const initialRequests=[{request_id:'wallet-request-one',status:'pending',proof_type:'managed_evm',method:'personal_sign'}];
+    const initialRequests=[{request_id:'wallet-request-one',status:'pending',proof_type:'managed_evm',method:'personal_sign',
+      review_hash:`0x${'a'.repeat(64)}`,review:{kind:'message',text:'Hello'}}];
     requests.renderRequests(initialRequests,'wallet-request-one');
     r.c.currentRequests=initialRequests;
     r.c.renderWalletReviewRequests=()=>assert.fail('busy selection cannot repaint the active review');

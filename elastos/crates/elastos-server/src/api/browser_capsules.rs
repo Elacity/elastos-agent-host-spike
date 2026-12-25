@@ -12,8 +12,9 @@ use super::capsule_inventory::{
     load_capsule_manifest,
 };
 use super::gateway::{
-    capsule_icon_variants, capsule_is_offered, content_type, request_uses_tls, validate_file_path,
-    GatewayState, HOME_CAPSULE_ID, HOME_ROUTE,
+    capsule_icon_variants, capsule_is_offered, content_type, is_trusted_home_shell_id,
+    request_uses_tls, validate_file_path, GatewayState, HOME_CAPSULE_ID, HOME_CLI_SHELL_ID,
+    HOME_ROUTE,
 };
 
 const BROWSER_CAPSULE_CACHE_CONTROL: &str = "no-store";
@@ -118,9 +119,26 @@ pub async fn serve_home_asset(
     .await
 }
 
+/// Home's own apps that were web pages in an earlier version. Home shows their
+/// screens itself. An old address says so, also while files of the page are left.
+const NO_LONGER_A_PAGE: [&str; 5] = [
+    "archive-manager",
+    "documents",
+    HOME_CLI_SHELL_ID,
+    "people",
+    super::gateway::SHARING_APP,
+];
+
+fn no_longer_a_page(app: &str) -> Option<Response> {
+    NO_LONGER_A_PAGE.contains(&app).then(|| {
+        let text = format!("web_projection_removed: {app}");
+        (StatusCode::NOT_FOUND, text).into_response()
+    })
+}
+
 pub async fn serve_browser_app_root(AxumPath(app): AxumPath<String>) -> Response {
-    if app == "documents" {
-        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    if let Some(gone) = no_longer_a_page(&app) {
+        return gone;
     }
     if app == "home-agent" {
         return Redirect::to(&format!("{HOME_ROUTE}#")).into_response();
@@ -227,6 +245,7 @@ async fn serve_browser_capsule_path(
     serve_checked_capsule_asset(data_dir, request_headers, app, requested_path, None).await
 }
 
+/// Every page request comes through here, so each may check its app again after a change.
 /// A file whose check failed is an empty 404, with no bytes of the app.
 async fn serve_checked_capsule_asset(
     data_dir: &Path,
@@ -249,11 +268,9 @@ async fn serve_browser_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> anyhow::Result<Response> {
-    if app == "documents"
-        && requested_path
-            .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
-    {
-        return Ok((StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response());
+    let picture = |path| resolve_declared_asset_capsule(data_dir, app, path).is_ok();
+    if let Some(gone) = no_longer_a_page(app).filter(|_| !requested_path.is_some_and(picture)) {
+        return Ok(gone);
     }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
         return Ok((StatusCode::NOT_FOUND, "Browser capsule not found").into_response());
@@ -600,9 +617,18 @@ pub(super) fn list_launchable_browser_capsules_for(
                 manifest.bus_contract.as_deref(),
                 &manifest.wit_interfaces,
             );
+        // An old page of these two is not offered either.
+        if ["documents", HOME_CLI_SHELL_ID].contains(&manifest.name.as_str())
+            && !manifest_typed_frame
+        {
+            continue;
+        }
+        // A view of Home is one of Home's own, never one that calls itself so.
+        let app_or_own_view =
+            manifest.role != CapsuleRole::Shell || is_trusted_home_shell_id(&manifest.name);
         let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
             Ok(capsule) => capsule.manifest,
-            Err(_) if manifest_typed_frame && manifest.role != CapsuleRole::Shell => {
+            Err(_) if manifest_typed_frame && app_or_own_view => {
                 let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
                     continue;
                 };
@@ -859,27 +885,45 @@ mod tests {
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
         let dir = tempfile::tempdir().unwrap();
-        for path in [None, Some("documents.js")] {
-            let response = serve_browser_capsule_path(
-                dir.path(),
-                &axum::http::HeaderMap::new(),
-                "documents",
-                path,
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 1024)
-                    .await
-                    .unwrap(),
-                "web_projection_removed: documents"
-            );
+        write_test_wasm_browser_capsule(dir.path(), "home-cli", "Home CLI", "shell");
+        for app in NO_LONGER_A_PAGE {
+            // The page of an earlier version can still lie there.
+            let old = dir.path().join("capsules").join(app).join("browser");
+            fs::create_dir_all(&old).unwrap();
+            fs::write(old.join("index.html"), "an old page").unwrap();
+            let script = format!("{app}.js");
+            for path in [
+                None,
+                Some("index.html"),
+                Some("browser/index.html"),
+                Some(script.as_str()),
+            ] {
+                let response = serve_browser_capsule_path(
+                    dir.path(),
+                    &axum::http::HeaderMap::new(),
+                    app,
+                    path,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap(),
+                    format!("web_projection_removed: {app}")
+                );
+            }
+            let root = serve_browser_app_root(AxumPath(app.to_string())).await;
+            assert_eq!(root.status(), StatusCode::NOT_FOUND);
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../capsules")
+                .join(app);
+            assert!(!source.join("browser").exists());
+            let manifest = load_capsule_manifest(&source, app).unwrap();
+            assert!(manifest.is_component_capsule());
+            assert!(load_browser_capsule(&source, app).is_none());
+            assert_eq!(declared_content_icon_paths(&manifest).len(), 4);
         }
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        assert!(!source.join("browser").exists());
-        let manifest = load_capsule_manifest(&source, "documents").unwrap();
-        assert!(manifest.is_component_capsule());
-        assert!(load_browser_capsule(&source, "documents").is_none());
     }
 
     #[test]
@@ -1607,8 +1651,11 @@ mod tests {
             fs::write(saved.with_extension("tmp"), b"{}").unwrap();
             fs::rename(saved.with_extension("tmp"), saved).unwrap();
         });
+        let checks = || crate::setup::browser_admission_judgments_under(&home.data);
+        let before = checks();
         let during = page().await;
         assert!(state.exists(), "no save happened inside the check");
+        assert_eq!(checks(), before + 1, "a save made Home check the app again");
         let good = (StatusCode::OK, axum::body::Bytes::from(expected));
         // Without a save the page opens, so a refusal above is about the save.
         assert_eq!(page().await, good);
@@ -1618,6 +1665,96 @@ mod tests {
             "a save during the check refused the page"
         );
         assert_eq!(during, good);
+    }
+
+    /// Somebody writes to an input inside the first checks of one request. Home checks again from
+    /// the start, twice at most, and serves what the last check allowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_request_checks_again_after_a_change_inside_its_check() {
+        fn change_during(data: std::path::PathBuf, checks: usize) {
+            let home = data.clone();
+            crate::setup::during_next_browser_check(&home, move || {
+                fs::write(data.join("config.toml"), format!("# change {checks}\n")).unwrap();
+                if checks > 1 {
+                    change_during(data, checks - 1);
+                }
+            });
+        }
+        for (changed, status) in [
+            (1, StatusCode::OK),
+            (2, StatusCode::OK),
+            (3, StatusCode::NOT_FOUND),
+        ] {
+            let (home, _) = signed_browser_fixture(serde_json::json!([]));
+            let serve = || async {
+                let headers = test_request_headers();
+                let page =
+                    serve_browser_capsule_path(&home.data, &headers, "browser-fixture", None).await;
+                let served = page.status();
+                let body = axum::body::to_bytes(page.into_body(), 4096).await.unwrap();
+                (served, body.to_vec())
+            };
+            change_during(home.data.clone(), changed);
+            let (log, guard) = crate::setup::release_closure_tests::captured_warnings();
+            let (served, body) = serve().await;
+            drop(guard);
+            assert_eq!(served, status, "{changed} changes");
+            let refused = status != StatusCode::OK;
+            assert_eq!(body.is_empty(), refused);
+            assert_eq!(
+                crate::setup::browser_admission_judgments_under(&home.data),
+                if refused { 3 } else { changed + 1 },
+                "every attempt is a full check, and there are three at most"
+            );
+            let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.lines().count(), usize::from(refused), "{log}");
+            if refused {
+                assert!(
+                    log.contains(
+                        "the inputs of browser-fixture changed during the check. Reload the page."
+                    ),
+                    "{log}"
+                );
+                assert!(
+                    log.contains("config.toml") && !log.contains(home.data.to_str().unwrap()),
+                    "{log}"
+                );
+                assert_eq!(serve().await.0, StatusCode::OK);
+            }
+        }
+    }
+
+    /// A write after admission and before the file is read starts the whole check again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_request_checks_again_after_a_change_before_its_file_is_read() {
+        let (home, _) = signed_browser_fixture(serde_json::json!([]));
+        let data = home.data.clone();
+        crate::setup::during_next_browser_read(&home.data, move || {
+            fs::write(data.join("config.toml"), b"# after admission\n").unwrap();
+        });
+        let before = crate::setup::browser_admission_judgments_under(&home.data);
+        let page = serve_browser_capsule_path(
+            &home.data,
+            &test_request_headers(),
+            "browser-fixture",
+            None,
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(page.into_body(), 4096)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"<!doctype html>".as_slice()
+        );
+        assert_eq!(
+            crate::setup::browser_admission_judgments_under(&home.data),
+            before + 2,
+            "a change after admission starts the whole check again"
+        );
     }
 
     /// Asset reads of an unchanged signed app reuse its signed closure judgment.
@@ -2354,9 +2491,9 @@ mod tests {
     async fn trusted_shell_documents_allow_only_the_home_host_to_embed_them() {
         let data_dir = tempfile::tempdir().unwrap();
         write_test_wasm_browser_capsule(data_dir.path(), "home-gui", "Home GUI", "shell");
-        write_test_wasm_browser_capsule(data_dir.path(), "home-cli", "Home CLI", "shell");
 
-        for shell in ["home-gui", "home-cli"] {
+        {
+            let shell = "home-gui";
             let response =
                 serve_browser_capsule_path(data_dir.path(), &test_request_headers(), shell, None)
                     .await;
@@ -2384,15 +2521,15 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn home_cli_tls_document_allows_only_its_same_origin_input_socket() {
+    async fn shell_tls_document_allows_only_its_same_origin_socket() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_test_wasm_browser_capsule(data_dir.path(), "home-cli", "Home CLI", "shell");
+        write_test_wasm_browser_capsule(data_dir.path(), "home-gui", "Home GUI", "shell");
         let mut headers = test_request_headers();
         headers.insert("host", "home.example.test".parse().unwrap());
         headers.insert("origin", "https://home.example.test".parse().unwrap());
 
         let response =
-            serve_browser_capsule_path(data_dir.path(), &headers, "home-cli", None).await;
+            serve_browser_capsule_path(data_dir.path(), &headers, "home-gui", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let csp = response
             .headers()

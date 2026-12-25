@@ -84,6 +84,11 @@ test("System wallet sessions approve the exact Guest and Community choices befor
     await frame.waitForFunction(() => !document.querySelector('[data-presence-mode="while_open"]').disabled);
     assert.equal(writes.at(-1).token, undefined);
     assert.equal(await page.evaluate(() => window.approvals.length), 0, "passkey sessions keep their existing approval policy");
+    await frame.locator("#guest-registration").check({force:true});
+    await frame.waitForFunction(() => document.querySelector('[data-field="guest-registration-status"]').textContent === "Guest creation on.");
+    assert.equal(writes.at(-1).token, "exact-choice-approval");
+    assert.deepEqual(await page.evaluate(() => window.approvals.map(a => [a.operation,a.request])), [["auth.account.guest-registration",{enabled:true}]],
+      "letting more people in asks for the passkey in every session");
     assert.deepEqual(server.requestFailures, []);
   } finally { await browser.close(); await server.close(); }
 });

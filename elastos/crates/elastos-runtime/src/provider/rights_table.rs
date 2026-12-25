@@ -145,7 +145,7 @@ impl RuntimeProviderId {
     /// its Linux run already passed, so `readlink` stays off the chain row.
     ///
     /// `stat` and `lstat` are the x86_64 musl 1.2.5 forms of `statx` and
-    /// `newfstatat`, which these three helpers already allow. On x86_64,
+    /// `newfstatat`, which every helper with files already allows. On x86_64,
     /// `kstat.st_atime_sec` is `long` (the same width as `time_t`), so
     /// `fstatat` does not try `statx` first and `fstatat_kstat` issues
     /// `SYS_stat` or `SYS_lstat`. They let metadata and realpath see a path.
@@ -158,7 +158,7 @@ impl RuntimeProviderId {
     /// `munmap` lets musl `free` return an mmap group to the kernel. Without
     /// it a helper that stays up keeps every large allocation. The call
     /// unmaps only an address in this process. Both numbers exist on x86_64
-    /// and aarch64. Model also needs musl startup; DID and Wallet keep their grants.
+    /// and aarch64. Model also needs musl startup; DID and Wallet get neither.
     ///
     /// The worker's Wasmtime ticker and its v2 stop grace sleep with
     /// `clock_nanosleep(CLOCK_MONOTONIC, 0)`. That call is not in this list.
@@ -171,7 +171,7 @@ impl RuntimeProviderId {
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
             Self::Model => "set_tid_address stat lstat",
-            Self::Did | Self::BundleProvider | Self::Wallet => "",
+            Self::Did | Self::BundleProvider | Self::Wallet => "stat lstat",
         }
     }
 }

@@ -8,6 +8,8 @@ answer grows, this test looks at the two live programs, the engine and the model
   scripts/installed-engine-box.py lists what is asked of each program on each system.
 First the model provider's manifest on disk is changed after the release was signed, to one that allows a little more. Home
 must refuse to start that provider and say why. Then the change is undone, and the same Home offers the model.
+On a Mac the engine is then left alone until Home lets it go and keeps its compiled graphics code. Each later start
+may have exactly one private folder with a copy of it, and one name for that folder, and nothing else more than before.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
@@ -214,6 +216,9 @@ with Case("SEC-CON-1") as case:
             # The look that found no provider before does find it now.
             assert workers(home, "model-provider"), "Home offers the model, but no model provider is seen"
             seen = [box.answer(owner, engine, provider)]
+            if sys.platform == "darwin":
+                # The next starts use kept graphics code, each its own copy.
+                seen += [box.kept_graphics(owner, engine, provider), box.answer(owner, engine, provider)]
             # The second start also asks the model provider for timings, as the installed journey in CI does.
             owner.extra = {box.TIMING: "1"}
             seen.append(box.kill_and_recover(owner, engine, provider))

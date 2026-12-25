@@ -1,62 +1,62 @@
 """Path 11: developer tools (CC-1, CC-2). The shared runner of the installed-program table starts this file and brings
-`v3home`, the installed Home; app_journey.py beside it runs on its own."""
-import contextlib
+`v3home`, the installed Home; app_journey.py beside it runs on its own.
+
+CC-1 goes twice through the developer's commands: beside an installed Home, where the new app is also installed and used,
+and on a clean machine (clean_machine.py), where the ten minutes count from an empty crate cache."""
 import json
 import os
-import shutil
 import subprocess
-import tempfile
+import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import app_journey
-from v3home import ROOT, Case, NoResult, NotConnected, Outside, said
+import clean_machine
+import sealed_builder
+from sealed_builder import ours
+from v3home import ROOT, Case, NoResult, NotConnected, Outside
 
 ROOM = 2 * 1024 ** 3
 
 
 def builder(pin, folder):
-    """Ask this machine whether it can run the pinned amd64 builder now, with a folder of ours in it as the build has
-    them. If not, that is no word about the program."""
-    image, engine = pin["builder_image"], shutil.which("docker") or shutil.which("podman")  # the order elastos uses
-    if not engine or subprocess.run([engine, "image", "inspect", image], capture_output=True).returncode:
-        raise Outside("tool", f"this machine needs docker or podman with {image} already fetched")
-    # rustc and not `true`: under QEMU small programs ran and only the compiler crashed.
-    trial, shared = f"v3-cc2-trial-{os.getpid()}", Path(tempfile.mkdtemp(prefix="builder-", dir=folder))
-    (shared / "question").write_text(shared.name)
-    rootless = Path(engine).name == "podman" and os.getuid() != 0  # as elastos decides it (hermetic.rs)
-    try:
-        tried = subprocess.run([engine, "run", "--rm", "--name", trial, "--pull=never", "--platform=linux/amd64",
-                                "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                                *(["--userns=keep-id"] if rootless else []), "--user", f"{os.getuid()}:{os.getgid()}",
-                                "--tmpfs", "/tmp:rw,nosuid", "-e", "HOME=/tmp/home", "-v", f"{shared}:/target:rw",
-                                image, "sh", "-c",
-                                "rustc -vV && cat /target/question > /target/answer"],
-                               capture_output=True, text=True, timeout=300)
-    finally:  # a container that hangs outlives the command that started it
-        subprocess.run([engine, "rm", "--force", trial], capture_output=True, timeout=60)
-    if tried.returncode or "host: x86_64-unknown-linux-gnu" not in tried.stdout:
-        raise Outside("tool", f"this machine cannot run the amd64 builder: {said(tried.stderr or tried.stdout)}")
-    answer = shared / "answer"
-    if not answer.is_file() or answer.read_text() != shared.name:
-        raise NoResult("the builder cannot read and write a folder of this machine")
-    # The build also reads this machine's own copy of the wasm32 library, and it needs some room.
-    rustup = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
-    if not list(rustup.glob(f"toolchains/{pin['rust_channel']}-*/lib/rustlib/wasm32-unknown-unknown")):
-        raise Outside("tool", f"this machine needs the wasm32-unknown-unknown target of Rust {pin['rust_channel']}")
-    if shutil.disk_usage(os.environ["V3_WORK"]).free < ROOM:
-        raise NoResult("this machine has under 2 GB of free disk space")
+    sealed_builder.ask(pin, folder, ROOM)
 
 
-@contextlib.contextmanager
-def ours():
-    """The machine was asked before. Whatever goes wrong from here on counts as the program's fault: a wrong FAIL costs
-    a repeat, a wrong NO RESULT hides a fault."""
+def crates_io():
+    """A new developer's first build fetches its crates from the public registry. A registry that is down says nothing
+    about the program."""
+    for address in ("https://index.crates.io/config.json", "https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate"):
+        try:
+            request = urllib.request.Request(address, headers={"User-Agent": "v3-acceptance"})
+            with urllib.request.urlopen(request, timeout=30) as answer:
+                answer.read()
+        except OSError as error:
+            raise Outside("service", f"not proven: {address} gives no answer: {error}") from error
+
+
+def on_a_clean_machine(home):
+    """The same commands where nothing of ours is but an installed release, which nobody starts: (seconds from an empty
+    folder to the end, whether a browser looked at the preview). The clock runs from before the first file is there."""
+    seen, real = [], Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
+    away = (ROOT, Path(__file__), Path(os.environ["V3_BIN"]), home.folder, Path(home.env["CARGO_HOME"]) / "registry",
+            real / ("Library/Application Support/elastos" if sys.platform == "darwin" else ".local/share/elastos"))
+
+    def clean(folder):
+        machine = clean_machine.CleanMachine(folder, away)
+        return machine, machine.environment(home.env["RUSTUP_TOOLCHAIN"])
+
+    def journey(program, folder, data):
+        app_journey.whole(program, folder, data, lambda project, signed: seen.append(app_journey.in_browser(
+            program, project, signed, ROOT / "scripts/app-preview-browser.mjs")))
+    crates_io()
     try:
-        yield
-    except Exception as error:  # noqa: BLE001 - also an answer that is none, or a build that never ends
-        why = said(getattr(error, "stderr", None) or error)
-        raise AssertionError(f"{why} (if this computer lost its builder in the middle, repeat the run)") from error
+        took = app_journey.with_new_developer(journey, place=os.environ["V3_WORK"], clean=clean, used=home.record)
+    except AssertionError:
+        crates_io()  # when the registry went away in the middle, nobody can say whose fault it is
+        raise
+    return took, seen == [True]
 
 
 with Case("CC-1", "CC-2") as case:
@@ -97,13 +97,15 @@ with Case("CC-1", "CC-2") as case:
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
         tried = app_journey.record_refusal(program, project, home.data)
-        if not seen:
+        alone, seen_alone = on_a_clean_machine(home)
+        if not (seen and seen_alone):
             raise NoResult("this machine has no browser for tests, so nobody looked at the preview's page")
         if not tried:
             raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
                                "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
-        proven(f"with only the installed program, a new app was created, built, signed, previewed, seen in a browser, "
-               f"installed and used in {took:.0f} s; the preview refused an unsigned app, a changed app, another "
+        proven(f"on a clean machine, with only an installed release and Rust, a new app was created, built "
+               f"from an empty crate cache, signed, previewed, seen in a browser and changed in {alone:.0f} s; beside an "
+               f"installed Home the same, installed and used, took {took:.0f} s; the preview refused an unsigned app, a changed app, another "
                "person's app and an app with a changed record")
 
     with case.check("CC-2") as proven:

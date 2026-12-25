@@ -9865,7 +9865,7 @@ fn validate_runtime_invocation_fields(
     Ok(())
 }
 
-fn import_exact_payload_bytes(request: &Value) -> Result<Vec<u8>, ProviderError> {
+pub(crate) fn import_exact_payload_bytes(request: &Value) -> Result<Vec<u8>, ProviderError> {
     let bytes = if let Some(data) = request.get("data").and_then(|value| value.as_str()) {
         base64::engine::general_purpose::STANDARD
             .decode(data)

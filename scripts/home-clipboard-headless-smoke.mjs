@@ -274,12 +274,12 @@ const server = createServer((req, res) => {
       send(res, 200, "text/html; charset=utf-8", childDocument());
       return;
     }
-    if (url.pathname === "/home-clipboard-host.js") {
+    if (["/home-clipboard-host.js", "/home-top-question.js"].includes(url.pathname)) {
       send(
         res,
         200,
         "text/javascript; charset=utf-8",
-        readFileSync(join(homeRoot, "home-clipboard-host.js")),
+        readFileSync(join(homeRoot, url.pathname.slice(1))),
       );
       return;
     }

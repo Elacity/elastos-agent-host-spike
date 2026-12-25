@@ -410,24 +410,74 @@ pub fn save_nickname_with_storage_key(
     }
     let encrypted = encrypt_data(storage_key, nickname.as_bytes())?;
 
-    // Through the open file, so the bytes never sit under wider bits and a
-    // confined provider needs fchmod on its own file, not a path-based fchmodat.
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        // `mode` applies only when the file is created, and an older file may be wider.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        file.write_all(&encrypted)?;
-    }
+    // Private from the start, and whole or as it was after a power cut.
+    replace_private(&path, &encrypted)?;
 
     Ok(())
+}
+
+/// A second file gets the bytes and the disk has them before it takes the name.
+/// `did-provider` calls this in its sandbox, which allows only this rename.
+#[cfg(unix)]
+fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // A rename would put the file in the place of a link. Whoever set that link
+    // meant another file, so this refuses, as an open in the sandbox does.
+    match std::fs::symlink_metadata(path) {
+        Ok(present) if present.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(std::io::Error::other("the nickname is not a regular file")),
+        Err(error) => return Err(error),
+    }
+    let second = path.with_file_name(format!(".nickname-{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&second)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rename_over(&second, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&second);
+        return written;
+    }
+    match path.parent() {
+        Some(folder) => std::fs::File::open(folder)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let renamed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            0,
+        )
+    };
+    if renamed == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 #[cfg(not(unix))]
@@ -1390,6 +1440,63 @@ mod tests {
             "same device_key must produce same signing key"
         );
         assert_eq!(did1, did2, "same device_key must produce same DID");
+    }
+
+    /// A link stays, and so does the file behind it. A place that cannot be
+    /// looked at is no free place.
+    #[cfg(unix)]
+    #[test]
+    fn a_nickname_never_takes_the_place_of_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        save_nickname(dir.path(), "first").unwrap();
+        let path = nickname_path(dir.path());
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"another file").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let error = save_nickname(dir.path(), "second").unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(path.is_symlink());
+        assert_eq!(std::fs::read(&other).unwrap(), b"another file");
+        let folder = path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+
+        // A second file would move the folder's time, even when it is gone again.
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        let opened = std::fs::File::open(folder).unwrap();
+        opened.set_modified(long_ago).unwrap();
+        let too_long = folder.join("n".repeat(300));
+        let error = replace_private(&too_long, b"x").unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(folder.metadata().unwrap().modified().unwrap(), long_ago);
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
+
+    /// Who has the old file open still reads all of it, so a stop can never
+    /// leave a part. Nothing is left beside it, and wide rights do not stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_nickname_takes_the_place_of_a_whole_old_one() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save_nickname(dir.path(), "first").unwrap();
+        let path = nickname_path(dir.path());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        save_nickname(dir.path(), "second").unwrap();
+        let mut read = Vec::new();
+        held.read_to_end(&mut read).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(
+            load_nickname(dir.path()).unwrap().as_deref(),
+            Some("second")
+        );
+        let folder = path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[cfg(unix)]

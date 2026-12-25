@@ -1143,9 +1143,9 @@ fn swarm_port_free(port: u16) -> Result<(), String> {
         .map_err(|error| format!("The public IPFS swarm port {port} is in use ({error})"))
 }
 
-/// Reads Kubo's stderr to its end on a thread, so an online daemon never
+/// Reads Kubo's stderr to its end on a thread, so a running daemon never
 /// blocks on a full pipe. The last bytes are kept for a startup error.
-fn drain_stderr(
+pub(super) fn drain_stderr(
     stderr: Option<std::process::ChildStderr>,
 ) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
     let tail = Arc::new(Mutex::new(Vec::new()));
@@ -1156,7 +1156,7 @@ fn drain_stderr(
             let mut reader = io::BufReader::new(stderr);
             let mut line = Vec::new();
             while matches!(reader.read_until(b'\n', &mut line), Ok(count) if count > 0) {
-                tracing::debug!(line = %String::from_utf8_lossy(&line).trim_end(), "public Kubo");
+                tracing::debug!(line = %String::from_utf8_lossy(&line).trim_end(), "Kubo");
                 if let Ok(mut tail) = kept.lock() {
                     tail.extend_from_slice(&line);
                     let excess = tail.len().saturating_sub(MAX_STDERR_TAIL);

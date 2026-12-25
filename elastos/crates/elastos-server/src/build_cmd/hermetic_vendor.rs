@@ -470,6 +470,7 @@ mod tests {
         }
 
         elastos_server::init::init_bus2_capsule("hello").unwrap();
+        crate::build_cmd::pin_whole(Path::new("hello"));
         fs::write(
             "hello/Cargo.toml",
             r#"[package]

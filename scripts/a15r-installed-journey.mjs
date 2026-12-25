@@ -143,7 +143,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function call(method, urlPath, token, body) {
+async function call(method, urlPath, token, body, approval) {
   const capsule = urlPath.startsWith("/api/apps/system/") || urlPath.startsWith("/api/apps/inbox/") || urlPath.startsWith("/api/provider/");
   const headers = capsule
     ? { origin: "null" }
@@ -153,6 +153,7 @@ async function call(method, urlPath, token, body) {
         referer: pageOrigin + "/home/",
       };
   if (token) headers["x-elastos-home-token"] = token;
+  if (approval) headers["x-elastos-step-up-token"] = approval;
   let payload;
   if (body !== undefined) {
     headers["content-type"] = "application/json";
@@ -329,6 +330,12 @@ async function stepUp(appToken, operation, request) {
     throw new Error(`step-up complete ${done.status} ${done.text.slice(0, 300)}`);
   }
   return done.json.step_up_token;
+}
+
+async function letGuestsIn(appToken) {
+  const change = { enabled: true };
+  const approval = await stepUp(appToken, "auth.account.guest-registration", change);
+  return call("POST", "/api/apps/system/access/guest-registration", appToken, change, approval);
 }
 
 async function turnAgentsOn(appToken) {
@@ -1670,9 +1677,7 @@ async function main() {
     halt("u3_agents_enabled", { status: enabled.status, body: enabled.text.slice(0, 300) });
   }
   pass("u3_agents_enabled");
-  const guestRegistration = await call(
-    "POST", "/api/apps/system/access/guest-registration", state.systemToken, { enabled: true },
-  );
+  const guestRegistration = await letGuestsIn(state.systemToken);
   if (guestRegistration.status !== 200) {
     halt("u3_guest_refused", "guest registration was not enabled: " + guestRegistration.text.slice(0, 240));
   }
@@ -3200,9 +3205,7 @@ async function runU3Create() {
   });
   pass("u3_agent_activated", { agent: createdId, active: true, session_id: false });
 
-  const guestRegistration = await call(
-    "POST", "/api/apps/system/access/guest-registration", state.systemToken, { enabled: true },
-  );
+  const guestRegistration = await letGuestsIn(state.systemToken);
   if (guestRegistration.status !== 200) {
     halt("u3_non_owner_refused", "guest registration was not enabled: " + guestRegistration.text.slice(0, 240));
   }

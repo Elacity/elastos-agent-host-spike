@@ -64,6 +64,7 @@ fn small_store(authority: &RuntimeWalletAuthority) -> RuntimeTransactionEffectSt
         schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
         principal_id: PERSON.to_string(),
         effects: vec![effect],
+        maybe_sent: Default::default(),
     }
 }
 

@@ -130,9 +130,12 @@ function audit(args) {
   const shellCore = read("capsules/home/browser/shell-core.js");
   const homeGuiCore = read("capsules/home-gui/browser/shell-core.js");
   const homeGui = read("capsules/home-gui/browser/home-gui.js");
-  const homeCli = read("capsules/home-cli/browser/home-cli.js");
-  const homeCliIndex = read("capsules/home-cli/browser/index.html");
-  const homeCliStyle = read("capsules/home-cli/browser/style.css");
+  const terminalView = read("capsules/home-cli/src/view/lib.rs");
+  const terminalManifest = readJson("capsules/home-cli/capsule.json");
+  const viewFrame = read("capsules/home/browser/home-view-frame.js");
+  const viewFrameTests = read("capsules/home/browser/home-view-frame.test.mjs");
+  const viewGatewayTests = read("elastos/crates/elastos-server/src/api/gateway_tests/home_view.rs");
+  const terminalAcceptance = read("scripts/v3-acceptance/path-19-wallet-browser-games-and-views.py");
   const homeCliRust = [
     "main.rs",
     "runtime_io.rs",
@@ -142,7 +145,7 @@ function audit(args) {
     "view_models.rs",
   ].map((file) => read(`capsules/home-cli/src/${file}`)).join("\n");
   const homeGuiManifest = read("capsules/home-gui/capsule.json");
-  const commandContract = readJson("capsules/home-cli/browser/commands.json");
+  const commandContract = readJson("capsules/home-cli/src/commands.json");
   const contractDoc = read("docs/HOME_SHELL_HOST_CONTRACT.md");
   const espDoc = read("docs/ESP_V0.md");
   const bridgeSmoke = read("scripts/home-shell-bridge-smoke.mjs");
@@ -153,18 +156,17 @@ function audit(args) {
   const switchbackSmoke = read("scripts/home-shell-switchback-recovery-smoke.mjs");
   const systemSwitchSmoke = read("scripts/home-shell-system-switch-smoke.mjs");
   const regressionSmoke = read("scripts/home-shell-regression-smoke.mjs");
-  const cliSmoke = read("scripts/home-cli-browser-smoke.mjs");
   const virtualAuthSmoke = read("scripts/home-passkey-virtual-auth-smoke.mjs");
-  const gatewayHomeTerminal = read("elastos/crates/elastos-server/src/api/gateway_home_terminal.rs");
   const gatewayHomeTests = read("elastos/crates/elastos-server/src/api/gateway_tests/home_system.rs");
   const catalogReadModel = read("elastos/crates/elastos-server/src/api/gateway_capsule_catalog/read_model.rs");
   const shellPicker = read("elastos/esp/shell_picker.ts");
   const manual = manualUxResult(args.manualUx);
 
+  // Terminal is a sealed app without a right: it asks for none, and its code calls nothing.
   const noDirectHomeCliAuthority =
-    !/\/api\/provider\/|\/api\/apps\/system|dispatch_approved|ProviderRegistry|localStorage|sessionStorage|indexedDB|window\.ethereum|personal_sign|eth_requestAccounts/.test(
-      homeCli,
-  );
+    terminalManifest.execution === "component" &&
+    ["asks", "capabilities", "authority", "providers", "access"].every((key) => terminalManifest[key] === undefined) &&
+    !/request_grant|read_bytes|run_part|elastos:\/\/|localhost:\/\/|\/api\//.test(terminalView);
   const retiredHomeActiveStateLiteral = ['"active": "', 'home"'].join("");
   const retiredHomeGuiOldIdentifier = ["HOME_GUI", "LEGACY"].join("_");
   const retiredHomeAliasExpression = ['name === "', 'home"'].join("");
@@ -299,13 +301,12 @@ function audit(args) {
         homeCliRust.includes("fn print_cli_debug(") &&
         !homeCliRust.includes("UiKey::Browser") &&
         !homeCliRust.includes("b opens Browser") &&
-        cliSmoke.includes("home-cli did not autostart an xterm terminal") &&
-        cliSmoke.includes("home-cli terminal exit did not reattach the root shell terminal") &&
-        cliSmoke.includes("home-cli terminal host intent did not request an explicit GUI shell transition"),
+        terminalAcceptance.includes("def terminal(home, owner, guest):") &&
+        terminalAcceptance.includes('OPEN + "system" in buttons(screen)'),
       [
-        "capsules/home-cli/browser/commands.json",
+        "capsules/home-cli/src/commands.json",
         "capsules/home-cli/src/main.rs and included responsibility files",
-        "scripts/home-cli-browser-smoke.mjs",
+        "scripts/v3-acceptance/path-19-wallet-browser-games-and-views.py",
       ],
       "Add missing CLI commands or snapshot facts.",
     ),
@@ -348,20 +349,19 @@ function audit(args) {
       "runtime_carrier_alignment",
       "Capsule-to-capsule operations are signed Home/Runtime/Carrier/provider intents, not DOM hacks, provider bypasses, or ambient same-origin authority.",
       noDirectHomeCliAuthority &&
-        homeCli.includes("elastos.home.terminal-host-intent/v1") &&
-        homeCli.includes('"home:switch-shell-and-open-target"') &&
-        !homeCli.includes('"/api/capsules/interfaces/invoke"') &&
+        viewFrame.includes("export function homeViewWish(action)") &&
+        viewFrameTests.includes("Home acts on a button of the view only after the Runtime took the press") &&
         homeCliRust.includes("fn write_invoke_intent(") &&
         bridgeSmoke.includes("wrong-token") &&
         bridgeSmoke.includes("http://evil.invalid") &&
         bridgeSmoke.includes("Home CLI did not receive the same Runtime-scoped launch result as Home GUI") &&
-        cliSmoke.includes("home-cli called provider routes directly") &&
+        viewGatewayTests.includes("home_starts_its_sealed_view_with_words_that_only_home_can_choose") &&
         includesNormalized(contractDoc, "Every message must come from the active shell frame, its opaque origin, and its current launch token") &&
         includesNormalized(contractDoc, "Apps post directly to the top-level Home host"),
       [
-        "capsules/home-cli/browser/home-cli.js",
+        "capsules/home-cli/src/view/lib.rs",
+        "capsules/home/browser/home-view-frame.js",
         "scripts/home-shell-bridge-smoke.mjs",
-        "scripts/home-cli-browser-smoke.mjs",
         "docs/HOME_SHELL_HOST_CONTRACT.md",
       ],
       "Remove direct provider/System/browser storage authority from shell code.",
@@ -438,77 +438,27 @@ function audit(args) {
       [
         "docs/HOME_SHELL_HOST_CONTRACT.md",
         "docs/ESP_V0.md",
-        "capsules/home-cli/browser/commands.json",
+        "capsules/home-cli/src/commands.json",
         "capsules/home/browser/index.html",
       ],
       "Remove user-visible stale Esp Shell names and keep docs direct.",
     ),
     criterion(
-      "runtime_owned_pty_terminal_ux",
-      "The web terminal autostarts an xterm-rendered Runtime-owned PTY session without rendering the old browser command form.",
-      commandContract.terminal?.transport === "runtime_pty_stream" &&
-        commandContract.terminal?.pty?.includes("Runtime-owned PTY") &&
-        commandContract.terminal?.xterm?.includes("autostarted") &&
-        commandContract.terminal?.xterm?.includes("start/events/input/resize/close") &&
-        homeCliIndex.includes('id="xterm-terminal"') &&
-        !homeCliIndex.includes('id="command-input"') &&
-        !homeCliIndex.includes('id="terminal-toggle"') &&
-        !homeCliIndex.includes('class="quick-grid"') &&
-        !homeCliIndex.includes("data-command=") &&
-        homeCli.includes("async function attachXtermTerminal") &&
-        homeCli.includes("loadXtermModule") &&
-        homeCli.includes("await startRuntimeTerminal()") &&
-        homeCli.includes("setRuntimeTerminalMode(true)") &&
-        homeCli.includes("async function resizeRuntimeTerminal") &&
-        homeCliStyle.includes("#xterm-terminal") &&
-        homeCliStyle.includes('body[data-runtime-terminal="attached"] #xterm-terminal') &&
-        !homeCliStyle.includes(".quick-grid") &&
-        !homeCliStyle.includes(".command-row") &&
-        !homeCli.includes("Browser terminal contract") &&
-        !homeCli.includes("function runCommand") &&
-        !homeCli.includes("#command-input") &&
-        !homeCli.includes("COMMAND_CONTRACT_URL") &&
-        homeCli.includes("async function startRuntimeTerminal()") &&
-        cliSmoke.includes("home-cli did not autostart an xterm terminal") &&
-        cliSmoke.includes("home-cli terminal event stream did not use a scoped stream ticket") &&
-        cliSmoke.includes("home-cli terminal resize did not carry its launch token") &&
-        cliSmoke.includes("home-cli terminal exit did not reattach the root shell terminal") &&
-        includesNormalized(contractDoc, "`home-cli` owns the Runtime-owned PTY terminal and TUI projections") &&
-        contractDoc.includes("start/events/input/resize/close routes"),
+      "sealed_terminal_view",
+      "Terminal is a sealed app that Home draws, and no page starts a program on this computer.",
+      noDirectHomeCliAuthority &&
+        !commandContract.terminal?.transport?.includes("pty") &&
+        homeIndex.includes('id="home-view-frame"') &&
+        gatewayHomeTests.includes("async fn no_page_starts_a_program_on_this_computer()") &&
+        viewGatewayTests.includes("a_view_is_one_of_homes_own_and_an_old_page_of_it_is_none") &&
+        includesNormalized(contractDoc, "A sealed view holds no right"),
       [
-        "capsules/home-cli/browser/commands.json",
-        "capsules/home-cli/browser/home-cli.js",
-        "scripts/home-cli-browser-smoke.mjs",
+        "capsules/home-cli/capsule.json",
+        "capsules/home-cli/src/view/lib.rs",
+        "elastos/crates/elastos-server/src/api/gateway_tests/home_view.rs",
         "docs/HOME_SHELL_HOST_CONTRACT.md",
       ],
-      "Keep improving command UX while preserving the Runtime-owned stream boundary.",
-    ),
-    criterion(
-      "runtime_pty_stream_terminal",
-      "A Runtime-owned PTY terminal is attached through explicit start/events/input/resize/close routes and launch-token gates.",
-      gatewayHomeTerminal.includes('"elastos.home-cli.terminal-contract/v1"') &&
-        gatewayHomeTerminal.includes("open_home_terminal_pty") &&
-        gatewayHomeTerminal.includes("libc::openpty") &&
-        gatewayHomeTerminal.includes("HOME_TERMINAL_INPUT_MAX_BYTES") &&
-        gatewayHomeTerminal.includes("HOME_TERMINAL_RESIZE_SCHEMA") &&
-        gatewayHomeTerminal.includes("input_ticket") &&
-        gatewayHomeTerminal.includes("home_cli_terminal_input_socket") &&
-        gatewayHomeTerminal.includes("home_cli_terminal_events") &&
-        gatewayHomeTerminal.includes("home_cli_terminal_resize") &&
-        gatewayHomeTerminal.includes("stream_ticket") &&
-        gatewayHomeTests.includes("test_home_cli_terminal_stream_requires_cli_launch_token") &&
-        gatewayHomeTests.includes("elastos.home-cli.terminal-resize/v1") &&
-        cliSmoke.includes("home-cli terminal exit did not reattach the root shell terminal") &&
-        cliSmoke.includes("home-cli terminal input did not use its scoped Runtime WebSocket ticket") &&
-        homeCli.includes("connectRuntimeTerminalInputSocket") &&
-        homeCli.includes('eventsUrl.includes("home_token=")'),
-      [
-        "elastos/crates/elastos-server/src/api/gateway_home_terminal.rs",
-        "elastos/crates/elastos-server/src/api/gateway_tests/home_system.rs",
-        "capsules/home-cli/browser/home-cli.js",
-        "scripts/home-cli-browser-smoke.mjs",
-      ],
-      "Keep this honest: xterm renders a Runtime-owned PTY; the capsule never receives host process authority.",
+      "Keep Terminal without a right of its own; Home's page does what a person presses.",
     ),
   ];
 
@@ -523,8 +473,7 @@ function audit(args) {
     "required_machine_tests",
     "operator_browser_ux_manual",
     "docs_and_stale_esp_cleanup",
-    "runtime_owned_pty_terminal_ux",
-    "runtime_pty_stream_terminal",
+    "sealed_terminal_view",
   ];
   const ok = completionCriteria.every((id) => criteriaOk(criteria, id));
   const failing = criteria.filter((item) => !item.ok).map((item) => item.id);

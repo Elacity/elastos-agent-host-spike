@@ -165,7 +165,8 @@ the version by the contract change (see Meaning) and update the changelog first;
 [`scripts/check-versioning.sh`](../scripts/check-versioning.sh).
 
 A new model catalogue is produced, signed and pinned before release preparation, with the same key.
-`components.json` carries no `model_catalog` until then: the release refuses a pin without `model-catalog.json`.
+The release refuses a pin without `model-catalog.json`, and a source whose `components.json` pins no model catalogue
+or no Community network, because people have both from earlier releases.
 (1) Prepare the pinned Kubo with `scripts/seed-kubo-cache.sh CACHE KUBO_DATA PLATFORM`. For each model, run
 `node scripts/ci-model-package.mjs produce FIXTURE OUT DID KUBO_DATA` with its pinned fixture (`scripts/pinned-smollm2-fixture.json`,
 `scripts/pinned-qwen2.5-1.5b-fixture.json`, `scripts/pinned-qwen3.5-9b-fixture.json`); it downloads and checks the pinned weights, builds `OUT/package`, prints its CID and
@@ -184,7 +185,7 @@ The Community network travels the same way. The custodian signs its initial prof
 which writes `collaboration-network-release-v1.json` and `collaboration-network-release-pin-v1.json`. Put the first at the
 repository root and merge the second's `collaboration_network` object into `components.json` through a reviewed pull request,
 then build the package. At prepare, set `RELEASE_COMMUNITY_DIR` to that signed output directory (canonical, owner-only, those
-two files only). Without it the release names no network, and prepare refuses a source that pins one.
+two files only). Without it prepare refuses, because the source pins the network.
 
 Before preparing a release, the operator creates an approval file in a protected
 directory outside the candidate inputs and `RELEASE_WORK`. Set `RELEASE_APPROVAL`
@@ -484,6 +485,12 @@ before executing it. For recovery of an older macOS release, Runtime checks
 and uses the installed executable so the older release sees its installed
 path and mode.
 
+macOS makes a check of its own when it first sees a program file, and its
+service for that crashes when the file goes away meanwhile. Then no new program
+starts on this Mac for up to 20 minutes. Runtime removes a private copy with
+the program that ran from it, so it asks macOS for that check before the start
+(`elastos_common::first_check`). A start waits for it for at most 30 seconds.
+
 The digest check confirms the bytes that Runtime read. It does not make
 those bytes immutable. On Linux and macOS, another process with the same UID
 can change the bytes that exec reads after the check. Verified starts do not
@@ -497,10 +504,13 @@ newer good one.
 
 1. **Announce.** Post one comment on the release issue (#93) naming the bad
    version, its head CID, what goes wrong, and the last good version with its
-   head CID. Tell affected users to stay on or return to the last good version
-   until the replacement arrives.
-2. **Publish N+2 from the last good source.** If version N is bad, its paired
-   N+1 was built in the same run from the same source, so it is bad too. Run the
+   head CID. Tell people who have not installed the bad version to stay on the
+   last good one. Name a return to it only where step 4 allows one.
+2. **Publish N+2 from the last good source with signed app records.** A Home on
+   3.0 or later refuses a release without them, also as a normal update. If N is
+   3.0.0, follow [the plan for it](#if-300-is-the-bad-release). If version N is
+   bad, its paired N+1 was built in the same run from the same source, so it is
+   bad too. Run the
    [publishing steps](#publishing-a-release) with N+2 as the install version and
    the last good source commit, or a `develop` commit that reverts the bad change,
    as the source. Its changelog says it replaces N and why. In step 5, pin N+2.
@@ -511,14 +521,37 @@ newer good one.
    already restored its previous release. A Home that runs N but works badly can
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
-   [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Undo can restore a release that predates v2 capsule records. The current
-   Runtime verifies the signed head and release, the target platform and
+   [Undo an update](INSTALL.md#undo-an-update)), when that release has signed app
+   records. It then updates to N+2 normally. 3.0.0 is the first release with
+   them: from 3.0 or later, Undo to 2.0.2 or older is refused and changes
+   nothing. The current Runtime
+   verifies the signed head and release, the target platform and
    version, and the artifact digests before it commits the rollback. When you
    start the restored Runtime, it applies its own capsule admission rules.
    The current Runtime still requires v2 pins for a capsule launch or a
    restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
+
+### If 3.0.0 is the bad release
+
+There is no earlier release that a Home on 3.0.0 can go back to, so the way out
+is forward:
+
+1. **Homes on 2.0.2 or older** stay there. Publishing the repair moves the head,
+   and they then go straight to the repair.
+2. **Homes where 3.0.0 did not start** have 2.0.2 back already.
+3. **Homes on 3.0.0** keep their data where it is and wait for the repair. Do not
+   tell anyone to use Undo. A person who
+   [copied the data before the update](INSTALL.md#before-you-update-to-30) can
+   put that copy back; what they did since then is not in it.
+4. **The repair** is a higher 3.0 version. Build it from the 3.0.0 source with the
+   bad change repaired or reverted, never from 2.x source: it must read the data
+   that 3.0.0 wrote and carry signed app records. Its number is also above the
+   paired N+1, which has the same fault.
+5. **Before the head moves,** update one Home from 3.0.0 to the repair and one
+   from 2.0.2 to the repair, each with data from before the update. If System
+   does not open on 3.0.0, `elastos update` in a terminal installs the repair;
+   test that way too, and name it in the announcement.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.
 Only the head moves, so no Home is offered N again. N stays fetchable by its

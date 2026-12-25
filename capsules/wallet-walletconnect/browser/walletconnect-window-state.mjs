@@ -51,6 +51,7 @@ export function windowPresentation(state, nowSeconds) {
   else if (permission === 'requested') stage = pending ? request ? 'request-internet-pending' : 'internet-pending' : request ? 'request-internet-off' : 'internet-off';
   else if (permission === 'refused' || permission === 'revoked' && !request) stage = 'internet-refused';
   else if (permission === 'revoked' && connection) stage = request ? 'request-internet-off' : 'internet-off';
+  else if (state.updateFinishing) stage = 'update-finishing';
   else if (qrData) stage = 'qr-shown';
   else if (busy) {stage = state.checking ? 'checking-response' : phase === 'ownership' ? 'link-wait' : phase === 'signature' ? 'request-phone' : phase === 'transaction' ? 'transaction-phone' : phase === 'disconnecting' ? 'disconnecting' : state.action?.kind === 'approve' ? 'preparing-request' : phase === 'confirming' || state.action?.fresh === false ? 'preparing-connection' : 'preparing-qr';}
   else if (!sent && request?.status === 'pending' && request.expires_at <= nowSeconds) stage='request-expired';
@@ -93,7 +94,7 @@ export function windowPresentation(state, nowSeconds) {
   const supportedActions=[...baseActions].filter(action=> (!unresolvedPayment || !['connect','start-over','finish','send-message','send-request','add-account','back-to-connection','view-requests','select-request'].includes(action)) && (!['finish','send-message'].includes(action) || session?.address && isWalletConnectNetwork(session.chain)));
   return {input:{walletResult,window:'walletconnect',stage,account,waitSeconds,qrData:qrData || undefined,homeOrigin:state.homeOrigin,
     localSafety,linkedConnection:Boolean(session),compact:false,targetNetwork:networkLabel(request?.chain_namespace),supportedActions,
-    connectionNotice,currentSelection,transactionHash,localReturn:!unresolvedPayment&&!expired&&!state.loading&&!['home-read-unavailable','guest-access'].includes(stage)&&!['linked','disconnected','saved-unlinked','account-changed','account-unavailable-unknown','network-unsupported','wallet-removed','connection-expired','internet-off','internet-refused','internet-clearing','nothing-saved','internet-ready'].includes(stage),showNextRequests:true},request,otherRequests:requests.filter(row => row.request_id !== request?.request_id)};
+    connectionNotice,currentSelection,transactionHash,localReturn:!unresolvedPayment&&!expired&&!state.loading&&!['home-read-unavailable','guest-access'].includes(stage)&&!['linked','disconnected','saved-unlinked','account-changed','account-unavailable-unknown','network-unsupported','wallet-removed','connection-expired','internet-off','internet-refused','internet-clearing','nothing-saved','internet-ready','update-finishing'].includes(stage),showNextRequests:true},request,otherRequests:requests.filter(row => row.request_id !== request?.request_id)};
 }
 
 export function errorStage(error, action, phase) {

@@ -314,8 +314,13 @@ fn cited_message(
                     contact.remote_presence_device_did().to_string(),
                 )
             });
+        let sender_display_name = cited_community_sender_name(
+            row.sender_display_name,
+            &row.sender_profile_did,
+            contacts.removed(),
+        );
         return Ok(CitedMessage {
-            sender_display_name: row.sender_display_name,
+            sender_display_name,
             contact,
             body: row.body,
         });
@@ -341,10 +346,13 @@ fn cited_message(
         .contacts()
         .iter()
         .find(|contact| contact.conversation_id() == source.conversation_id);
+    let sender_display_name = cited_direct_sender_name(
+        contact.map(|contact| contact.remote_display_name().to_string()),
+        &source.conversation_id,
+        contacts.removed(),
+    );
     Ok(CitedMessage {
-        sender_display_name: contact
-            .map(|contact| contact.remote_display_name().to_string())
-            .unwrap_or_default(),
+        sender_display_name,
         contact: contact.map(|contact| {
             (
                 contact.remote_profile_did().to_string(),
@@ -353,6 +361,30 @@ fn cited_message(
         }),
         body: message.text,
     })
+}
+
+fn cited_community_sender_name(
+    live_name: String,
+    profile_did: &str,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) -> String {
+    gateway_home_system::frozen_removed_presentation(removed, profile_did)
+        .map(|(name, _)| name)
+        .unwrap_or(live_name)
+}
+
+fn cited_direct_sender_name(
+    contact_name: Option<String>,
+    conversation_id: &str,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) -> String {
+    if let Some(contact) = removed
+        .iter()
+        .find(|contact| contact.conversation_id() == conversation_id)
+    {
+        return contact.display_name().to_string();
+    }
+    contact_name.unwrap_or_default()
 }
 
 /// Home asks what an `elastos://` link opened from an app would do. The check
@@ -648,5 +680,53 @@ mod tests {
         assert!(GetInFlight::begin(dir.path()).is_none());
         drop(first);
         assert!(GetInFlight::begin(dir.path()).is_some());
+    }
+
+    #[test]
+    fn a_removed_contact_cited_file_keeps_the_name_recorded_at_removal() {
+        let removed = [
+            crate::collaboration_contact_store::CollaborationRemovedContact::for_test_with_conversation(
+                "did:key:zbob",
+                "Bob",
+                "direct:bob",
+            ),
+        ];
+        assert_eq!(
+            cited_community_sender_name("Bob Renamed".to_string(), "did:key:zbob", &removed),
+            "Bob"
+        );
+        assert_eq!(
+            cited_community_sender_name("Alice".to_string(), "did:key:zalice", &removed),
+            "Alice"
+        );
+        assert_eq!(
+            cited_direct_sender_name(None, "direct:bob", &removed),
+            "Bob",
+            "the direct branch names a removed contact from the frozen record"
+        );
+        assert_eq!(
+            cited_direct_sender_name(Some("Alice".to_string()), "direct:alice", &removed),
+            "Alice"
+        );
+        assert_eq!(
+            cited_direct_sender_name(Some("Bob Renamed".to_string()), "direct:bob", &removed),
+            "Bob",
+            "a lingering direct contact still uses the name recorded at removal"
+        );
+        assert_eq!(cited_direct_sender_name(None, "direct:other", &removed), "");
+        let source = include_str!("gateway_home_shared_content.rs");
+        let start = source.find("fn cited_message(").expect("cited_message");
+        let end = source
+            .find("fn cited_community_sender_name(")
+            .expect("cited_community_sender_name");
+        let cited = &source[start..end];
+        assert!(
+            cited.contains("cited_community_sender_name("),
+            "cited_message freezes a Community sender name"
+        );
+        assert!(
+            cited.contains("cited_direct_sender_name("),
+            "cited_message freezes a direct sender name"
+        );
     }
 }

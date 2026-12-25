@@ -35,14 +35,18 @@ for(const width of [1280,390])test(`connected Add and uncertain save keep their 
     await wallet.locator('.signin-dialog[data-state=passkey]').waitFor();await capture('passkey');
     await page.evaluate(()=>{window.walletFixture.passkeyMode='normal';for(const p of window.walletFixture.pending.splice(0))p.resolve(p.result);});
     await wallet.locator('.signin-dialog[data-state=completing]').waitFor();
-    assert.equal(await wallet.getByRole('button',{name:'Cancel',exact:true}).count(),0,'completing add hides Cancel');
-    await wallet.locator('body').press('Escape');
-    assert.equal(await wallet.locator('.signin-dialog').getAttribute('data-state'),'completing');
+    assert.equal(await wallet.getByRole('button',{name:'Cancel',exact:true}).count(),1,'completing add keeps Cancel');
+    // Home may already have saved it: Escape says so and claims no cancel.
+    await page.keyboard.press('Escape');
+    assert.equal(await wallet.locator('.signin-dialog').getAttribute('data-state'),'unknown','Escape does not drop a change that was sent');
+    await wallet.locator('.signin-dialog').getByText('Home is still checking.',{exact:true}).waitFor();
+    assert.equal(fixture.state.calls.some(c=>c.path.endsWith('/wallet/cancel')),false,'Escape claims no cancel for a change that was sent');
     await completeHeld;releaseComplete();
     await wallet.locator('.signin-dialog[data-state=unknown]').waitFor();
-    assert.equal(await wallet.getByRole('button',{name:'Cancel',exact:true}).count(),0,'uncertain add hides Cancel');
-    await wallet.locator('body').press('Escape');
+    assert.equal(await wallet.getByRole('button',{name:'Cancel',exact:true}).count(),1,'uncertain add keeps Cancel');
+    await page.keyboard.press('Escape');
     assert.equal(await wallet.locator('.signin-dialog').getAttribute('data-state'),'unknown','Escape preserves unknown');
+    assert.equal(fixture.state.calls.filter(c=>c.path.endsWith('/wallet-methods/complete')).length,1,'Escape does not send the change again');
     await capture('unknown');
     // A second Add brings the existing uncertain action forward with its recovery control.
     await page.locator('#show-system').evaluate(el=>el.click());
@@ -61,5 +65,37 @@ for(const width of [1280,390])test(`connected Add and uncertain save keep their 
     assert(!fixture.state.calls.some(c=>c.path.endsWith('/wallet/cancel')));
     assert.equal(await page.locator('details,summary').count(),0);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  } finally {releaseComplete?.();await context.close();await browser.close();await fixture.close();}
+});
+
+// Alice's sheet must not stay over Bob's desktop, whatever it was doing.
+for(const phase of ['passkey','sent'])test(`a person switch closes the Add wallet sheet while ${phase==='sent'?'Home saves it':'the passkey waits'}`,async()=>{
+  const fixture=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true});
+  fixture.state.methods=fixture.state.methods.filter(m=>m.connector!=='metamask');
+  const context=await browser.newContext({viewport:{width:1280,height:900},locale:'en-US'});
+  await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
+  const page=await context.newPage();page.setDefaultTimeout(10000);let releaseComplete;
+  await page.route('**/api/auth/wallet-methods/complete',async route=>{await new Promise(resolve=>{releaseComplete=resolve;});await route.abort('failed');});
+  try {
+    await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
+    await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
+    await page.locator('.signin-dialog[data-state=options]').waitFor();
+    if(phase==='passkey')await page.evaluate(()=>{window.walletFixture.passkeyMode='pending';});
+    await page.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+    await page.getByRole('button',{name:'Sign message',exact:true}).click();
+    await page.getByRole('button',{name:'Approve with passkey',exact:true}).click();
+    await page.locator(`.signin-dialog[data-state=${phase==='sent'?'completing':'passkey'}]`).waitFor();
+    const sent=path=>fixture.state.calls.filter(c=>c.path.endsWith(path)).length;
+    const reads=sent('/api/auth/wallet-methods');
+    await page.evaluate(async()=>(await import('/apps/home/shell-auth.js?v=wallet-signin-fixture')).closeWalletSignin());
+    assert.equal(await page.locator('.signin-dialog').count(),0,'the sheet leaves at once');
+    await page.evaluate(()=>{for(const p of window.walletFixture.pending.splice(0))p.resolve(p.result);});
+    releaseComplete?.();await page.waitForTimeout(2500);
+    assert.equal(await page.locator('.signin-dialog').count(),0,'the sheet stays closed after the late answer');
+    if(phase==='passkey')assert.equal(sent('/wallet-methods/complete'),0,'the late passkey changes nothing');
+    else {
+      assert.equal(sent('/wallet/cancel'),0,'a change that was sent is not called cancelled');
+      assert.equal(sent('/api/auth/wallet-methods'),reads,'nothing reads the last person list again');
+    }
   } finally {releaseComplete?.();await context.close();await browser.close();await fixture.close();}
 });

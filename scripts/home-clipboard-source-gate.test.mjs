@@ -24,7 +24,6 @@ const files = [
   "capsules/library/browser/src/actions.js",
   "capsules/library/browser/src/dialog.js",
   "capsules/system/browser/system.js",
-  "capsules/people/browser/people.js",
   "capsules/assistant/browser/home-agent.js",
   "capsules/custody/browser/main.js",
   chat,

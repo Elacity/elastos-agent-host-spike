@@ -185,6 +185,22 @@ for (const browser of [true, false]) test(`Cancel, Escape and a backdrop press o
   }
 });
 
+test('Escape and Tab under another question are not for the link sheet', () => {
+  const h = harness(); showWeb(h, 'https://example.test/');
+  const over = {};
+  h.document.querySelectorAll = selector => selector.startsWith('dialog') ? [over] : [h.root];
+  const events = ['Escape', 'Tab'].map(key => ({ key, prevented: 0, preventDefault() { this.prevented += 1; } }));
+  for (const event of events) h.windowRef.fire('keydown', event);
+  assert.equal(h.root.hidden, false);
+  assert.deepEqual(events.map(event => event.prevented), [0, 0], 'the dialog keeps its own keys');
+  // On top again, it takes the press and gives it to nobody else.
+  h.document.querySelectorAll = selector => selector.startsWith('dialog') ? [] : [{}, h.root];
+  let kept = 0;
+  h.windowRef.fire('keydown', { key: 'Escape', stopImmediatePropagation() { kept += 1; } });
+  assert.equal(h.root.hidden, true);
+  assert.equal(kept, 1);
+});
+
 for (const browser of [true, false]) test(`a second request cannot swap the shown address (Browser app: ${browser})`, () => {
   const h = harness({ browser }); showWeb(h, 'https://example.test/first');
   assert.equal(h.prompt.begin({ homeToken: 'launch', appId: 'chat-room' }), '');

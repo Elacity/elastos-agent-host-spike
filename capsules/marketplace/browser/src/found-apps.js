@@ -42,7 +42,7 @@ export async function readFoundApps({ fetch, token }) {
 }
 
 const REFUSALS = {
-  offer_ended: "This offer has ended. The publisher has to publish the app again.",
+  offer_ended: "This app is no longer offered.",
   invalid_announcement: "This offer is not what its publisher announced. The app was not installed.",
   announcement_manifest_mismatch: "This app is not what its publisher announced. It was not installed.",
   publisher_mismatch: "Someone else signed this app. It was not installed.",

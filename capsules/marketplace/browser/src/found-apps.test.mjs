@@ -56,7 +56,7 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   const done = await installFoundApp({ fetch: answer(200, {}), token: "t", app });
   assert.deepEqual(done, { done: true, message: "notes is installed." });
   for (const [status, body, words] of [
-    [400, { code: "offer_ended" }, /offer has ended/],
+    [400, { code: "offer_ended" }, /^This app is no longer offered\.$/],
     [400, { code: "invalid_announcement" }, /not what its publisher announced/],
     [400, { code: "announcement_manifest_mismatch" }, /not what its publisher announced/],
     [400, { code: "installed_from_another_publisher" }, /from another publisher\. Remove that one first\./],

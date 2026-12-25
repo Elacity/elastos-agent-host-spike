@@ -207,17 +207,13 @@ Current claim boundary:
   terminal shell is implemented and machine-tested, but its current commit
   still needs operator-profile evidence; no additional framework shell is
   implemented.
-- The browser-facing `home-cli` product surface is a Runtime-owned PTY
-  terminal through explicit start/events/input/resize/close routes. Runtime owns
-  the process, PTY, stream ticket, launch-token gate, dimensions, and lifecycle;
-  `home-cli` renders PTY bytes with a capsule-local xterm.js terminal and sends
-  raw terminal input. xterm renders PTY bytes without receiving host process
-  authority. Product acceptance requires exact-commit operator evidence, and
-  any later Home shell behavior change requires a new review before release.
-- No browser-side command projection remains. The browser wrapper does not
-  fetch ESP/catalog facts, render a command form, or interpret shell commands;
-  the `home-cli` capsule process owns the TUI/line-mode command surface through
-  the Runtime-owned PTY.
+- The browser-facing `home-cli` product surface is a sealed Bus v2 app. Home's
+  page draws its typed screen and does what a person presses in it. The app reads
+  commands, but it holds no right and calls no service. Product acceptance
+  requires exact-commit operator evidence, and any later Home shell behavior
+  change requires a new review before release.
+- `elastos home` in a terminal window on this computer keeps its own TUI and
+  line-mode command surface. No page starts that program.
 
 ## Verification
 

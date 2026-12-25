@@ -19,3 +19,4 @@ scripts/cc2-cross-os-cid-check.sh build --elastos "$cli" --scaffold "$work/cc2-a
 # Replace the committed receipt only after every check passed.
 mv "$work/receipt.json" tools/capsule-builder/macos-receipt.json
 echo "CC-2: wrote tools/capsule-builder/macos-receipt.json. Review and commit it."
+echo "KIT-1: the apps of path 15 have a record too, scripts/v3-acceptance/kit_sealed.json. Run paths 11 and 15 as well."

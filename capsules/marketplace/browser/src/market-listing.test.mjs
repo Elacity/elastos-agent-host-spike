@@ -808,4 +808,9 @@ test("an expired external handoff stops both buy paths with the wallet check ins
   assert.equal(parseBuyOfferAnswer(answer).kind, "failed");
   assert.equal(buyRefusalCopy(answer), answer.message);
   assert.equal(buyRefusalCopy({ ...answer, approval_closed: undefined }), null);
+  // The same for a payment that left Home's list although it was sent.
+  const message = "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
+  const sent = { ...answer, message, approval_closed: { ...answer.approval_closed, reason: "maybe_sent" } };
+  assert.equal(parseBuyOfferAnswer(sent).kind, "failed");
+  assert.equal(buyRefusalCopy(sent), message);
 });

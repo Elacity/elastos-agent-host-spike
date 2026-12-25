@@ -1,4 +1,5 @@
 //! The installed, signed worker as a whole Home finds, checks and runs it.
+use crate::bundle_start_tests::replace_program;
 use crate::runtime::{tests, Launch, Runtime};
 use crate::worker_load_home::{self, admit};
 use elastos_common::CapsuleManifest;
@@ -778,6 +779,51 @@ async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Res
     provider.stop(&app).await
 }
 
+/// macOS examines a new file for long and the same file once, so each run of
+/// Home starts all its workers from one checked copy. It goes with the run.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_run_of_home_has_one_copy_of_the_worker() {
+    let (home, workers, provider) = workers().await;
+    let copies = || {
+        let all = fs::read_dir(home.path().join("provider-copies")).unwrap();
+        all.map(|copy| copy.unwrap().path()).collect::<Vec<_>>()
+    };
+    let both = tokio::join!(
+        open(&provider, parked_guest()),
+        open(&provider, other_guest())
+    );
+    both.0.unwrap();
+    both.1.unwrap();
+    let one = copies();
+    assert_eq!(one.len(), 1, "{one:?}");
+    // Another part of this Home that starts apps uses the same copy.
+    let part = Arc::new(worker_load_home::Workers::new(
+        &home.path().canonicalize().unwrap(),
+    ));
+    open(&part.provider(), parked_guest()).await.unwrap();
+    open(&provider, parked_guest()).await.unwrap();
+    assert_eq!(copies(), one);
+    // A changed copy starts nothing. The app opens from a new one.
+    replace_program(&one[0].join("provider"), b"changed", 0o500);
+    open(&provider, parked_guest()).await.unwrap();
+    let new = copies();
+    assert!(new.len() == 1 && new != one, "{new:?}");
+    // The installed worker is still what counts.
+    let installed = home.path().join("bin/elastos-component-worker");
+    replace_program(&installed, b"changed", 0o700);
+    assert!(open(&provider, parked_guest()).await.is_err());
+    drop((provider, workers));
+    // The last worker is reaped a moment after its app is stopped.
+    for _ in 0..200 {
+        if copies().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the copy outlived its Home: {:?}", copies());
+}
+
 /// A guest with a program many times its own size: the program lists every
 /// place of a function table, 5 bytes each, and only the last one is used. That
 /// takes no compiling, so a slow computer makes it within the time of a start.
@@ -825,6 +871,52 @@ async fn an_app_too_large_to_open_says_so() {
     let kept = workers.kept.lock().unwrap();
     assert_eq!(kept.len(), 2);
     assert!(Arc::ptr_eq(&kept[1].1, &known), "it was compiled again");
+}
+
+/// An install opens the app once the way a launch does, with its parts. One
+/// that is too large only together with them is refused there, so it never
+/// takes the place of a version that opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_too_large_with_its_parts_is_not_installed() {
+    use crate::bundle_start_tests::app_parts::{plant, recorded};
+    let (runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let key = SigningKey::from_bytes(&[0x72; 32]);
+    crate::bundle_start_tests::write_approved_publishers_config(&data, &[&key]);
+    // The app alone takes most of the limit, and `wide_guest` says why a slow
+    // computer makes it in time. Its parts are data, which needs no compiling.
+    let wide = wide_guest(4);
+    for (bytes, opens) in [(1, true), (1_900_000, false)] {
+        let part = |mark: &str| {
+            let data = "x".repeat(bytes);
+            wat::parse_str(format!(
+                r#"(module (memory (export "memory") 32) (data (i32.const 0) "{data}")
+                    (func (export "alloc") (param i32) (result i32) i32.const 16)
+                    (func (export "run") (param i32 i32) (result i64) i64.const 0)
+                    (@custom "marker" "{mark}"))"#
+            ))
+            .unwrap()
+        };
+        let (a, b) = (part("a"), part("b"));
+        let app = recorded(wide.clone(), "parts-app", &[("one", &a), ("two", &b)], &key);
+        let folder = home.path().join(format!("offer-{bytes}"));
+        fs::create_dir_all(folder.join("modules")).unwrap();
+        let manifest = crate::bundle_start_tests::v2_manifest("parts-app", Value::Null);
+        fs::write(folder.join("capsule.json"), manifest).unwrap();
+        fs::write(folder.join("app.component.wasm"), app).unwrap();
+        fs::write(folder.join("modules/one.wasm"), a).unwrap();
+        fs::write(folder.join("modules/two.wasm"), b).unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        plant(&data, &folder, &cid, &key);
+        let tried = runtime.admit_app_install(&data, &cid).await.map(|_| ());
+        match opens {
+            true => tried.unwrap(),
+            false => {
+                let why = tried.unwrap_err().to_string();
+                assert!(why.contains("app_too_large"), "{why}");
+            }
+        }
+    }
 }
 
 /// A prepared program is used, and only as the program Home noted for the app
@@ -1271,7 +1363,8 @@ async fn an_app_whose_frame_was_shown_is_not_ended_as_unseen() {
         let runtime = runtime.clone();
         async move {
             let person = runtime.get_capsule(&id).await.unwrap().principal.unwrap();
-            let answer = crate::api::routes::resident_frame_body(&runtime, &id, &person).await;
+            let answer =
+                crate::api::routes::resident_frame_body(&runtime, Some(&id), &person).await;
             let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
             let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
             body["nodes"].as_array().unwrap().len()
@@ -1591,8 +1684,7 @@ fn preview_on_an_installed_home_keeps_the_signed_worker() {
         Err(err) => panic!("an installed Home refused its signed worker: {err:#}"),
     };
     let worker = data.join("bin").join(WORKER);
-    fs::write(&worker, b"changed worker bytes").unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    replace_program(&worker, b"changed worker bytes", 0o700);
     let (checked, pin) = match worker_load_home::pinned_preview_worker(&data) {
         Ok(held) => held,
         Err(err) => panic!("an installed Home left the signed pin: {err:#}"),

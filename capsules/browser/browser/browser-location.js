@@ -1,4 +1,5 @@
 import { commitHistoryState } from "./browser-history.js?v=browser-20260520e";
+import { isBrowserErrorUrl } from "./browser-runtime-api.js?v=browser-20261110b";
 
 const ADDRESS_EDIT_STALE_MS = 15000;
 
@@ -74,7 +75,8 @@ export function createBrowserLocationController({
     mode = "push",
     { forceAddress = false } = {},
   ) {
-    if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) {
+    // The bar names the page that is shown, also one that is not from the web.
+    if (!url || typeof url !== "string" || isBrowserErrorUrl(url)) {
       return;
     }
     if (url === currentUrl) {

@@ -20,10 +20,31 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     invocation: &ProviderInvocation,
     request: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    let again = STAGED.try_with(|_| request.clone()).ok();
+    match (
+        exchange_once::<B>(client, invocation, request, false).await,
+        again,
+    ) {
+        // Before 3.0 a Home sent a whole file only as one reply. It comes
+        // out of the shared reply budget, and the caller checks its CID.
+        (Err(error), Some(request)) if error.is::<NoFileStream>() => {
+            exchange_once::<B>(client, invocation, request, true).await
+        }
+        (done, _) => done,
+    }
+}
+
+async fn exchange_once<B: peer_route::CarrierPeerRoute>(
+    client: &B::Client,
+    invocation: &ProviderInvocation,
+    request: serde_json::Value,
+    one_reply: bool,
+) -> Result<serde_json::Value> {
     let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);
-    if whole_content && STAGED.try_with(|_| ()).is_ok() {
+    if whole_content && !one_reply && STAGED.try_with(|_| ()).is_ok() {
         return stream_content::<B>(client, &request).await;
     }
+    let reply_bound = reply_bound.filter(|_| !one_reply);
     // The request line is checked against the peer request limit before
     // any stream opens.
     let bytes = carrier_provider_invoke_line(invocation, request)?;
@@ -71,6 +92,18 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     }
     Ok(result)
 }
+
+/// The other Home runs a version without the file stream.
+#[derive(Debug)]
+struct NoFileStream;
+
+impl std::fmt::Display for NoFileStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The other Home does not know the file stream.")
+    }
+}
+
+impl std::error::Error for NoFileStream {}
 
 // Only this invocation owns the anonymous file. No path or handle crosses
 // the provider JSON boundary. Cancellation drops the file with the future.
@@ -243,6 +276,9 @@ async fn transfer_file(
                         .context("The other Home is busy sending content. Try again soon."));
                 }
                 return Err(anyhow::Error::new(decision));
+            }
+            if answer["error"] == "unknown op" {
+                return Err(NoFileStream.into());
             }
             anyhow::bail!("The other Home could not send the content.");
         }

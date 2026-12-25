@@ -38,6 +38,13 @@ mod tests {
 
     const CHILD: &str = "ELASTOS_TEST_CAPSULE_INIT_CHILD";
 
+    fn names_its_interfaces(manifest: &serde_json::Value) {
+        for id in ["elastos:core@0.1", "elastos:ui@0.2"] {
+            let digest = elastos_common::wit_interface_sha256(id).unwrap();
+            assert_eq!(manifest["wit_interfaces"][id], digest);
+        }
+    }
+
     // One child owns the working directory. Keep optional compiler probes
     // off PATH and reap the child before the temporary directory is removed.
     async fn run_init_child(dir: &Path, test: &str) -> Result<String, &'static str> {
@@ -133,12 +140,9 @@ mod tests {
             let manifest: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();
             assert_eq!(manifest["name"], "hello");
-            assert_eq!(
-                manifest["bus_contract"],
-                elastos_common::ELASTOS_BUS_V2_CONTRACT
-            );
+            names_its_interfaces(&manifest);
             assert!(dir.join("Cargo.lock").is_file());
-            assert!(dir.join("wit/elastos-bus-v2.wit").is_file());
+            assert!(dir.join("wit/core-0.1/package.wit").is_file());
             assert!(dir.join("src/lib.rs").is_file());
         }
     }
@@ -177,11 +181,8 @@ mod tests {
             let manifest: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string("hello/capsule.json").unwrap())
                     .unwrap();
-            assert_eq!(
-                manifest["bus_contract"],
-                elastos_common::ELASTOS_BUS_V2_CONTRACT
-            );
-            assert!(std::path::Path::new("hello/wit/elastos-bus-v2.wit").is_file());
+            names_its_interfaces(&manifest);
+            assert!(std::path::Path::new("hello/wit/core-0.1/package.wit").is_file());
             let guest = std::fs::read_to_string("hello/src/lib.rs").unwrap();
             assert!(guest.contains("export_app!"));
             return;

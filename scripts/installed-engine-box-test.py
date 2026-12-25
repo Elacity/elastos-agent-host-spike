@@ -40,6 +40,7 @@ class LinuxFacts(unittest.TestCase):
         (self.data / "providers/model-provider/secrets/key").write_text("secret")
         self.process(10, 1, "runtime", net="net:[1]", user="user:[1]")
         (self.proc / "10/environ").write_text("HOME=/home/x\0")
+        (self.proc / "10/limits").write_text(LIMITS.format(0, "unlimited"))
         self.process(20, 10, "engine", net="net:[2]", user="user:[2]")
 
     def process(self, pid, parent, binary, net, user):
@@ -50,7 +51,7 @@ class LinuxFacts(unittest.TestCase):
         (folder / "stat").write_text(f"{pid} (llama (x) server) " + " ".join(fields))
         (folder / "exe").write_text(binary)
         (folder / "status").write_text(STATUS)
-        (folder / "limits").write_text(LIMITS.format(0, 0))
+        (folder / "limits").write_text(LIMITS.format(1, 1))
         (folder / "environ").write_bytes(b"LD_LIBRARY_PATH=" + os.fsencode(str(self.libraries)) + b"\0")
         (folder / "net/unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 1 1 555 /s\n")
         (folder / "ns/net").symlink_to(net)
@@ -87,6 +88,12 @@ class LinuxFacts(unittest.TestCase):
         with self.assertRaisesRegex(Unsure, "descriptors are not readable"):
             self.facts()
 
+    def test_a_machine_that_allows_no_core_file_leaves_the_limit_at_0(self):
+        (self.proc / "10/limits").write_text(LIMITS.format(0, 0))
+        self.refuses("core dump")
+        (self.proc / "20/limits").write_text(LIMITS.format(0, 0))
+        self.facts()
+
     def test_each_opened_box_is_refused(self):
         engine = self.proc / "20"
         rows = [
@@ -94,6 +101,8 @@ class LinuxFacts(unittest.TestCase):
             ("status", STATUS.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"), "gain privileges"),
             ("status", STATUS.replace("0000000000000000", "0000000000200000"), "capability"),
             ("limits", LIMITS.format(0, "unlimited"), "core dump"),
+            ("limits", LIMITS.format(1, "unlimited"), "core dump"),
+            ("limits", LIMITS.format(0, 0), "core dump"),
             ("environ", "OPENAI_API_KEY=x\0", "variable it was not given"),
             ("environ", "HOME=/home/x\0", "variable it was not given"),
             ("environ", "LD_LIBRARY_PATH=/tmp/evil\0", "variable it was not given"),
@@ -272,6 +281,185 @@ class MacFacts(unittest.TestCase):
             BOX["check_environment"](entries, ENGINE, self.DATA, entries)
 
 
+@unittest.skipIf(sys.platform == "linux", "only a Mac engine has this folder")
+class GraphicsFolder(unittest.TestCase):
+    """One entry, one folder, and only for the engine."""
+    ENTRY, DATA = "DIRHELPER_USER_DIR_SUFFIX=elastos-engine-aB3dE6", Path("/h")
+
+    def test_exactly_this_one_entry(self):
+        BOX["check_environment"]([self.ENTRY], ENGINE, self.DATA, [])
+        for entries, role in (([self.ENTRY], PROVIDER), ([self.ENTRY, self.ENTRY], ENGINE), ([self.ENTRY, "A=b"], ENGINE),
+                              ([self.ENTRY + "7"], ENGINE), (["DIRHELPER_USER_DIR_SUFFIX="], ENGINE),
+                              (["DIRHELPER_USER_DIR_SUFFIX=../elastos-engine-aB3dE6"], ENGINE)):
+            with self.subTest(entries=entries, role=role), self.assertRaises(BoxError):
+                BOX["check_environment"](entries, role, self.DATA, [])
+
+    def folder(self, spoil=lambda own, code: None):
+        """A folder as Runtime makes it, in a cache folder of this test, then spoiled."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        cache = Path(os.path.realpath(temporary.name))
+        patched = mock.patch.dict(BOX["graphics_folder"].__globals__, {"mac_cache": lambda: cache})
+        patched.start()
+        self.addCleanup(patched.stop)
+        code = BOX["graphics_folder"]([self.ENTRY])
+        code.parent.mkdir(mode=0o700)
+        code.mkdir(mode=0o700)
+        spoil(code.parent, code)
+        return code
+
+    def test_a_real_folder_of_the_owner_passes(self):
+        BOX["check_graphics_folder"](self.folder())
+
+    def test_a_linked_folder_is_refused(self):
+        def link(folder):
+            moved = folder.with_name("moved")
+            folder.rename(moved)
+            folder.symlink_to(moved)
+        for spoil in (lambda own, code: link(own), lambda own, code: link(code)):
+            with self.assertRaisesRegex(BoxError, "not a real folder"):
+                BOX["check_graphics_folder"](self.folder(spoil))
+
+    def test_another_persons_folder_is_refused(self):
+        code = self.folder()
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1), \
+                self.assertRaisesRegex(BoxError, "another person's"):
+            BOX["check_graphics_folder"](code)
+
+    def test_a_folder_open_to_others_is_refused(self):
+        for mode in (0o750, 0o701, 0o1700):
+            for spoil in (lambda own, code: own.chmod(mode), lambda own, code: code.chmod(mode)):
+                with self.subTest(mode=mode), self.assertRaisesRegex(BoxError, "open to others"):
+                    BOX["check_graphics_folder"](self.folder(spoil))
+
+    HOME, WEIGHT = Path("/private/h"), Path("/private/h/m/w.gguf")
+    ENGINE_FILE, SOCKET_FILE = HOME / "provider-copies/elastos-provider-aB3dE6/provider", Path(
+        "/private/tmp/engine-bind-aB3dE6/s/engine.sock")
+
+    def rules(self, code=None):
+        """What Runtime renders, line by line, written out here and not taken from the check."""
+        engine, unix = self.ENGINE_FILE, self.SOCKET_FILE
+        own = f"""(allow mach-lookup (global-name "com.apple.system.opendirectoryd.membership"))
+(allow file-read-metadata (literal "/var") (literal "{code.parent}"))
+(allow file-read* file-write-create file-write-data file-write-unlink (subpath "{code}"))
+(deny file-write-create file-write-unlink (literal "{code}"))
+(deny file-link file-clone)
+""" if code else ""
+        return f"""(version 1)
+(deny default)
+(deny network*)
+(allow process-exec (literal "{engine}"))
+(allow file-read* (subpath "{engine.parent}"))
+(allow file-read* (literal "{self.WEIGHT}"))
+(allow file-read* file-write* (literal "{unix}"))
+(allow network-bind (literal "{unix}"))
+(allow network-inbound (literal "{unix}"))
+{own}(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\\\.bundle(/.*)?$"))
+(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))
+(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))
+(allow file-read* (subpath "/usr/lib") (subpath "/System/Library"))
+(allow file-read-data (literal "/"))
+(allow file-read* file-write-data (literal "/dev/null"))
+(allow file-read* (literal "/dev/urandom"))
+(allow sysctl-read)
+(allow file-read-metadata (literal "/"))
+(allow file-read-metadata (literal "/private"))
+(allow file-read-metadata (literal "/private/h"))
+(allow file-read-metadata (literal "/private/h/m"))
+(allow file-read-metadata (literal "/private/h/provider-copies"))
+(allow file-read-metadata (literal "/private/h/provider-copies/elastos-provider-aB3dE6"))
+(allow file-read-metadata (literal "/private/tmp"))
+(allow file-read-metadata (literal "/private/tmp/engine-bind-aB3dE6"))
+(allow file-read-metadata (literal "/private/tmp/engine-bind-aB3dE6/s"))
+"""
+
+    def test_an_engine_that_does_not_use_its_folder_is_no_proof(self):
+        code, weight = self.folder(), Path("/h/m/w")
+        def facts(name, kind="REG", number="6"):
+            row = {"fd": number, "type": kind, "device": "0x1", "inode": "7", "name": str(name)}
+            with mock.patch.dict(BOX["macos_facts"].__globals__, {
+                    "image_digest": {1: "r", 2: "r", 3: "x"}.get, "macos_stat": lambda pid: {"parent": pid - 1},
+                    "macos_children": lambda _: [], "macos_open_files": lambda _: [row],
+                    "macos_ps_environment": {1: ["HOME=/h"], 3: [self.ENTRY]}.get}):
+                return BOX["macos_facts"](3, 1, ENGINE, self.DATA, weight, Path("/s"), "x")[0]
+        self.assertIn(BOX["USED_GRAPHICS"], facts(code / "32024/libraries.data"))
+        for wrong in (dict(name=weight), dict(name=code / "32024/libraries.list"), dict(name=code, kind="DIR"),
+                      dict(name=code / "32024/libraries.data", number="txt")):
+            with self.subTest(**wrong), self.assertRaisesRegex(BoxError, "does not use its graphics folder"):
+                facts(**wrong)
+
+    def check_rules(self, rules, code):
+        BOX["check_engine_rules"](rules, self.HOME, self.WEIGHT, code)
+
+    def test_only_the_exact_rules_pass(self):
+        code = self.folder()
+        self.check_rules(self.rules(), None)
+        self.check_rules(self.rules(code), code)
+        second, shared = code.with_name("second"), code.parents[1] / code.name
+        more = [f'(allow file* (subpath "{second}"))', f'(allow file-read* (subpath "{second}"))',
+                f'(allow file-read* file-write-create (subpath "{shared}"))', f'(allow file-write* (subpath "{code.parent}"))',
+                '(allow file-read-metadata)', '(allow default)', '(allow file-write* (regex #"^/private/var/"))',
+                '(allow file-map-executable)', f'(allow file-ioctl (literal "{code}"))',
+                '(allow mach-lookup (global-name-prefix "com.apple.MTLCompilerService"))',
+                '(allow mach-lookup (global-name-regex #"^com.apple"))', '(allow mach-lookup)', '(allow mach*)',
+                '(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))',
+                '(allow mach-lookup (global-name "com.apple.SecurityServer"))', '(allow process-fork)', '(import "system.sb")',
+                f'  (allow file-write* (literal "{second}"))', self.rules(code).splitlines()[11]]
+        for given in (None, code):
+            for rule in more:
+                with self.subTest(warm=bool(given), rule=rule), self.assertRaises(BoxError):
+                    self.check_rules(self.rules(given) + rule + "\n", given)
+        # One rule that opens two things at once instead of one.
+        for old, new in ((f'(subpath "{code}"))', f'(subpath "{code}") (subpath "{second}"))'),
+                         ("(allow file-read* file-write-create", "(allow file-read* file-write-mode file-write-create"),
+                         ("(allow sysctl-read)", "(allow sysctl-read) (allow file*)")):
+            self.assertIn(old, self.rules(code))
+            with self.subTest(new=new), self.assertRaises(BoxError):
+                self.check_rules(self.rules(code).replace(old, new), code)
+
+    def test_no_rule_may_be_missing_or_belong_to_another_start(self):
+        code = self.folder()
+        lines = self.rules(code).splitlines()
+        for missing in range(len(lines)):
+            with self.subTest(line=lines[missing]), self.assertRaises(BoxError):
+                self.check_rules("\n".join(lines[:missing] + lines[missing + 1:]), code)
+        with self.assertRaisesRegex(BoxError, "not exactly"):  # the rules open another folder than the named one
+            self.check_rules(self.rules(code.parents[1] / "elastos-engine-other1/com.apple.metal"), code)
+        with self.assertRaisesRegex(BoxError, "not exactly"):  # a folder in the rules, but no name for it
+            self.check_rules(self.rules(code), None)
+        with self.assertRaisesRegex(BoxError, "not exactly"):  # and a name, but no folder in the rules
+            self.check_rules(self.rules(), code)
+        for given in (None, code):  # each line one place later
+            lines = self.rules(given).splitlines()
+            for at in range(len(lines) - 1):
+                moved = lines[:at] + [lines[at + 1], lines[at]] + lines[at + 2:]
+                with self.subTest(moved=lines[at]), self.assertRaisesRegex(BoxError, "in their order"):
+                    self.check_rules("\n".join(moved), given)
+        for old, new, why in ((str(self.ENGINE_FILE), "/private/h/bin/provider", "private copy"),
+                              (str(self.SOCKET_FILE), "/private/tmp/other/engine.sock", "private folder")):
+            with self.subTest(new=new), self.assertRaisesRegex(BoxError, why):
+                self.check_rules(self.rules(code).replace(old, new), code)
+
+    def test_a_look_at_the_provider_alone_knows_the_engines_folder(self):
+        graphics = {BOX["OWN_GRAPHICS"], BOX["USED_GRAPHICS"]}
+        with mock.patch.dict(BOX["needed_facts"].__globals__, {"LINUX": False}):
+            self.assertLessEqual(graphics, set(BOX["needed_facts"](ENGINE, False, (), True)))
+            self.assertFalse(graphics & set(BOX["needed_facts"](ENGINE, False, (), False)))
+
+    def test_only_files_in_that_folder(self):
+        folder = BOX["graphics_folder"]([self.ENTRY])
+        self.assertEqual(folder.parts[-2:], ("elastos-engine-aB3dE6", "com.apple.metal"))
+        self.assertIsNone(BOX["graphics_folder"]([]))
+        weight = Path("/h/m/w")
+        BOX["check_files"]([str(folder / "32024/libraries.data")], ENGINE, self.DATA, weight, graphics=folder)
+        for name, role, own in ((folder / "x", ENGINE, None), (folder / "x", PROVIDER, folder),
+                                (folder.parent / ".copy-live.lock", ENGINE, folder),
+                                (folder.parents[1] / "com.apple.metal/x", ENGINE, folder)):
+            with self.subTest(name=name, role=role), self.assertRaisesRegex(BoxError, "outside its box"):
+                BOX["check_files"]([str(name)], role, self.DATA, weight, graphics=own)
+
+
 class RefusedPaths(unittest.TestCase):
     """A file that is not there is named, never counted as refused."""
     def test_absent_files(self):
@@ -425,9 +613,12 @@ class OneRule(unittest.TestCase):
         parents = {7: 6, 8: 5}
         self.globals(LINUX=False, find_boxed=lambda *_: ({ENGINE: 7, PROVIDER: 8}, None, None),
                      macos_stat=lambda pid: {"parent": parents[pid]}, identity=lambda pid: {"start": pid},
-                     socket_folders=lambda _: set())
+                     socket_folders=lambda _: set(), macos_ps_environment=lambda _: [])
         server = mock.Mock(child=mock.Mock(pid=1))
         self.assertEqual(set(BOX["loaded"](server, "a", "b")[0]), {5, 6, 7, 8})
+        self.globals(macos_ps_environment=lambda _: ["DIRHELPER_USER_DIR_SUFFIX=elastos-engine-aB3dE6"],
+                     mac_cache=lambda: Path("/cache"))
+        self.assertEqual({path.name for path in BOX["loaded"](server, "a", "b")[1]}, {"elastos-engine-aB3dE6"})
         parents[8] = 6
         with self.assertRaisesRegex(Unsure, "watchers were not seen"):
             BOX["loaded"](server, "a", "b")

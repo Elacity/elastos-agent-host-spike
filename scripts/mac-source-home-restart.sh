@@ -1216,8 +1216,8 @@ fi
 
 if [[ "$init_mode" -eq 1 ]]; then
   verify_browser_helper_freshness
-  home_cli_renderer_source_sha="$(tree_sha256 "${repo_root}/capsules/home-cli/browser")"
-  home_cli_renderer_installed_sha="$(tree_sha256 "${data_dir}/capsules/home-cli/browser")"
+  home_cli_renderer_source_sha="$(tree_sha256 "${repo_root}/capsules/home-cli/src")"
+  home_cli_renderer_installed_sha="$(tree_sha256 "${data_dir}/capsules/home-cli/src")"
   if [[ "$home_cli_renderer_source_sha" != "$home_cli_renderer_installed_sha" ]]; then
     redacted_error "Home CLI renderer parity failed"
     exit 1

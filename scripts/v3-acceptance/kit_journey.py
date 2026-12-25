@@ -4,7 +4,7 @@
 A new project uses the app library in its own lib/ folder. An app with every kind of block is drawn as Home draws it and
 answers every input; an app with a part of its own runs it; an older copy of the library is named and renewed, and one
 that somebody changed is left alone. in_home() uses the same app in an installed Home; path 15 calls it with people who
-have opened the app there. On its own, with one program and its app worker in the same folder:
+have opened the app there. On its own, with one program, its app worker and bundle-cid in one folder:
 
   python3 scripts/v3-acceptance/kit_journey.py path/to/elastos
 
@@ -12,10 +12,11 @@ It exits 1 unless all of it works. The machine needs Rust with the wasm32-unknow
 """
 import hashlib
 import json
+import shutil
 import subprocess
-import sys
 from pathlib import Path
 
+import app_interfaces
 import app_journey
 
 HERE = Path(__file__).resolve().parent
@@ -158,8 +159,9 @@ def with_part(program, folder):
 
 def write_version(project, version):
     """lib/VERSION as an earlier elastos wrote it for the files that lie there now."""
-    paths = sorted(str(path.relative_to(project)) for folder in ("elastos-capsule-os", "elastos-frame-rules")
-                   for path in (project / "lib" / folder).rglob("*") if path.is_file()) + ["wit/elastos-bus-v2.wit"]
+    paths = sorted(str(path.relative_to(project))
+                   for folder in ("lib/elastos-capsule-os", "lib/elastos-frame-rules", "wit")
+                   for path in (project / folder).rglob("*") if path.is_file())
     digest = hashlib.sha256(b"lib/VERSION\0" + hashlib.sha256(version.encode()).digest())
     for path in paths:
         digest.update(path.encode() + b"\0" + hashlib.sha256((project / path).read_bytes()).digest())
@@ -170,7 +172,7 @@ def write_version(project, version):
 def renew(program, project):
     """An older copy of the library: build names it, renew replaces it, and a changed copy stays."""
     lib, version = project / "lib/elastos-frame-rules/src/lib.rs", project / "lib/VERSION"
-    wit, manifest = project / "wit/elastos-bus-v2.wit", project / "capsule.json"
+    wit, manifest = project / "wit/core-0.1/package.wit", project / "capsule.json"
     now = {path: path.read_bytes() for path in (lib, version, wit, manifest)}
     said = version.read_text()
     assert said.startswith("elastos ") and "elastos capsule renew" in said, said
@@ -203,6 +205,16 @@ def renew(program, project):
     program.run(project, "capsule", "renew")
     for path, text in now.items():
         assert path.read_bytes() == text, f"renew did not bring this program's {path.name}"
+    # A project from before the interface packages, with one file for all and one digest: renew gives it the packages
+    # and names the ones it uses.
+    shutil.rmtree(project / "wit")
+    (project / "wit").mkdir()
+    app_interfaces.whole_interface(project)
+    write_version(project, "elastos 1.0")
+    program.run(project, "capsule", "renew")
+    for path, text in now.items():
+        assert path.read_bytes() == text, f"renew did not bring this program's {path.name} to an older project"
+    assert not app_interfaces.WHOLE.name in [path.name for path in (project / "wit").iterdir()], "two kinds of interface"
     program.run(project, "capsule", "build", "--replace")
 
 
@@ -211,12 +223,10 @@ def journey(program, folder, _data):
     renew(program, with_part(program, folder))
 
 
-def main(source):
-    took = app_journey.with_new_developer(source, journey)
+def main():
+    took = app_journey.on_its_own(journey)
     print(f"kit journey PASS in {took:.0f} s: the library in the project, every block and input, a part, and renewing")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
-    main(Path(sys.argv[1]).resolve(strict=True))
+    main()

@@ -1998,6 +1998,7 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(requests, [])
             self.assertIn("A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one", result.stdout + result.stderr)
+            self.assertIn("It does not contain your files, nor the publisher key if you publish apps.", result.stdout + result.stderr)
             # Uninstall never edits the profile; it names the install's PATH line to delete.
             line = b'export PATH="$HOME/.local/bin:$PATH" # Added by the ElastOS installer\n'
             self.assertEqual(self.files(sandbox), {".profile": line})
@@ -2439,6 +2440,25 @@ class NativeProcessTests(unittest.TestCase):
         self.assertEqual(timeouts.wait_subprocess(controller, timeout=HANG_GUARD_SECONDS), 0)
         self.assertIsNone(PROCESSES["process_snapshot"](host))
         self.assertFalse(gateway.exists())
+
+    def test_a_home_that_needs_seconds_to_close_is_not_ended_by_force(self):
+        self.child.terminate()
+        timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
+        self.binary.unlink()
+        self.binary.symlink_to("/bin/sh")
+        (self.root / "serve").unlink()
+        (self.root / "serve").write_text(
+            'trap \'sleep 3; : > closed; exit 0\' TERM\n'
+            'echo ready\nwhile :; do sleep 0.1; done\n')
+        self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True)
+        self.assertEqual(self.child.stdout.readline(), "ready\n")
+        self.child.stdout.close()
+        self.write_coords(self.coords, self.child.pid)
+        PROCESSES["stop_installation"](str(self.data), str(self.binary), False)
+        self.assertEqual(timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS), 0)
+        self.assertTrue((self.root / "closed").exists())
 
     def uninstall(self, remove_data):
         (self.data / "components.json").write_bytes(b"{}\n")

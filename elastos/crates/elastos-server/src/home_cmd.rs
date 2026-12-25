@@ -1844,6 +1844,7 @@ async fn dispatch_action(
         return match elastos_server::notifications::mark_read(
             &default_data_dir(),
             None,
+            true,
             notification_id,
         )? {
             true => Ok("Marked inbox entry read.".to_string()),
@@ -1854,6 +1855,7 @@ async fn dispatch_action(
         return match elastos_server::notifications::dismiss(
             &default_data_dir(),
             None,
+            true,
             notification_id,
         )? {
             true => Ok("Dismissed inbox entry.".to_string()),
@@ -4580,24 +4582,13 @@ pub(crate) mod tests {
             data_dir.display()
         );
         write_home_cmd_test_capsule(&data_dir, "home-gui", "shell", Vec::new());
-        write_home_cmd_test_capsule(
-            &data_dir,
-            "home-cli",
-            "shell",
-            vec![serde_json::json!({
-                "id": "elastos.shell.cli",
-                "version": "0.5.0",
-                "methods": [{
-                    "id": "facts.search",
-                    "risk": "read",
-                    "approval": "runtime_policy",
-                    "audit": "summary",
-                    "resource": "elastos://home/facts",
-                    "operation": "search"
-                }]
-            })],
-        );
-        std::fs::write(data_dir.join("config.toml"), "developer_mode = true\n").unwrap();
+        // Terminal as it ships: a sealed app that needs no setting.
+        activate_home_cmd_test_capsule(&data_dir, "home-cli");
+        let view = data_dir.join("capsules/home-cli");
+        fs::create_dir_all(&view).unwrap();
+        let manifest = include_str!("../../../../capsules/home-cli/capsule.json");
+        fs::write(view.join("capsule.json"), manifest).unwrap();
+        fs::write(view.join("home-cli.component.wasm"), b"\0asm").unwrap();
         write_home_cmd_active_shell_state(&data_dir, "person:test-home-cli", "home-cli");
 
         let snapshot = gather_snapshot().await.unwrap();

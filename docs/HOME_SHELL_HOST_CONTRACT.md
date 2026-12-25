@@ -24,7 +24,6 @@ The host lifecycle is:
 
 `home-gui` and `home-cli` are sibling shell capsules. They have the same:
 
-- trust class and origin isolation;
 - signed-in principal and Runtime-derived facts;
 - launch-token validation;
 - shell lifecycle and recovery rules;
@@ -34,14 +33,28 @@ The host lifecycle is:
   authority.
 
 They are not identical renderers. `home-gui` owns desktop windows and web
-projections. `home-cli` owns the Runtime-owned PTY terminal and TUI projections. A
-CLI action uses a CLI projection when one exists. Opening a GUI-only projection
-from CLI is an explicit `switch shell and open` action; it never happens as a
-side effect of running a normal CLI command.
+projections. `home-cli` is Terminal: in the browser a sealed app, and in a
+terminal window on this computer the program of `elastos home`.
 
-The PTY contract uses explicit start/events/input/resize/close routes. Runtime
-owns the process and stream lifecycle; `home-cli` renders bytes and sends input
-or dimensions through those scoped routes.
+## Sealed Views
+
+A sealed view holds no right. It runs in its own worker, like every Bus v2 app,
+and declares no asks. Home's page draws its typed screen over the whole page.
+
+- **What it shows** comes from Home. The gateway takes the version, the person's
+  name, the apps, the news and the names of contacts from the same summary that
+  Home's page reads, cuts them to fixed lengths, and sends them as the message of
+  the start (`home_view`). No page and no query can supply these words. When they
+  change, Home starts the view again; the one that runs gets the new words.
+- **What it can ask for** is the name of a button. After the Runtime accepted the
+  press, Home's page acts on three names and no others: `home.open.<app>` opens a
+  visible app on the Desktop, `home.view.home-gui` changes to the Desktop, and
+  `home.sign-out` signs out. Any other name is the view's own.
+- **A command never acts by itself.** It finds an app or a page of the view. The
+  person presses the button.
+- A view that ends is started once more; then Home says so and offers the Desktop.
+- Only `home-gui` and `home-cli` can be views. An installed app that calls itself
+  a shell is not offered, and neither is an old page of a sealed view.
 
 Both shell manifests expose the common `capsule.open` and `shell.switch`
 methods. Projection-specific methods such as `desktop.render` and
@@ -215,7 +228,7 @@ Common shell messages are:
 | `home:shell-context` | Home sends the bounded non-authoritative profile correlation to the accepted active GUI frame. |
 | `home:refresh-summary` | Home refreshes Runtime facts. |
 | `home:launch-target` | Runtime returns a target-scoped launch route. |
-| `home:request-unlock` | Home displays its host-owned sign-in surface. |
+| `home:request-unlock` | Home displays its host-owned sign-in surface. With `lock: true` (Lock Screen) Home first asks about open windows and revokes the active session. |
 | `home:sign-out` | Home revokes the active session and reloads the front door. |
 | `home:close-self` | Home closes the active root shell through Runtime state. |
 
@@ -1251,6 +1264,12 @@ one recovery rule or be protected by an equivalence regression test. UI state,
 browser storage, a successful route, or a downloaded filename is not recovery
 authority.
 
+A kit is `ready` only while it covers the current Profile and left this Home
+after every Wallet key in use was made or imported here. Otherwise readiness is
+`setup_required` with the reason `recovery_kit_outdated`, and System names what
+is missing. Wallet asks for a new kit after each new or imported address. When
+Home cannot read its Wallet keys, readiness is `unavailable` and System says so.
+
 ## Recovery And Cleanup
 
 Changing shells retires the previous root frame before the next shell becomes
@@ -1262,8 +1281,8 @@ If the selected shell fails to launch, Home shows the host-owned recovery
 surface. Recovery can retry, return to `home-gui` through the Runtime shell
 route, or sign out. It does not mount a hidden desktop as a fallback.
 
-A saved shell that is no longer launchable (for example the Terminal view when
-host developer mode is off) is not a launch failure: Runtime drops it from the
+A saved shell that is no longer launchable (for example an old Terminal page
+that an update left behind) is not a launch failure: Runtime drops it from the
 shell candidates and resets the saved choice, and Home switches to `home-gui`
 through the same Runtime shell route, so every later load opens the Desktop.
 
@@ -1280,7 +1299,9 @@ node scripts/home-clipboard-source-gate.mjs
 node scripts/home-shell-system-switch-smoke.mjs
 node scripts/home-shell-switchback-recovery-smoke.mjs
 node scripts/home-shell-unavailable-shell-fallback-smoke.mjs
-node scripts/home-cli-browser-smoke.mjs
+node --test capsules/home/browser/home-view-frame.test.mjs
+(cd capsules/home-cli && cargo test --locked)
+scripts/v3-installed-binary-acceptance.sh --path 19  # an installed Home
 node scripts/wallet-connector-transaction-smoke.mjs
 node scripts/check-product-data.mjs
 node scripts/home-shell-objective-audit.mjs

@@ -15,7 +15,7 @@ Offline mailbox delivery, attachments, multi-device pairing, user-created groups
 
 ## Collaboration and messaging
 
-Later People/Services separation and IRC packaging remain follow-up work. The [snapshot](audits/2026-09-23-open-backlog-snapshot.md#collaboration-and-messaging) retains their criteria.
+IRC packaging remains follow-up work. The [snapshot](audits/2026-09-23-open-backlog-snapshot.md#collaboration-and-messaging) retains their criteria.
 
 ## Other future work
 

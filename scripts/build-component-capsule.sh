@@ -63,7 +63,7 @@ if pathlib.PurePosixPath(entrypoint).is_absolute() or ".." in pathlib.PurePosixP
 
 if pins:
     packages = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2",
-                "elastos:messaging@0.1": "messaging-0.1"}
+                "elastos:modules@0.1": "modules-0.1", "elastos:messaging@0.1": "messaging-0.1"}
     if "elastos:core@0.1" not in pins or "bus_contract" in manifest or "wit_world_sha256" in manifest:
         raise SystemExit("pin core and omit the legacy contract and hash")
     for pin, digest in pins.items():

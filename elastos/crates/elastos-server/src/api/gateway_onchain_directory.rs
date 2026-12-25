@@ -208,10 +208,8 @@ impl OnchainDirectory {
         body: &serde_json::Value,
         timeouts: OnchainDirectoryTimeouts,
     ) -> Result<serde_json::Value, OnchainDirectoryFailure> {
-        let client = crate::tls_provider::reqwest_client_builder()
+        let client = crate::tls_provider::listed_address_client_builder()
             .connect_timeout(timeouts.connect)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeouts.total)
             .user_agent(self.user_agent)
             .build()

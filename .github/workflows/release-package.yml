@@ -183,12 +183,13 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          if [[ -n "${REOWN_PROJECT_ID:-}" ]]; then
-            export ELASTOS_WALLETCONNECT_PROJECT_FILE
-            ELASTOS_WALLETCONNECT_PROJECT_FILE=$(mktemp "$RUNNER_TEMP/wc-project.XXXXXX")
-            trap 'rm -f -- "$ELASTOS_WALLETCONNECT_PROJECT_FILE"' EXIT
-            python3 -I -S -c 'import os; p=os.environ["ELASTOS_WALLETCONNECT_PROJECT_FILE"]; f=open(p,"w"); os.fchmod(f.fileno(),0o600); f.write(os.environ["REOWN_PROJECT_ID"]); f.close()'
-          fi
+          [[ -n "${REOWN_PROJECT_ID:-}" ]] \
+            || { echo 'The secret REOWN_PROJECT_ID with the WalletConnect project number is missing, so people would lose WalletConnect with this release' >&2; exit 1; }
+          export ELASTOS_WALLETCONNECT_PROJECT_FILE
+          ELASTOS_WALLETCONNECT_PROJECT_FILE=$(mktemp "$RUNNER_TEMP/wc-project.XXXXXX")
+          trap 'rm -f -- "$ELASTOS_WALLETCONNECT_PROJECT_FILE"' EXIT
+          # mktemp made this file for its owner alone; printf is a shell builtin, so the number stays out of every argv.
+          printf '%s' "$REOWN_PROJECT_ID" > "$ELASTOS_WALLETCONNECT_PROJECT_FILE"
           unset REOWN_PROJECT_ID
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           inputs="$RELEASE_ROOT/inputs"
@@ -474,12 +475,13 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          if [[ -n "${REOWN_PROJECT_ID:-}" ]]; then
-            export ELASTOS_WALLETCONNECT_PROJECT_FILE
-            ELASTOS_WALLETCONNECT_PROJECT_FILE=$(mktemp "$RUNNER_TEMP/wc-project.XXXXXX")
-            trap 'rm -f -- "$ELASTOS_WALLETCONNECT_PROJECT_FILE"' EXIT
-            python3 -I -S -c 'import os; p=os.environ["ELASTOS_WALLETCONNECT_PROJECT_FILE"]; f=open(p,"w"); os.fchmod(f.fileno(),0o600); f.write(os.environ["REOWN_PROJECT_ID"]); f.close()'
-          fi
+          [[ -n "${REOWN_PROJECT_ID:-}" ]] \
+            || { echo 'The secret REOWN_PROJECT_ID with the WalletConnect project number is missing, so people would lose WalletConnect with this release' >&2; exit 1; }
+          export ELASTOS_WALLETCONNECT_PROJECT_FILE
+          ELASTOS_WALLETCONNECT_PROJECT_FILE=$(mktemp "$RUNNER_TEMP/wc-project.XXXXXX")
+          trap 'rm -f -- "$ELASTOS_WALLETCONNECT_PROJECT_FILE"' EXIT
+          # mktemp made this file for its owner alone; printf is a shell builtin, so the number stays out of every argv.
+          printf '%s' "$REOWN_PROJECT_ID" > "$ELASTOS_WALLETCONNECT_PROJECT_FILE"
           unset REOWN_PROJECT_ID
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export ELASTOS_LLAMA_AMD64_BUNDLE="$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"

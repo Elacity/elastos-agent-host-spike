@@ -3,11 +3,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeFi
 import { join } from "node:path";
 
 // Only these bounded observations may leave the private journey log.
+const turnStates = ["prepared", "running", "reconciling", "completed", "cancelled", "failed", "settlement_unknown"];
 const assertionValues = {
   create_http_ok: "boolean", create_token_cap: "number", create_request_id: "boolean",
   create_authority: "boolean", create_status: ["ok", "error"], create_run_id: "boolean",
   events_http_ok: "boolean", stop_create_terminal: "boolean", stop_cancel_http_ok: "boolean",
-  stop_terminal_status: ["prepared", "running", "reconciling", "completed", "cancelled", "failed", "settlement_unknown"],
+  stop_terminal_status: turnStates, crash_terminal_status: turnStates, busy_terminal_status: turnStates,
+  running_turn_status: turnStates, ended_turn_status: turnStates, crash_create_terminal: "boolean",
   stop_whole_engine_exit: "boolean", stop_runtime_unchanged: "boolean",
   engine_running_status: ["passed", "failed"], engine_stopped_status: ["passed", "failed"],
 };

@@ -49,6 +49,7 @@ pub(super) async fn capsules(
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), app_checker(home));
         runtime.configure_home_capsule_admission(home, &[], false).await?;
         if uri.path().ends_with("/install") {
+            installs_for(&runtime, &s, &context).await;
             let notice = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid_announcement"))?;
             return Ok(match install_discovered_capsule(&runtime, ep, home, &notice).await? {
                 InstallOutcome::PublisherTrustRequired { publisher_did, fingerprint, human_summary } => {

@@ -32,6 +32,53 @@ pub(super) async fn attempt_deadline_for_test(
 
 pub(crate) use attempts::retire_inactive_attempts;
 
+pub(crate) async fn cancel_principal_sockets(
+    state: &GatewayState,
+    principal: &str,
+) -> anyhow::Result<()> {
+    cancel_sockets(state, principal, None).await
+}
+
+pub(crate) async fn cancel_session_sockets(
+    state: &GatewayState,
+    principal: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    cancel_sockets(state, principal, Some(session_id)).await
+}
+
+async fn cancel_sockets(
+    state: &GatewayState,
+    principal: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if principal.is_empty() {
+        return Ok(());
+    }
+    let inner = state.walletconnect.inner.lock().await;
+    let mut waiting = Vec::new();
+    for socket in inner.sockets.values().filter(|s| {
+        s.principal == principal && session_id.is_none_or(|id| s.session_id.as_deref() == Some(id))
+    }) {
+        socket.cancel.send_replace(true);
+        waiting.push(socket.done.clone());
+    }
+    drop(inner);
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        for done in &mut waiting {
+            let _ = done.wait_for(|done| *done).await;
+        }
+    })
+    .await;
+    if closed.is_err() {
+        tracing::warn!("WalletConnect relay close continues after sign-out");
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct AdminConsentRequired;
 impl std::fmt::Display for AdminConsentRequired {
@@ -98,6 +145,7 @@ struct Inner {
 }
 struct SocketOwner {
     principal: String,
+    session_id: Option<String>,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
 }
@@ -112,6 +160,7 @@ pub(in crate::api) async fn watch_attempt_socket_for_test(
         format!("test:{id}"),
         SocketOwner {
             principal: attempts::actor(id),
+            session_id: None,
             cancel,
             done,
         },
@@ -189,35 +238,63 @@ fn request(c: &Consent) -> anyhow::Result<serde_json::Value> {
         "text":if c.status == "granted" { "Stop all WalletConnect connections, including wallet sign-in." } else { CONSENT }}),
     )
 }
-fn public(c: Option<&Consent>) -> serde_json::Value {
+/// What the words say about the permission. It makes the checks of `check_owner`, saves nothing
+/// and records nothing; `check_owner` decides about access.
+async fn check_for_words(state: &GatewayState, c: &Consent) -> anyhow::Result<()> {
+    let (token, holder) = granted_token(&state.data_dir, c)?;
+    let manager = state.browser_internet.capability_manager()?;
+    crate::saved_permission::check_for_words(
+        &state.data_dir,
+        &manager,
+        &token,
+        &holder,
+        Action::Execute,
+        &ResourceId::new(RESOURCE),
+    )
+    .await
+}
+fn update_finishing(checked: &anyhow::Result<()>) -> bool {
+    matches!(checked, Err(error) if error.is::<crate::saved_permission::UpdateFinishing>())
+}
+async fn public(state: &GatewayState, c: Option<&Consent>) -> serde_json::Value {
     match c {
         Some(c) => {
-            json!({"status":c.status, "request":request(c).ok(), "cleanup_pending":c.cleanup_pending})
+            json!({"status":c.status, "request":request(c).ok(), "cleanup_pending":c.cleanup_pending,
+                "update_finishing":update_finishing(&check_for_words(state, c).await)})
         }
         None => json!({"status":"off"}),
     }
 }
+/// WalletConnect cannot use its permission now. The field is the code that the caller gets.
 #[derive(Debug)]
-pub(in crate::api) struct InternetOff;
+pub(in crate::api) struct InternetOff(&'static str);
 impl std::fmt::Display for InternetOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WalletConnect is off on this Home.")
+        f.write_str(self.0)
     }
 }
 impl std::error::Error for InternetOff {}
 
-pub(in crate::api) async fn check_owner(
+/// `locked` is what the service lock holds. Only a caller that has it renews a saved token,
+/// so a renewal never writes over a Turn Off.
+async fn check_owner(
     state: &GatewayState,
+    locked: Option<&Inner>,
     audit_success: bool,
 ) -> anyhow::Result<()> {
-    check_owner_inner(state, audit_success)
+    check_owner_inner(state, locked.is_some(), audit_success)
         .await
-        .map_err(|_| InternetOff.into())
+        .map_err(|error| {
+            InternetOff(if error.is::<crate::saved_permission::UpdateFinishing>() {
+                "walletconnect_update_finishing"
+            } else {
+                "walletconnect_internet_off"
+            })
+            .into()
+        })
 }
-async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow::Result<()> {
-    let data = &state.data_dir;
-    let c = load(data)?
-        .ok_or_else(|| anyhow::anyhow!("Review WalletConnect internet access in Inbox"))?;
+/// The token of a granted permission and the person who holds it, while they may still give it.
+fn granted_token(data: &FsPath, c: &Consent) -> anyhow::Result<(CapabilityToken, String)> {
     anyhow::ensure!(
         c.status == "granted",
         "Review WalletConnect internet access in Inbox"
@@ -233,14 +310,41 @@ async fn check_owner_inner(state: &GatewayState, audit_success: bool) -> anyhow:
     );
     let token = CapabilityToken::from_base64(c.capability.as_deref().unwrap_or_default())
         .map_err(anyhow::Error::msg)?;
-    state
-        .browser_internet
-        .capability_manager()?
+    Ok((token, owner.principal_id))
+}
+async fn check_owner_inner(
+    state: &GatewayState,
+    renew: bool,
+    audit_success: bool,
+) -> anyhow::Result<()> {
+    let data = &state.data_dir;
+    let mut c = load(data)?
+        .ok_or_else(|| anyhow::anyhow!("Review WalletConnect internet access in Inbox"))?;
+    let (mut token, holder) = granted_token(data, &c)?;
+    let manager = state.browser_internet.capability_manager()?;
+    let resource = ResourceId::new(RESOURCE);
+    if renew {
+        if let Some(renewed) = crate::saved_permission::renew(
+            data,
+            &manager,
+            &token,
+            &holder,
+            Action::Execute,
+            &resource,
+        )
+        .await?
+        {
+            c.capability = Some(renewed.to_base64().map_err(anyhow::Error::msg)?);
+            save(data, &c)?;
+            token = renewed;
+        }
+    }
+    manager
         .validate_recurring(
             &token,
-            &owner.principal_id,
+            &holder,
             Action::Execute,
-            &ResourceId::new(RESOURCE),
+            &resource,
             None,
             audit_success,
         )
@@ -368,13 +472,14 @@ pub(super) async fn answer(
     save(&state.data_dir, &c)?;
     Ok("Saved.".into())
 }
-pub(super) fn notification(
+pub(super) async fn notification(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> Option<HomeNotificationEntrySummary> {
     ensure_admin_context(&state.data_dir, context).ok()?;
     let c = load(&state.data_dir).ok()??;
     let pending = c.status == "requested" && request(&c).is_ok();
+    let checked = check_for_words(state, &c).await;
     let active = c.status == "granted"
         || (c.status == "revoked"
             && (c.cleanup_pending
@@ -397,7 +502,9 @@ pub(super) fn notification(
         title: "WalletConnect internet access".into(),
         body: if pending {
             CONSENT
-        } else if c.status == "granted" {
+        } else if update_finishing(&checked) {
+            "WalletConnect continues when the update finishes."
+        } else if checked.is_ok() {
             "WalletConnect can use the internet for wallet connections and sign-in."
         } else if c.cleanup_pending {
             "WalletConnect is off on this Home. Choose Finish disconnecting before you allow internet access again."
@@ -459,7 +566,7 @@ pub(super) async fn internet(
             );
             ensure_consent_request(&state, &authority.home_launch_context(), &inner)?;
         }
-        Ok::<_, anyhow::Error>(public(load(&state.data_dir)?.as_ref()))
+        Ok::<_, anyhow::Error>(public(&state, load(&state.data_dir)?.as_ref()).await)
     }
     .await;
     match result {
@@ -623,7 +730,7 @@ pub(super) async fn admission(State(state): State<GatewayState>, headers: Header
         verify_sdk(&state).await?;
         let principal = authority.home_launch_context().principal_id().to_string();
         let mut inner = state.walletconnect.inner.lock().await;
-        check_owner(&state, true).await?;
+        check_owner(&state, Some(&inner), true).await?;
         inner
             .admissions
             .retain(|_, (expiry, _, _)| *expiry > Instant::now());
@@ -652,7 +759,7 @@ fn private_response<T: Serialize>(result: anyhow::Result<T>) -> Response {
         Ok(value) => Json(value).into_response(),
         Err(error) if error.is::<InternetOff>() => (
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"walletconnect_internet_off"})),
+            Json(json!({"error":error.to_string()})),
         )
             .into_response(),
         Err(error) if error.is::<StaleRevision>() => {
@@ -696,7 +803,7 @@ pub(super) async fn storage(
         } else {
             connector_authority(&state, &headers)?
         };
-        let _guard = state.walletconnect.inner.lock().await;
+        let inner = state.walletconnect.inner.lock().await;
         let path = storage_path(
             &state.data_dir,
             authority.home_launch_context().principal_id(),
@@ -709,7 +816,7 @@ pub(super) async fn storage(
             return Ok(BTreeMap::new());
         }
         if method == axum::http::Method::POST {
-            check_owner(&state, false).await?;
+            check_owner(&state, Some(&inner), false).await?;
         }
         let _files = session_files_lock(&state.data_dir)?;
         // Removal and storage commits share this lock. Revalidate after acquiring
@@ -866,13 +973,14 @@ async fn relay_connection(
     let config = load_walletconnect_connector_config(&state.data_dir)?;
     let url = relay_url(&hello.relay, &config.project_id)?;
     let principal = owner.principal.clone();
+    let session_id = owner.session_id.clone();
     let id = gateway_home_token::uuid_like_token();
     let (cancel, mut cancelled) = watch::channel(false);
     let (done, finished) = watch::channel(false);
     let completion = SocketCompletion(done);
     {
         let mut inner = state.walletconnect.inner.lock().await;
-        check_owner(state, false).await?;
+        check_owner(state, Some(&inner), false).await?;
         inner.sockets.retain(|_, s| !*s.done.borrow());
         if let Some(attempt) = owner.attempt.as_ref() {
             attempts::admit_socket(&inner, attempt, owner.local)?;
@@ -890,6 +998,7 @@ async fn relay_connection(
             id.clone(),
             SocketOwner {
                 principal,
+                session_id,
                 cancel,
                 done: finished,
             },
@@ -916,6 +1025,7 @@ async fn relay_connection(
 
 struct RelayOwner {
     principal: String,
+    session_id: Option<String>,
     attempt: Option<String>,
     local: bool,
     deadline: Instant,
@@ -926,20 +1036,23 @@ async fn relay_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Resul
         let deadline = attempts::deadline(state, &context.ceremony_id).await?;
         Ok(RelayOwner {
             principal: attempts::actor(&context.ceremony_id),
+            session_id: None,
             attempt: Some(context.ceremony_id),
             local: context.local,
             deadline,
         })
     } else {
         let authority = connector_authority(state, headers)?;
-        check_owner(state, false).await?;
+        check_owner(state, None, false).await?;
         #[cfg(unix)]
         anyhow::ensure!(
             !crate::home_key_custody::apps_locked(&state.data_dir),
             "Unlock Home first."
         );
+        let context = authority.home_launch_context();
         Ok(RelayOwner {
-            principal: authority.home_launch_context().principal_id().to_string(),
+            principal: context.principal_id().to_string(),
+            session_id: Some(context.session_id().to_string()),
             attempt: None,
             local: false,
             deadline: Instant::now() + Duration::from_secs(300),

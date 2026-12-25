@@ -353,6 +353,9 @@ globalThis.fetch = async (url, init = {}) => {
     }
     return jsonResponse(summaryFor("home-gui"));
   }
+  if (url === "/api/auth/sessions/refresh") {
+    return jsonResponse({ home_token: "host-token" });
+  }
   if (url === "/api/apps/home/runtime/ensure") {
     assert(
       document.body.dataset.homeShell === "desktop",

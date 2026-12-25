@@ -438,9 +438,12 @@ pub(super) async fn attach_browser_stream_with_permit(
     Ok(receipt)
 }
 
+/// Relays one page's picture and sound. A person's page also names the end of
+/// the session that opened it; the relay closes with that session.
 #[cfg(unix)]
 pub(in crate::api::gateway) async fn spawn_browser_vz_fixed_media_listener(
     authority: &serde_json::Value,
+    session_ended: Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
     validate_live_browser_vz_transport_authority(authority).map_err(anyhow::Error::msg)?;
     let socket_path = authority
@@ -522,10 +525,17 @@ pub(in crate::api::gateway) async fn spawn_browser_vz_fixed_media_listener(
         ));
         let mut sessions = tokio::task::JoinSet::new();
         let expiry = tokio::time::sleep(lifetime);
-        tokio::pin!(expiry);
+        let session_ended = async {
+            match session_ended {
+                Some(mut ended) => drop(ended.wait_for(|ended| *ended).await),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(expiry, session_ended);
         loop {
             tokio::select! {
                 _ = cancelled.changed() => break,
+                _ = &mut session_ended => break,
                 _ = &mut expiry => break,
                 accepted = listener.accept() => match accepted {
                     Ok((guest, _)) => {
@@ -642,6 +652,7 @@ pub(in crate::api::gateway) async fn spawn_browser_vz_fixed_media_listener(
 #[cfg(not(unix))]
 pub(in crate::api::gateway) async fn spawn_browser_vz_fixed_media_listener(
     _authority: &serde_json::Value,
+    _session_ended: Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("Browser VZ media forwarding requires a Unix Runtime host")
 }
@@ -881,30 +892,10 @@ fn validate_browser_runtime_relay_open(open_log: &BrowserRelayOpenLog) -> anyhow
 
 #[cfg(unix)]
 fn browser_carrier_stream_public_ip(ip: IpAddr) -> anyhow::Result<()> {
-    match ip {
-        IpAddr::V4(ip) => {
-            if ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-            {
-                anyhow::bail!("private IP blocked: {ip}");
-            }
-        }
-        IpAddr::V6(ip) => {
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
-                return browser_carrier_stream_public_ip(IpAddr::V4(ipv4));
-            }
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-            {
-                anyhow::bail!("private IP blocked: {ip}");
-            }
-        }
-    }
+    anyhow::ensure!(
+        elastos_common::public_ip::is_public_ip(ip),
+        "private IP blocked: {ip}"
+    );
     Ok(())
 }
 
@@ -920,7 +911,7 @@ fn browser_carrier_stream_public_host(host: &str) -> anyhow::Result<()> {
     {
         anyhow::bail!("browser runtime Carrier relay-open target host is invalid: {host}");
     }
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
         anyhow::bail!("private host blocked: {host}");
     }
@@ -1107,10 +1098,29 @@ async fn bridge_browser_runtime_stream_to_local_relay(
     };
     let (open_line, open_log) = read_browser_relay_open_line(stream).await?;
     validate_browser_runtime_relay_open(&open_log)?;
+    let wallet_request = if gateway_browser_own_computer::is_loopback(&open_log.target)? {
+        let page = session_path.to_string_lossy();
+        Some(
+            gateway_browser_own_computer::read_wallet_request(stream, &open_log.target, &page)
+                .await?,
+        )
+    } else {
+        None
+    };
     let guard = internet.fence.enter().await.map_err(anyhow::Error::msg)?;
     let mut relay_stream = permit.connect(&relay.path, &open_line).await?;
     drop(guard);
-    match copy_bidirectional(stream, &mut relay_stream).await {
+    let copied = match wallet_request {
+        // Only the answer comes back; what the machine writes now is not read.
+        Some(request) => {
+            relay_stream.write_all(&request).await?;
+            let answered = copy(&mut relay_stream, stream).await;
+            let _ = stream.shutdown().await;
+            answered.map(|answer| (request.len() as u64, answer))
+        }
+        None => copy_bidirectional(stream, &mut relay_stream).await,
+    };
+    match copied {
         Ok((to_relay, to_engine)) => {
             tracing::info!(
                 path = %session_path.display(),
@@ -2446,6 +2456,108 @@ mod tests {
         );
     }
 
+    /// Sends `written` for `target` through the bridge and gives back what the
+    /// exit received, or the bridge's refusal.
+    #[cfg(unix)]
+    async fn through_local_bridge(
+        session: &str,
+        target: &str,
+        written: &str,
+    ) -> Result<String, String> {
+        let dir = home_with_exit();
+        let path = dir.path().join("exit.sock");
+        let exit = UnixListener::bind(&path).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut exit, _) = exit.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut part = [0u8; 4096];
+            loop {
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    exit.read(&mut part),
+                );
+                match read.await {
+                    Ok(Ok(length)) if length > 0 => received.extend_from_slice(&part[..length]),
+                    _ => break,
+                }
+            }
+            exit.write_all(b"answer").await.unwrap();
+            exit.shutdown().await.unwrap();
+            String::from_utf8(received).unwrap()
+        });
+        let (mut machine, mut runtime) = UnixStream::pair().unwrap();
+        let open = json!({"schema": "elastos.exit.relay-open/v1", "stream_id": "stream:test:1",
+            "target": target});
+        machine
+            .write_all(format!("{open}\n{written}").as_bytes())
+            .await
+            .unwrap();
+        let (session, relay) = (PathBuf::from(session), Some(BrowserExitRelay { path }));
+        let permit = BrowserExitPermit::admit(dir.path()).unwrap();
+        let internet = gateway_browser_internet::transport_fixture();
+        let bridge = bridge_browser_runtime_stream_to_local_relay(
+            &session,
+            &mut runtime,
+            relay,
+            &permit,
+            &internet,
+        );
+        let answer = async {
+            let mut answer = [0u8; 6];
+            machine.read_exact(&mut answer).await?;
+            machine.shutdown().await?;
+            Ok::<_, std::io::Error>(answer)
+        };
+        tokio::select! {
+            refused = bridge => {
+                refused.map_err(|error| error.to_string())?;
+            }
+            answer = answer => assert_eq!(&answer.unwrap(), b"answer"),
+        }
+        Ok(received.await.unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_reaches_public_sites_and_this_computer_only_for_wallet_calls() {
+        let home = tempfile::tempdir().unwrap();
+        let session = &home.path().join("page.sock").display().to_string();
+        let (reservation, key) =
+            gateway_browser_own_computer::tests::page(home.path(), "bridge", session).await;
+        // A public site gets every byte that the page writes.
+        let two = "GET /a HTTP/1.1\r\nhost: ela.city\r\n\r\nGET /b HTTP/1.1\r\n\r\n";
+        let public = through_local_bridge(session, "tcp://ela.city:80", two)
+            .await
+            .unwrap();
+        assert!(public.ends_with(two) && public.contains("tcp://ela.city:80"));
+
+        for target in [
+            "tcp://localhost:8090",
+            "tcp://localhost:61180",
+            "tcp://127.0.0.1:8090",
+            "tls://[::1]:443",
+        ] {
+            let page = "GET /home/ HTTP/1.1\r\nhost: localhost\r\n\r\n";
+            let refused = through_local_bridge(session, target, page)
+                .await
+                .unwrap_err();
+            assert!(refused.contains("this computer"), "{target}: {refused}");
+        }
+
+        let call = format!(
+            "GET /api/apps/browser/wallet/bridge HTTP/1.1\r\nhost: localhost:8090\r\n\
+             x-elastos-home-token: {key}\r\n\r\n"
+        );
+        let behind = "GET /api/apps/browser/summary HTTP/1.1\r\n\r\n";
+        let wallet =
+            through_local_bridge(session, "tcp://localhost:8090", &format!("{call}{behind}"))
+                .await
+                .unwrap();
+        assert!(wallet.contains("/api/apps/browser/wallet/bridge"));
+        assert!(!wallet.contains("/api/apps/browser/summary"));
+        release_browser_launch(&reservation).await;
+    }
+
     #[test]
     fn carrier_stream_request_rejects_private_targets_before_carrier_connect() {
         let route = BrowserCarrierExitRoute {
@@ -2459,6 +2571,11 @@ mod tests {
         for (target, host) in [
             ("tcp://localhost:61180", "localhost"),
             ("tcp://127.0.0.1:80", "127.0.0.1"),
+            // The way through another computer never leads back to this one.
+            ("tcp://127.0.0.1:8090", "127.0.0.1"),
+            ("tcp://home.localhost:8090", "home.localhost"),
+            ("tcp://[::1]:8090", "::1"),
+            ("tcp://0.0.0.0:8090", "0.0.0.0"),
             ("tls://printer.local:443", "printer.local"),
             ("tls://[::ffff:7f00:1]:443", "::ffff:7f00:1"),
             ("tls://[::ffff:a00:1]:443", "::ffff:a00:1"),

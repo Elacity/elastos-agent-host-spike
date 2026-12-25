@@ -190,6 +190,22 @@ pub(crate) fn spend_file_write_fails() -> bool {
 }
 
 thread_local! {
+    static BETWEEN_READS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+/// The next open runs `write` after it read the agent file and before it reads
+/// the signed record.
+fn between_reads(write: impl FnOnce() + 'static) {
+    BETWEEN_READS.with(|slot| slot.set(Some(Box::new(write))));
+}
+
+pub(crate) fn run_between_reads() {
+    if let Some(write) = BETWEEN_READS.with(|slot| slot.take()) {
+        write();
+    }
+}
+
+thread_local! {
     static WINDOWS_CUSTODY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -324,6 +340,11 @@ pub(crate) fn stop_dispatch_agent(data_dir: &Path, owner_id: &str, agent_id: &st
 
 #[path = "frozen_audit_v2_0_1.rs"]
 mod frozen_audit;
+
+/// The stored sign-in state, checked by the code of version 2.0.1.
+pub(crate) fn check_with_v2_0_1(did: &str, state: serde_json::Value) -> anyhow::Result<()> {
+    frozen_audit::verify_audit_chain_from(did, &serde_json::from_value(state)?)
+}
 
 pub(crate) const OWNER_ID: &str = "person:local:agents-owner";
 const SESSION_ID: &str = "session:agents-test";
@@ -890,6 +911,30 @@ fn a_missing_agent_file_is_not_no_agents_for_a_root_key() {
         .map(drop)
         .unwrap_err();
     assert_eq!(refused.to_string(), agents_use_a_key_not_in_a_kit(1));
+}
+
+/// A reader takes no lock. A write that lands between its two reads is read
+/// again and never taken for a file that does not match its signed record.
+#[test]
+fn a_reader_starts_again_when_a_write_lands_between_its_reads() {
+    let home = std::rc::Rc::new(Home::new());
+    let writer = home.clone();
+    // From no file at all to agents that are on.
+    between_reads(move || turn_on(&writer));
+    let opened = open(home.path(), false).unwrap();
+    assert!(opened.file.enabled.is_some());
+
+    let writer = home.clone();
+    between_reads(move || drop(create_one(&writer, "request-between")));
+    let opened = open(home.path(), false).unwrap();
+    assert_eq!(opened.file.agents.len(), 1);
+
+    // A file put back to an earlier one stands still, so it is refused.
+    let older = home.agent_bytes();
+    create_one(&home, "request-later");
+    std::fs::write(home.agent_file(), &older).unwrap();
+    set_mode(&home.agent_file(), 0o600);
+    assert_floor_refusal(&home);
 }
 
 #[test]
@@ -4430,6 +4475,7 @@ fn owner_recovery_reopens_agent_data() {
         "recovery",
         &response,
         &kit,
+        None,
     )
     .expect("same-Home owner recovery succeeds");
 
@@ -4539,6 +4585,7 @@ fn owner_recovery_reopens_every_agents_data_and_no_other_persons() {
         "recovery",
         &response,
         &kit,
+        None,
     )
     .expect("same-Home owner recovery succeeds");
 

@@ -636,6 +636,7 @@ pub fn install_release(
         ensure_recorded_install_path(&current, binary)?;
     }
     let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
+    crate::update_controller::drop_cut_request(transaction.data_dir())?;
     if transaction.restart_record_if_any()?.is_some()
         || crate::update_controller::has_queued_update(transaction.data_dir())?
     {
@@ -671,11 +672,19 @@ pub fn install_release(
             binary.display()
         );
     }
+    #[cfg(unix)]
+    crate::api::auth_gateway::verify_roots_can_be_protected(transaction.data_dir())
+        .context("this installation was not changed")?;
     if check {
         return Ok(());
     }
     let _offline =
         crate::host_lock::acquire_host_process_lock(transaction.data_dir(), "update", "offline")?;
+    #[cfg(unix)]
+    crate::update_controller::drop_receipt_from_elsewhere(
+        transaction.data_dir(),
+        transaction.binary_path(),
+    )?;
     prepare_release(
         &transaction,
         &[
@@ -711,13 +720,28 @@ fn ensure_recorded_install_path(
         requested,
     ) {
         anyhow::ensure!(
-            parent.join(name) == requested,
+            parent.join(name) == requested || owned_by_another_account(&parent),
             "This Home's Runtime is installed at {}. Run the installer with --install-dir {}; this installation was not changed.",
             installed.display(),
             parent.display()
         );
     }
     Ok(())
+}
+
+/// A Home that was copied from another account still names that account's
+/// program. This account cannot install there, and has its own place.
+#[cfg(unix)]
+fn owned_by_another_account(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions.
+    let own = unsafe { libc::geteuid() };
+    std::fs::metadata(folder).is_ok_and(|folder| folder.uid() != own)
+}
+
+#[cfg(not(unix))]
+fn owned_by_another_account(_folder: &Path) -> bool {
+    false
 }
 
 /// Main update flow. Discovers the latest release, verifies signatures, and installs.
@@ -2225,12 +2249,13 @@ async fn run_upgrade_with_restart(
 }
 
 /// A pre-records Home has no support that repair may admit. The updater
-/// admits and stages the next release instead; launch keeps the refusal.
+/// admits and stages the next release instead; launch keeps the refusal. An app
+/// that could not be listed does not keep the next release out either.
 pub(crate) fn allow_pre_records_update(error: anyhow::Error) -> anyhow::Result<bool> {
     if error.is::<crate::capsule_record::UpdateRequired>() {
         Ok(false)
     } else {
-        Err(error)
+        crate::setup::go_on_without_listed_apps(error)
     }
 }
 
@@ -2440,7 +2465,7 @@ fn support_paths(
     Ok(paths)
 }
 
-fn support_paths_snapshot(
+pub(crate) fn support_paths_snapshot(
     data_dir: &Path,
     paths: &std::collections::BTreeSet<PathBuf>,
     excluded: &std::collections::BTreeSet<PathBuf>,
@@ -2478,7 +2503,6 @@ fn fingerprint_support_tree(
     digest: &mut sha2::Sha256,
 ) -> anyhow::Result<()> {
     use sha2::Digest;
-    use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     if excluded.iter().any(|excluded| path.starts_with(excluded)) {
         return Ok(());
@@ -2522,17 +2546,9 @@ fn fingerprint_support_tree(
         if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
             anyhow::bail!("frozen support changed while opening");
         }
-        let mut buffer = [0; 16384];
-        let mut content_hash = sha2::Sha256::new();
-        loop {
-            let length = file.read(&mut buffer)?;
-            if length == 0 {
-                break;
-            }
-            content_hash.update(&buffer[..length]);
-        }
+        let content_hash = crate::running_executable::sha256_of_all(&mut file)?;
         digest.update(before.len().to_le_bytes());
-        digest.update(content_hash.finalize());
+        digest.update(hex::decode(content_hash)?);
         let after = file.metadata()?;
         if before.len() != after.len() || before.modified()? != after.modified()? {
             anyhow::bail!("frozen support changed while reading");
@@ -2668,6 +2684,67 @@ mod tests {
         let mut after = sha2::Sha256::new();
         fingerprint_support_tree(&tree, &transaction.excluded_paths(), &mut after).unwrap();
         assert_ne!(before.finalize(), after.finalize());
+    }
+
+    /// An update places one app folder, and stops after it noted the folder and
+    /// before it was done. The next start finds the support as it was frozen,
+    /// so the update can finish. A changed app beside it is still seen.
+    #[test]
+    fn a_stop_after_the_install_records_leaves_the_frozen_support_as_it_was() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(fixture.path()).unwrap();
+        let binary = data.join("bin/elastos");
+        let app = |dir: &Path, name: &str, version: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1", "name": name, "version": version,
+                "role": "app", "type": "data", "entrypoint": "index.html",
+            });
+            std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+            std::fs::write(dir.join("index.html"), version).unwrap();
+        };
+        std::fs::create_dir(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"old binary").unwrap();
+        app(&data.join("capsules/probe"), "probe", "1.0.0");
+        app(&data.join("capsules/other"), "other", "1.0.0");
+        let components = b"{\"schema\":\"elastos.components/v1\",\"external\":{},\"profiles\":{},\"capsules\":{}}";
+        std::fs::write(data.join("components.json"), components).unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let next = std::fs::canonicalize(stage.path()).unwrap().join("probe");
+        app(&next, "probe", "2.0.0");
+
+        let transaction = InstallTransaction::acquire(&data, &binary).unwrap();
+        transaction
+            .prepare(&[
+                (ReleaseFile::RuntimeBinary, b"candidate binary"),
+                (ReleaseFile::Components, components),
+                (ReleaseFile::Sources, b"{}"),
+                (ReleaseFile::ReleaseHead, b"{}"),
+                (ReleaseFile::ReleaseManifest, b"{}"),
+            ])
+            .unwrap();
+        transaction
+            .prepare_release_support(&[("capsules/probe".into(), next)], None)
+            .unwrap();
+        let platform = crate::setup::detect_platform();
+        let frozen = |transaction: &InstallTransaction| {
+            let excluded = transaction.excluded_paths();
+            frozen_support_snapshot(&data, components, components, &platform, &excluded).unwrap()
+        };
+        let before = frozen(&transaction);
+        transaction.activate_artifacts_for_support().unwrap();
+        let journal = std::fs::read(data.join("bin/.elastos.update-journal.json")).unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+        let id = journal["transaction_id"].as_str().unwrap();
+        let obstacle = data.join(format!(".elastos.update-support.{id}"));
+        std::fs::create_dir(&obstacle).unwrap();
+        let stopped = transaction.commit().unwrap_err().to_string();
+        assert!(stopped.contains("cleanup path occupied"), "{stopped}");
+        assert!(data.join("capsules/install-cids.json").exists());
+        assert_eq!(frozen(&transaction), before);
+        std::fs::write(data.join("capsules/other/index.html"), "changed").unwrap();
+        assert_ne!(frozen(&transaction), before);
+        std::fs::remove_dir(&obstacle).unwrap();
     }
 
     #[test]
@@ -5980,6 +6057,33 @@ mod tests {
         }
     }
 
+    /// The refusal above is what an owner on 3.0 reads after Undo to 2.0.2. The
+    /// two pages that tell people about Undo say it before they need it.
+    #[test]
+    fn the_documents_say_what_undo_cannot_go_back_to() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs");
+        let read = |name| {
+            let text = std::fs::read_to_string(docs.join(name)).unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let install = read("INSTALL.md");
+        let versioning = read("VERSIONING.md");
+        for page in [&install, &versioning] {
+            assert!(!page.contains("predates v2 capsule records"));
+        }
+        let (_, before) = install
+            .split_once("### Before you update to 3.0 ")
+            .expect("what to copy before the update");
+        let (before, undo) = before.split_once("### Undo an update ").unwrap();
+        assert!(before.contains("Copy the whole data directory and the Runtime binary"));
+        assert!(undo.contains("This Home cannot go back from 3.0.0 to 2.0.2 with Undo."));
+        assert!(versioning.contains("Undo to 2.0.2 or older is refused"));
+        let (_, plan) = versioning
+            .split_once("### If 3.0.0 is the bad release ")
+            .expect("the plan for a bad 3.0.0");
+        assert!(plan.contains("Build it from the 3.0.0 source"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn pre_v2_normal_rollback_refuses_without_changing_installed_files() {
@@ -7383,6 +7487,89 @@ mod tests {
             (fixture, data, binary)
         }
 
+        /// A Home brought from another computer or account names a program that is
+        /// not this account's. The start says what to do, and the installer then
+        /// installs here and records the new place.
+        #[cfg(unix)]
+        #[test]
+        fn a_home_from_elsewhere_is_installed_again_in_its_new_place() {
+            for elsewhere in ["/nowhere/alice/.local/bin/elastos", "/usr/bin/env"] {
+                if elsewhere.starts_with("/usr") && !owned_by_another_account(Path::new("/usr/bin"))
+                {
+                    continue; // The tests run as root here.
+                }
+                let (_fixture, data, binary) = empty();
+                let candidates = tempfile::tempdir().unwrap();
+                let first = candidate(candidates.path(), &binary, "0.7.0", 7);
+                install(&data, &binary, &first).unwrap();
+                let records = data.join("sources.json");
+                let mut sources: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
+                sources["sources"][0]["install_path"] = elsewhere.into();
+                std::fs::write(&records, serde_json::to_vec(&sources).unwrap()).unwrap();
+                std::fs::remove_file(&binary).unwrap();
+                std::fs::write(data.join("letter"), b"mine").unwrap();
+                let home = data.canonicalize().unwrap();
+                // The same folder name on another computer names its program there.
+                let place = match elsewhere.starts_with("/usr") {
+                    true => home.as_path(),
+                    false => Path::new("/nowhere/alice/elastos"),
+                };
+                let receipt = |data_dir: &Path, binary: &Path| {
+                    use std::os::unix::fs::PermissionsExt;
+                    let directory = data.join("update-controller");
+                    std::fs::create_dir_all(&directory).unwrap();
+                    let mode = std::fs::Permissions::from_mode;
+                    std::fs::set_permissions(&directory, mode(0o700)).unwrap();
+                    let receipt = serde_json::json!({
+                        "schema": "elastos.update-controller/v1", "data_dir": data_dir,
+                        "binary": binary, "controller": data_dir.join("update-controller/runtime"),
+                        "controller_sha256": "", "signed_controller_release": "",
+                        "trusted_source": sources["sources"][0], "launch_sha256": "",
+                        "launch": {"args": [], "environment": [], "cwd": ""},
+                    });
+                    let path = directory.join("receipt.json");
+                    std::fs::write(&path, receipt.to_string()).unwrap();
+                    std::fs::set_permissions(&path, mode(0o600)).unwrap();
+                    path
+                };
+                let brought = receipt(place, Path::new(elsewhere));
+                let copy = brought.with_file_name("runtime");
+                // A run that is cut leaves the receipt, and the next one finishes.
+                std::fs::create_dir(&copy).unwrap();
+                install(&data, &binary, &first).unwrap_err();
+                assert!(brought.exists());
+                std::fs::remove_dir(&copy).unwrap();
+                std::fs::write(&copy, b"the controller of the old place").unwrap();
+                assert!(crate::install_transaction::acquire_installed_writer(&data).is_err());
+
+                let refused = crate::binaries::signed_runtime_install(&data).unwrap_err();
+                let refused = format!("{refused:#}");
+                assert!(
+                    Path::new(elsewhere).exists()
+                        || refused.contains(elsewhere)
+                            && refused.contains("run the ElastOS installer"),
+                    "{refused}"
+                );
+                install(&data, &binary, &first).unwrap();
+                let source = load_trusted_sources(&data).unwrap();
+                let installed = &source.default_source().unwrap().install_path;
+                assert_eq!(
+                    std::fs::canonicalize(installed).unwrap(),
+                    std::fs::canonicalize(&binary).unwrap()
+                );
+                assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.0"));
+                assert_eq!(std::fs::read(data.join("letter")).unwrap(), b"mine");
+                // Setup and the next start pass; this Home's own receipt stays.
+                assert!(!brought.exists() && !copy.exists());
+                let writer = crate::install_transaction::acquire_installed_writer(&data);
+                assert!(writer.unwrap().is_some());
+                let own = receipt(&home, &binary.canonicalize().unwrap());
+                install(&data, &binary, &first).unwrap();
+                assert!(own.exists());
+            }
+        }
+
         #[tokio::test]
         async fn custom_install_directory_is_used_by_updates_and_reruns_under_one_lock() {
             use crate::install_transaction::InstallationGuard;
@@ -7606,6 +7793,71 @@ mod tests {
                 "{error:#}"
             );
             assert_eq!(files(fixture.path(), false), before);
+        }
+
+        /// What the installer cannot protect after it replaced Runtime stops it
+        /// before. The release that is installed stays whole and still starts.
+        #[test]
+        fn installer_changes_nothing_when_a_file_cannot_be_protected() {
+            let candidates = tempfile::tempdir().unwrap();
+            let (_fixture, data, binary) = empty();
+            let first = candidate(candidates.path(), &binary, "0.8.0", 7);
+            install(&data, &binary, &first).unwrap();
+            let owner = "person:local:owner";
+            crate::auth::store_test_principal_root_protection(&data, owner);
+            let root = crate::auth::principal_localhost_root(owner);
+            let documents = elastos_common::localhost::rooted_localhost_fs_path(&data, &root)
+                .unwrap()
+                .join("Documents");
+            std::fs::create_dir_all(&documents).unwrap();
+            let large = documents.join("film.mov");
+            let file = std::fs::File::create(&large).unwrap();
+            file.set_len(17 << 20).unwrap();
+            let next = candidate(candidates.path(), &binary, "0.8.1", 7);
+            let paths = next.each_ref().map(PathBuf::as_path);
+            for check in [true, false] {
+                let error = install_release(&data, &binary, paths, check).unwrap_err();
+                let error = format!("{error:#}");
+                assert!(
+                    error.starts_with("this installation was not changed"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("Documents/film.mov is not encrypted"),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.8.0"));
+            }
+            std::fs::remove_file(&large).unwrap();
+            install(&data, &binary, &next).unwrap();
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.8.1"));
+        }
+
+        /// A power cut left half of an approved update, and an older Home does
+        /// not start with it. The installer is the way out, so it goes on.
+        #[tokio::test]
+        async fn installer_goes_on_beside_a_cut_update_request() {
+            use std::os::unix::fs::PermissionsExt;
+            for cut in ["", "{\"id\":\"aaaa", "\0\0\0\0"] {
+                let (_fixture, data, binary) = migrated().await;
+                let request = data.join("update-controller/request.json");
+                std::fs::create_dir_all(request.parent().unwrap()).unwrap();
+                std::fs::write(&request, cut).unwrap();
+                let private = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&request, private).unwrap();
+                let candidates = tempfile::tempdir().unwrap();
+                let newer = candidate(candidates.path(), &binary, "0.7.2", 7);
+                let paths = newer.each_ref().map(PathBuf::as_path);
+                // Beside a running Home it is still that Home's.
+                let running =
+                    crate::host_lock::acquire_host_process_lock(&data, "gateway", "test").unwrap();
+                install_release(&data, &binary, paths, true).unwrap_err();
+                assert!(request.exists());
+                drop(running);
+                install(&data, &binary, &newer).unwrap();
+                assert!(!request.exists());
+                assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.7.2"));
+            }
         }
 
         #[tokio::test]

@@ -2,6 +2,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 import { onHomeTokenChanged, setHomeGuiLaunchToken } from "./harness-host.js";
 import { selectLiveOffer } from "./agent-live.js";
 import { selectSession, renderSessions } from "./agent-sessions.js";
+import { renderActiveSession } from "./agent-stream.js";
+import { getAssistantSession } from "./agent-workspace.js";
 import { validModelCid } from "./model-selection.js";
 import { bindAssistantModes } from "./assistant-modes.js";
 /* Home Agent — capsule entry.
@@ -241,9 +243,15 @@ if (taskbar && typeof ResizeObserver === "function") {
 loadAgentWorkspace()
   .then(async (snapshot) => {
     bindWorkspaceApply(document => {
+      const shown = getAssistantSession()?.id;
       if (applyAgentWorkspaceSnapshot(document) === false) return false;
       renderSessions();
-      if (agentHarnessActive()) showAgentHarness({syncStage: false});
+      if (agentHarnessActive()) {
+        showAgentHarness({syncStage: false});
+        /* Another window can have deleted the chat shown here. The one that is
+           written into is the one that is shown. */
+        if (getAssistantSession()?.id !== shown) renderActiveSession();
+      }
       return true;
     });
     if (applyAgentWorkspaceSnapshot(snapshot) === false) throw new Error("Unsupported workspace document");

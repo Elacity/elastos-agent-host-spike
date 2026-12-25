@@ -42,13 +42,14 @@ and approval state can authorize an effect.
 
 ## Shell Rules
 
-- `home-gui` and `home-cli` are sibling shell capsules with the same trust
-  class, opaque-frame isolation, Runtime facts, launch validation, lifecycle, and
-  common host intents.
+- `home-gui` and `home-cli` are sibling shell capsules with the same Runtime
+  facts, launch validation and common host intents. `home-gui` runs in an opaque
+  frame; `home-cli` is a sealed app that Home's page draws.
 - `home-gui` renders desktop, windows, launcher, taskbar, and app chrome from
   its opaque sandboxed frame.
-- `home-cli` renders commands, context, capsule facts, affordances, gates, and
-  approval hints. It lists and accepts generic invoke commands only when
+- In the browser `home-cli` shows apps, news and people, and names buttons that
+  Home's page acts on. As the program of `elastos home` it renders commands,
+  context, capsule facts, affordances, gates, and approval hints. It lists and accepts generic invoke commands only when
   Runtime reports `bindings[*].executable=true`; other methods remain readable
   descriptions or move through their owning capability/approval surface.
 - Shells may ask Home to open a visible capsule with a typed host intent.
@@ -84,8 +85,7 @@ dispatch path, and audit semantics.
 ### Web links (#430)
 
 App documents have no popup permission (the app CSP sandbox omits
-`allow-popups`). To open a web link, a launched app frame or the `home-cli`
-shell frame posts exactly `{type: "home:open-external", url, homeToken}` to
+`allow-popups`). To open a web link, a launched app frame posts exactly `{type: "home:open-external", url, homeToken}` to
 Home, with its own launch token and the link's own text. Home then:
 
 - refuses, with no reply and an undetailed log line, a message from any other
@@ -154,8 +154,9 @@ download helpers directly or keep another package database. See
 
 Home summary embeds those two projections and derives every capsule launcher
 target from the catalog. Content with a bound viewer is launchable through that
-viewer. People is a normal catalog-backed app capsule at `/apps/people/`; shells
-must not synthesize it or replace its app-scoped launch authority with Home's.
+viewer. People is a normal catalog-backed app capsule whose screen Home draws;
+shells must not synthesize it or replace its app-scoped launch authority with
+Home's.
 Consumers may choose different presentation, but must preserve catalog roles,
 viewer/content links, requirements, provider namespaces, and interface binding
 availability without name-based inference.

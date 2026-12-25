@@ -9,6 +9,10 @@ struct ModelRead {
     stall: bool,
     state: &'static str,
     requests: Mutex<Vec<serde_json::Value>>,
+    /// Whether a run ends when it is asked to.
+    confirm: std::sync::atomic::AtomicBool,
+    /// A held gate keeps an answer back.
+    gate: Arc<Mutex<()>>,
 }
 
 #[async_trait::async_trait]
@@ -31,6 +35,8 @@ impl Provider for ModelRead {
         if self.stall {
             std::future::pending::<()>().await;
         }
+        drop(self.gate.lock().await);
+        let ends = request["op"] == "runs_cancel" && self.confirm.load(Ordering::SeqCst);
         if request["op"] == "runs_create" {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -47,7 +53,7 @@ impl Provider for ModelRead {
             }
         }
         Ok(serde_json::json!({"status":"ok", "data":{
-            "status": if call >= self.complete_after { "completed" } else { self.state },
+            "status": if ends { "cancelled" } else if call >= self.complete_after { "completed" } else { self.state },
             "run_id": format!("run:sha256:{}", "a".repeat(64))
         }}))
     }
@@ -66,6 +72,8 @@ async fn fixture(
         stall,
         state,
         requests: Mutex::new(vec![]),
+        confirm: Default::default(),
+        gate: Default::default(),
     });
     ctx.provider_registry
         .register_sub_provider("model", provider.clone())
@@ -170,4 +178,103 @@ async fn s1_runs_get_preserves_terminal_results() {
         assert_eq!(response["response"]["result"]["data"]["status"], state);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
+}
+
+/// An app ends while it asks for one run and has another open. Its end is not
+/// confirmed before both have ended, and it can ask for no more.
+#[tokio::test]
+async fn the_model_runs_of_an_app_end_with_it() {
+    for confirms in [true, false] {
+        let (mut ctx, provider, _temp) = fixture(usize::MAX, false, "running").await;
+        let stop = Arc::new(ActivationStopFlag::default());
+        ctx.stop = Some(stop.clone());
+        let fresh = || {
+            let mut create = model_create("m");
+            create["request_id"] = serde_json::json!("");
+            create
+        };
+        let created = model_invoke(&ctx, "runs_create", Action::Execute, fresh()).await;
+        assert_eq!(created["response"]["result"]["status"], "ok", "{created}");
+        if !confirms {
+            tokio::time::pause();
+            assert!(!stop.model_runs.end().await);
+            continue;
+        }
+        let ends = tokio::spawn({
+            let runs = stop.model_runs.clone();
+            async move { runs.end().await }
+        });
+        while !provider
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|r| r["op"] == "runs_cancel")
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!ends.is_finished(), "the run was still going on");
+        provider.confirm.store(true, Ordering::SeqCst);
+        assert!(ends.await.unwrap());
+        let requests = provider.requests.lock().await.clone();
+        let (create, cancel) = (&requests[0], requests.last().unwrap());
+        assert_eq!(cancel["op"], "runs_cancel");
+        for field in ["principal_id", "capsule_id", "request_id"] {
+            assert_eq!(
+                cancel["runtime_binding"][field],
+                create["runtime_binding"][field]
+            );
+        }
+        let late = model_invoke(&ctx, "runs_create", Action::Execute, fresh()).await;
+        assert_ne!(late["response"]["result"]["status"], "ok", "{late}");
+        assert_eq!(provider.requests.lock().await.len(), requests.len());
+    }
+}
+
+/// The asker is gone before the provider has answered. The run is ended all
+/// the same.
+#[tokio::test]
+async fn a_run_that_starts_after_its_asker_is_gone_is_ended() {
+    let (mut ctx, provider, _temp) = fixture(usize::MAX, false, "running").await;
+    let stop = Arc::new(ActivationStopFlag::default());
+    ctx.stop = Some(stop.clone());
+    provider.confirm.store(true, Ordering::SeqCst);
+    let mut create = model_create("m");
+    create["request_id"] = serde_json::json!("");
+    // The asker goes. The Runtime stays, with its providers.
+    let _registry = ctx.provider_registry.clone();
+    let held = provider.gate.clone().lock_owned().await;
+    let asker =
+        tokio::spawn(
+            async move { model_invoke(&ctx, "runs_create", Action::Execute, create).await },
+        );
+    while provider.requests.lock().await.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    asker.abort();
+    let _ = asker.await;
+    let ends = tokio::spawn(async move { stop.model_runs.end().await });
+    tokio::task::yield_now().await;
+    drop(held);
+    assert!(ends.await.unwrap());
+    let last = provider.requests.lock().await.last().unwrap().clone();
+    assert_eq!(last["op"], "runs_cancel");
+}
+
+/// An app in a machine has no stop of its own here. Its run ends with a lock,
+/// which does not hold before.
+#[tokio::test]
+async fn the_model_run_of_an_app_in_a_machine_ends_with_a_lock() {
+    let (ctx, provider, _temp) = fixture(usize::MAX, false, "running").await;
+    assert!(ctx.stop.is_none());
+    let home = ctx.data_dir.clone().unwrap();
+    let mut create = model_create("m");
+    create["request_id"] = serde_json::json!("");
+    let created = model_invoke(&ctx, "runs_create", Action::Execute, create).await;
+    assert_eq!(created["response"]["result"]["status"], "ok", "{created}");
+    assert!(!crate::model_runs::pages_end_with_home(&home).await);
+    provider.confirm.store(true, Ordering::SeqCst);
+    assert!(crate::model_runs::pages_end_with_home(&home).await);
+    let last = provider.requests.lock().await.last().unwrap().clone();
+    assert_eq!(last["op"], "runs_cancel");
 }

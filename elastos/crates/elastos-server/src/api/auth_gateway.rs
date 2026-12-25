@@ -430,6 +430,9 @@ struct FullRecoveryPeopleIdentityOutcomeV1 {
     profile_did: Option<String>,
     rebound_device: bool,
     contact_store_restored: bool,
+    /// What this Home already had and the kit was not newer than.
+    profile_kept: bool,
+    contact_store_kept: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
@@ -810,9 +813,10 @@ pub async fn passkey_register_complete(
             .into_response();
     }
     let local_first_owner = local_first_owner_registration(&headers, peer.map(|peer| peer.0));
+    let before = browser_session(&state, &headers);
     match passkey_register_complete_inner(&state, &headers, input, local_first_owner).await {
         Ok(response) => {
-            let mut response = passkey_verified_response(&state.data_dir, &headers, response);
+            let mut response = passkey_signed_in(&state, &headers, before, response).await;
             clear_owner_claim_cookie(&headers, &mut response);
             response
         }
@@ -836,8 +840,9 @@ pub async fn passkey_authenticate_complete(
     headers: HeaderMap,
     Json(input): Json<PasskeyAuthenticateCompleteRequest>,
 ) -> Response {
-    match passkey_authenticate_complete_inner(&state, &headers, input).await {
-        Ok(response) => passkey_verified_response(&state.data_dir, &headers, response),
+    let before = browser_session(&state, &headers);
+    match passkey_authenticate_complete_inner(&state, &headers, input, before.as_ref()).await {
+        Ok(response) => passkey_signed_in(&state, &headers, before, response).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1146,11 +1151,12 @@ pub async fn owner_recovery_complete(
     headers: HeaderMap,
     Json(input): Json<OwnerRecoveryCompleteRequest>,
 ) -> Response {
-    match owner_recovery_complete_inner(&state, &headers, input).await {
+    let before = browser_session(&state, &headers);
+    match owner_recovery_complete_inner(&state, &headers, input, before.as_ref()).await {
         Ok(response) => {
             #[cfg(unix)]
             super::home_door::retire_all(&state.data_dir);
-            passkey_verified_response(&state.data_dir, &headers, response)
+            passkey_signed_in(&state, &headers, before, response).await
         }
         Err(err) => auth_error_response(err),
     }
@@ -1160,6 +1166,7 @@ async fn owner_recovery_complete_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: OwnerRecoveryCompleteRequest,
+    before: Option<&super::gateway::HomeLaunchTokenContext>,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
     let rp = super::handlers::identity::derive_rp(headers)?;
     let code = owner_recovery_code(headers)?;
@@ -1193,12 +1200,16 @@ async fn owner_recovery_complete_inner(
         &input.ceremony_id,
         &input.response,
         &kit,
+        ended_with(state, before),
     );
     // `replaced` names the Kit's principal, which is also the new grant's. The
     // drop runs on an error too: a save can fail after the auth file was
     // written, and a needless drop only mints a shell again.
     for principal in &replaced {
         super::gateway::drop_frame_shells_for(principal).await;
+        if let Err(err) = super::gateway::end_holds_of_principal(state, principal).await {
+            tracing::warn!("WalletConnect relay close after recovery failed: {err}");
+        }
     }
     let grant = grant?;
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
@@ -1274,10 +1285,13 @@ pub async fn revoke_session(
                 }),
             );
             super::gateway::drop_frame_shells_for(&target.principal_id).await;
+            let held =
+                super::gateway::end_holds_of_session(&state, &target.principal_id, &session_id)
+                    .await;
             let locked =
                 lock_wallet_when_no_owner_remains(&state, Some(context.principal_id())).await;
             let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
-            if let Err(err) = locked.and(retired) {
+            if let Err(err) = locked.and(retired).and(held) {
                 return auth_error_response(err);
             }
             Json(AuthRevokeResponse {
@@ -1294,12 +1308,7 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let secure = super::gateway::request_uses_tls(&headers);
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
-            #[cfg(unix)]
-            super::home_door::retire_ended(&state.data_dir);
-            super::gateway::drop_frame_shells_for(&principal).await;
-            let locked = lock_wallet_when_no_owner_remains(&state, Some(&principal)).await;
-            let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
-            match locked.and(retired) {
+            match after_sign_out(&state, &principal, &response.session_id).await {
                 Ok(()) => Json(response).into_response(),
                 Err(err) => auth_error_response(err),
             }
@@ -1331,35 +1340,137 @@ pub(in crate::api) async fn lock_wallet_when_no_owner_remains(
     Ok(())
 }
 
+/// What a session held ends with it, also when a new sign-in of the same browser ended it.
+async fn after_sign_out(
+    state: &GatewayState,
+    principal: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    super::home_door::retire_ended(&state.data_dir);
+    super::gateway::drop_frame_shells_for(principal).await;
+    let held = super::gateway::end_holds_of_session(state, principal, session_id).await;
+    let locked = lock_wallet_when_no_owner_remains(state, Some(principal)).await;
+    let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;
+    locked.and(retired).and(held)
+}
+
 fn sign_out_session_inner(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> anyhow::Result<(AuthRevokeResponse, String)> {
     let context = super::gateway::require_home_token_context(&state.data_dir, headers)?;
-    let now = crate::auth::now_ts();
-    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
-    crate::auth::revoke_session_grant(&auth_data_dir, context.session_id(), now)?;
-    if auth_data_dir != state.data_dir {
-        let _ = crate::auth::revoke_session_grant(&state.data_dir, context.session_id(), now);
-    }
-    let _ = crate::auth::append_audit_event(
-        &auth_data_dir,
-        audit_event(AuditEventInput {
-            event_type: "auth.session.signed_out",
-            principal_id: Some(context.principal_id().to_string()),
-            proof_binding_id: context.proof_binding_id().map(ToString::to_string),
-            session_id: Some(context.session_id().to_string()),
-            result: "ok",
-            reason: "home browser session signed out",
-            occurred_at: now,
-            ..AuditEventInput::default()
-        }),
-    );
+    sign_out_of(state, &context)?;
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
     };
     Ok((response, context.principal_id().to_string()))
+}
+
+fn sign_out_of(
+    state: &GatewayState,
+    context: &super::gateway::HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    let now = crate::auth::now_ts();
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    crate::auth::setup_lifecycle::sign_out(
+        &auth_data_dir,
+        context.session_id(),
+        now,
+        signed_out_row(context, now),
+    )?;
+    if auth_data_dir != state.data_dir {
+        let _ = crate::auth::revoke_session_grant(&state.data_dir, context.session_id(), now);
+    }
+    Ok(())
+}
+
+fn signed_out_row(
+    context: &super::gateway::HomeLaunchTokenContext,
+    now: u64,
+) -> RuntimeAuditEventV1 {
+    audit_event(AuditEventInput {
+        event_type: "auth.session.signed_out",
+        principal_id: Some(context.principal_id().to_string()),
+        proof_binding_id: context.proof_binding_id().map(ToString::to_string),
+        session_id: Some(context.session_id().to_string()),
+        result: "ok",
+        reason: "home browser session signed out",
+        occurred_at: now,
+        ..AuditEventInput::default()
+    })
+}
+
+/// The session this browser has now. A browser keeps one: its cookie names it.
+pub(in crate::api) fn browser_session(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Option<super::gateway::HomeLaunchTokenContext> {
+    super::gateway::require_home_token_context(&state.data_dir, headers).ok()
+}
+
+/// Home does not decide about its lock while this is held: between the end of
+/// one session of a browser and the start of the next, nobody signed out.
+#[cfg(unix)]
+pub(in crate::api) async fn hold_lock(
+    state: &GatewayState,
+    before: Option<&super::gateway::HomeLaunchTokenContext>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    before?;
+    let operation = crate::wallet_key_custody::operation(&state.data_dir);
+    Some(operation.lock_owned().await)
+}
+
+/// Signs the browser out of the session it had. It can have ended by itself or
+/// from elsewhere at any moment, and then it is over as well.
+pub(in crate::api) fn end_session_before(
+    state: &GatewayState,
+    before: &super::gateway::HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    let now = crate::auth::now_ts();
+    sign_out_of(state, before).or_else(|error| {
+        match crate::auth::is_auth_session_active(&auth_data_dir, before.session_id(), now) {
+            Ok(false) => Ok(()),
+            _ => Err(error),
+        }
+    })
+}
+
+/// The browser begins `next`, so the session it had `before` is signed out. A
+/// sign-in or recovery of an owner has done that already, and a guest's session
+/// keeps no Home open. When Home cannot end the old one, the new does not begin.
+pub(in crate::api) async fn end_browser_session(
+    state: &GatewayState,
+    before: Option<super::gateway::HomeLaunchTokenContext>,
+    next: &str,
+) -> anyhow::Result<()> {
+    let Some(before) = before.filter(|before| before.session_id() != next) else {
+        return Ok(());
+    };
+    if let Err(error) = end_session_before(state, &before) {
+        let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+        let _ = crate::auth::revoke_session_grant(&auth_data_dir, next, crate::auth::now_ts());
+        return Err(error);
+    }
+    let ended = after_sign_out(state, before.principal_id(), before.session_id()).await;
+    if let Err(error) = ended {
+        tracing::warn!("a sign-in ended the session before it, and Home did not finish: {error:#}");
+    }
+    Ok(())
+}
+
+async fn passkey_signed_in(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    before: Option<super::gateway::HomeLaunchTokenContext>,
+    response: PasskeyVerifyResponse,
+) -> Response {
+    match end_browser_session(state, before, &response.session_id).await {
+        Ok(()) => passkey_verified_response(&state.data_dir, headers, response),
+        Err(err) => auth_error_response(err),
+    }
 }
 
 // Keep only a short description, rather than storing the full user agent.
@@ -1617,6 +1728,9 @@ pub(in crate::api) fn wallet_action_approval(
     Ok(None)
 }
 
+/// The fresh passkey approval of an account change. A session that began with a
+/// wallet needs it for every change. More people in this Home, and more Admins,
+/// need it from every session.
 pub(in crate::api) fn wallet_session_approval(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1634,10 +1748,13 @@ pub(in crate::api) fn wallet_session_approval(
             "admin passkey required for account administration"
         );
     }
-    if context
-        .proof_binding_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
+    let opens_home = operation == "auth.account.promote"
+        || operation == "auth.account.guest-registration" && request["enabled"] == true;
+    if opens_home
+        || context
+            .proof_binding_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("proof:signin-wallet:"))
     {
         let launch = require_home_launch_token_binding(
             &state.data_dir,
@@ -1773,6 +1890,9 @@ async fn passkey_revoke_scoped_inner(
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
+    if let Err(err) = super::gateway::end_holds_of_principal(state, &revoked.principal_id).await {
+        tracing::warn!("WalletConnect relay close after passkey revoke failed: {err}");
+    }
     // A failed wallet lock still leaves the vault locked. Agent stop, credential
     // removal, WalletConnect retirement and the audit row still run after it.
     let locked = lock_wallet_when_no_owner_remains(state, Some(context.principal_id())).await;
@@ -2078,6 +2198,16 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
     }) {
         required_actions.push("download_recovery_kit_with_profile".to_string());
     }
+    match protection_covers_wallet_keys(data_dir, principal_id, &protection) {
+        Ok(true) => {}
+        Ok(false) => {
+            required_actions.push("download_recovery_kit_with_wallet_keys".to_string());
+        }
+        Err(error) => {
+            tracing::warn!("Recovery status without the Wallet keys: {error:#}");
+            required_actions.push("check_wallet_keys".to_string());
+        }
+    }
     Ok(PrincipalRootRecoveryStatusV1 {
         schema: elastos_runtime::auth::PRINCIPAL_ROOT_RECOVERY_STATUS_SCHEMA.to_string(),
         principal_id: principal_id.to_string(),
@@ -2118,6 +2248,29 @@ fn protection_covers_current_profile(
     }))
 }
 
+/// Whether a protector's Recovery Kit left this Home after every Wallet key in
+/// use was made or imported here. A kit whose export time is not on record, or
+/// falls in the same second as a key, does not count.
+fn protection_covers_wallet_keys(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    protection: &elastos_runtime::auth::PrincipalRootProtectionV1,
+) -> anyhow::Result<bool> {
+    // Wallet opens only on Unix, so elsewhere it has no keys.
+    #[cfg(not(unix))]
+    let (newest, _) = (None::<u64>, (data_dir, principal_id));
+    #[cfg(unix)]
+    let newest = crate::wallet_key_custody::newest_wallet_key_at(data_dir, principal_id)?;
+    Ok(newest.is_none_or(|made_at| {
+        protection.protectors.iter().any(|protector| {
+            protector
+                .profile_coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.exported_at > made_at)
+        })
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::api) enum PrincipalRootRecoveryReadiness {
     Ready,
@@ -2127,9 +2280,9 @@ pub(in crate::api) enum PrincipalRootRecoveryReadiness {
 
 /// The periodic Home stream and the identity summary project Recovery
 /// readiness without a walk. They read the protection record and, once a
-/// kit is verified and a Profile exists, its authority file
-/// (`profile-authority.json`, a protected object decrypted under the root
-/// key); they open no other protected object. The explicit Recovery status
+/// kit is verified, the times of the Wallet keys and, if a Profile exists, its
+/// authority file (`profile-authority.json`, a protected object decrypted under
+/// the root key); they open no other protected object. The explicit Recovery status
 /// scans the folders.
 pub(in crate::api) fn principal_root_recovery_readiness_for_verified_principal(
     data_dir: &std::path::Path,
@@ -2148,7 +2301,9 @@ pub(in crate::api) fn principal_root_recovery_readiness_for_verified_principal(
     if !recovery_configured {
         return Ok(PrincipalRootRecoveryReadiness::KitMissing);
     }
-    if protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection)? {
+    if protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection)?
+        && protection_covers_wallet_keys(data_dir, principal_id, &protection)?
+    {
         Ok(PrincipalRootRecoveryReadiness::Ready)
     } else {
         Ok(PrincipalRootRecoveryReadiness::KitOutdated)
@@ -2165,6 +2320,18 @@ pub fn verify_configured_principal_roots_ready(
         return Ok(Vec::new());
     }
     crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
+}
+
+/// With the key that is just being opened: see
+/// [`crate::auth::reads::finish_stopped_protection`].
+#[cfg(unix)]
+pub(crate) fn finish_stopped_protection(
+    data_dir: &std::path::Path,
+    go_on: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    crate::auth::reads::finish_stopped_protection(data_dir, go_on, |protections| {
         configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
     })
 }
@@ -2237,6 +2404,16 @@ pub(crate) fn verify_locked_home_ready(data_dir: &std::path::Path) -> anyhow::Re
             .map_err(crate::auth::reads::explain_locked_home)?;
     }
     Ok(())
+}
+
+/// Before the installer replaces Runtime. It protects older files only after
+/// that, so what would stop it then has to stop it here, while the installed
+/// release still starts.
+#[cfg(unix)]
+pub(crate) fn verify_roots_can_be_protected(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    crate::auth::reads::protection_can_finish(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
 }
 
 pub(crate) fn migrate_configured_principal_roots_for_update(
@@ -3254,15 +3431,17 @@ async fn restore_people_identity_and_contexts(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: Some(format!("{err:#}")),
         },
     }
 }
 
-/// Restores the People identity after the root itself recovered: writes the
-/// profile authority bundle and contact store back under the restored
-/// protected root, then — when the recovered head does not authorize this
-/// machine's device — signs the next revision through the normal Profile
+/// Restores the People identity after the root itself recovered: writes what
+/// this Home is missing, cannot read or has only in an older revision back
+/// under the restored protected root, then — when that head does not authorize
+/// this machine's device — signs the next revision through the normal Profile
 /// authority path so the existing update-delivery chain announces the new
 /// device to every accepted contact. Failure never claims completeness: the
 /// outcome says exactly what happened.
@@ -3279,6 +3458,8 @@ fn restore_people_identity_from_full_bundle(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: None,
         };
     };
@@ -3295,6 +3476,8 @@ fn restore_people_identity_from_full_bundle(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: Some(format!("{err:#}")),
         },
     }
@@ -3316,6 +3499,8 @@ fn recorded_people_identity_restore(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: None,
         };
     };
@@ -3329,6 +3514,9 @@ fn recorded_people_identity_restore(
             profile_did: Some(profile.document().profile_did.clone()),
             rebound_device: false,
             contact_store_restored: people_identity.get("contact_store_state").is_some(),
+            // This answer changed nothing: the Profile was here already.
+            profile_kept: true,
+            contact_store_kept: people_identity.get("contact_store_state").is_some(),
             reason: None,
         },
         Ok(None) => FullRecoveryPeopleIdentityOutcomeV1 {
@@ -3336,6 +3524,8 @@ fn recorded_people_identity_restore(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: Some("restored Profile authority not found".to_string()),
         },
         Err(err) => FullRecoveryPeopleIdentityOutcomeV1 {
@@ -3343,10 +3533,17 @@ fn recorded_people_identity_restore(
             profile_did: None,
             rebound_device: false,
             contact_store_restored: false,
+            profile_kept: false,
+            contact_store_kept: false,
             reason: Some(format!("{err:#}")),
         },
     }
 }
+
+const PROFILE_STAYED: &str =
+    "Your Profile on this Home is as new as the one in the Recovery Kit, or newer, so it stayed.";
+const CONTACTS_STAYED: &str = "Your contacts stayed too.";
+const CONTACTS_RESTORED: &str = "Your contacts came from the Recovery Kit.";
 
 fn restore_people_identity_inner(
     data_dir: &std::path::Path,
@@ -3363,16 +3560,58 @@ fn restore_people_identity_inner(
     let profile_bundle = people_identity
         .get("profile_authority_bundle")
         .ok_or_else(|| anyhow::anyhow!("People identity missing profile authority bundle"))?;
-    let restored =
+    // A Profile that does not verify is refused, also when this Home has a good one.
+    crate::collaboration_profile_authority::verify_profile_authority_bundle_for_recovery(
+        profile_bundle,
+    )
+    .map_err(|error| {
+        tracing::warn!("Recovery Kit with an unusable Profile: {error:#}");
+        anyhow::anyhow!("the Profile in this Recovery Kit cannot be used")
+    })?;
+    let profile_readable = matches!(
+        crate::collaboration_profile_authority::load_profile_authority(
+            data_dir,
+            principal_id,
+            localhost_root,
+        ),
+        Ok(Some(_))
+    );
+    // The Profile that is here stays when it is not older than the kit's.
+    let (profile, profile_kept) =
         crate::collaboration_profile_authority::restore_profile_authority_bundle_for_recovery(
             data_dir,
             principal_id,
             localhost_root,
             profile_bundle,
         )?;
-    let profile_did = restored.document().profile_did.clone();
+    let profile_did = profile.document().profile_did.clone();
+    // Readable contacts of this Profile stay, unless the Profile beside them
+    // was readable and older than the kit's.
+    let contacts_stay = |here: anyhow::Result<Option<Value>>| {
+        (profile_kept || !profile_readable)
+            && here.ok().flatten().is_some_and(|state| {
+                state
+                    .pointer("/binding/local_profile_did")
+                    .and_then(Value::as_str)
+                    == Some(profile_did.as_str())
+            })
+    };
+    let contacts_kept = contacts_stay(
+        crate::collaboration_contact_store::export_contact_store_state_for_recovery(
+            data_dir,
+            principal_id,
+            localhost_root,
+        ),
+    );
+    let profile_contacts_kept = contacts_stay(
+        crate::collaboration_contact_store::export_profile_contact_store_state_for_recovery(
+            data_dir,
+            principal_id,
+            localhost_root,
+        ),
+    );
     let contact_store_restored = match people_identity.get("contact_store_state") {
-        Some(state) => {
+        Some(state) if !contacts_kept => {
             crate::collaboration_contact_store::restore_contact_store_state_for_recovery(
                 data_dir,
                 principal_id,
@@ -3382,9 +3621,13 @@ fn restore_people_identity_inner(
             )?;
             true
         }
-        None => false,
+        _ => false,
     };
-    if let Some(state) = people_identity.get("profile_contact_store_state") {
+    let profile_contacts = people_identity
+        .get("profile_contact_store_state")
+        .filter(|_| !profile_contacts_kept);
+    let profile_contacts_restored = profile_contacts.is_some();
+    if let Some(state) = profile_contacts {
         crate::collaboration_contact_store::restore_profile_contact_store_state_for_recovery(
             data_dir,
             principal_id,
@@ -3394,10 +3637,10 @@ fn restore_people_identity_inner(
         )?;
     }
     let (_, device_did) = elastos_identity::load_or_create_did(data_dir)?;
-    let rebound_device = if restored.authorizes_endpoint(&device_did) {
+    let rebound_device = if profile.authorizes_endpoint(&device_did) {
         false
     } else {
-        let head = restored.document();
+        let head = profile.document();
         crate::collaboration_profile_authority::update_profile_authority(
             data_dir,
             principal_id,
@@ -3414,7 +3657,20 @@ fn restore_people_identity_inner(
         profile_did: Some(profile_did),
         rebound_device,
         contact_store_restored,
-        reason: None,
+        profile_kept,
+        contact_store_kept: contacts_kept || profile_contacts_kept,
+        reason: profile_kept.then(|| {
+            let contacts = if contact_store_restored || profile_contacts_restored {
+                CONTACTS_RESTORED
+            } else if contacts_kept || profile_contacts_kept {
+                CONTACTS_STAYED
+            } else {
+                ""
+            };
+            format!("{PROFILE_STAYED} {contacts}")
+                .trim_end()
+                .to_string()
+        }),
     })
 }
 
@@ -4126,6 +4382,22 @@ pub(crate) async fn recovery_kit_import_inner(
         Vec::new()
     };
     let importer = principal.principal_id.clone();
+    let leaves_unsaved = input.reassign_to_current_principal
+        && kit.principal_id != principal.principal_id
+        && !principal_root_recovery_readiness_for_verified_principal(
+            &state.data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+        )
+        .is_ok_and(|kit| kit == PrincipalRootRecoveryReadiness::Ready);
+    let another_passkey_stays = leaves_unsaved
+        && crate::auth::reads::another_passkey(
+            &crate::auth::load_auth_state(&state.data_dir)?,
+            &principal.proof_binding_id,
+        );
+    let strands = leaves_unsaved
+        && !another_passkey_stays
+        && account_in_use(state, headers, &principal).await?;
     // The person whose sessions a committed change already ended, even when a
     // later step in the closure fails.
     let mut committed: Option<String> = None;
@@ -4162,6 +4434,19 @@ pub(crate) async fn recovery_kit_import_inner(
             return Err(
                 crate::agents::Refused(crate::agents::PASSKEY_NO_LONGER_NAMES.to_string()).into(),
             );
+        }
+        let save_this_kit_first = || {
+            fail_recovery_kit_request(
+                state,
+                &context,
+                &principal,
+                "auth.recovery_kit.import.rejected",
+                SAVE_THIS_KIT_FIRST,
+            )
+            .map_err(|refused| crate::agents::Refused(refused.to_string()).into())
+        };
+        if strands {
+            return save_this_kit_first();
         }
         let protected_object_inventory =
             principal_root_protected_object_inventory(&state.data_dir, &kit.localhost_root);
@@ -4243,9 +4528,14 @@ pub(crate) async fn recovery_kit_import_inner(
                     replacement_grant: grant,
                     signed_audit_event,
                     updated_at: now,
+                    another_passkey_stays,
                 },
             ) {
                 Ok(principal) => principal,
+                // The other passkey went in the meantime.
+                Err(err) if err.is::<crate::auth::LastAccountMethodRemovalDenied>() => {
+                    return save_this_kit_first();
+                }
                 Err(err) => {
                     return fail_recovery_kit_request(
                         state,
@@ -4306,6 +4596,9 @@ pub(crate) async fn recovery_kit_import_inner(
     // reset), so the person's shells go, also when a later step failed.
     if let Some(principal) = &committed {
         super::gateway::drop_frame_shells_for(principal).await;
+        if let Err(err) = super::gateway::end_holds_of_principal(state, principal).await {
+            tracing::warn!("WalletConnect relay close after recovery import failed: {err}");
+        }
     }
     // A reassignment ends the importer's former identity and every record under
     // the Kit's principal or root (`replaced` names the Kit's principal, which
@@ -4314,13 +4607,73 @@ pub(crate) async fn recovery_kit_import_inner(
     // was written, and a needless drop only mints a shell again.
     if input.reassign_to_current_principal {
         super::gateway::drop_frame_shells_for(&importer).await;
+        if let Err(err) = super::gateway::end_holds_of_principal(state, &importer).await {
+            tracing::warn!("WalletConnect relay close after recovery import failed: {err}");
+        }
         for principal in &replaced {
             super::gateway::drop_frame_shells_for(principal).await;
+            if let Err(err) = super::gateway::end_holds_of_principal(state, principal).await {
+                tracing::warn!("WalletConnect relay close after recovery import failed: {err}");
+            }
         }
     }
     let response = response?;
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     Ok(response)
+}
+
+const SAVE_THIS_KIT_FIRST: &str = "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.";
+
+/// Whether an account holds something: a Profile, files, or addresses of the
+/// built-in Wallet.
+async fn account_in_use(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    principal: &crate::auth::PrincipalRecord,
+) -> anyhow::Result<bool> {
+    use super::gateway::gateway_wallet::gateway_wallet_send::is_managed_wallet_proof_type;
+    let (dir, id, root) = (
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    );
+    // A Profile is made only under the account's storage protection. Without it
+    // the folders of the person hold plain files. What Home notes for itself in
+    // .AppData is no file of theirs.
+    let folders = crate::library::principal_root_protected_object_inventory(root);
+    let held = crate::auth::inspect_declarative_principal_root_protection(dir, id, root, &folders)?;
+    if held.protection.is_some()
+        || !held.notices.is_empty()
+        || held.plaintext.iter().any(|uri| !uri.contains("/.AppData/"))
+    {
+        return Ok(true);
+    }
+    let shells = &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID];
+    let authority = require_runtime_wallet_authority(dir, headers, shells)?;
+    if let Some(registry) = state.provider_registry.as_ref() {
+        let accounts = WalletProviderOperationV2::ListAccounts {
+            include_revoked: false,
+        };
+        let wallet = RuntimeWalletAdapter::new(registry, &authority);
+        let answer = wallet.invoke(accounts).await.map(|answer| answer.result);
+        if let Ok(WalletResultV2::Ok { data }) = answer {
+            return Ok(data["accounts"].as_array().is_some_and(|accounts| {
+                accounts.iter().any(|account| {
+                    let proof = account["proof_type"].as_str().unwrap_or_default();
+                    is_managed_wallet_proof_type(proof)
+                })
+            }));
+        }
+    }
+    // A Wallet that does not answer stops no recovery while the audit record is
+    // whole: that says whether this person made or brought an address here. Once
+    // its first rows are gone it cannot rule an address out.
+    let brought = ["wallet.managed.created", "wallet.recovery_key.imported"];
+    let record = crate::auth::load_auth_state(dir)?;
+    Ok(record.audit_chain_anchor.is_some()
+        || record.audit.iter().any(|row| {
+            brought.contains(&row.event_type.as_str()) && row.principal_id.as_ref() == Some(id)
+        }))
 }
 
 /// Every principal recorded under `principal_id` or `localhost_root`: the
@@ -5117,6 +5470,7 @@ async fn passkey_authenticate_complete_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: PasskeyAuthenticateCompleteRequest,
+    before: Option<&super::gateway::HomeLaunchTokenContext>,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
@@ -5127,14 +5481,16 @@ async fn passkey_authenticate_complete_inner(
     let origin = outcome.origin.clone();
     let user_verified = outcome.user_verified;
     drop(manager);
+    #[cfg(unix)]
+    let _undecided = hold_lock(state, before).await;
     issue_named_passkey_session_grant(
         state,
-        &outcome.user_id,
         &credential,
         &origin,
         user_verified,
         "passkey authentication verified and session granted",
         None,
+        before,
     )
 }
 
@@ -5932,33 +6288,25 @@ fn required_string_array(data: &Value, field: &str) -> anyhow::Result<Vec<String
 #[cfg(test)]
 fn issue_passkey_session_grant(
     state: &GatewayState,
-    user_id: &str,
-    credential: &StoredCredential,
-    origin: &str,
-    user_verified: bool,
-    reason: &str,
-) -> anyhow::Result<PasskeyVerifyResponse> {
-    issue_named_passkey_session_grant(
-        state,
-        user_id,
-        credential,
-        origin,
-        user_verified,
-        reason,
-        None,
-    )
-}
-
-fn issue_named_passkey_session_grant(
-    state: &GatewayState,
     _user_id: &str,
     credential: &StoredCredential,
     origin: &str,
     user_verified: bool,
     reason: &str,
-    display_name: Option<&str>,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
-    let grant = crate::auth::grant_passkey_session(
+    issue_named_passkey_session_grant(state, credential, origin, user_verified, reason, None, None)
+}
+
+fn issue_named_passkey_session_grant(
+    state: &GatewayState,
+    credential: &StoredCredential,
+    origin: &str,
+    user_verified: bool,
+    reason: &str,
+    display_name: Option<&str>,
+    before: Option<&super::gateway::HomeLaunchTokenContext>,
+) -> anyhow::Result<PasskeyVerifyResponse> {
+    let grant = crate::auth::setup_lifecycle::sign_in(
         &state.data_dir,
         crate::auth::PasskeySessionRequest {
             credential,
@@ -5969,8 +6317,26 @@ fn issue_named_passkey_session_grant(
             purpose: crate::auth::PasskeySessionPurpose::SignIn,
             profile_display_name: None,
         },
+        ended_with(state, before),
     )?;
     passkey_response_for_grant(state, grant)
+}
+
+/// The session a browser had, with the row of its sign-out, for the write that
+/// begins the next one: they are in the same files.
+fn ended_with<'a>(
+    state: &GatewayState,
+    before: Option<&'a super::gateway::HomeLaunchTokenContext>,
+) -> Option<(&'a str, RuntimeAuditEventV1)> {
+    let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    before
+        .filter(|_| auth_data_dir == state.data_dir)
+        .map(|before| {
+            (
+                before.session_id(),
+                signed_out_row(before, crate::auth::now_ts()),
+            )
+        })
 }
 
 /// The session bound to its person's identity, with new Home and System tokens.
@@ -7247,6 +7613,22 @@ mod tests {
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 
+    /// The headers of Make admin, with the approval that it asks for.
+    #[cfg(unix)]
+    fn promote_headers(data_dir: &std::path::Path, token: &str, target: &str) -> HeaderMap {
+        let approval = super::super::gateway::issue_passkey_step_up_token_for_test(
+            data_dir,
+            token,
+            HOME_CAPSULE_ID,
+            "auth.account.promote",
+            &json!({ "proof_binding_id": target }),
+        )
+        .unwrap();
+        let mut headers = home_token_headers(token);
+        headers.insert("x-elastos-step-up-token", approval.parse().unwrap());
+        headers
+    }
+
     #[cfg(unix)]
     fn home_token_headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -8450,11 +8832,11 @@ mod tests {
         let before = std::fs::read(&credentials_path).unwrap();
         assert!(issue_named_passkey_session_grant(
             &state,
-            "identity-test",
             &credential,
             "https://home.example",
             true,
             "passkey authentication verified and session granted",
+            None,
             None
         )
         .is_err());
@@ -9240,12 +9622,12 @@ mod tests {
         .unwrap();
         let grant = issue_named_passkey_session_grant(
             &state,
-            "identity-test",
             &credential,
             "https://elastos.elacitylabs.com",
             true,
             "test passkey grant",
             Some("Work laptop"),
+            None,
         )
         .unwrap();
         let headers = home_token_headers(&grant.home_token);
@@ -13755,7 +14137,7 @@ mod tests {
 
         let response = passkey_promote_admin_inner(
             &state,
-            &home_token_headers(&admin.home_token),
+            &promote_headers(temp.path(), &admin.home_token, &guest.proof_binding_id),
             guest.proof_binding_id.clone(),
         )
         .await
@@ -13819,7 +14201,7 @@ mod tests {
         .unwrap();
         passkey_promote_admin_inner(
             &state,
-            &home_token_headers(&admin.home_token),
+            &promote_headers(temp.path(), &admin.home_token, &other.proof_binding_id),
             other.proof_binding_id.clone(),
         )
         .await
@@ -13891,8 +14273,8 @@ mod tests {
         .unwrap();
         passkey_promote_admin_inner(
             &state,
-            &home_token_headers(&admin.home_token),
-            other.proof_binding_id,
+            &promote_headers(temp.path(), &admin.home_token, &other.proof_binding_id),
+            other.proof_binding_id.clone(),
         )
         .await
         .unwrap();

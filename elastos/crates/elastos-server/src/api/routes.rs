@@ -218,22 +218,65 @@ pub(crate) async fn resident_frame(
         Err(response) => return response,
     };
     let _query_names = query.principal.as_str();
-    if let Some(after) = query.after {
-        if !query.app.is_empty() && query.app.len() <= 128 {
+    let (app, waited) = match query.after {
+        None => wait_for_first_frame(&runtime, &query.app, &principal).await,
+        Some(_) if query.app.is_empty() || query.app.len() > 128 => (None, false),
+        Some(after) => {
             // Home may name the app. The wait needs its running id, or it
             // would end at once and Home would ask again without a pause.
-            if let Some(app) = resident_app_id(&runtime, &query.app, &principal).await {
-                runtime
-                    .host_state()
-                    .watch_v2_media(&principal, &app, after)
-                    .await;
+            let app = resident_app_id(&runtime, &query.app, &principal).await;
+            if let Some(app) = &app {
+                let host = runtime.host_state();
+                host.watch_v2_media(&principal, app, after).await;
             }
-            if let Err(refusal) = resident_frame_principal(&sessions, &shells, &headers).await {
-                return refusal.into_response();
-            }
+            (app, true)
+        }
+    };
+    if waited {
+        // A sign-out during the wait ends this read before any frame is read.
+        match frame_shell_principal(&sessions, &shells, &headers).await {
+            Ok(current) if current == principal => {}
+            Ok(_) => return (StatusCode::UNAUTHORIZED, "no session").into_response(),
+            Err(response) => return response,
         }
     }
-    resident_frame_body(&runtime, &query.app, &principal).await
+    resident_frame_body(&runtime, app.as_deref(), &principal).await
+}
+
+/// The page asks for a frame the moment an app opens, before the app painted.
+/// An empty answer then cost it a whole turn of its 2 second timer. This read
+/// answers as soon as the first frame exists. The limit only frees the
+/// request: it is shorter than the page's own (1.5 s) and the gateway client's
+/// (2 s). A slower app answers empty, and the page asks again.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+const FIRST_FRAME_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Waits only for a live app of this caller that has painted nothing yet.
+/// Returns that app's own id, and whether any time passed.
+async fn wait_for_first_frame(
+    runtime: &Runtime,
+    app: &str,
+    principal: &str,
+) -> (Option<String>, bool) {
+    if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
+        return (None, false);
+    }
+    if runtime.component_guests().is_none() {
+        return (None, false);
+    }
+    let limit = tokio::time::Instant::now() + FIRST_FRAME_WAIT;
+    let mut waited = false;
+    loop {
+        let live = resident_app_id(runtime, app, principal).await;
+        let ready = live
+            .as_ref()
+            .is_none_or(|id| runtime.host_state().has_v2_frame(id));
+        if ready || tokio::time::Instant::now() >= limit {
+            return (live, waited);
+        }
+        waited = true;
+        tokio::time::sleep(FIRST_FRAME_STEP).await;
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -714,34 +757,30 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
     Ok(app.to_owned())
 }
 
+/// `app` is the id of one this principal owns and that was live a moment ago.
+/// The read itself checks both again.
 pub(crate) async fn resident_frame_body(
     runtime: &Runtime,
-    app: &str,
+    app: Option<&str>,
     principal: &str,
 ) -> axum::response::Response {
-    if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
-        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    }
-    if runtime.component_guests().is_none() {
-        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    }
-    let Some(app) = resident_app_id(runtime, app, principal).await else {
+    let Some(app) = app else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
     // A picture of a shared file is gone from the first screen after sign-out.
     let (host, guests) = (runtime.host_state(), runtime.component_guests());
     runtime
         .shared_files()
-        .end_signed_out(&app, Some(host.as_ref()), guests.as_deref())
+        .end_signed_out(app, Some(host.as_ref()), guests.as_deref())
         .await;
     let empty = || Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    let Some(frame) = host.read_v2_frame(Some(principal), &app) else {
+    let Some(frame) = host.read_v2_frame(Some(principal), app) else {
         return empty();
     };
     // From its first frame on a person sees the app. One that is ending because
     // every launch left it is not shown any more. The frame read above is the
     // one that goes out: a later one could be the first, and not be marked.
-    if !runtime.show_opening(&app) {
+    if !runtime.show_opening(app) {
         return empty();
     }
     match crate::component::v2_frame_answer(&frame) {
@@ -899,6 +938,9 @@ pub async fn launch_capsule(
                     "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
                 }).to_string()),
                 BundleRefusal::PublisherChanged(_) => told_to_the_person(cause),
+                BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
+                    access_http_refusal(&crate::access_gate::AccessDenial::from_text(why))
+                }
                 _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
             }
             })?;
@@ -1161,15 +1203,19 @@ pub async fn launch_capsule(
 }
 
 fn launch_access_http_refusal(err: &LaunchError) -> Option<(StatusCode, String)> {
-    let LaunchError::Access(denial) = err else {
-        return None;
-    };
+    match err {
+        LaunchError::Access(denial) => Some(access_http_refusal(denial)),
+        LaunchError::Other(_) => None,
+    }
+}
+
+fn access_http_refusal(denial: &crate::access_gate::AccessDenial) -> (StatusCode, String) {
     let status = if crate::runtime::access_check_unavailable(denial) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::FORBIDDEN
     };
-    Some((status, format!("{}: {denial}", denial.code())))
+    (status, format!("{}: {denial}", denial.code()))
 }
 
 fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
@@ -1740,8 +1786,19 @@ pub async fn stop_agent_session(
 
 /// `stopping` (202) while a plan effect of this agent can still land.
 /// `stopped` is not said for that session.
-fn plan_write_still_open(runtime: &Runtime, agent_id: &str) -> Option<axum::response::Response> {
-    let sessions = runtime.inflight_plan_sessions(agent_id);
+///
+/// The same holds for a session whose model run may still go on.
+async fn work_still_open(
+    runtime: &Runtime,
+    agent_id: &str,
+    only_session: Option<&str>,
+) -> Option<axum::response::Response> {
+    let mut sessions = runtime.inflight_plan_sessions(agent_id);
+    for session in runtime.agent_runs_left(agent_id).await {
+        if only_session.is_none_or(|only| only == session) && !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
     // A landing effect keeps the names in the book. Only a stopped answer
     // removes them.
     let unknown = if sessions.is_empty() {
@@ -1791,7 +1848,7 @@ fn plan_write_still_open(runtime: &Runtime, agent_id: &str) -> Option<axum::resp
 /// `only_session` is the settle path of a Start: keep only that row, so an
 /// earlier session of the same agent, which already has its own completion
 /// row, stays up. `None` stops every live row of the agent.
-async fn stop_collected_agent_rows(
+pub(crate) async fn stop_collected_agent_rows(
     runtime: &Runtime,
     agent_id: &str,
     only_session: Option<&str>,
@@ -1803,7 +1860,7 @@ async fn stop_collected_agent_rows(
     #[cfg(test)]
     runtime.pause_before_stop_rows(agent_id).await;
     if ids.is_empty() {
-        if let Some(response) = plan_write_still_open(runtime, agent_id) {
+        if let Some(response) = work_still_open(runtime, agent_id, only_session).await {
             return response;
         }
         return (
@@ -1837,7 +1894,7 @@ async fn stop_collected_agent_rows(
         if let Some(reason) = refusal {
             return (StatusCode::CONFLICT, reason.to_string()).into_response();
         }
-        if let Some(response) = plan_write_still_open(runtime, agent_id) {
+        if let Some(response) = work_still_open(runtime, agent_id, only_session).await {
             return response;
         }
         return (
@@ -1882,7 +1939,8 @@ async fn stop_collected_agent_rows(
                     .into_response();
             }
         };
-        if info.ended_at.is_none() || runtime.plan_effect_inflight(&id) {
+        let goes_on = info.ended_at.is_none() || info.has_a_run_left();
+        if goes_on || runtime.plan_effect_inflight(&id) {
             stopping.push(StoppedAgentBody {
                 session_id: info.session_id,
                 status: "stopping".to_string(),
@@ -2497,6 +2555,20 @@ pub(crate) mod tests {
         assert!(!ConversationId("room/other".into()).valid_for("chat-room"));
         assert!(NotificationId("contact:42".into()).valid_for("inbox"));
         assert!(!NotificationId("x".repeat(257)).valid_for("inbox"));
+        // The words of a Home view are for that view, and only within its limits.
+        let view = |person: String| {
+            crate::runtime::LaunchSelector::HomeView(Box::new(crate::home_view::HomeView {
+                person,
+                ..Default::default()
+            }))
+        };
+        assert!(view("Ada".into()).valid_for("home-cli"));
+        for app in ["home-gui", "people", "chat-room"] {
+            assert!(!view("Ada".into()).valid_for(app), "{app}");
+        }
+        for person in ["a".repeat(101), "a\nb".into()] {
+            assert!(!view(person).valid_for("home-cli"));
+        }
         assert!(serde_json::from_str::<LaunchRequest>(
             r#"{"path":"people","launch_selector":{"did":"a","principal_id":"b"}}"#
         )
@@ -10038,7 +10110,7 @@ pub(crate) mod tests {
         String,
         Arc<CapturingModelProvider>,
     ) {
-        let home = ProbeLaunch::new(&[]).await;
+        let mut home = ProbeLaunch::new(&[]).await;
         let (dir, cid) = home.model_host("model-host", tokens);
         let agent = home.create_agent_for_host("model", &cid);
         let model = Arc::new(CapturingModelProvider::default());
@@ -10051,12 +10123,13 @@ pub(crate) mod tests {
             .expect("test provider claim");
         home.runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 home.capability_manager.clone(),
                 home.pending_store.clone(),
                 home.data_dir.clone(),
             )
             .await;
+        home.registry = registry;
         model.watch(home.runtime.clone());
         (home, dir, agent, model)
     }
@@ -10538,7 +10611,7 @@ pub(crate) mod tests {
             .expect("test provider claim");
         home.runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 home.capability_manager.clone(),
                 home.pending_store.clone(),
                 home.data_dir.clone(),
@@ -10764,7 +10837,7 @@ pub(crate) mod tests {
             .expect("test provider claim");
         home.runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 home.capability_manager.clone(),
                 home.pending_store.clone(),
                 home.data_dir.clone(),
@@ -10897,7 +10970,7 @@ pub(crate) mod tests {
             .expect("test provider claim");
         runtime
             .set_provider_registry(
-                registry,
+                registry.clone(),
                 capability_manager.clone(),
                 pending_store.clone(),
                 data_dir.clone(),

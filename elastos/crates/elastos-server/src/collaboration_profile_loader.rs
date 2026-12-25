@@ -134,9 +134,12 @@ impl CollaborationProfileChainLoader {
             .mutation_mutex
             .lock()
             .map_err(|_| anyhow::anyhow!("collaboration profile loader mutex is poisoned"))?;
-        let created_config_dir = self.ensure_config_directory()?;
+        if self.never_set_up()? {
+            self.publish_first_head(&candidate)?;
+        }
+        // Beside an older version's lock file the record is written under it.
         let _file_guard = lock_owner_only_file(&self.lock_path())?;
-        let existing = self.read_accepted_head(created_config_dir)?;
+        let existing = self.read_accepted_head()?;
         if let Some(existing) = existing.as_ref() {
             validate_accepted_head_transition(existing, &candidate, &validated.profiles)?;
         }
@@ -151,25 +154,20 @@ impl CollaborationProfileChainLoader {
     }
 
     fn load_accepted_head(&self) -> anyhow::Result<Option<AcceptedProfileHead>> {
-        self.read_accepted_head(false)
+        self.read_accepted_head()
     }
 
-    fn read_accepted_head(
-        &self,
-        allow_missing_marker: bool,
-    ) -> anyhow::Result<Option<AcceptedProfileHead>> {
-        if !self.validate_existing_config_ancestors()? {
+    fn read_accepted_head(&self) -> anyhow::Result<Option<AcceptedProfileHead>> {
+        if self.never_set_up()? || self.holds_only_an_empty_lock()? {
             return Ok(None);
         }
         let path = self.head_path();
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_missing_marker => {
-                return Ok(None);
-            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 anyhow::bail!(
-                    "collaboration config namespace exists without its accepted-head marker"
+                    "The folder {} is there without its accepted-head record, so Home cannot tell which Community settings it used last. Move that folder to another place, then start Home again.",
+                    self.config_dir.display()
                 );
             }
             Err(error) => return Err(error.into()),
@@ -205,7 +203,31 @@ impl CollaborationProfileChainLoader {
         Ok(Some(head))
     }
 
-    fn ensure_config_directory(&self) -> anyhow::Result<bool> {
+    /// No folder, or one without anything in it: a stop came before its record.
+    /// A folder that holds anything else must hold the record too.
+    fn never_set_up(&self) -> anyhow::Result<bool> {
+        Ok(!self.validate_existing_config_ancestors()?
+            || fs::read_dir(&self.config_dir)?.next().is_none())
+    }
+
+    /// Version 2.0.2 made its lock file before the first record. If it was
+    /// stopped there, the folder holds this one file, ours and empty.
+    fn holds_only_an_empty_lock(&self) -> anyhow::Result<bool> {
+        let lock = self.lock_path();
+        for entry in fs::read_dir(&self.config_dir)? {
+            if entry?.path() != lock {
+                return Ok(false);
+            }
+        }
+        let metadata = fs::symlink_metadata(&lock)?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            return Ok(false);
+        }
+        validate_owner_only_regular_file(&lock, &metadata)?;
+        Ok(true)
+    }
+
+    fn ensure_collaboration_directory(&self) -> anyhow::Result<PathBuf> {
         let data_root = self
             .config_dir
             .ancestors()
@@ -222,13 +244,67 @@ impl CollaborationProfileChainLoader {
             #[cfg(test)]
             self.record_directory_sync();
         }
-        let created_config_dir = ensure_owner_only_directory(&self.config_dir)?;
-        if created_config_dir {
+        Ok(collaboration_dir)
+    }
+
+    /// The folder gets its name together with its first record, in one step.
+    fn publish_first_head(&self, head: &AcceptedProfileHead) -> anyhow::Result<()> {
+        let bytes = checked_head_bytes(head)?;
+        #[cfg(test)]
+        let write_fault = self.take_write_fault();
+        #[cfg(test)]
+        if write_fault == Some(WriteFault::BeforeWrite) {
+            anyhow::bail!("injected collaboration profile failure before write");
+        }
+        let collaboration_dir = self.ensure_collaboration_directory()?;
+        let staged = collaboration_dir.join(format!(".config.{}.tmp", random_hex_128()?));
+        ensure_owner_only_directory(&staged)?;
+        let result = (|| -> anyhow::Result<()> {
+            elastos_common::durable_file::replace(
+                &staged.join(ACCEPTED_HEAD_FILE),
+                &bytes,
+                Some(0o600),
+            )?;
+            #[cfg(test)]
+            if write_fault == Some(WriteFault::AfterFileSync) {
+                anyhow::bail!("injected collaboration profile failure after file sync");
+            }
+            elastos_common::durable_file::step()?;
+            // This replaces an empty folder and never one with anything in it.
+            match fs::rename(&staged, &self.config_dir) {
+                Ok(()) => {}
+                // Another start was first. Its record is read under the lock.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists
+                    ) =>
+                {
+                    fs::remove_dir_all(&staged)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+            #[cfg(test)]
+            if write_fault == Some(WriteFault::AfterRename) {
+                anyhow::bail!("collaboration profile durability is indeterminate after rename");
+            }
+            elastos_common::durable_file::step()?;
             sync_directory(&collaboration_dir)?;
             #[cfg(test)]
             self.record_directory_sync();
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staged);
         }
-        Ok(created_config_dir)
+        result
+    }
+
+    #[cfg(test)]
+    fn ensure_config_directory(&self) -> anyhow::Result<bool> {
+        self.ensure_collaboration_directory()?;
+        ensure_owner_only_directory(&self.config_dir)
     }
 
     fn validate_existing_config_ancestors(&self) -> anyhow::Result<bool> {
@@ -254,11 +330,7 @@ impl CollaborationProfileChainLoader {
     }
 
     fn write_accepted_head(&self, head: &AcceptedProfileHead) -> anyhow::Result<()> {
-        validate_accepted_head(head)?;
-        let bytes = canonical_head_bytes(head)?;
-        if bytes.len() > MAX_ACCEPTED_HEAD_BYTES {
-            anyhow::bail!("collaboration accepted-head marker exceeds its byte limit");
-        }
+        let bytes = checked_head_bytes(head)?;
         #[cfg(test)]
         let write_fault = self.take_write_fault();
         #[cfg(test)]
@@ -529,6 +601,15 @@ fn ensure_owner_only_directory(path: &Path) -> anyhow::Result<bool> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn checked_head_bytes(head: &AcceptedProfileHead) -> anyhow::Result<Vec<u8>> {
+    validate_accepted_head(head)?;
+    let bytes = canonical_head_bytes(head)?;
+    if bytes.len() > MAX_ACCEPTED_HEAD_BYTES {
+        anyhow::bail!("collaboration accepted-head marker exceeds its byte limit");
+    }
+    Ok(bytes)
 }
 
 fn sync_directory(path: &Path) -> anyhow::Result<()> {
@@ -1063,29 +1144,91 @@ mod tests {
             NETWORK.to_string()
         );
     }
+    /// Power goes at every step of the first start that joins. Every next start
+    /// goes on, also beside the empty folder that an older version could leave.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_during_the_first_acceptance_never_blocks_the_next_start() {
+        use elastos_common::durable_file::stop_after;
+        for older in [false, true] {
+            for steps in 0.. {
+                assert!(steps < 20, "the first record has no place to stop it");
+                let fixture = Fixture::new();
+                let mut chain = Vec::new();
+                append_profile(&mut chain, &fixture.signer_a, NETWORK, None);
+                if older {
+                    fixture.loader().ensure_config_directory().unwrap();
+                }
+                let load = || {
+                    fixture
+                        .loader()
+                        .load_configured(NETWORK, &fixture.trusted, &chain, None)
+                };
+                let done = stop_after(steps, load);
+                fixture.loader().load_accepted_head().unwrap();
+                configured(load().unwrap());
+                assert!(fixture.loader().load_accepted_head().unwrap().is_some());
+                if let Some(done) = done {
+                    done.unwrap();
+                    assert!(steps >= 6);
+                    break;
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn retained_namespace_without_accepted_head_fails_closed() {
-        let fixture = Fixture::new();
-        let loader = fixture.loader();
-        let mut chain = Vec::new();
-        append_profile(&mut chain, &fixture.signer_a, NETWORK, None);
-        loader
-            .load_configured(NETWORK, &fixture.trusted, &chain, None)
-            .unwrap();
-        fs::remove_file(loader.head_path()).unwrap();
-
-        for error in [
-            fixture.loader().load_absent().unwrap_err(),
-            fixture
-                .loader()
+        let without_head = || {
+            let fixture = Fixture::new();
+            let loader = fixture.loader();
+            let mut chain = Vec::new();
+            append_profile(&mut chain, &fixture.signer_a, NETWORK, None);
+            loader
                 .load_configured(NETWORK, &fixture.trusted, &chain, None)
-                .unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("without its accepted-head"));
+                .unwrap();
+            fs::remove_file(loader.head_path()).unwrap();
+            (fixture, loader, chain)
+        };
+        // Our own empty lock file alone is what a stopped first join left.
+        let (fixture, loader, chain) = without_head();
+        assert_eq!(fs::read_dir(&loader.config_dir).unwrap().count(), 1);
+        assert!(loader.load_accepted_head().unwrap().is_none());
+        configured(
+            loader
+                .load_configured(NETWORK, &fixture.trusted, &chain, None)
+                .unwrap(),
+        );
+        assert!(loader.load_accepted_head().unwrap().is_some());
+
+        for other in ["a lock with content", "a link", "a second file"] {
+            let (fixture, loader, chain) = without_head();
+            match other {
+                "a lock with content" => write_owner_only(&loader.lock_path(), b"x"),
+                "a link" => {
+                    let target = fixture.data_root.join("empty");
+                    write_owner_only(&target, b"");
+                    fs::remove_file(loader.lock_path()).unwrap();
+                    std::os::unix::fs::symlink(&target, loader.lock_path()).unwrap();
+                }
+                _ => write_owner_only(&loader.config_dir.join("another"), b""),
+            }
+            for error in [
+                loader.load_absent().unwrap_err(),
+                loader
+                    .load_configured(NETWORK, &fixture.trusted, &chain, None)
+                    .unwrap_err(),
+            ] {
+                let error = error.to_string();
+                let link = other == "a link" && error.contains("symbolic links");
+                assert!(
+                    link || error.contains("without its accepted-head"),
+                    "{other}: {error}"
+                );
+            }
+            assert!(!loader.head_path().exists(), "{other}");
         }
-        assert!(loader.config_dir.exists());
-        assert!(loader.lock_path().exists());
     }
 
     #[cfg(unix)]
@@ -1266,21 +1409,17 @@ mod tests {
                 );
                 assert_eq!(fs::read(loader.head_path()).unwrap(), persisted);
             } else {
-                assert!(!loader.head_path().exists());
-                assert!(loader.config_dir.exists());
-                assert!(loader.lock_path().exists());
-                assert!(fixture
-                    .loader()
-                    .load_absent()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("without its accepted-head"));
-                assert!(fixture
-                    .loader()
-                    .load_configured(NETWORK, &fixture.trusted, &chain, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("without its accepted-head"));
+                // The first record never came, so there is no folder yet and
+                // the next start sets it up.
+                assert!(!loader.config_dir.exists());
+                assert!(fixture.loader().load_accepted_head().unwrap().is_none());
+                configured(
+                    fixture
+                        .loader()
+                        .load_configured(NETWORK, &fixture.trusted, &chain, None)
+                        .unwrap(),
+                );
+                assert!(loader.head_path().exists());
             }
             assert!(fs::read_dir(&loader.config_dir).unwrap().all(|entry| !entry
                 .unwrap()

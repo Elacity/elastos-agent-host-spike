@@ -20,7 +20,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::Metadata;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -43,7 +43,7 @@ impl FileIdentity {
         }
     }
 
-    fn of_stat(stat: &libc::stat) -> Self {
+    pub(crate) fn of_stat(stat: &libc::stat) -> Self {
         // dev_t is i32 on macOS; std's MetadataExt::dev widens it the same way.
         #[cfg(target_os = "macos")]
         let device = stat.st_dev as u64;
@@ -247,7 +247,7 @@ fn open_directory(at: Option<&OwnedFd>, name: &CStr) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn lstat_at(directory: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+pub(crate) fn lstat_at(directory: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     let mut found: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
         libc::fstatat(
@@ -263,7 +263,7 @@ fn lstat_at(directory: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     Ok(found)
 }
 
-fn unlink_at(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+pub(crate) fn unlink_at(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -273,7 +273,7 @@ fn unlink_at(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result
 /// Removes the folder `name` below `parent` when it is still `identity`. A
 /// read error ends the listing early; the final rmdir then fails, so nothing
 /// is reported removed that was not.
-fn remove_tree(parent: &OwnedFd, name: &CStr, identity: FileIdentity) -> io::Result<()> {
+pub(crate) fn remove_tree(parent: &OwnedFd, name: &CStr, identity: FileIdentity) -> io::Result<()> {
     let directory = open_directory(Some(parent), name)?;
     let mut opened: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(directory.as_raw_fd(), &mut opened) } != 0 {
@@ -295,11 +295,9 @@ fn remove_tree(parent: &OwnedFd, name: &CStr, identity: FileIdentity) -> io::Res
     unlink_at(parent, name, libc::AT_REMOVEDIR)
 }
 
-fn entries(directory: &OwnedFd) -> io::Result<Vec<CString>> {
-    let duplicate = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
+pub(crate) fn entries(directory: &OwnedFd) -> io::Result<Vec<CString>> {
+    // Opened again, not duplicated: the fence of a file helper refuses that call.
+    let duplicate = open_directory(Some(directory), c".")?.into_raw_fd();
     let stream = unsafe { libc::fdopendir(duplicate) };
     if stream.is_null() {
         let error = io::Error::last_os_error();

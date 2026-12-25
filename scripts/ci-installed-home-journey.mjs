@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, statfsSync, writ
 import { basename, join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
 import { assertJourneyEqual, engineControlFailureLine, journeyFailurePlace, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
-import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
+import { crashInstalledModelRun, promptUntilBoxObserved, refuseBusyModelRun, stopInstalledModelRun, stopRunningModelTurn } from "./ci-installed-home-model-stop.mjs";
 import { installedHomePassphrase, openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, openInstalledHomeKeys, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
@@ -90,6 +90,10 @@ async function selectModel(assistant, offer, modelCid = cid) {
   await option.click();
   await assistant.locator("#agent-model-menu").waitFor({ state: "hidden", timeout: 30000 });
 }
+// This only has to keep a small model writing. Asked for a list from 1 to 1000,
+// SmolLM2 had ended its answer before the page showed a word in 14 of 25 tries;
+// asked for this in 2 of 55.
+const longPrompt = "Write a very long and detailed novel about a lighthouse keeper. Begin with chapter one and keep writing.";
 async function startResourceTurn(assistant, offer, prompt, tokens) {
   const ownerPage = assistant.page();
   const response = ownerPage.waitForResponse(response => {
@@ -151,25 +155,14 @@ async function resourceRunStatus(assistant, runId) {
   assert.equal(result.payload.data.run_id, runId);
   return result.payload.data.status;
 }
-async function runningResourceTurn(assistant, offer, first, prompt, label, { beforeStatus = async () => undefined, maxAttempts = 3 } = {}) {
-  let lastStatus = "unknown";
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
-    const turn = attempt === 1 ? first : await startResourceTurn(assistant, offer, prompt, 1024);
-    const observed = await beforeStatus();
-    const deadline = Date.now() + 15000;
-    do {
-      lastStatus = await resourceRunStatus(assistant, turn.run.run_id);
-      if (lastStatus === "running") return { turn, observed, attempts: attempt };
-      if (lastStatus !== "prepared") break;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } while (Date.now() < deadline);
-    assert.notEqual(lastStatus, "prepared", `${label} turn ${attempt} stayed prepared beyond 15 seconds`);
-    assert(["completed", "failed", "cancelled", "settlement_unknown"].includes(lastStatus),
-      `${label} turn ${attempt} has unexpected status ${lastStatus}`);
-    await turn.terminal;
-  }
-  assert.fail(`${label} never caught a running model turn in ${maxAttempts} attempts (last status: ${lastStatus})`);
+// A check that needs a running turn begins a new one when the model ended its
+// answer first. An empty chat keeps earlier answers out of the model's context,
+// and text on the page is then this turn's own.
+async function nextLongTurn(assistant, offer) {
+  await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
+  await assistant.locator("#agent-harness-new-chat").click();
+  await configureTokens(assistant, 1024);
+  return startResourceTurn(assistant, offer, longPrompt, 1024);
 }
 async function resourceReply(assistant, offer, label) {
   await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
@@ -193,7 +186,7 @@ async function resourceLifecycle(assistant, offer, context) {
   await reopenInstalledAssistant(page);
   await assistant.locator("#agent-harness-new-chat").click();
   await configureTokens(assistant, 1024);
-  const longPrompt = "Write a numbered list from 1 to 1000. Each item must say hello and give one detail. Continue the list without an introduction or conclusion.";
+  const runStatus = turn => resourceRunStatus(assistant, turn.run.run_id);
   subcheck = "contender_launch";
   const secondPage = await context.newPage();
   try {
@@ -206,33 +199,22 @@ async function resourceLifecycle(assistant, offer, context) {
     await selectModel(second, offer);
     await configureTokens(second, 16);
     subcheck = "owner_start";
-    const ownerCandidate = await startResourceTurn(assistant, offer, longPrompt, 1024);
+    const first = await startResourceTurn(assistant, offer, longPrompt, 1024);
     await resourceAction("engine_running");
-    const { turn: owner, attempts: ownerAttempts } = await runningResourceTurn(assistant, offer, ownerCandidate, longPrompt, "Stop");
-    assert(!owner.run.terminal && ["prepared", "running"].includes(owner.run.status));
     subcheck = "busy";
-    const busy = await startResourceTurn(second, offer, "Say hello.", 16);
-    const refused = await busy.terminal;
-    assert.equal(refused.status, "failed");
-    assert.equal(refused.error?.code, "model_busy");
-    await visibleFailure(second, "Model is busy.");
+    const { owner, contender, final: refused, rounds: busyRounds } = await refuseBusyModelRun({ runStatus,
+      startOwner: round => round === 1 ? first : nextLongTurn(assistant, offer),
+      startContender: () => startResourceTurn(second, offer, "Say hello.", 16),
+      visibleFailure: message => visibleFailure(second, message) });
+    assert(!owner.run.terminal && ["prepared", "running"].includes(owner.run.status));
     await secondPage.screenshot({ path: join(evidence, "finite-model-busy.png"), fullPage: true });
-    resourceTurns.push({ stage: "busy", run_id: busy.run.run_id, status: refused.status, code: refused.error.code });
+    resourceTurns.push({ stage: "busy", run_id: contender.run.run_id, status: refused.status, code: refused.error.code, rounds: busyRounds });
     results.model_busy = "passed";
     subcheck = "stop";
-    const { turn: stopping } = await runningResourceTurn(assistant, offer, owner, longPrompt, "Stop",
-      { maxAttempts: 4 - ownerAttempts });
-    const cancelled = page.waitForResponse(response => {
-      if (!response.url().endsWith("/api/provider/model/runs_cancel") || response.request().frame() !== assistant) return false;
-      return response.request().postDataJSON()?.run_id === stopping.run.run_id;
-    }, { timeout: 30000 });
-    cancelled.catch(() => {});
-    await assistant.locator('#agent-composer-send[data-mode="stop"]').click();
-    assert((await cancelled).ok());
-    const stopped = await stopping.terminal;
-    assert.equal(stopped.status, "cancelled", "Stop confirms the exact live run's settlement");
+    const { turn: stopping, final: stopped, rounds: stopRounds } = await stopRunningModelTurn({ assistant, runStatus,
+      startTurn: round => round === 1 ? owner : nextLongTurn(assistant, offer) });
     await resourceAction("engine_stopped");
-    resourceTurns.push({ stage: "stop", run_id: stopping.run.run_id, status: stopped.status });
+    resourceTurns.push({ stage: "stop", run_id: stopping.run.run_id, status: stopped.status, rounds: stopRounds });
     results.model_stop = "passed";
   } finally { await secondPage.close(); }
   subcheck = "stop_recovery";
@@ -248,20 +230,14 @@ async function resourceLifecycle(assistant, offer, context) {
   assert(warm.engine_pid !== restarted.engine_pid || warm.engine_start_ticks !== restarted.engine_start_ticks);
   results.model_idle_recovery = "passed";
   subcheck = "crash";
-  await assistant.locator("#agent-harness-new-chat").click();
-  await configureTokens(assistant, 1024);
-  const crashCandidate = await startResourceTurn(assistant, offer, longPrompt, 1024);
-  await assistant.waitForFunction(() => /\S/.test([...document.querySelectorAll(".agent-msg-agent .agent-msg-body")].at(-1)?.innerText ?? ""), null, { timeout: 60000 });
-  const { turn: crashing, observed: doomed } = await runningResourceTurn(assistant, offer, crashCandidate, longPrompt, "Crash",
-    { beforeStatus: () => resourceAction("engine_running") });
-  assert(!crashing.run.terminal);
-  await resourceAction("crash_engine");
-  const failed = await crashing.terminal;
-  assert.equal(failed.status, "failed");
-  assert.equal(failed.error?.message, "model backend transport was interrupted");
-  await visibleFailure(assistant, "Model run failed: model backend transport was interrupted");
-  await resourceAction("engine_stopped");
-  resourceTurns.push({ stage: "engine_crash", run_id: crashing.run.run_id, status: failed.status, code: failed.error?.code });
+  const { turn: crashing, engine: doomed, final: failed, rounds } = await crashInstalledModelRun({ runStatus, resourceAction,
+    startTurn: async () => {
+      const turn = await nextLongTurn(assistant, offer);
+      await assistant.waitForFunction(() => /\S/.test([...document.querySelectorAll(".agent-msg-agent .agent-msg-body")].at(-1)?.innerText ?? ""), null, { timeout: 60000 });
+      return turn;
+    },
+    visibleFailure: message => visibleFailure(assistant, message) });
+  resourceTurns.push({ stage: "engine_crash", run_id: crashing.run.run_id, status: failed.status, code: failed.error?.code, rounds });
   results.model_engine_crash = "passed";
   subcheck = "crash_recovery";
   await resourceReply(assistant, offer, "crash_recovery");
@@ -283,10 +259,8 @@ async function repairJourney(assistant, offer) {
   await reopenInstalledAssistant(page);
   stage = "model_stop_get_different";
   subcheck = "stop_real_stream";
-  await assistant.locator("#agent-harness-new-chat").click();
-  await configureTokens(assistant, 1024);
-  const owner = await stopInstalledModelRun({ assistant, resourceAction, startTurn: () => startResourceTurn(assistant, offer,
-    "Write a numbered list from 1 to 1000. Each item must say hello and give one detail. Continue the list without an introduction or conclusion.", 1024) });
+  const owner = await stopInstalledModelRun({ assistant, resourceAction, runStatus: turn => resourceRunStatus(assistant, turn.run.run_id),
+    startTurn: () => nextLongTurn(assistant, offer) });
   modelRepair.stop = { run_id: owner.run.run_id, status: "cancelled", runtime_owned_engine: true, whole_engine_exit: true };
   await page.screenshot({ path: join(evidence, "repair-stop.png"), fullPage: true });
   subcheck = "get_other_model";
@@ -722,8 +696,9 @@ try {
     assert.equal((await phoneReply.innerText()).trim(), text);
     await page.screenshot({ path: join(evidence, "assistant-reply-phone.png"), fullPage: true });
     subcheck = null;
-    // The other journeys send long prompts of their own.
-    const boxDone = mode ? "" : process.env.CI_ENGINE_BOX_DONE ?? "";
+    // The other journeys send long prompts of their own, but they stop or crash
+    // those, so an answer the box can be read in is made here for them too.
+    const boxDone = process.env.CI_ENGINE_BOX_DONE ?? "";
     let observationTurns = 0;
     if (boxDone) {
       stage = "engine_box_observation";
@@ -740,8 +715,7 @@ try {
             desktop = true;
           }
           await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
-          return await (await startResourceTurn(assistant, offer,
-            "Write a very long and detailed novel about a lighthouse keeper. Begin with chapter one and keep writing.", 1024)).terminal;
+          return await (await startResourceTurn(assistant, offer, longPrompt, 1024)).terminal;
         },
       });
     }
@@ -749,7 +723,7 @@ try {
     if (mode === "--model-repair") await repairJourney(assistant, offer);
     writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({
       results, disk, reply_characters: text.length, model_cid: cid, offer_id: offer, observation_turns: observationTurns,
-      max_output_tokens: request.input.max_output_tokens, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}),
+      max_output_tokens: request.input.max_output_tokens, resource_turns: resourceTurns, ...(mode === "--resource-lifecycle" ? { crash_rounds: resourceTurns.find(turn => turn.stage === "engine_crash").rounds } : {}), ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}),
       journey: mode === "--model-repair" ? "Real reply, Stop, Get a different pinned model and reply; interrupted Get, Home restart and retained-prefix Retry"
         : mode === "--resource-lifecycle" ? "Marketplace Get, reply, Busy, Stop, idle closure and crash recovery" : "Marketplace Get to visible Assistant reply",
     }, null, 2));

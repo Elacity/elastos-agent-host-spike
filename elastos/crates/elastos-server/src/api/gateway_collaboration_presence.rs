@@ -177,18 +177,19 @@ pub(super) async fn people_collaboration_presence(
         Ok(snapshot) => snapshot,
         Err(error) => return home_error_response(error),
     };
-    let online = snapshot
-        .records()
-        .iter()
-        .filter(|record| record.sender_profile_did() != local_profile_did)
-        .map(|record| PeopleCollaborationPresenceRecord {
-            profile_did: record.sender_profile_did().to_string(),
-            display_name: record.display_name().to_string(),
-            handle: record.handle().map(str::to_string),
-            last_seen_at: record.last_seen_at(),
-            expires_at: record.expires_at(),
-        })
-        .collect::<Vec<_>>();
+    let authority = match gateway_home_system::load_configured_contact_authority_for_context(
+        &state.data_dir,
+        &context,
+        state.collaboration_discovery_service.as_ref(),
+    ) {
+        Ok(authority) => authority,
+        Err(error) => return home_error_response(error),
+    };
+    let removed = match removed_contacts_for_presence(authority.as_ref()) {
+        Ok(removed) => removed,
+        Err(error) => return home_error_response(error),
+    };
+    let online = people_presence_online_records(&snapshot, local_profile_did, &removed);
     Json(PeopleCollaborationPresenceSnapshot {
         schema: PEOPLE_PRESENCE_SNAPSHOT_SCHEMA,
         configured: true,
@@ -197,6 +198,38 @@ pub(super) async fn people_collaboration_presence(
         online,
     })
     .into_response()
+}
+
+pub(super) fn removed_contacts_for_presence(
+    authority: Option<&gateway_home_system::ConfiguredContactAuthority>,
+) -> anyhow::Result<Vec<crate::collaboration_contact_store::CollaborationRemovedContact>> {
+    match authority {
+        None => Ok(Vec::new()),
+        Some(authority) => Ok(authority.store.snapshot()?.removed().to_vec()),
+    }
+}
+
+fn people_presence_online_records(
+    snapshot: &crate::collaboration_presence::CollaborationPresenceSnapshot,
+    local_profile_did: &str,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) -> Vec<PeopleCollaborationPresenceRecord> {
+    snapshot
+        .records()
+        .iter()
+        .filter(|record| record.sender_profile_did() != local_profile_did)
+        .filter(|record| {
+            gateway_home_system::frozen_removed_presentation(removed, record.sender_profile_did())
+                .is_none()
+        })
+        .map(|record| PeopleCollaborationPresenceRecord {
+            profile_did: record.sender_profile_did().to_string(),
+            display_name: record.display_name().to_string(),
+            handle: record.handle().map(str::to_string),
+            last_seen_at: record.last_seen_at(),
+            expires_at: record.expires_at(),
+        })
+        .collect()
 }
 
 pub(super) fn authenticated_presence_presentation_for_context(
@@ -1585,5 +1618,45 @@ mod tests {
         };
         assert_eq!(presentation.display_name, "Stored Presence");
         assert_eq!(presentation.principal_id, principal.principal_id);
+    }
+
+    #[test]
+    fn a_removed_contact_presence_keeps_the_frozen_name() {
+        let snapshot =
+            crate::collaboration_presence::CollaborationPresenceSnapshot::for_test(vec![
+                crate::collaboration_presence::CollaborationPresenceSnapshotRecord::for_test_named(
+                    "did:key:zbob",
+                    "Bob Renamed",
+                    Some("new"),
+                    10,
+                    40,
+                ),
+                crate::collaboration_presence::CollaborationPresenceSnapshotRecord::for_test_named(
+                    "did:key:zalice",
+                    "Alice",
+                    Some("alice"),
+                    10,
+                    40,
+                ),
+            ]);
+        let removed = [
+            crate::collaboration_contact_store::CollaborationRemovedContact::for_test_with_handle(
+                "did:key:zbob",
+                "Bob",
+                "bob",
+            ),
+        ];
+        let online = people_presence_online_records(&snapshot, "did:key:zlocal", &removed);
+        assert_eq!(online.len(), 1);
+        assert_eq!(online[0].display_name, "Alice");
+        assert_eq!(online[0].handle.as_deref(), Some("alice"));
+        assert_eq!(online[0].profile_did, "did:key:zalice");
+        let source = include_str!("gateway_collaboration_presence.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            production
+                .contains("people_presence_online_records(&snapshot, local_profile_did, &removed)"),
+            "People presence drops a removed contact from the online list"
+        );
     }
 }

@@ -69,6 +69,18 @@ class ProviderCensusTests(unittest.TestCase):
 
 
 class ProviderRegistrationTests(unittest.TestCase):
+    def test_the_workflow_uses_only_what_the_shared_tool_has(self):
+        scripts = Path(__file__).resolve().parent
+        lines = (scripts.parent / ".github/workflows/canary-holder-linux.yml").read_text().splitlines()
+        first = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'") + 1
+        last = next(i for i in range(first, len(lines)) if lines[i].strip() == "PY")
+        tool = observer.CliProcesses(Path("/unused"))
+        for source in ("\n".join(line[10:] for line in lines[first:last]), (scripts / "holder-idle-ci.py").read_text()):
+            used = {node.attr for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name) and node.value.id == "processes"}
+            self.assertTrue(used)
+            self.assertEqual({name for name in used if not hasattr(tool, name)}, set())
+
     def test_every_ready_host_registers_providers_for_dead_host_cleanup(self):
         scripts = Path(__file__).resolve().parent
         workflow = scripts.parent / ".github/workflows/canary-holder-linux.yml"
@@ -76,7 +88,8 @@ class ProviderRegistrationTests(unittest.TestCase):
         first = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'") + 1
         last = next(i for i in range(first, len(lines)) if lines[i].strip() == "PY")
         sources = [(scripts / "update-hop-compare.py", (scripts / "update-hop-compare.py").read_text(),
-                    ['host_identity["pid"]', 'child["pid"]', 'published_host["pid"]', 'host["pid"]', 'host.pid']),
+                    ['host_identity["pid"]', 'child["pid"]', 'published_host["pid"]', 'host["pid"]', 'host.pid',
+                     'home.pid', 'home.pid']),  # the contact's Home: when it is ready and before it stops
                    (scripts / "holder-idle-ci.py", (scripts / "holder-idle-ci.py").read_text(),
                     ['holder.pid', 'consumer.pid']),
                    (workflow, "\n".join(line[10:] for line in lines[first:last]),
@@ -98,7 +111,7 @@ class ProviderRegistrationTests(unittest.TestCase):
                         pid = 100
                     host = Host(pid=100)
                     namespace = {"processes": manager, "holder": host, "consumer": host, "child": host,
-                                 "gateway": host, "host": host, "host_identity": host, "published_host": host}
+                                 "gateway": host, "host": host, "host_identity": host, "published_host": host, "home": host}
                     def kill(pid, sig):
                         rows.clear()
                     with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \

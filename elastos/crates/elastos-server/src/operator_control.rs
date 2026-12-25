@@ -1173,6 +1173,12 @@ fn is_mutating_action(action: &str) -> bool {
     )
 }
 
+/// Who may be in a person's rooms, and whether rooms are open, are not decided
+/// while Home is locked. An update is: the terminal can update a locked Home.
+fn changes_rooms(action: &str) -> bool {
+    is_mutating_action(action) && action != OPERATOR_ACTION_UPDATE_APPLY
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
@@ -1717,6 +1723,13 @@ async fn build_operator_response(
                 "requester DID {} is not allowed to perform {}",
                 request.requester_did, request.action
             ),
+        );
+    }
+    if changes_rooms(&request.action) && crate::shared_files::home_is_locked(&ctx.data_dir) {
+        return denied_response(
+            &ctx.local_did,
+            request.request_id,
+            "this Home is locked; its owner has to unlock it first",
         );
     }
     if is_mutating_action(&request.action) {
@@ -4026,6 +4039,65 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    /// A locked Home changes no room for a peer, whatever it may do otherwise.
+    /// It still says how it is, and the refusal names the lock.
+    #[tokio::test]
+    async fn a_locked_home_changes_no_room_for_an_operator() {
+        let (home, did) = test_home(61);
+        let dir = home.path();
+        let (key, _) = elastos_identity::derive_did(&[61; 32]);
+        let node = start_isolated_carrier_node_with_registry(&key, &did, dir.into(), None)
+            .await
+            .unwrap();
+        let peer = OperatorPeer {
+            did,
+            connect_ticket: local_endpoint_ticket(&node.endpoint).unwrap(),
+            ..OperatorPeer::default()
+        };
+        let (operator, operator_did) = test_home(62);
+        upsert_peer(
+            dir,
+            OperatorPeer {
+                did: operator_did,
+                allow: supported_actions()
+                    .iter()
+                    .filter(|a| **a != OPERATOR_ACTION_CUSTODY_NODE_CARD_READ)
+                    .map(|a| a.to_string())
+                    .collect(),
+                ..OperatorPeer::default()
+            },
+        )
+        .unwrap();
+        let room = [
+            (OPERATOR_ACTION_ROOM_APPROVE, serde_json::json!({})),
+            (OPERATOR_ACTION_ROOM_DENY, serde_json::json!({})),
+            (
+                OPERATOR_ACTION_ROOM_OPEN,
+                serde_json::json!({"addr": "127.0.0.1:0"}),
+            ),
+        ];
+        crate::auth::archive_custody::unlock_fixture(dir);
+        for locked in [false, true] {
+            if locked {
+                crate::HomeKeyVault::lock(dir);
+            }
+            for (action, args) in &room {
+                let answer = exchange_remote_request(operator.path(), &peer, action, args.clone());
+                let answer = answer.await.unwrap();
+                let error = answer.error.unwrap_or_default();
+                let named = !answer.accepted && error.contains("this Home is locked");
+                assert_eq!(named, locked, "{action}: {error}");
+            }
+        }
+        let status = exchange_remote_request(
+            operator.path(),
+            &peer,
+            OPERATOR_ACTION_STATUS_READ,
+            serde_json::Value::Null,
+        );
+        assert!(status.await.unwrap().accepted);
+    }
+
     #[tokio::test]
     async fn operator_stream_audits_verified_requests_only() {
         let dir = tempfile::tempdir().unwrap();

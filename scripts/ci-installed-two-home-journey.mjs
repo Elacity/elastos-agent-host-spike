@@ -115,8 +115,7 @@ async function run() {
         await tab.goto(new URL(launch.route,base).href,{waitUntil:'domcontentloaded'});
         return tab;
       }
-      result.stage='people_launch_'+i;
-      const home={name,context,page,people:await app('people'),app,base};
+      const home={name,context,page,app,base};
       homes.push(home);
       return home;
     }
@@ -150,12 +149,17 @@ async function run() {
     result.results.community_post='passed';
     result.community_text=postText;
     await communityB.screenshot({path:join(evidence,'community-b-desktop.png'),fullPage:true});
-    const profile=await api(b.people,'/api/apps/people/summary');
-    assert(profile.profile_id,'B profile available');
+    // B adds A from the people in Community, by the reference on A's card there. It is the same
+    // in the released version, and needs no app beside Chat.
     result.stage='contact_request';
-    const request=await api(a.people,'/api/apps/people/contacts/request',{profile_id:profile.profile_id});
+    const card=await until("A's card in B's Community",async()=>{
+      const {participants}=await api(communityB,'/api/apps/chat-room/poll',{since:0,mark_read:false});
+      return participants.find(person=>!person.is_current_session&&person.card?.can_add_contact)?.card;
+    });
+    const request=await api(communityB,'/api/apps/chat-room/contacts/request',{participant_ref:card.participant_ref});
+    assert.equal(request.status,'requested','B asks A to be a contact');
     result.observations.push({step:'contact_request',status:request.status});
-    const inbox=await b.app('inbox');
+    const inbox=await a.app('inbox');
     function action(value) {
       if(!value||typeof value!=='object') return null;
       if(typeof value.action_id==='string'&&value.action_id.startsWith('contact-accept-request:')) return value.action_id;
@@ -210,12 +214,15 @@ async function run() {
       const blockedSend=await api(ac,'/api/apps/chat-room/direct/messages/send',{request_id:'two-home:'+crypto.randomUUID(),conversation_id:conversation.conversation_id,text:blockedText});
       assert.equal(blockedSend.status,'pending');
       assert(Date.now()-started<15000,'failed attempt returns within its dial and receipt budgets');
+      const row=direct.locator('#message-list li.message.self-message').filter({has:direct.locator('.message-body').filter({hasText:blockedText})});
+      let explanation='';
       const reason=await until('bounded visible delivery failure',async()=>{
         const message=await senderMessage(blockedText);
-        return message?.delivery_issue==='peer_unreachable' && await detail(blockedText)==='Unconfirmed' && message;
+        if(message?.delivery_issue!=='peer_unreachable' || await detail(blockedText)!=='Unconfirmed') return false;
+        // Until the page reads its messages again, it shows the reason of the try before.
+        explanation=await row.innerText();
+        return /Check that both Homes and their networks are on/.test(explanation) && message;
       },85000);
-      const row=direct.locator('#message-list li.message.self-message').filter({has:direct.locator('.message-body').filter({hasText:blockedText})});
-      const explanation=await row.innerText();
       assert.match(explanation,/Check that both Homes and their networks are on/);
       assert.match(explanation,/Your Home keeps trying while it is on, for up to 24 hours/);
       assert.equal(explanation.match(/\btrying\b/g)?.length,1,'one retry claim');

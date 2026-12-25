@@ -1001,9 +1001,10 @@ fn hosted_share_enabled(offer: &serde_json::Value) -> bool {
 }
 
 pub(crate) fn offer_is_shareable(offer: &serde_json::Value) -> bool {
-    if !listed_or_operator_is_hosted(offer) {
-        return true;
-    }
+    !listed_or_operator_is_hosted(offer) || hosted_offer_is_shared(offer)
+}
+
+fn hosted_offer_is_shared(offer: &serde_json::Value) -> bool {
     offer.get("operation").and_then(serde_json::Value::as_str) == Some("text.generate")
         && hosted_share_enabled(offer)
         && operator_offer_enabled(offer)
@@ -1700,10 +1701,47 @@ pub(crate) fn hosted_model_share_cards(
         .collect())
 }
 
+/// The entry in Home's own list decides this, not the form of its id and not
+/// which service it calls.
+fn offer_is_hosted(offer: &serde_json::Value) -> bool {
+    listed_or_operator_is_hosted(offer)
+        || offer
+            .pointer("/adapter/api_url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(HostedAiProvider::from_api_url)
+            .is_some()
+}
+
+/// Every offer in Home's own list, and whether it is hosted.
+pub(crate) fn listed_offers_hosted(
+    data_dir: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, bool>> {
+    Ok(load_model_provider_operator_offers(data_dir)?
+        .iter()
+        .filter_map(|offer| Some((offer_id_of(offer)?.to_string(), offer_is_hosted(offer))))
+        .collect())
+}
+
+/// Id and name of every hosted offer Home shares now. System shows this list,
+/// and a remote run goes on only while its hosted offer is in it.
+pub(crate) fn shared_hosted_offers(data_dir: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(load_model_provider_operator_offers(data_dir)?
+        .iter()
+        .filter(|offer| offer_is_hosted(offer) && hosted_offer_is_shared(offer))
+        .filter_map(|offer| {
+            let name = ["/title", "/adapter/hosted/backend_provider_label"]
+                .into_iter()
+                .filter_map(|field| offer.pointer(field)?.as_str())
+                .map(str::trim)
+                .find(|name| !name.is_empty())
+                .unwrap_or("AI model");
+            Some((offer_id_of(offer)?.to_string(), name.to_string()))
+        })
+        .collect())
+}
+
 pub(crate) fn any_hosted_model_shared(data_dir: &Path) -> bool {
-    hosted_model_share_cards(data_dir)
-        .ok()
-        .is_some_and(|cards| cards.iter().any(|card| card.share_enabled))
+    shared_hosted_offers(data_dir).is_ok_and(|offers| !offers.is_empty())
 }
 
 pub(crate) fn operator_has_hosted_offer(data_dir: &Path, offer_id: &str) -> bool {
@@ -1726,7 +1764,9 @@ pub(crate) fn set_hosted_offer_share(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    validate_hosted_instance_id(offer_id)?;
+    if enabled {
+        validate_hosted_instance_id(offer_id)?;
+    }
     let mut offers = load_model_provider_operator_offers(data_dir)?;
     let Some(index) = offers
         .iter()
@@ -1734,14 +1774,19 @@ pub(crate) fn set_hosted_offer_share(
     else {
         anyhow::bail!("hosted connection is required");
     };
-    let connection = connection_from_offer(&offers[index])
-        .ok_or_else(|| anyhow::anyhow!("hosted connection is required"))?;
-    let provider = hosted_provider_from_offer(&offers[index])
-        .ok_or_else(|| anyhow::anyhow!("hosted connection is required"))?;
-    if !connection.connected {
-        anyhow::bail!("hosted connection is required");
-    }
+    // Any hosted offer can be stopped; only a start asks for more.
+    anyhow::ensure!(
+        offer_is_hosted(&offers[index]),
+        "hosted connection is required"
+    );
     if enabled {
+        let connection = connection_from_offer(&offers[index])
+            .ok_or_else(|| anyhow::anyhow!("hosted connection is required"))?;
+        let provider = hosted_provider_from_offer(&offers[index])
+            .ok_or_else(|| anyhow::anyhow!("hosted connection is required"))?;
+        if !connection.connected {
+            anyhow::bail!("hosted connection is required");
+        }
         anyhow::ensure!(
             connection.operation == "text.generate",
             "only text model connections can be shared as Assistant services"

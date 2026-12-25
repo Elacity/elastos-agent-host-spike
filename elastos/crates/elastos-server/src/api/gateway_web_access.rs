@@ -219,7 +219,7 @@ pub(super) fn notice(home: &FsPath) -> Option<HomeNotificationEntrySummary> {
         source_app: "system".into(),
         kind: "web_access_notice".into(),
         title: "Some apps wait for your permission".into(),
-        body: "Since the last update, Wallet and Marketplace ask you before they check balances, prices or items outside this computer. Open them to allow it.".into(),
+        body: "Since the last update, Wallet and Marketplace ask you before they check balances, prices or items outside this computer. Open them to allow it. For online models, allow it in System > Models > Web access.".into(),
         severity: "attention".into(),
         read: false,
         created_at,

@@ -21,13 +21,6 @@ use zeroize::Zeroizing;
 pub(crate) struct KeyTasks(tokio::sync::watch::Sender<bool>);
 
 impl KeyTasks {
-    /// Whether a change was handed to a worker, which then runs it even
-    /// when its request goes away.
-    #[cfg(all(test, feature = "passphrase-unlock"))]
-    pub(crate) fn admitted_for_test(&self) -> bool {
-        self.0.receiver_count() > 0
-    }
-
     async fn run(&self, change: impl FnOnce() -> Response + Send + 'static) -> Response {
         // Subscribe before checking shutdown so every admitted task is counted.
         let active = self.0.subscribe();
@@ -55,29 +48,9 @@ impl KeyTasks {
     }
 }
 
-/// Poll `request` until its change is `admitted`, and then let it go. Tests
-/// share the slots of the key calculation, so `slots` holds both at first:
-/// before the change has one, letting go would only cancel it.
-#[cfg(all(test, feature = "passphrase-unlock"))]
-pub(crate) async fn detach_for_test<T: std::fmt::Debug>(
-    request: impl std::future::Future<Output = T>,
-    slots: tokio::sync::SemaphorePermit<'_>,
-    admitted: impl Fn() -> bool,
-) {
-    let mut request = std::pin::pin!(request);
-    assert!(futures_util::poll!(&mut request).is_pending());
-    assert!(!admitted(), "both slots were taken");
-    drop(slots);
-    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !admitted() {
-        assert!(futures_util::poll!(&mut request).is_pending());
-        assert!(std::time::Instant::now() < limit, "the change never began");
-        tokio::task::yield_now().await;
-    }
-}
-
 const STOPPING: &str = "The Home gateway is shutting down";
 const STOP_FAILED: &str = "Home locked, but Runtime could not confirm that all apps stopped.";
+const LOCK_GOES_ON: &str = "Home is locked and gives out no keys, but an app or the wallet may still be running. Home keeps trying to stop it. To be sure, stop Home.";
 const APPS_UNREADY: &str = "Home could not open its files for apps. Try again.";
 
 /// The Home whose keys this process uses. The managed Runtime has its own data
@@ -237,7 +210,10 @@ fn served_runtime(dir: &Path) -> Option<std::sync::Arc<crate::runtime::Runtime>>
 /// invalidates agent starts in flight before their apps are listed.
 pub(crate) async fn stop_apps(dir: &Path) -> Result<()> {
     use crate::api::agent_plane;
-    if !regular_file_present(&archive_paths(dir)?.1).unwrap_or(true) {
+    // A Home without a passphrase does not lock. One whose key file is lost has
+    // one all the same.
+    let key_file = regular_file_present(&archive_paths(dir)?.1).unwrap_or(true);
+    if !key_file && !crate::home_key_custody::has_passphrase(dir) {
         return Ok(());
     }
     let _hold = agent_plane::hold_off(dir, None).await;
@@ -250,9 +226,11 @@ pub(crate) async fn stop_apps(dir: &Path) -> Result<()> {
             None => Ok(true),
         }
     };
-    let (local, managed) = tokio::join!(local, managed);
+    let browser = gateway::browser_closed_with_home(dir);
+    let answers = crate::model_runs::pages_end_with_home(dir);
+    let (local, managed, browser, answers) = tokio::join!(local, managed, browser, answers);
     anyhow::ensure!(
-        local.into_iter().all(|ok| ok) && matches!(managed, Ok(true)),
+        local.into_iter().all(|ok| ok) && matches!(managed, Ok(true)) && browser && answers,
         STOP_FAILED
     );
     Ok(())
@@ -263,7 +241,7 @@ const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
 const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
 const LENGTH: &str = custody::PASSPHRASE_LENGTH;
 pub(crate) const NO_PASSPHRASE: &str = "Set a Home passphrase first";
-const FAILED: &str = "Home unlock failed";
+const FAILED: &str = "Home unlock failed. If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit.";
 const CHECK_FAILED: &str = "Home could not finish the key check";
 const KIT_MADE: &str = "Check that these people have their Recovery Kit file: ";
 const KIT_FIRST: &str = "No current Recovery Kit was made for: ";
@@ -313,6 +291,18 @@ pub struct HomeLockStatus {
     /// Home is open and its wallet is not. The owner reads why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_closed: Option<String>,
+    /// Home is locked and has not confirmed yet that everything stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_unfinished: Option<String>,
+    /// Home is locked and has to finish protecting files. The owner reads that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_stopped: Option<String>,
+}
+
+/// What the owner reads until a lock is confirmed.
+pub(crate) fn unfinished_lock(dir: &Path) -> Option<String> {
+    let waits = !HomeKeyVault::is_unlocked(dir) && wallet::lock_is_unfinished(dir);
+    waits.then(|| LOCK_GOES_ON.to_owned())
 }
 
 /// When the owner last chose "Later", beside the keys it is about.
@@ -550,6 +540,10 @@ fn change_keys(
     // The local command route also takes the exact text, spaces included.
     anyhow::ensure!((12..=128).contains(&passphrase.chars().count()), LENGTH);
     let key = Zeroizing::new(passphrase.to_owned());
+    let go_on = || {
+        anyhow::ensure!(!cancelled(), CHECK_FAILED);
+        Ok(())
+    };
     if wrap {
         // A new Home gets its first key here. An updated Home wraps the one it has.
         anyhow::ensure!(
@@ -557,7 +551,7 @@ fn change_keys(
             NO_PLAINTEXT
         );
         let authorize = || {
-            anyhow::ensure!(!cancelled(), CHECK_FAILED);
+            go_on()?;
             owner_session(dir, headers, true)
                 .map(|session| session.principal_id().to_owned())
                 .map_err(|_| anyhow!(OWNER_REQUIRED))
@@ -583,8 +577,8 @@ fn change_keys(
         // that and close it again. The passphrase is set if this fails, and the
         // owner sees why and unlocks with it.
         let held = accepted.as_ref().map(|accepted| &accepted.installation);
-        wallet::open_home_wallet(dir, registry, key, held, || {
-            anyhow::ensure!(!cancelled(), CHECK_FAILED);
+        wallet::open_home_wallet(dir, registry, key, held, &go_on, || {
+            go_on()?;
             let owner = owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED))?;
             Ok((owner.principal_id().to_owned(), owner.session_id))
         })?;
@@ -606,8 +600,8 @@ fn change_keys(
         });
     }
     let session = std::sync::OnceLock::new();
-    wallet::open_home_wallet(dir, registry, key, None, || {
-        anyhow::ensure!(!cancelled(), CHECK_FAILED);
+    wallet::open_home_wallet(dir, registry, key, None, &go_on, || {
+        go_on()?;
         let owner = owner_session(dir, headers, false).map_err(|_| anyhow!(OWNER_REQUIRED))?;
         let _ = session.set(owner.session_id.clone());
         Ok((owner.principal_id().to_owned(), owner.session_id))
@@ -654,7 +648,10 @@ fn refusal(error: anyhow::Error) -> Response {
         PASSPHRASE_UNLOCK_DISABLED => {
             (StatusCode::SERVICE_UNAVAILABLE, PASSPHRASE_UNLOCK_DISABLED).into_response()
         }
-        _ => (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response(),
+        _ => {
+            tracing::warn!("Home refused a key change: {error:#}");
+            (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response()
+        }
     }
 }
 
@@ -672,7 +669,10 @@ pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
     } else {
         "none"
     };
+    let stopped = kek_backend == "passphrase-argon2id"
+        && auth::reads::protection_waits_for_unlock(dir).unwrap_or(false);
     Ok(HomeLockStatus {
+        protection_stopped: stopped.then(|| auth::reads::FINISHES_ON_UNLOCK.to_owned()),
         // A malformed or linked envelope cannot authorize reads, even if
         // the vault still holds a key from a previously valid envelope.
         locked: kek_backend == "unsupported" || auth::reads::archive_key_state(dir)?.locked,
@@ -683,6 +683,7 @@ pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
             .then(|| wallet::closed_reason(dir))
             .flatten()
             .map(str::to_owned),
+        lock_unfinished: unfinished_lock(dir),
     })
 }
 
@@ -758,6 +759,22 @@ async fn home_errors_show_only_known_guidance() {
     assert!(!is_displayable_home_lock_error("private detail"));
 }
 
+/// The page shows the sentence, and the log keeps the reason.
+#[cfg(test)]
+#[test]
+fn an_unnamed_refusal_keeps_its_reason_in_the_log() {
+    let error = || anyhow!("the reason below").context(CHECK_FAILED);
+    // The log line is known after one call, also when other tests run.
+    refusal(error());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = std::sync::Mutex::new(log.reopen().unwrap());
+    let lines = tracing_subscriber::fmt().with_writer(writer).finish();
+    let response = tracing::subscriber::with_default(lines, || refusal(error()));
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("the reason below"), "{text}");
+}
+
 #[cfg(test)]
 #[test]
 fn home_unlock_wipes_passphrase_on_late_rejection() {
@@ -765,4 +782,33 @@ fn home_unlock_wipes_passphrase_on_late_rejection() {
         r#"{"passphrase":"test Home passphrase","zzz_unknown":0}"#,
         1,
     );
+}
+
+#[cfg(all(test, feature = "passphrase-unlock"))]
+pub(crate) mod test_hooks {
+    /// Whether a change was handed to a worker, which then runs it even
+    /// when its request goes away.
+    pub(crate) fn admitted(tasks: &super::KeyTasks) -> bool {
+        tasks.0.receiver_count() > 0
+    }
+
+    /// Poll `request` until its change is `admitted`, and then let it go. Tests
+    /// share the slots of the key calculation, so `slots` holds both at first:
+    /// before the change has one, letting go would only cancel it.
+    pub(crate) async fn detach<T: std::fmt::Debug>(
+        request: impl std::future::Future<Output = T>,
+        slots: tokio::sync::SemaphorePermit<'_>,
+        admitted: impl Fn() -> bool,
+    ) {
+        let mut request = std::pin::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        assert!(!admitted(), "both slots were taken");
+        drop(slots);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !admitted() {
+            assert!(futures_util::poll!(&mut request).is_pending());
+            assert!(std::time::Instant::now() < limit, "the change never began");
+            tokio::task::yield_now().await;
+        }
+    }
 }

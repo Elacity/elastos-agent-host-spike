@@ -167,10 +167,8 @@ impl Journal {
     /// The one answer to who can finish this journal. The hand-off to the update
     /// controller and every sentence for the owner follow it.
     fn recovery(&self, has_active_request: bool) -> Recovery {
-        match self.restart.as_ref().map(|restart| restart.phase) {
-            Some(RestartPhase::CandidateStartClaimed | RestartPhase::PreviousStartClaimed) => {
-                Recovery::ByHand
-            }
+        match self.restart.as_ref() {
+            Some(restart) if restart.start_may_run_unrecorded() => Recovery::ByHand,
             Some(_) => Recovery::Home,
             // Only a consumed request distinguishes Home's update from the CLI's here.
             None if self.before_restart() && has_active_request => Recovery::Home,
@@ -191,6 +189,14 @@ impl Journal {
         let requested = crate::update_controller::has_active_request(&self.data_dir);
         let step = match self.recovery(requested) {
             // Every file stays where it is, also one in the way of a clean-up.
+            Recovery::ByHand
+                if self
+                    .restart
+                    .as_ref()
+                    .is_some_and(|restart| restart.boot.is_some()) =>
+            {
+                return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, restart this computer, then run `elastos home --browser`.".into()
+            }
             Recovery::ByHand => return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update, it needs repair by hand.".into(),
             Recovery::Home => self
                 .restart
@@ -311,6 +317,33 @@ pub(crate) struct RestartRecord {
     pub generation: String,
     pub pid: Option<u32>,
     pub process_start: Option<String>,
+    /// The start of the computer in which this Home start was claimed, until its
+    /// process is recorded. The updater of an earlier release does not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+}
+
+impl RestartRecord {
+    /// A claimed start without its process number may run unseen, until the
+    /// computer has restarted. When that cannot be told, it may still run.
+    pub(crate) fn start_may_run_unrecorded(&self) -> bool {
+        self.start_may_run_unrecorded_in(crate::update_controller::child::boot_identity())
+    }
+
+    fn start_may_run_unrecorded_in(&self, now: Option<String>) -> bool {
+        matches!(
+            self.phase,
+            RestartPhase::CandidateStartClaimed | RestartPhase::PreviousStartClaimed
+        ) && (self.boot.is_none() || now.is_none() || self.boot == now)
+    }
+
+    /// No Home start is claimed any more.
+    fn clear_claim(&mut self) {
+        self.generation.clear();
+        self.pid = None;
+        self.process_start = None;
+        self.boot = None;
+    }
 }
 
 /// The updater found this running Home ready and is ending the update. Nothing
@@ -823,6 +856,14 @@ impl InstallTransaction {
                     .map(|entry| self.data_dir.join(&entry.path)),
             );
         }
+        // The last step of an update writes these about the folders it placed.
+        // A stop right after that must not look like changed support. The
+        // folders themselves stay in the check.
+        let apps = fs::read_dir(self.data_dir.join("capsules"));
+        paths.extend(apps.into_iter().flatten().flatten().filter_map(|entry| {
+            let record = crate::setup::is_install_record(entry.file_name().to_str()?);
+            (record && entry.file_type().ok()?.is_file()).then(|| entry.path())
+        }));
         paths
     }
 
@@ -943,9 +984,7 @@ impl InstallTransaction {
             journal.pending_capsule_records = false;
             if let Some(restart) = &mut journal.restart {
                 restart.phase = RestartPhase::Restoring;
-                restart.generation.clear();
-                restart.pid = None;
-                restart.process_start = None;
+                restart.clear_claim();
             }
             self.write_journal(&journal)?;
             support::restore(self, &journal.support)?;
@@ -982,9 +1021,7 @@ impl InstallTransaction {
         }
         if let Some(restart) = &mut journal.restart {
             restart.phase = RestartPhase::Restored;
-            restart.generation.clear();
-            restart.pid = None;
-            restart.process_start = None;
+            restart.clear_claim();
             return self.write_journal(&journal);
         }
         self.cleanup(&journal)
@@ -1155,7 +1192,9 @@ impl InstallTransaction {
             if previous {
                 matches!(
                     restart.phase,
-                    RestartPhase::PreviousReady | RestartPhase::PreviousRunning
+                    RestartPhase::PreviousReady
+                        | RestartPhase::PreviousStartClaimed
+                        | RestartPhase::PreviousRunning
                 )
             } else {
                 restart.phase == RestartPhase::CandidateReady
@@ -1187,7 +1226,7 @@ impl InstallTransaction {
     }
 
     #[cfg(test)]
-    fn commit(&self) -> anyhow::Result<()> {
+    pub(crate) fn commit(&self) -> anyhow::Result<()> {
         self.commit_with(|_| Ok(()), || Ok(()))
     }
 
@@ -1229,6 +1268,7 @@ impl InstallTransaction {
             generation: String::new(),
             pid: None,
             process_start: None,
+            boot: None,
         });
         self.write_journal(&journal)
     }
@@ -1277,9 +1317,9 @@ impl InstallTransaction {
         } else {
             RestartPhase::CandidateStartClaimed
         };
+        restart.clear_claim();
         restart.generation = hex::encode(rand::random::<[u8; 16]>());
-        restart.pid = None;
-        restart.process_start = None;
+        restart.boot = crate::update_controller::child::boot_identity();
         let record = restart.clone();
         self.write_journal(&journal)?;
         Ok(record)
@@ -1307,6 +1347,7 @@ impl InstallTransaction {
         };
         restart.pid = Some(pid);
         restart.process_start = Some(process_start);
+        restart.boot = None;
         self.write_journal(&journal)
     }
 
@@ -1413,9 +1454,7 @@ impl InstallTransaction {
         }
         support::require_installed(self, &journal.support, true)?;
         restart.phase = RestartPhase::Restored;
-        restart.generation.clear();
-        restart.pid = None;
-        restart.process_start = None;
+        restart.clear_claim();
         self.write_journal(&journal)
     }
 
@@ -1782,12 +1821,15 @@ impl InstallTransaction {
                 }
                 for item in fs::read_dir(&path)? {
                     fs::remove_file(item?.path())?;
+                    elastos_common::durable_file::step()?;
                 }
                 fs::remove_dir(&path)?;
                 sync_directory(&parent)?;
+                elastos_common::durable_file::step()?;
             }
         }
         fs::remove_file(self.journal_path())?;
+        elastos_common::durable_file::step()?;
         sync_directory(self.binary.parent().unwrap())
     }
 
@@ -2015,24 +2057,12 @@ fn file_state(path: &Path) -> anyhow::Result<Option<(String, u32, u64)>> {
         Err(error) => return Err(error),
     };
     let before = file.metadata()?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 16 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        digest.update(&buffer[..length]);
-    }
+    let digest = crate::running_executable::sha256_of_all(&mut file)?;
     let after = file.metadata()?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
         bail!("release file changed while reading");
     }
-    Ok(Some((
-        hex::encode(digest.finalize()),
-        before.mode() & 0o777,
-        before.len(),
-    )))
+    Ok(Some((digest, before.mode() & 0o777, before.len())))
 }
 
 #[cfg(windows)]
@@ -2159,6 +2189,10 @@ fn validate_restart_record(journal: &Journal) -> anyhow::Result<()> {
             .process_start
             .as_ref()
             .is_some_and(|start| start.is_empty() || start.len() > 128)
+        || restart
+            .boot
+            .as_ref()
+            .is_some_and(|boot| !claimed || running || boot.is_empty() || boot.len() > 128)
         || journal
             .entries
             .iter()
@@ -2922,6 +2956,7 @@ pub(crate) mod tests {
             generation: generation.clone(),
             pid: None,
             process_start: None,
+            boot: None,
         });
         writer.write_journal(&journal).unwrap();
 

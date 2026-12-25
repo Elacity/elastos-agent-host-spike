@@ -129,6 +129,7 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod archive_custody;
+mod owner_audit;
 pub(crate) mod reads;
 #[cfg(unix)]
 pub(crate) mod recovery_archive_custody;
@@ -141,8 +142,8 @@ pub use reads::{
     load_principal_for_proof_binding, load_principal_root_protection,
 };
 pub(crate) use reads::{
-    confirmed_initial_profile_name, load_owner_principals, owner_setup_pending,
-    principal_stored_localhost_root, stored_principal_record,
+    confirmed_initial_profile_name, ensure_person_still_receives, load_owner_principals,
+    owner_setup_pending, principal_stored_localhost_root, stored_principal_record,
 };
 use reads::{scan_principal_root_with_protection, validate_principal_root_object_binding_in_state};
 pub(crate) mod wallet_signin;
@@ -1220,6 +1221,8 @@ pub struct AuthState {
     pub audit_chain_state: Option<AuditChainStateV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_chain_anchor: Option<AuditChainAnchorV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_audit: Option<owner_audit::OwnerAuditList>,
     #[serde(default)]
     pub guest_registration_enabled: bool,
     /// Malformed agent records kept from the file. Not stored. A save writes
@@ -1247,6 +1250,7 @@ impl Default for AuthState {
             audit_chain: Vec::new(),
             audit_chain_state: None,
             audit_chain_anchor: None,
+            owner_audit: None,
             guest_registration_enabled: false,
             quarantined: Vec::new(),
             quarantined_raw: Vec::new(),
@@ -2007,6 +2011,7 @@ pub(crate) fn complete_owner_recovery(
     ceremony_id: &str,
     response: &elastos_identity::RegistrationResponse,
     kit: &RecoveryKitV1,
+    before: Option<(&str, RuntimeAuditEventV1)>,
 ) -> anyhow::Result<AuthSessionGrantV1> {
     if ceremony_id.len() > 128
         || response._id.len() > 8192
@@ -2158,6 +2163,7 @@ pub(crate) fn complete_owner_recovery(
         });
         setup_lifecycle::clear_owner_recovery(state);
         push_audit_event(data_dir, state, event)?;
+        setup_lifecycle::end_in_state(data_dir, state, before, now)?;
         // Last effect before the single auth write: the credential file. A
         // crash between the two leaves only an orphan credential, which a
         // retry with the same passkey reconciles.
@@ -3358,6 +3364,7 @@ mod owner_recovery_tests {
             "recovery",
             response,
             kit,
+            None,
         )
     }
 
@@ -6158,6 +6165,7 @@ pub(crate) fn save_auth_state_allowing(
             _ => {}
         }
         let bytes = persisted_auth_state_bytes(saved)?;
+        owner_audit::save_file(data_dir, saved);
         let written_identity = write_secret_bytes_atomic(&path, &bytes)?;
         // Metadata sampled after rename alone cannot establish which bytes we wrote.
         let readback = read_auth_state_bytes(data_dir).ok().flatten();
@@ -6820,6 +6828,7 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_migrating_p
     if !scan.selections.is_empty() {
         // Admission precedes the caller's first protection or step-up write.
         require_principal_root_migration_capacity(data_dir, 1)?;
+        reads::note_protection_started(data_dir)?;
     }
     Ok(PrincipalRootProtectionActivationWithPlaintext {
         guard: PrincipalRootProtectionActivationGuard {
@@ -6858,7 +6867,10 @@ pub(crate) fn migrate_principal_root_plaintext_objects_under_activation(
         now_ts(),
     ));
     recover_principal_root_migration_journal(data_dir)?;
-    migrate_principal_root_objects_plan_locked(data_dir, &plan, &plan_sha256, &backup_dir)
+    let receipt =
+        migrate_principal_root_objects_plan_locked(data_dir, &plan, &plan_sha256, &backup_dir)?;
+    reads::note_protection_finished(data_dir)?;
+    Ok(receipt)
 }
 
 pub(crate) fn begin_declarative_principal_root_protection_activation_with_candidate(
@@ -6893,7 +6905,7 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_with_candid
     let lifecycle = lock_principal_root_lifecycle(data_dir)?;
     // The candidate's key id is bound to the data key above; each header
     // must carry that key id. Bodies are authenticated when opened.
-    let scan = scan_declared_principal_root_objects(
+    let mut scan = scan_declared_principal_root_objects(
         data_dir,
         &candidate.principal_id,
         &candidate.localhost_root,
@@ -6902,6 +6914,7 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_with_candid
         PrincipalRootScanMode::Readiness,
         Some(declared_kind),
     )?;
+    reads::take_empty_files(data_dir, &mut scan);
     refuse_damaged_principal_root_objects(&scan)?;
     require_no_declared_principal_root_plaintext(
         data_dir,
@@ -7772,6 +7785,10 @@ pub(crate) fn active_passkey(principal: &PrincipalRecord) -> bool {
         .is_some_and(|passkey| passkey.revoked_at.is_none())
 }
 
+fn is_active_admin(principal: &PrincipalRecord) -> bool {
+    is_admin(principal) && active_passkey(principal)
+}
+
 #[derive(Debug)]
 pub(crate) struct LastAdminPasskeyRemovalDenied;
 
@@ -7860,8 +7877,7 @@ pub(crate) fn revoke_passkey_for_actor_approved(
             return Ok(target);
         }
         let remaining_admin = state.principals.iter().any(|p| {
-            active_passkey(p)
-                && p.role == RuntimePrincipalRole::Admin
+            is_active_admin(p)
                 && if request.remove_account {
                     p.principal_id != target.principal_id
                 } else {
@@ -7871,13 +7887,7 @@ pub(crate) fn revoke_passkey_for_actor_approved(
         if target.role == RuntimePrincipalRole::Admin && !remaining_admin {
             return Err(LastAdminPasskeyRemovalDenied.into());
         }
-        if !request.remove_account
-            && !state.principals.iter().any(|p| {
-                p.principal_id == target.principal_id
-                    && p.proof_binding_id != request.proof_binding_id
-                    && active_passkey(p)
-            })
-        {
+        if !request.remove_account && !reads::another_passkey(state, request.proof_binding_id) {
             return Err(LastAccountMethodRemovalDenied.into());
         }
         approve()?;
@@ -8022,6 +8032,8 @@ pub struct RecoveredRootReassignment {
     pub replacement_grant: AuthSessionGrantV1,
     pub signed_audit_event: RuntimeAuditEventV1,
     pub updated_at: u64,
+    /// The account that is left stays open by another passkey of its person.
+    pub another_passkey_stays: bool,
 }
 
 pub fn commit_recovered_root_reassignment(
@@ -8037,6 +8049,7 @@ pub fn commit_recovered_root_reassignment(
         replacement_grant,
         signed_audit_event,
         updated_at,
+        another_passkey_stays,
     } = reassignment;
     validate_sign_in_file_protection(&protection)?;
     if !recovered_localhost_root.starts_with("localhost://Users/") {
@@ -8066,6 +8079,8 @@ pub fn commit_recovered_root_reassignment(
 
     mutate_auth_state(data_dir, |state| {
         normalize_principal_records(state);
+        let stays = !another_passkey_stays || reads::another_passkey(state, &proof_binding_id);
+        anyhow::ensure!(stays, LastAccountMethodRemovalDenied);
         ensure_recovered_root_reassignable_in_state(
             state,
             &proof_binding_id,
@@ -8091,9 +8106,11 @@ pub fn commit_recovered_root_reassignment(
             .map(|principal| principal.proof_binding_id.clone())
             .collect::<Vec<_>>();
         // The recovered root keeps its authority: the importer becomes Admin if
-        // it already was, or if any record it replaces was Admin.
+        // it is one, or if a record it replaces is one with an active passkey. A
+        // removed Admin counts only while this Home has no active Admin at all.
+        let orphaned = !state.principals.iter().any(is_active_admin);
         let role = if state.principals.iter().any(|principal| {
-            principal.role == RuntimePrincipalRole::Admin
+            (is_active_admin(principal) || orphaned && is_admin(principal))
                 && (principal.proof_binding_id == proof_binding_id
                     || removed_proof_binding_ids.contains(&principal.proof_binding_id))
         }) {
@@ -8119,9 +8136,7 @@ pub fn commit_recovered_root_reassignment(
         let record = principal.clone();
         for stored in &mut state.sessions {
             if stored.grant.proof_binding_id == proof_binding_id
-                || removed_proof_binding_ids
-                    .iter()
-                    .any(|removed| removed == &stored.grant.proof_binding_id)
+                || removed_proof_binding_ids.contains(&stored.grant.proof_binding_id)
             {
                 stored.revoked_at = Some(updated_at);
             }
@@ -8270,31 +8285,15 @@ fn ensure_recovered_root_reassignable_in_state(
             "recovery kit does not hold this Home's root key for the recovered principal"
         );
     }
-    // The importer becomes Admin when it or any replaced record was Admin
-    // (see commit_recovered_root_reassignment); some active admin must remain.
-    let replaced = |principal: &PrincipalRecord| {
-        principal.proof_binding_id == proof_binding_id
-            || principal.principal_id == recovered_principal_id
-            || principal.localhost_root == recovered_localhost_root
+    // An active Admin stays or hands its role to the importer. A Home without
+    // one takes it from the replaced records (commit_recovered_root_reassignment).
+    let admin_after = |principal: &PrincipalRecord| {
+        is_active_admin(principal)
+            || is_admin(principal)
+                && (principal.principal_id == recovered_principal_id
+                    || principal.localhost_root == recovered_localhost_root)
     };
-    let active_admin = |principal: &PrincipalRecord| {
-        principal.role == RuntimePrincipalRole::Admin
-            && principal
-                .proof_binding
-                .passkey
-                .as_ref()
-                .is_some_and(|passkey| passkey.revoked_at.is_none())
-    };
-    let importer_becomes_admin = state
-        .principals
-        .iter()
-        .any(|principal| replaced(principal) && principal.role == RuntimePrincipalRole::Admin);
-    if !importer_becomes_admin
-        && !state
-            .principals
-            .iter()
-            .any(|principal| !replaced(principal) && active_admin(principal))
-    {
+    if !state.principals.iter().any(admin_after) {
         anyhow::bail!("recovery would leave this Home without an active admin passkey");
     }
     Ok(())
@@ -8376,12 +8375,17 @@ fn push_audit_event(
     event: RuntimeAuditEventV1,
 ) -> anyhow::Result<()> {
     ensure_audit_chain_state(data_dir, state)?;
-    for row in crate::agents::rows_to_append(data_dir, &state.audit, event)? {
-        let link = sign_audit_chain_link(data_dir, state.audit_chain.last(), &row)?;
-        state.audit.push(row);
-        state.audit_chain.push(link);
+    for event in owner_audit::lost(data_dir, state)?
+        .into_iter()
+        .chain([event])
+    {
+        for row in crate::agents::rows_to_append(data_dir, &state.audit, event)? {
+            let link = sign_audit_chain_link(data_dir, state.audit_chain.last(), &row)?;
+            state.audit.push(row);
+            state.audit_chain.push(link);
+        }
+        owner_audit::retain_audit_tail(data_dir, state, AUDIT_RETENTION_LIMIT)?;
     }
-    retain_audit_tail(data_dir, state, AUDIT_RETENTION_LIMIT)?;
     state.audit_chain_state = Some(sign_audit_chain_state(
         data_dir,
         state
@@ -8410,22 +8414,6 @@ fn ensure_audit_chain_state(data_dir: &Path, state: &mut AuthState) -> anyhow::R
         now_ts(),
         state.audit_chain.last(),
     )?);
-    Ok(())
-}
-
-fn retain_audit_tail(data_dir: &Path, state: &mut AuthState, limit: usize) -> anyhow::Result<()> {
-    if state.audit.len() <= limit {
-        return Ok(());
-    }
-    let keep_from = state.audit.len() - limit;
-    let predecessor = &state.audit_chain[keep_from - 1];
-    state.audit_chain_anchor = Some(sign_audit_chain_anchor(
-        data_dir,
-        predecessor.sequence,
-        &predecessor.chain_hash,
-    )?);
-    state.audit.drain(0..keep_from);
-    state.audit_chain.drain(0..keep_from);
     Ok(())
 }
 
@@ -9626,6 +9614,8 @@ const MIN_CIPHERTEXT_B64_LEN: u64 = 22;
 pub(crate) enum PrincipalRootObjectDamage {
     /// A sign of an envelope, but not the canonical layout.
     LabelUnreadable,
+    /// Nothing in it: Home was stopped while it was first saved.
+    Empty,
     UnsupportedFormat {
         schema: String,
         cipher: String,
@@ -9651,6 +9641,7 @@ impl PrincipalRootObjectDamage {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::LabelUnreadable => "label_unreadable",
+            Self::Empty => "empty",
             Self::UnsupportedFormat { .. } => "unsupported_format",
             Self::OtherHome => "other_home",
             Self::WrongPlace { .. } => "wrong_place",
@@ -9718,6 +9709,10 @@ impl PrincipalRootObjectNotice {
                  will not encrypt, change or delete it. If it opens in Library, copy it to a new \
                  file there and move the original out of {disk_folder}. Otherwise move it out of \
                  {disk_folder}; if it is your own unencrypted file, upload it again in Library."
+            ),
+            PrincipalRootObjectDamage::Empty => format!(
+                "{path} is empty. Home may have been stopped while it was saved. Save it again, \
+                 or move it out of {disk_folder} to clear this notice."
             ),
             PrincipalRootObjectDamage::OtherKey {
                 file_key_id,
@@ -10412,7 +10407,9 @@ fn migrate_principal_root_objects_plan_locked(
         &plan_sha256["sha256:".len()..][..24]
     ));
     if stage_dir.exists() {
-        anyhow::bail!("principal-root migration stage directory already exists");
+        // No journal names it, so a stop came before its first file.
+        std::fs::remove_dir(&stage_dir)
+            .context("principal-root migration stage directory already exists")?;
     }
 
     let mut prepared = Vec::with_capacity(plan.objects.len());
@@ -10760,7 +10757,6 @@ where
     };
     let receipt_path = backup_dir.join(PRINCIPAL_ROOT_UPGRADE_RECEIPT_FILE);
     write_owner_only_new_file(&receipt_path, &serde_json::to_vec_pretty(&receipt)?)?;
-    sync_parent_directory(&receipt_path)?;
     Ok(receipt)
 }
 
@@ -11173,13 +11169,17 @@ fn write_principal_root_migration_receipt(
                     anyhow::bail!("principal-root migration receipt must be owner-only");
                 }
             }
-            if std::fs::read(&path)? != bytes {
+            let present = std::fs::read(&path)?;
+            if !bytes.starts_with(&present) {
                 anyhow::bail!("principal-root migration receipt changed unexpectedly");
+            }
+            if present != bytes {
+                // An older version wrote it in place and was stopped halfway.
+                atomic_write(&path, &bytes)?;
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             write_owner_only_new_file(&path, &bytes)?;
-            sync_parent_directory(&path)?;
         }
         Err(error) => {
             return Err(error).context("failed to inspect principal-root migration receipt")
@@ -11327,6 +11327,9 @@ fn cleanup_principal_root_migration_journal(
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err).context("failed to remove migration stage object"),
         }
+    }
+    if journal.stage_dir.is_dir() {
+        elastos_common::durable_file::remove_leftovers(&journal.stage_dir)?;
     }
     match std::fs::remove_dir(&journal.stage_dir) {
         Ok(()) => {}
@@ -12213,6 +12216,7 @@ fn durable_atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Resul
     }
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    elastos_common::durable_file::step()?;
     temp.persist(path)
         .map_err(|error| error.error)
         .context("failed to durably replace file")?;
@@ -12350,14 +12354,7 @@ fn ensure_auth_owner_only_directory(_path: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn write_owner_only_new_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    Ok(elastos_common::durable_file::create_new(path, bytes)?)
 }
 
 #[cfg(not(unix))]
@@ -12387,46 +12384,23 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn run_object_commit_test_hook(path: &Path) {
+    OBJECT_COMMIT_TEST_HOOK.with(|hook| hook.borrow_mut().take().map(|hook| hook(path)));
+}
+
 #[cfg(unix)]
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| anyhow!("atomic write path has no file name"))?;
-    let temp = path.with_file_name(format!(
-        ".{file_name}.{:016x}.tmp",
-        rand::thread_rng().next_u64()
-    ));
-    let write_result = (|| -> anyhow::Result<()> {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err);
-    }
     #[cfg(test)]
-    {
-        let hook = OBJECT_COMMIT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook(path);
-        }
-    }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err.into());
-    }
-    sync_parent_directory(path)?;
-    Ok(())
+    run_object_commit_test_hook(path);
+    Ok(elastos_common::durable_file::replace(
+        path,
+        bytes,
+        Some(0o600),
+    )?)
 }
 
 #[cfg(not(unix))]
@@ -12890,6 +12864,7 @@ mod scan_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod removed_admin;
     use super::*;
 
     #[cfg(unix)]
@@ -14236,6 +14211,7 @@ pub(crate) mod tests {
                 replacement_grant,
                 signed_audit_event,
                 updated_at,
+                another_passkey_stays: false,
             },
             current,
             current_grant,
@@ -15077,7 +15053,7 @@ pub(crate) mod tests {
             append_audit_event(data_dir.path(), test_audit_event(index)).unwrap();
         }
         let mut state = load_auth_state(data_dir.path()).unwrap();
-        retain_audit_tail(data_dir.path(), &mut state, 2).unwrap();
+        owner_audit::retain_audit_tail(data_dir.path(), &mut state, 2).unwrap();
         let activated_at = state.audit_chain_state.as_ref().unwrap().activated_at;
         state.audit_chain_state = Some(
             sign_audit_chain_state(data_dir.path(), activated_at, state.audit_chain.last())
@@ -15146,7 +15122,7 @@ pub(crate) mod tests {
             let event = sign_audit_event(data_dir.path(), test_audit_event(index)).unwrap();
             push_audit_event(data_dir.path(), &mut state, event).unwrap();
         }
-        retain_audit_tail(data_dir.path(), &mut state, 2).unwrap();
+        owner_audit::retain_audit_tail(data_dir.path(), &mut state, 2).unwrap();
         let activated_at = state.audit_chain_state.as_ref().unwrap().activated_at;
         state.audit_chain_state = Some(
             sign_audit_chain_state(data_dir.path(), activated_at, state.audit_chain.last())

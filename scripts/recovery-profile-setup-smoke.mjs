@@ -69,6 +69,7 @@ Object.assign(context, {
   refreshSystemSummary: async () => { throw new Error("summary failed"); },
 });
 vm.runInContext(functionSource(system, "onRecoveryDownload"), context);
+vm.runInContext(functionSource(system, "recoveryRefusal"), context);
 vm.runInContext(functionSource(system, "recoveryKitFileName"), context);
 const longPrincipal = "did:elastos:iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW";
 assert.equal(context.recoveryKitFileName({ principal_id: longPrincipal }),
@@ -154,7 +155,6 @@ assert.equal(home.homeSetupNeedsAct(summary), false);
 summary.authority.signed_in = false;
 assert.equal(home.homeSetupNeedsAct(summary), false);
 assert.equal(home.holdHomeSetupAct("chat-room"), false);
-assert(read("capsules/people/browser/people.js").includes('window.top.postMessage({ type: "home:refresh-summary", homeToken }, homeParentOrigin);'));
 assert(system.includes("renderRecoveryProfileSetup(identity);"));
 assert(system.includes("notifyHomeSummaryChanged();"));
 

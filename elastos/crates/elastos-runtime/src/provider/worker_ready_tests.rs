@@ -684,6 +684,68 @@ int main(void) {
             assert!(!copy.exists());
         }
     }
+    /// macOS starts the worker by its path. When the shared copy changed after
+    /// its check, the worker that says Ready is ended and gets no app.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_worker_whose_copy_changed_at_its_start_is_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, binary) = (temp.path().join("slow.c"), temp.path().join("slow"));
+        std::fs::write(
+            &source,
+            r#"#include <unistd.h>
+int main(void) { char b[25]; unsigned n = 0;
+  while (n < 25) { int r = read(0, b + n, 25 - n); if (r <= 0) return 2; n += r; }
+  sleep(3); write(1, "{\"ready\":true}\n", 15); for (;;) pause(); }"#,
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-Wall", "-Werror", "-o"])
+            .args([&binary, &source])
+            .status();
+        assert!(built.unwrap().success());
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"a changed copy", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let copy = Arc::default();
+        let checked = CheckedExecutable::for_test(&binary).with_checked_copy(&copy);
+        let first = checked.verify_at_spawn().unwrap();
+        let (path, program) = (first.exec_path().to_path_buf(), first.start_path().unwrap());
+        drop(first);
+        let running = || {
+            let mut look = std::process::Command::new("pgrep");
+            let found = look.arg("-f").arg(&program).output().unwrap();
+            !found.stdout.is_empty()
+        };
+        let start = async || {
+            let key = "elastos-component-worker";
+            let none = Default::default();
+            ProviderBridge::spawn_path_allow(key, &authority, &checked, temp.path(), none).await
+        };
+        let (started, ()) = tokio::join!(start(), async {
+            while !running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The same permission again: no byte differs, only the last change.
+            let same = std::fs::metadata(&path).unwrap().permissions();
+            std::fs::set_permissions(&path, same).unwrap();
+        });
+        assert!(
+            matches!(&started, Err(BridgeError::Refused(why)) if why.contains("changed while it started")),
+            "{:?}",
+            started.err()
+        );
+        assert!(!running());
+        // The next one starts from a new copy.
+        let next = start().await.unwrap();
+        // One whose copy is no longer held gets no app either.
+        next.bridge().executable_copy.lock().await.take();
+        let refused = next.bridge().confirm_copy().await;
+        assert!(matches!(refused, Err(BridgeError::Refused(_))));
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn worker_ready_native_refusal_reaps_and_removes_copy() {
         native_ready_failure(

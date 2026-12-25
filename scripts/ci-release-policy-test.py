@@ -82,6 +82,8 @@ SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "sourc
 JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
 # The per-arch musl release checks use the journey release profile.
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
+# The helpers that those jobs start as a release ships them.
+MUSL_HELPERS = ("localhost-provider", "object-provider", "chain-provider", "did-provider", "wallet-provider")
 ARM_FENCE = "musl-check-linux-arm64"
 COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
@@ -319,6 +321,10 @@ RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
 # The shared-key input both x64 journey Swatinem caches set, replacing the action's
 # automatic job-id key so they resolve one cache entry.
 JOURNEY_SHARED_KEY = "journey"
+# test-elastos and test-elastos-agents compile the same crates and share one entry, which
+# test-elastos writes.
+ELASTOS_SUITE_JOBS = {"test-elastos", "test-elastos-agents"}
+ELASTOS_SHARED_KEY = "test-elastos"
 # rustsec/rustsec release cargo-audit/v0.22.2, x86_64-unknown-linux-musl archive.
 AUDIT_ARCHIVE_SHA256 = "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
 # A restored non-Rust input and the step that checks it against its pinned hash.
@@ -680,6 +686,8 @@ def validate_cache_writers(source):
     and every other save site keeps the trusted writer condition."""
     if re.search(r"type=gha|cache-to", source):
         raise AssertionError("BuildKit layers bypass pinned-hash checks; no remote layer cache")
+    # The two suite jobs share an entry: one guard names the job that writes it, the other job restores.
+    shared_guard = f"({TRUSTED_WRITER}) && github.job == '{ELASTOS_SHARED_KEY}'"
     nightly_guard = re.compile(r"^\((?P<guard>" + re.escape(NIGHTLY_WRITER) + r")\) && github\.job == '(?P<job>[\w-]+)'$")
     for job, guard, rust_cache in save_sites(source):
         # A step can set env through GITHUB_ENV; only github context is fixed for the run.
@@ -693,6 +701,8 @@ def validate_cache_writers(source):
                                             and "||" not in guard[len(TRUSTED_WRITER) + 2:]) \
                 and guard != NIGHTLY_WRITER and not nightly_guard.fullmatch(guard):
             raise AssertionError(f"save guard in {job} is not a trusted or nightly writer condition: {guard}")
+        if "github.job" in guard and not nightly_guard.fullmatch(guard) and (guard != shared_guard or job not in ELASTOS_SUITE_JOBS):
+            raise AssertionError(f"save guard in {job} names a job outside the shared entries: {guard}")
         for event, ref, ref_type, override, _ in [*CASES, *NON_WRITER_CASES]:
             context = event_context(event, ref, ref_type, override)
             context["github.job"] = job
@@ -711,6 +721,9 @@ def validate_cache_writers(source):
                         raise AssertionError(f"{job} saves the journey cache on the nightly {ref}")
                 elif not evaluate(guard, {**context, **NO_CACHE_HIT}):
                     raise AssertionError(f"{job} never saves on the nightly {ref}")
+            elif guard == shared_guard and job != ELASTOS_SHARED_KEY:
+                if evaluate(guard, {**context, **NO_CACHE_HIT}):
+                    raise AssertionError(f"{job} writes the entry of {ELASTOS_SHARED_KEY} on {event} {ref}")
             elif not evaluate(guard, {**context, **NO_CACHE_HIT}):
                 raise AssertionError(f"{job} never saves on {event} {ref}")
 
@@ -802,7 +815,8 @@ def validate_rust_cache_keys(source):
         # hash covers only the named workspace.
         elif not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
-        allowed = {"shared-key": JOURNEY_SHARED_KEY} if job in JOURNEY_CACHE_JOBS else {}
+        allowed = {"shared-key": JOURNEY_SHARED_KEY} if job in JOURNEY_CACHE_JOBS else \
+            {"shared-key": ELASTOS_SHARED_KEY} if job in ELASTOS_SUITE_JOBS else {}
         for name in ("add-rust-environment-hash-key", "add-job-id-key", "key", "shared-key"):
             match = re.search(rf"(?m)^\s+{re.escape(name)}:(?:\s+(\S+))?\s*$", step)
             if match and allowed.get(name) != (match[1] or ""):
@@ -1488,6 +1502,10 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertEqual(len(builds), len(expected) + 1)
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
+                            # musl has no cdylib: a package with no other library does not build there.
+                            package = (Path(command[1]) / "Cargo.toml").read_text()
+                            kinds = re.findall(r"(?m)^crate-type\s*=\s*\[(.*?)\]", package)
+                            self.assertNotIn('"cdylib"', kinds, command[1])
 
     def test_the_installed_paths_build_what_a_release_ships(self):
         """One place says how a release is built. The release job, the platform table and the v3 paths agree with it."""
@@ -1532,14 +1550,14 @@ class ReleasePolicyTests(unittest.TestCase):
                 (folder / "cargo-home").mkdir()
                 dirty = {**clean, **own, "OWN": " ".join(own), "CARGO_HOME": str(folder / "cargo-home")}
                 done = subprocess.run(
-                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--out", str(folder / "out")], cwd=root,
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--out", str(folder / "out"), "--path", "4"], cwd=root,
                     env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "builds"), "SETTING": setting,
                          "CARGO_TARGET_DIR": str(folder / "target"), "PATH": f"{folder}:{os.environ['PATH']}"},
                     capture_output=True, text=True)
                 self.assertNotEqual(done.returncode, 0)  # nothing was built, so there is no program to test
                 # Building ahead of a run makes the same programs and leaves nothing beside them.
                 ahead = subprocess.run(
-                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only", "--path", "4"], cwd=root,
                     env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "ahead"), "SETTING": setting,
                          "CARGO_TARGET_DIR": str(folder / "ahead-target"), "PATH": f"{folder}:{os.environ['PATH']}"},
                     capture_output=True, text=True)
@@ -1560,7 +1578,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 # A machine whose own Cargo settings change every build cannot make the shipped one.
                 (folder / "config.toml").write_text("[profile.release]\nlto = false\n")
                 other = subprocess.run(
-                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only", "--path", "4"], cwd=root,
                     env={**dirty, "V3_BUILD": "shipped", "BUILDS": str(folder / "other"), "SETTING": setting,
                          "CARGO_HOME": str(folder), "CARGO_TARGET_DIR": str(folder / "other-target"),
                          "PATH": f"{folder}:{os.environ['PATH']}"}, capture_output=True, text=True)
@@ -1572,15 +1590,15 @@ class ReleasePolicyTests(unittest.TestCase):
                                         if integrity["resolve_platform_info"](external[one], platform)[1] is not None])
 
     def test_arm64_musl_compile_cache(self):
-        # Start from the same pinned actions as test-elastos. Only compiler
+        # Start from the same pinned actions as lint. Only compiler
         # objects and registry inputs can return, never a built helper or test.
-        linux = steps("test-elastos")
+        linux = steps("lint")
         setup, = [step for step in linux if step.startswith("name: configure Rust compile cache\n")]
         setup += "        with:\n          sccache-cache-size: 4G\n"
         registry, = [step for step in linux if step.startswith("uses: Swatinem/rust-cache@")]
         profile, = [s for s in steps(ARM_FENCE) if s.startswith("name: use CI journey release profile\n")]
         variant = "${{ (" + field(profile, "if") + ") && 'pr' || 'shipped' }}"
-        registry = registry.replace("-elastos-test-bd-", "-musl-fence-bd-" + variant + "-")
+        registry = registry.replace("-elastos-bd-", "-musl-fence-bd-" + variant + "-")
         self.assertEqual(field(registry, "prefix-key"),
                          "${{ runner.os }}-musl-fence-bd-" + variant + RUST_CACHE_KEY)
 
@@ -1626,7 +1644,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 target = f"{arch}-unknown-linux-musl"
                 release = fixture / target / "release"
                 release.mkdir(parents=True)
-                helpers = ("localhost-provider", "object-provider", "chain-provider")
+                helpers = MUSL_HELPERS
                 for name in helpers:
                     (release / name).touch()
                 for tool, body in {
@@ -1668,7 +1686,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     ])
                 arm = arch == "aarch64"
                 with self.subTest(check="effective deadlines"):
-                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * 3 +
+                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * len(helpers) +
                                      (["4200s cargo", "5s sccache"] if arm else ["2340s cargo"]) + ["2340s bash"])
                     self.assertIn("fence budget 99m" if arm else "fence budget 64m", result.stdout)
                     self.assertEqual((fixture / "start").read_text().splitlines(),
@@ -1686,8 +1704,8 @@ class ReleasePolicyTests(unittest.TestCase):
             target = "aarch64-unknown-linux-musl"
             release = fixture / target / "release"
             release.mkdir(parents=True)
-            # Even with all three files present, a failed rebuild must stop the fence.
-            for name in ("localhost-provider", "object-provider", "chain-provider"):
+            # Even with all files present, a failed rebuild must stop the fence.
+            for name in MUSL_HELPERS:
                 (release / name).touch()
             # A successful start would mask the failed compile if the fence continued.
             for tool, body in {
@@ -1707,7 +1725,7 @@ class ReleasePolicyTests(unittest.TestCase):
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
             # A query one second over its 5s cap, a nonzero exit or malformed
             # output cannot mask the failure or publish a partial percentage.
-            cases = [(name, 0, 42, "", "") for name in ("localhost-provider", "object-provider", "chain-provider")]
+            cases = [(name, 0, 42, "", "") for name in MUSL_HELPERS]
             cases += [("", 41, 41, rate, "unavailable") for rate in ("23.45", "99.99", "100.01", "bad")]
             cases += [("", 124, 123, "0.00", "0.00%"), ("", 0, 0, "100.00", "100.00%")]
             for broken, status, expected, rate, reported in cases:
@@ -1738,7 +1756,7 @@ class ReleasePolicyTests(unittest.TestCase):
             fixture = Path(directory)
             release = fixture / "probe/release"
             release.mkdir(parents=True)
-            for name in ("localhost-provider", "object-provider", "chain-provider"):
+            for name in MUSL_HELPERS:
                 (release / name).touch()
             for tool, body in {
                 "rustc": "echo 'host: x86_64-unknown-linux-gnu'",
@@ -1764,7 +1782,8 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertNotIn(never, output)
 
     def test_the_two_elastos_jobs_prepare_alike_and_share_no_suite(self):
-        """The suites with other features have a job of their own. Nothing else about them differs."""
+        """Each job runs its half of the elastos-server suite, and one the suites with other features.
+        Nothing else about them differs."""
         main, agents = "test-elastos", "test-elastos-agents"
         for key in ("runs-on", "if", "needs"):
             self.assertEqual(field(JOBS[agents], key), field(JOBS[main], key), key)
@@ -1777,7 +1796,7 @@ class ReleasePolicyTests(unittest.TestCase):
         def title(step):
             return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
         first, second = whole(main), whole(agents)
-        own = ["allow confined engine tests", "build the programs of the two-Home test",
+        own = ["allow confined engine tests",
                "cargo test with prototype-agents", "cargo test custody without product-bundle",
                "Agent Host real guest and joined planner rows"]
         self.assertEqual([title(step) for step in second if step not in first], own)
@@ -1790,7 +1809,7 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
         # Both prepare in the same order, and the agents job ends as the other one does.
         self.assertEqual(second[:6], first[:6])
-        self.assertEqual([title(step) for step in second[11:]],
+        self.assertEqual([title(step) for step in second[10:]],
                          ["report Rust compile memory after every compile", "remove the lib-test swap",
                           "Rust compile cache statistics", "Rust compile cache holds no Actions credential",
                           "save the list of repeated tests"])
@@ -1799,6 +1818,125 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
         # The stock refusal is still proved once, before the main job turns the setting off.
         self.assertEqual(sum("stock_ubuntu_apparmor_refuses_engine_start" in step for step in first + second), 1)
+
+    def test_the_two_halves_of_the_server_suite_come_from_one_build(self):
+        """The two jobs may share the suite only while both build it with the same features."""
+        manifest = (REPO / "elastos/crates/elastos-server/Cargo.toml").read_text()
+        section = re.search(r"(?ms)^\[features\]\n(.*?)^\[", manifest)[1]
+        features = {name: re.findall(r'"([^"]+)"', values) for name, values in re.findall(r"(?ms)^([\w-]+) = \[(.*?)\]", section)}
+
+        def closure(names):
+            found, waiting = set(), list(names)
+            while waiting:
+                if (name := waiting.pop()) not in found:
+                    found.add(name)
+                    waiting += features.get(name, [])
+            return found
+        half, = [step for step in steps("test-elastos-agents") if step.startswith("name: cargo test with prototype-agents\n")]
+        asked = re.search(r"cargo test --locked -p elastos-server --lib --features (\S+) -- ", half)[1].split(",")
+        self.assertEqual(closure(["default"]), closure(["default", *asked]),
+                         "with other features each job must run the whole suite again")
+        self.assertNotIn("--no-default-features", half)
+
+    def run_suite_halves(self, listed, skip_ignored=()):
+        """Run `server-suite-halves.sh check` with a cargo that lists these programs as libtest does:
+        {program: names}. skip_ignored are filters that this cargo forgets to skip."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "listed.json").write_text(json.dumps(listed))
+            (root / "cargo").write_text(textwrap.dedent(f"""\
+                #!{sys.executable}
+                import json, sys
+                listed = json.load(open({str(root / "listed.json")!r}))
+                args = sys.argv[1:]
+                cut = args.index("--")
+                cargo, rest = args[:cut], args[cut + 1:]
+                assert cargo[0] == "test" and rest.pop(0) == "--list", args
+                skips, names = [], []
+                while rest:
+                    word = rest.pop(0)
+                    skips.append(rest.pop(0)) if word == "--skip" else names.append(word)
+                programs = listed if "--workspace" in cargo else {{"server": listed["server"]}}
+                assert "--workspace" in cargo or cargo[1:] == ["--locked", "-p", "elastos-server", "--lib", "--features", "prototype-agents"]
+                for tests in programs.values():
+                    kept = [t for t in tests if (not names or any(n in t for n in names))
+                            and not any(s in t for s in skips if s not in {list(skip_ignored)!r})]
+                    print("".join(t + ": test\\n" for t in kept) + f"\\n{{len(kept)}} tests, 0 benchmarks")
+                """))
+            (root / "cargo").chmod(0o700)
+            result = subprocess.run(["bash", str(REPO / "scripts/server-suite-halves.sh"), "check"], capture_output=True, text=True,
+                                    timeout=60, cwd=root, env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+            return result.returncode, result.stdout, result.stderr
+
+    def test_the_two_halves_are_the_whole_suite_or_the_job_fails(self):
+        def form(mode):
+            return subprocess.run(["bash", str(REPO / "scripts/server-suite-halves.sh"), mode], capture_output=True, text=True, check=True).stdout.split()
+        names, skips = form("names"), form("skips")
+        self.assertEqual(skips, [word for name in names for word in ("--skip", name)])
+        self.assertEqual(len(set(names)), len(names))
+        server = ["api::a", "carrier::tests::b", "auth::c", "wire_u15_messaging_tests::d", "a_test_of_tomorrow"]
+        whole = {"server": server, "common": ["wire::x", "auth::c"], "doc": ["src/x.rs - collaboration_carrier::join (line 1)"]}
+        status, output, error = self.run_suite_halves(whole)
+        self.assertEqual((status, output), (0, "Workspace listed tests: 8 (6 here, 2 in test-elastos-agents)\n"), error)
+        # A name of the half in another program, or on a documentation test, would run nowhere.
+        for program, lost in (("common", "x::api::lost"), ("doc", "src/x.rs - api::lost (line 1)")):
+            status, _, error = self.run_suite_halves({**whole, program: [lost]})
+            self.assertEqual((status, f"< {lost}: test\n" in error), (1, True), error)
+        # A test that both run is no gain, and an empty list proves nothing.
+        self.assertEqual(self.run_suite_halves(whole, skip_ignored=("api::",))[0], 1)
+        self.assertEqual(self.run_suite_halves({"server": ["auth::c"], "common": ["x"]})[0], 1)
+        self.assertEqual(self.run_suite_halves({"server": [], "common": []})[0], 1)
+        # The live two-Home message test needs programs that only the workspace build makes.
+        source = (REPO / "elastos/crates/elastos-server/src/wire_u15_messaging_tests.rs").read_text()
+        self.assertIn("fn find_binary(", source)
+        self.assertFalse([name for name in names if name in "wire_u15_messaging_tests::live_two_homes::"])
+
+    def test_every_test_that_only_the_feature_off_build_has_is_run_there(self):
+        """The step names these tests. With the lists of the two programs it finds a missing name itself."""
+        step, = [step for step in steps("test-elastos-agents") if step.startswith("name: cargo test custody without product-bundle\n")]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        named = re.findall(r"(?m)^  ([a-z_0-9:]+)(?: \\)?$", script)
+        self.assertIn("api::gateway::gateway_tests::agent_routes::off::feature_off_has_no_agent_surface", named)
+        both, ignored = ["auth::in_both_builds", "zz::ignored_in_both"], ["zz::ignored_in_both", "x::rows_are_not_compiled"]
+
+        def run(on, off):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name, tests in (("on", on), ("off", off), ("ignored", ignored)):
+                    (root / name).write_text("".join(f"{test}: test\n" for test in tests) + f"\n{len(tests)} tests, 0 benchmarks\n")
+                (root / "python3").write_text('#!/bin/bash\n[ "$1 $2" = "-I ../scripts/repeat-failed-test.py" ] && shift 2 && exec "$@"\n')
+                (root / "cargo").write_text(textwrap.dedent("""\
+                    #!/bin/bash
+                    cd "$RUNNER_TEMP" && [ "$1 $2 $3 $4 $5" = "test --locked -p elastos-server --lib" ] || exit 9
+                    shift 5
+                    case "$*" in
+                      "--features prototype-agents -- --list") cat on ;;
+                      "--no-default-features -- --list") cat off ;;
+                      "--no-default-features -- --list --ignored") cat ignored ;;
+                      "--no-default-features $2 -- --exact")
+                        echo "$2" >> ran
+                        echo "test result: ok. $(grep -cx "$2: test" off) passed; 0 failed; 0 ignored" ;;
+                      *) exit 9 ;;
+                    esac
+                    """))
+                for program in ("python3", "cargo"):
+                    (root / program).chmod(0o700)
+                env = {key: value for key, value in os.environ.items() if key != "CI_COMPILE_CGROUP"}
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], capture_output=True, text=True, timeout=60,
+                                        cwd=root, env={**env, "RUNNER_TEMP": directory, "PATH": f"{root}{os.pathsep}{env['PATH']}"})
+                return result.returncode, result.stdout + result.stderr, (root / "ran").read_text().split()
+        whole = [*both, *named, "x::rows_are_not_compiled"]
+        status, output, ran = run(both, whole)
+        self.assertEqual((status, ran), (0, named), output)
+        # A test of tomorrow that nobody named, a name that the other build has as well, and no list of that build.
+        for on, off, says in ((both, [*whole, "auth::of_tomorrow"], "> auth::of_tomorrow: test\n"),
+                              ([*both, named[0]], whole, f"< {named[0]}: test\n"),
+                              ([], whole, "> auth::in_both_builds: test\n")):
+            status, output, _ = run(on, off)
+            self.assertEqual((status, says in output), (1, True), output)
+        # A name that selects no test still stops the step.
+        status, output, ran = run(both, [test for test in whole if test != named[-1]])
+        self.assertEqual((status, f"::error::{named[-1]} selected no test or failed" in output, ran[-1]), (1, True, named[-1]), output)
 
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
@@ -1849,6 +1987,17 @@ class ReleasePolicyTests(unittest.TestCase):
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
         self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
         self.assertEqual(order[-3:], [report, remove, "save the list of repeated tests"])
+        # The holder canary compiles the lib-test on the same size of runner, in its own workflow.
+        holder = steps("holder", jobs(CANARY.read_text()))
+        for name in (cap, report, remove):
+            found = [step for step in holder if step.startswith(f"name: {name}\n")]
+            self.assertEqual(found, [named("musl-check-linux", name)], name)
+        gateway = "test the gateway role and private IPFS dispatch"
+        self.assertEqual([step for step in holder if "cargo test" in step and "elastos-server --lib" in step],
+                         [step for step in holder if step.startswith(f"name: {gateway}\n")])
+        self.assertIn("          set -euo pipefail\n" + join, next(step for step in holder if step.startswith(f"name: {gateway}\n")))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in holder if step.startswith("name: ")]
+        self.assertEqual((order[0], order[order.index(gateway) + 1:][:2]), (cap, [report, remove]))
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
@@ -1980,6 +2129,8 @@ class ReleasePolicyTests(unittest.TestCase):
                     environment = {**os.environ, "HOME": str(root / "user"), "PATH": str(tools),
                                    "CARGO_HOME": str(cargo.parent.parent), "RUSTUP_HOME": str(root / "rustup"),
                                    "RUNNER_TEMP": str(root / "run"), "GITHUB_ENV": str(root / "github-env")}
+                    if "ELASTOS_UPDATE_HOP_TARGET_VERSION" in JOBS[job]:
+                        environment["ELASTOS_UPDATE_HOP_TARGET_VERSION"] = field(JOBS[job], "ELASTOS_UPDATE_HOP_TARGET_VERSION").strip('"')
                     result = subprocess.run(["/bin/bash", "-c", prefix +
                         '\nprintf "%s\\n" "$ELASTOS_NODE_BIN" "$ELASTOS_BROWSER_VM_TURNSERVER_BIN"\n'],
                         env=environment, capture_output=True, text=True, timeout=10)
@@ -2163,8 +2314,8 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            # The first Cargo command, on a run: line or inside a run block.
-            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
+            # The first Cargo command, on a run: line or inside a run block, by itself or through the repeat script.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?(?:python3 -I \S+/repeat-failed-test\.py )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
@@ -2314,6 +2465,9 @@ class ReleasePolicyTests(unittest.TestCase):
                         output = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
                         output.mkdir(parents=True)
                         with open(os.environ['BUILD_CALLS'], 'a') as log:
+                            number = pathlib.Path(os.environ['ELASTOS_WALLETCONNECT_PROJECT_FILE'])
+                            assert number.stat().st_mode & 0o777 == 0o600 and 'REOWN_PROJECT_ID' not in os.environ
+                            assert number.read_text() == 'fixture-project-id'
                             log.write(json.dumps({'target': str(target), 'build': str(build),
                                                   'args': sys.argv[1:]}) + '\\n')
                         """))
@@ -2335,9 +2489,22 @@ class ReleasePolicyTests(unittest.TestCase):
                            "INSTALL_VERSION": "1.2.3", "UPDATE_VERSION": "1.2.4", "BUILD_CALLS": str(calls),
                            "BROWSER_IMAGE_CID": "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                            "BROWSER_IMAGE_SHA256": "ab" * 32, "BROWSER_IMAGE_SIZE": "1024",
-                           "RELEASE_PLATFORM": platform}
+                           "RELEASE_PLATFORM": platform, "REOWN_PROJECT_ID": "fixture-project-id"}
+                    if existing is None:
+                        for number in (None, ""):
+                            without = {k: v for k, v in env.items() if k != "REOWN_PROJECT_ID"}
+                            if number is not None:
+                                without["REOWN_PROJECT_ID"] = number
+                            refused = subprocess.run(["bash", "-c", script], cwd=root, env=without,
+                                                     capture_output=True, text=True, timeout=10)
+                            self.assertNotEqual(refused.returncode, 0)
+                            self.assertEqual(refused.stderr, "The secret REOWN_PROJECT_ID with the WalletConnect project number "
+                                             "is missing, so people would lose WalletConnect with this release\n")
+                            self.assertFalse(calls.exists())
                     result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
                                             capture_output=True, text=True, timeout=10)
+                    self.assertNotIn("fixture-project-id", result.stdout + result.stderr)
+                    self.assertEqual(list(root.glob("wc-project.*")), [], "the number stayed on the runner")
                     self.assertEqual(result.returncode == 0, existing is None, result.stderr)
                     if existing:
                         self.assertFalse(calls.exists())
@@ -2943,20 +3110,69 @@ class ReleasePolicyTests(unittest.TestCase):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
         job = jobs(source)["v3-installed-paths"]
         self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
-        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has.
+        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has. One job
+        # builds the programs, once, and the others try the parts of the paths with them.
         platforms = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/release-platform-input.py"))["PLATFORMS"].values()
-        rows = [dict(re.findall(r"(\w+): (\S+)", row))
-                for row in job.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
-        self.assertEqual(rows, [
-            {"result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine, "arch": arch, "target": target}
-            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))
-            for name, target, _ in platforms if name == "linux-" + arch])
-        self.assertEqual((field(job, "fail-fast"), field(job, "runs-on")), ("false", "${{ matrix.os }}"))
-        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", job)
+        maker = jobs(source)["v3-programs"]
+
+        def rows(block):
+            return [dict(re.findall(r"(\w+): (\S+)", row))
+                    for row in block.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
+        self.assertEqual(rows(maker), [
+            {"arch": arch, "os": "ubuntu-24.04" + machine, "target": target}
+            for machine, arch in (("", "amd64"), ("-arm", "arm64")) for name, target, _ in platforms if name == "linux-" + arch])
+        self.assertEqual(rows(job), [
+            {"arch": arch, "result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine}
+            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))])
+        for block in (maker, job):
+            self.assertEqual((field(block, "fail-fast"), field(block, "runs-on"), field(block, "V3_BUILD")),
+                             ("false", "${{ matrix.os }}", "shipped"))
+            self.assertLessEqual(int(field(block, "timeout-minutes")), 120)
+        # Every part has a job and a result of its own, for each system.
+        parts = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/v3-acceptance/run.py"))["PARTS"]
+        self.assertEqual((field(job, "arch"), field(job, "part")), ("[amd64, arm64]", str(list(parts))))
+        own = "${{ matrix.result }}-part-${{ matrix.part }}"
+        self.assertEqual(field(job, "name"), own)
+        upload, = [step for step in steps("v3-installed-paths", jobs(source)) if "actions/upload-artifact@" in step]
+
+        def given(step):  # below "with:", where "name" is the artifact's
+            return step.split("        with:\n", 1)[1]
+        self.assertEqual((field(upload, "if"), field(given(upload), "name")), ("always()", own))
+        # Nothing but the file of the build job is tried, and that job says itself, not in the file, what its SHA-256 is.
+        building = steps("v3-programs", jobs(source))
+        build, = [step for step in building if "--hand-on" in step]
+        send, = [step for step in building if "actions/upload-artifact@" in step]
+        fetch, = [step for step in steps("v3-installed-paths", jobs(source)) if "v3-programs-${{ matrix.arch }}" in step]
+        attempt, = [step for step in steps("v3-installed-paths", jobs(source)) if "v3-installed-binary-acceptance.sh --out" in step]
+        for step in (send, fetch):
+            self.assertEqual(field(given(step), "name"), "v3-programs-${{ matrix.arch }}")
+        self.assertEqual(field(send, "path"), "${{ runner.temp }}/v3-programs/programs.tar")
+        self.assertEqual(field(fetch, "path"), "${{ runner.temp }}/v3-programs")
+        self.assertNotIn("continue-on-error", build + send + fetch + attempt)
+        self.assertEqual(field(attempt, "PROGRAMS_SHA256"), "${{ needs.v3-programs.outputs[format('sha256-{0}', matrix.arch)] }}")
+        self.assertEqual(field(attempt, "PART"), "${{ matrix.part }}")
+        self.assertIn('--part "$PART" --handed "$RUNNER_TEMP/v3-programs/programs.tar" "$PROGRAMS_SHA256"',
+                      " ".join(run_script(attempt).replace("\\\n", " ").split()))
+        for arch in ("amd64", "arm64"):
+            self.assertEqual(field(maker, f"sha256-{arch}"), f"${{{{ steps.build.outputs.sha256-{arch} }}}}")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "scripts").mkdir()
+            script = folder / "scripts/v3-installed-binary-acceptance.sh"
+            script.write_text('#!/bin/sh\n[ "$1 $2" = "--build-only --hand-on" ] || exit 9\nmkdir -p "$(dirname "$3")"\nprintf x > "$3"\n')
+            script.chmod(0o755)
+            (folder / "sha256sum").write_text("#!/bin/sh\nexec shasum -a 256 \"$@\"\n")
+            (folder / "sha256sum").chmod(0o755)
+            subprocess.run(["bash", "-e", "-c", run_script(build)], cwd=folder, check=True, timeout=30, env={
+                **os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "RUNNER_TEMP": directory, "ARCH": "arm64",
+                "GITHUB_OUTPUT": str(folder / "output")})
+            self.assertEqual((folder / "output").read_text(), f"sha256-arm64={hashlib.sha256(b'x').hexdigest()}\n")
+        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", maker)
+        self.assertIn("          targets: wasm32-unknown-unknown\n", job)
         only_one = [step for step in steps("v3-installed-paths", jobs(source)) if "matrix.arch ==" in step]
         self.assertEqual([field(step, "if") for step in only_one], ["matrix.arch == 'amd64'"])
         self.assertIn("docker pull --platform=linux/amd64", only_one[0])
-        self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
+        self.assertNotIn("CARGO_PROFILE", maker + job)  # a release has no profile of its own
         # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
         # its own rows, never the table.
         def packages(block, name):
@@ -3072,8 +3288,9 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaisesRegex(AssertionError, "a pull_request run"):
                 validate_pull_requests_restore_only(changed)
         journey_guards = {
-            "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
-            "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
+            "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'update-hop-linux' }}",
+            "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'update-hop-linux' }}",
+            **dict.fromkeys(ELASTOS_SUITE_JOBS, "${{ (" + TRUSTED_WRITER + ") && github.job == 'test-elastos' }}"),
             "update-hop-linux": "${{ " + NIGHTLY_WRITER + " }}",
             "update-hop-linux-arm64": "${{ " + NIGHTLY_WRITER + " }}",
         }
@@ -3257,6 +3474,36 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotEqual(changed, sources[path], name)
             with self.subTest(mutation=name), self.assertRaisesRegex(AssertionError, "cache"):
                 validate_no_indirect_cache_writers({**sources, path: changed})
+
+    def test_the_nightly_compiles_the_released_runtime_that_the_merge_line_builds(self):
+        """The mixed-version shard finds the released Runtime's crates in the compile cache only when the one
+        writer of that entry compiled the same tag, with the same script, folders, profile and cache room."""
+        nightly = event_context("schedule", "refs/heads/spike/agent-host", "branch", "")
+        queue = event_context(*QUEUE)
+        warm, = [step for step in steps("update-hop-linux") if step.startswith("name: compile the released Runtime for the merge line\n")]
+        shard = {step.splitlines()[0].removeprefix("name: "): step for step in steps("source-home-linux")}
+        checkout = shard["check out the released tag beside the candidate"]
+        install = shard["install the released Runtime beside the candidate"]
+        self.assertTrue(evaluate(field(warm, "if"), nightly))
+        self.assertFalse(evaluate(field(warm, "if"), queue), "only the nightly pays for it")
+        self.assertEqual(run_script(warm).split("set -euo pipefail\n", 1)[1].splitlines(),
+                         [field(checkout, "run"), field(install, "run")])
+        mode = "ELASTOS_COLLABORATION_STARTUP_MODE"
+        self.assertEqual(field(warm, mode), field(install, mode))
+        self.assertNotIn("CI_MIXED_VERSION_TAG", warm + checkout + install)  # both read the workflow's own tag
+        # The writer is the only one: a run without the released crates must not take the key first.
+        writers = [job for job, guard, rust_cache in save_sites(SOURCE) if rust_cache and job in JOURNEY_CACHE_JOBS
+                   and evaluate(guard, {**nightly, "github.job": job})]
+        self.assertEqual(writers, ["update-hop-linux", "update-hop-linux-arm64"])
+        names = [step.splitlines()[0].removeprefix("name: ") for step in steps("update-hop-linux")]
+        self.assertLess(names.index("source-home into isolated HOME"), names.index("compile the released Runtime for the merge line"))
+        for step in ("set job build directories", "use CI journey release profile", "install host prerequisites"):
+            one, other = ([re.sub(r"(?m)^ *#.*\n", "", s).strip() for s in steps(job) if s.startswith(f"name: {step}\n")][0]
+                          for job in ("update-hop-linux", "source-home-linux"))
+            self.assertEqual(re.sub(r"(?m)^        id: .*\n", "", one), re.sub(r"(?m)^        id: .*\n", "", other), step)
+        self.assertEqual({field(step, "sccache-cache-size") for job in ("update-hop-linux", "source-home-linux")
+                          for step in steps(job) if LOCAL_CACHE_ACTION in step}, {"5G"})
+        self.assertNotIn("ELASTOS_RELEASE_VERSION", warm)
 
     def test_rust_cache_keys_bind_every_lockfile_and_the_toolchain(self):
         validate_rust_cache_keys(SOURCE)
@@ -3570,7 +3817,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(JOBS["source-home-linux-arm64"], "os"), "[ubuntu-22.04-arm]")
         self.assertIn("- os: ubuntu-22.04-arm\n            check_name: ubuntu-24.04-arm",
                       JOBS["source-home-linux-arm64"])
-        self.assertIn("python3 scripts/ci-release-policy-test.py", SOURCE_GATE)
+        self.assertIn("  tests scripts/ci-release-policy-test.py\n", SOURCE_GATE)
 
     def run_cancel_watcher(self, polls):
         """Run the watcher shell against successive job lists; return (status, cancels, polls used)."""
@@ -3605,12 +3852,12 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate and its parts with a clock of
-        # their own, release-proofs and production-callers: test-behaviour is not a compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
-        # wait for fork-gate, which holds them only on a fork pull request.
+        # The whole job graph. Only post-merge macOS waits for source-gate and its parts with a clock
+        # of their own, release-proofs and production-callers: it has no cancel-on-failure to stop it.
+        # The other long jobs wait for fork-gate, which holds them only on a fork pull request.
         expected = {
             "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
-            "test-behaviour": "[source-gate, release-proofs, production-callers]",
+            "test-behaviour": "fork-gate",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
@@ -3665,6 +3912,47 @@ class ReleasePolicyTests(unittest.TestCase):
             JOBS[job] for job in ("source-gate", "release-proofs", "production-callers"))),
             ["audit", "product-data", "prepush", "product-ui", "redteam", "bus-wit", "trusted", "release", "callers"])
         self.assertEqual(SOURCE.count("./scripts/test-source-gate.sh release"), 1)
+
+    def run_quick_gate(self, failing="", meeting=True):
+        """Run `test-source-gate.sh quick` in a folder of its own, with a python3 and a node that do
+        nothing. With meeting, each section's first command waits until all sections have started."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            root = Path(directory)
+            shims, met = root / "shims", root / "met"
+            for folder in (shims, met, root / "scripts"):
+                folder.mkdir()
+            shutil.copy(REPO / "scripts/test-source-gate.sh", root / "scripts")
+            for script in ("vendor-ui-tokens.sh", "browser-source-home-config-smoke.sh"):
+                (root / "scripts" / script).write_text("exit 0\n")
+            shim = ('#!/bin/sh\ntouch "$MET/$PPID"\ntries=0\n'
+                    'while [ "$MEETING" = 1 ] && [ "$(ls "$MET" | wc -l)" -lt "$SECTIONS" ]; do\n'
+                    '  tries=$((tries + 1)); [ "$tries" -lt 600 ] || { echo "the other sections never started"; exit 9; }; sleep 0.05\ndone\n'
+                    'echo "Ran 1 test: $*"\ncase " $* " in *" $FAILING "*) exit 7 ;; esac\n')
+            for name in ("python3", "python3.11", "python3.12", "node"):
+                (shims / name).write_text(shim)
+                (shims / name).chmod(0o700)
+            sections = re.search(r"(?m)^quick\(\) \{ side_by_side ([a-z -]+); \}$", SOURCE_GATE)[1].split()
+            result = subprocess.run(["/bin/bash", "scripts/test-source-gate.sh", "quick"], cwd=root, capture_output=True, text=True, timeout=120,
+                                    env={"PATH": f"{shims}{os.pathsep}/usr/bin{os.pathsep}/bin", "MET": str(met), "SECTIONS": str(len(sections)),
+                                         "FAILING": failing or "-", "MEETING": str(int(meeting))})
+            return sections, result
+
+    def test_the_quick_gate_runs_every_section_at_the_same_time(self):
+        # All sections but the release one, which is the list that CI runs one step at a time.
+        listed = re.findall(r"(?m)^  ([a-z-]+)\) ([a-z_]+) ;;$", SOURCE_GATE)
+        self.assertEqual([name.replace("-", "_") for name, _ in listed], [function for _, function in listed])
+        sections, result = self.run_quick_gate()
+        self.assertEqual(sorted([*sections, "release", "quick"]), sorted(name for name, _ in listed))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(re.findall(r"(?m)^== source gate: (\S+)$", result.stdout), sections)
+        self.assertIn("\n  all) quick; release ;;\n", SOURCE_GATE)
+        # A failed section fails the gate and is named; the others are shown all the same.
+        for failing, section in (("scripts/audit-re-review.py", "audit"), ("scripts/check-elastos-bus-wit.mjs", "product-data bus-wit"),
+                                 ("scripts/run-python-tests.py", "prepush")):
+            _, result = self.run_quick_gate(failing, meeting=False)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(result.stderr, f"source gate: failed: {section}\n")
+            self.assertEqual(re.findall(r"(?m)^== source gate: (\S+)$", result.stdout), sections)
 
     def run_fork_gate(self, conclusions, attempts=(1, 1, 1)):
         """Run fork-gate's wait against successive conclusions of the three GATES, None while
@@ -4453,7 +4741,19 @@ class ReleasePolicyTests(unittest.TestCase):
         # The seed's HTTP route does not serve the Linux Runtime; a Home installs the pin over Carrier.
         self.assertIn('install-previous-release \\\n            "$RUNNER_TEMP/previous-release-home" "$RUNNER_TEMP/previous-release"', install)
         self.assertIn('export XDG_DATA_HOME="${SOURCE_HOME}/.local/share"', source_home)
-        self.assertIn('export ELASTOS_RELEASE_VERSION=', source_home)
+        # The source Home is stamped as the release that the hop builds first, so that build is
+        # already there: the job compiles this source under two versions, not under three.
+        export, = re.findall(r"(?m)^ *(export ELASTOS_RELEASE_VERSION=.*)$", source_home)
+        target = field(JOBS[job], "ELASTOS_UPDATE_HOP_TARGET_VERSION").strip('"')
+        stamp = subprocess.run(["bash", "-euc", export + '; printf %s "$ELASTOS_RELEASE_VERSION"'], capture_output=True, text=True,
+                               check=True, env={"PATH": os.environ["PATH"], "ELASTOS_UPDATE_HOP_TARGET_VERSION": target}).stdout
+        hop = runpy.run_path(str(REPO / "scripts/update-hop-compare.py"))
+        with mock.patch.dict(os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": target}):
+            first = hop["cli_next_version"](hop["cli_previous_pin"]()["version"])
+        self.assertEqual(sorted({stamp, first, hop["cli_advance_version"](first)}), [target, hop["cli_advance_version"](target)])
+        # Nothing between the two may change what Cargo compares: directories, profile, version.
+        between = "".join(linux_steps[order[0] + 1:order[3]])
+        self.assertNotRegex(between, r"ELASTOS_RELEASE_VERSION|CARGO_|RUSTFLAGS|cargo clean")
         self.assertIn('--runtime "$CARGO_TARGET_DIR/release/elastos" --previous "$RUNNER_TEMP/previous-release"', build)
         self.assertIn('--support-home "$RUNNER_TEMP/elastos-source-home/.local/share/elastos"', generate)
         self.assertIn("ELASTOS_CI_FIXTURE_SCOPE: ci-rehearsal", prove)
@@ -4466,6 +4766,73 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("if: always()", upload)
         platform = "linux" if arch == "amd64" else "linux-arm64"
         self.assertIn(f"name: {platform}-cli-update-hop-receipt", upload)
+
+    def test_a_job_says_how_near_its_compiles_came_to_the_end_of_the_swap(self):
+        """Run 51729383651 lost musl-check-linux to a full swap; two days before it had passed at 85 %, and nobody was told."""
+        def room(peak, total):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if peak is not None:
+                    (root / "memory.swap.peak").write_text(f"{peak}\n")
+                if total is not None:
+                    (root / "meminfo").write_text(f"MemTotal: 16366592 kB\nSwapTotal:  {total} kB\nSwapFree: 1 kB\n")
+                result = subprocess.run(["bash", str(REPO / "scripts/ci-swap-room.sh"), str(root), str(root / "meminfo")],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                return result.stdout
+        gib = 1024 ** 2
+        # The run of 23 December, the same need with today's swap file, and the edge of the warning.
+        self.assertIn("::warning::the Rust compiles needed 84 % of the swap", room(10025164800, 11 * gib + 256))
+        self.assertEqual(room(10025164800, 27 * gib), "Rust compiles needed 9560 of 27648 MiB of swap at most (34 %)\n")
+        self.assertNotIn("::warning::", room(74 * 1024 ** 2, 100 * 1024))
+        self.assertIn("::warning::the Rust compiles needed 75 %", room(75 * 1024 ** 2, 100 * 1024))
+        self.assertNotIn("::warning::", room(0, 27 * gib))
+        # What could not be read is said, and is not taken for room.
+        for peak, total in ((None, 27 * gib), ("n/a", 27 * gib), (5, None), (5, 0)):
+            self.assertIn("::warning::could not read how much swap", room(peak, total), (peak, total))
+        # Every compile report asks, and every job that caps its compiles makes the same swap file.
+        for source in (SOURCE, CANARY.read_text()):
+            self.assertEqual(source.count('for f in memory.peak memory.swap.peak;'), source.count('bash scripts/ci-swap-room.sh "$cg"\n'))
+            self.assertEqual(set(re.findall(r"fallocate -l (\S+) /ci-swapfile", source)), {"24G"})
+
+    def run_free_disk(self, *arguments, free=("100",)):
+        """Run ci-free-disk.sh with a df that reports these GiB in turn and a sudo that only
+        writes down what it was asked; return (status, sudo calls, output)."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sizes").write_text("".join(f"{int(float(size) * 1024 * 1024) if size else 'n/a'}\n" for size in free))
+            (root / "df").write_text(
+                '#!/bin/sh\n[ "$*" = "-Pk /" ] || exit 9\nsize="$(sed -n 1p "$FAKE/sizes")"\n'
+                'sed 1d "$FAKE/sizes" > "$FAKE/rest" && [ ! -s "$FAKE/rest" ] || mv "$FAKE/rest" "$FAKE/sizes"\n'
+                'printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/root 1 1 %s 1%% /\\n" "$size"\n')
+            (root / "sudo").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE/calls"\n')
+            for name in ("df", "sudo"):
+                (root / name).chmod(0o700)
+            result = subprocess.run(["bash", str(REPO / "scripts/ci-free-disk.sh"), *arguments], capture_output=True, text=True,
+                                    timeout=30, env={"PATH": f"{root}{os.pathsep}/usr/bin{os.pathsep}/bin", "FAKE": str(root)})
+            calls = root / "calls"
+            return result.returncode, calls.read_text().splitlines() if calls.exists() else [], result.stdout + result.stderr
+
+    def test_hosted_disks_are_cleaned_only_when_room_is_short(self):
+        cleaned = ["rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL",
+                   "docker image prune --all --force"]
+        # Room enough: not one file is deleted, and the job goes on at once.
+        for free in ("60", "60.9", "95"):
+            self.assertEqual(self.run_free_disk("60", free=(free,))[:2], (0, []), free)
+        # Short, or not readable: everything that was deleted before is deleted, once.
+        for free in ("59.9", "16", "0", ""):
+            self.assertEqual(self.run_free_disk("60", free=(free, "80"))[:2], (0, cleaned), free)
+        for wrong in ((), ("",), ("0",), ("many",), ("6O",)):
+            status, calls, _ = self.run_free_disk(*wrong)
+            self.assertNotEqual(status, 0, wrong)
+            self.assertEqual(calls, [], wrong)
+        # The workflow deletes no SDK by itself, and no job asks twice. The ARM64 journey shares its steps.
+        self.assertNotRegex(SOURCE, r"rm -rf /(?:usr|opt)")
+        asking = {job: block.count("ci-free-disk.sh") for job, block in JOBS.items() if "ci-free-disk.sh" in block}
+        self.assertEqual(asking, dict.fromkeys(("lint", "lab-standin", "test-elastos", "test-elastos-agents", "test-capsules", "source-home-linux",
+                                                "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux",
+                                                "musl-check-linux-arm64"), 1))
+        self.assertEqual(set(re.findall(r"(\S+ \S+ci-free-disk\.sh[^\n]*)", SOURCE)), {"bash scripts/ci-free-disk.sh 60"})
 
     def test_engine_cache_has_exact_recipe_key_and_trusted_writers_only(self):
         restore, = [step for step in steps("engine-llama-arm64")
@@ -4701,7 +5068,7 @@ class ReleasePolicyTests(unittest.TestCase):
         workflow_jobs = jobs(source)
         self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
         # A failed engine job must not take the other rows of the table with it.
-        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64]")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64, v3-programs]")
         # The ARM64 engine: the machine, the container and the recipe of ci.yml, whose cache this job reads but never writes.
         def recipe(source_jobs):
             job = source_jobs["engine-llama-arm64"]
@@ -4716,7 +5083,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertNotIn("actions/cache/save@", source)
         self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
         all_steps = steps("v3-installed-paths", workflow_jobs)
-        download, = [step for step in all_steps if "actions/download-artifact@" in step]
+        download, = [step for step in all_steps if "actions/download-artifact@" in step and "name: llama-" in step]
         check, = [step for step in all_steps if "V3_ENGINE_ARCHIVE=" in step]
         install, = [step for step in all_steps if "scripts/v3-installed-binary-acceptance.sh --out" in step]
         self.assertLess(all_steps.index(download), all_steps.index(check))
@@ -5094,7 +5461,7 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None, box="passed", cleared=True, exited=None):
+                finite=None, box="passed", cleared=True, exited=None, repair=None, holder_cleanup=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
         child.failure = None
@@ -5134,12 +5501,13 @@ class InstalledJourneyTests(unittest.TestCase):
                 mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
                     "capacity_bytes": 100 * 1024 ** 3, "available_bytes": available},
                     "process_rows": lambda: {},
-                    "cleanup_runtime": lambda *_, **__: {"status": "passed", "before": {}, "after": {}},
-                    "start_holder": self.holder, "FiniteRuntime": self.finite,
+                    "cleanup_runtime": lambda owned, *_, **__: {"status": "passed", "before": {}, "after": {}} | (
+                        (holder_cleanup or {}) if owned is not child else {}),
+                    "start_holder": self.holder, "FiniteRuntime": self.finite, "RepairRuntime": repair,
                     "BOX": {**journey["BOX"], "BoxObserver": self.box},
                     "sign_fixture_install": self.sign, "free_port": lambda *_: 14321}):
             try:
-                journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib)
+                journey["run"](home, data, evidence, carrier=carrier, memory_gib=memory_gib, repair=repair is not None)
             finally:
                 self.gateway, self.node, self.stop = gateway, node, stop
         return child
@@ -5249,29 +5617,47 @@ class InstalledJourneyTests(unittest.TestCase):
                 record = json.loads((evidence / "installed-journeys.json").read_text())
                 self.assertEqual((record["results"]["engine_box"], record["engine_box"]["reason"]), ("failed", reason))
 
-    def test_only_the_ordinary_journey_is_told_to_send_longer_prompts(self):
-        for memory_gib in (0, 1):
-            with self.subTest(memory_gib=memory_gib), tempfile.TemporaryDirectory() as temp:
+    def test_every_journey_with_an_engine_is_told_to_send_longer_prompts(self):
+        for kind in ("ordinary", "1 GiB", "4 GiB", "repair"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
                 home, data, evidence, _ = self.fixture(Path(temp), "linux")
                 (home / "journey-runtime.private.log").write_text("")
-                owner = mock.Mock(outside=[], error=None, failure=None, known={}, control=home / "finite-control")
-                owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
+                (home / "model-inputs/qwen-inputs").mkdir()
+                memory_gib = {"1 GiB": 1, "4 GiB": 4}.get(kind, 0)
+                owner = mock.Mock(outside=[], error=None, failure=None, known={}, record={}, control=home / "finite-control")
+
+                def start():
+                    # The browser of this unit is a stand-in too, so its receipt is written here.
+                    (evidence / "home-journey.json").write_text(json.dumps({"results": {}, "crash_rounds": 2}))
+                    return mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
+
+                owner.start.side_effect = start
+                owner.poll.return_value = None
                 owner.finish.return_value = {"status": "passed"}
-                # The 1 GiB unit and its browser are stand-ins. That browser has already
-                # ended: the journey waits for it for as long as it runs.
-                with contextlib.suppress(RuntimeError):
-                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner),
-                                 exited=1 if memory_gib else None)
+                factory = mock.Mock(return_value=owner)
+                # The finite unit and its browser are stand-ins. That browser has already
+                # ended: the journey waits for it for as long as it runs. Repair stops at
+                # its evidence of the second model, which this fixture has not.
+                with contextlib.suppress(RuntimeError, *([KeyError] if kind == "repair" else [])):
+                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=factory if memory_gib else None,
+                                 repair=factory if kind == "repair" else None,
+                                 exited={"1 GiB": 1, "4 GiB": 0}.get(kind))
                 record = json.loads((evidence / "installed-journeys.json").read_text())
+                # Only the 4 GiB journey crashes an engine and says how many turns that took.
+                self.assertEqual(record.get("crash_rounds"), 2 if memory_gib == 4 else None)
                 if memory_gib == 1:
                     # No engine may start there, so a missing box is not a failure.
                     self.box.assert_not_called()
                     self.assertEqual(record["engine_box"]["status"], "not_applicable")
                     self.assertNotIn("engine_box", record["results"])
-                else:
-                    done = self.box.call_args.kwargs["done"]
-                    self.assertEqual(self.node.call_args.kwargs["env"]["CI_ENGINE_BOX_DONE"], str(done))
                     self.assertNotIn("CI_ENGINE_BOX_DONE", self.gateway.call_args.kwargs["env"])
+                    continue
+                done = str(self.box.call_args.kwargs["done"])
+                browser = self.gateway if memory_gib else self.node
+                self.assertEqual(browser.call_args.args[0][1], "scripts/ci-installed-home-journey.mjs")
+                self.assertEqual(browser.call_args.kwargs["env"]["CI_ENGINE_BOX_DONE"], done)
+                runtime = self.gateway.call_args.kwargs["env"] if kind == "ordinary" else factory.call_args.args[3]
+                self.assertNotIn("CI_ENGINE_BOX_DONE", runtime)
 
     def test_timing_evidence_is_the_greetings_alone(self):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
@@ -5305,6 +5691,17 @@ class InstalledJourneyTests(unittest.TestCase):
             record = json.loads((evidence / "installed-journeys.json").read_text())
             self.assertEqual(record["results"]["carrier_get"], "passed")
             self.assertEqual(record["package_holder"], {"holder_did": "did:key:holder"})
+
+    def test_a_holder_that_does_not_stop_names_its_own_reason(self):
+        for held, said in (({"status": "failed", "forced": True, "reason": "Home did not end cleanly: exit code -9"},
+                            "package holder: Home did not end cleanly: exit code -9"),
+                           ({"status": "failed", "forced": False}, "installed journey left owned processes running")):
+            with self.subTest(said=said), tempfile.TemporaryDirectory() as temp:
+                home, data, evidence, _ = self.fixture(Path(temp), "linux")
+                with self.assertRaisesRegex(RuntimeError, "^" + re.escape(said) + "$"):
+                    self.execute(home, data, evidence, carrier=True, holder_cleanup=held)
+                record = json.loads((evidence / "installed-journeys.json").read_text())
+                self.assertEqual(record["results"]["process_cleanup"], "failed")
 
     def test_get_refuses_a_package_present_in_the_consumer_kubo(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5477,6 +5874,7 @@ class InstalledJourneyTests(unittest.TestCase):
         gone = {13: initial[13]}
         child = mock.Mock(pid=10)
         child.poll.return_value = None
+        child.wait.return_value = 0
         with mock.patch.dict(journey["cleanup_runtime"].__globals__, {
                 "process_rows": mock.Mock(side_effect=[initial, initial, detached, detached, gone])}), \
                 mock.patch.object(os, "killpg") as groups, mock.patch.object(os, "kill") as kill:
@@ -5501,6 +5899,49 @@ class InstalledJourneyTests(unittest.TestCase):
             self.assertEqual(journey["cleanup_runtime"](child, data)["status"], "passed")
             groups.assert_not_called()
             kill.assert_not_called()
+
+    def test_cleanup_fails_a_home_that_only_ends_by_force(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        data = Path("/isolated/owned/data")
+        running = {10: {"ppid": 1, "command": str(data / "bin/elastos") + " gateway", "start": "original"}}
+        for obeys in (True, False):
+            child = mock.Mock(pid=10)
+            child.poll.return_value = None
+            late = [] if obeys else [subprocess.TimeoutExpired("elastos", 15)]
+            child.wait.side_effect = [*late, 0]
+            with mock.patch.dict(journey["cleanup_runtime"].__globals__, {
+                    "process_rows": mock.Mock(side_effect=[running, *[running] * (2 - obeys), {}])}), \
+                    mock.patch.object(os, "killpg") as groups:
+                result = journey["cleanup_runtime"](child, data)
+            asked = [mock.call(10, signal.SIGTERM)] + [mock.call(10, signal.SIGKILL)] * (not obeys)
+            self.assertEqual(groups.call_args_list, asked)
+            self.assertEqual(child.wait.call_args_list[0], mock.call(timeout=15))
+            self.assertEqual(sum(result["after"].values()), 0)
+            self.assertEqual((result["status"], result["forced"]),
+                             ("passed", False) if obeys else ("failed", True))
+            self.assertEqual(result.get("reason"),
+                             None if obeys else "Home did not end by itself within 15 seconds")
+
+    def test_cleanup_reads_how_a_home_ended(self):
+        # Home's own limit is 15 seconds too, and then it kills its group. The wait
+        # here ends first or last by chance, so only the exit code is certain.
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        data = Path("/isolated/owned/data")
+        running = {10: {"ppid": 1, "command": str(data / "bin/elastos") + " gateway", "start": "original"}}
+        killed = -signal.SIGKILL
+        for code, ended, passed, forced in ((0, 0, True, False), (killed, 0, False, True), (-signal.SIGABRT, 0, False, False),
+                                            (1, 0, False, False), (killed, killed, True, False), (0, killed, False, False)):
+            for gone_before in (False, True):
+                with self.subTest(code=code, ended=ended, gone_before=gone_before):
+                    child = mock.Mock(pid=10)
+                    child.poll.return_value = code if gone_before else None
+                    child.wait.return_value = code
+                    with mock.patch.dict(journey["cleanup_runtime"].__globals__, {
+                            "process_rows": mock.Mock(side_effect=[running, *[running] * (not gone_before), {}])}), \
+                            mock.patch.object(os, "killpg"):
+                        result = journey["cleanup_runtime"](child, data, ended=ended)
+                    self.assertEqual((result["status"], result["forced"]), ("passed" if passed else "failed", forced))
+                    self.assertEqual(result.get("reason"), None if passed else f"Home did not end cleanly: exit code {code}")
 
     def owned_with_proc_exe(self, journey, data, rows, executables, runtime_pid, seen=None):
         """Census rows whose /proc/<pid>/exe the test supplies. Other readlinks stay real."""
@@ -5913,6 +6354,59 @@ class ModelRepairJourneyTests(unittest.TestCase):
                         self.assertEqual([row["role"] for row in owner.record["native_processes"]],
                                          ["llama_server", "model_provider"])
                         closed.assert_not_called()
+
+    def test_a_new_turn_binds_its_own_engine_and_leaves_the_earlier_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+            journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+            with mock.patch.dict(owner.engine_running.__globals__, {
+                    "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                    "linux_process_identity": identities.__getitem__, "pidfd_exited": lambda _: False,
+                    "installed_engine_artifact": lambda _: (engine, expected),
+            }), mock.patch.object(os, "pidfd_open", side_effect=[77, 78], create=True), \
+                    mock.patch.object(os, "close") as closed:
+                self.assertEqual(owner.engine_running()["engine_pid"], 103)
+                rows[104], identities[104] = rows.pop(103), dict(identities[103], pid=104, start_ticks=804)
+                self.assertEqual(owner.engine_running()["engine_pid"], 104)
+                closed.assert_called_once_with(77)
+                self.assertEqual(owner.engine_fds, {104: 78})
+                # An engine that is gone cannot stand for the one that Stop must close.
+                rows.pop(104)
+                with mock.patch.object(journey["time"], "monotonic", side_effect=[0, 0, 21]), \
+                        mock.patch.object(journey["time"], "sleep"), \
+                        self.assertRaisesRegex(RuntimeError, "engine deadline"):
+                    owner.engine_running()
+                self.assertEqual(owner.engine_fds, {})
+
+    def test_repair_control_repeats_only_the_engine_lookup_before_stop(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        bind, stop, get = "engine_running", "engine_stopped", "restart_get"
+        for actions, refused in (
+            ([bind, stop, get], None), ([bind, bind, stop, get], None), ([bind, bind, bind, stop, get], None),
+            ([bind, bind, bind, bind], 4), ([bind, stop, bind], 3), ([bind, stop, stop], 3),
+            ([bind, bind, stop, bind], 4), ([bind, stop, get, get], 4), ([bind, bind, bind, stop, get, get], 6),
+        ):
+            with self.subTest(actions=actions), tempfile.TemporaryDirectory() as temp:
+                owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
+                owner.control = owner.home = owner.data = Path(temp)
+                owner.record, owner.stop, owner.error = {"actions": []}, mock.Mock(), None
+                for name in (bind, stop, get):
+                    setattr(owner, name, mock.Mock(return_value={}))
+                waiting = list(enumerate(actions, 1))
+
+                def ask(_):
+                    if owner.error or not waiting:
+                        return True
+                    number, action = waiting.pop(0)
+                    journey["private_json"](owner.control / "request.json", {"id": number, "action": action})
+                    return False
+
+                owner.stop.wait.side_effect = ask
+                owner.observe()
+                taken = actions if refused is None else actions[:refused - 1]
+                self.assertEqual(owner.record["actions"], taken)
+                self.assertEqual(owner.error, None if refused is None else "installed_model_repair_control_failed")
+                self.assertEqual(sum(getattr(owner, name).call_count for name in (bind, stop, get)), len(taken))
 
     def test_engine_pidfd_binding_rejects_process_reuse_and_closes_descriptor(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -8304,6 +8798,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                               "exe_sha256": "f" * 64, "role": "llama_server"})
         return {"installed_runtime_sha256": "e" * 64, "installed_model_provider_sha256": "e" * 64,
                 "installed_engine": {"executable_sha256": "f" * 64}, "results": {name: "passed" for name in flags},
+                **({"crash_rounds": 1} if gib == 4 else {}),
                 "finite_memory": {"status": "passed", "limit_bytes": gib * 1024 ** 3, "swap_limit_bytes": 0,
                                   "tasks_limit": 512, "memory_peak_bytes": 512 * 1024 ** 2,
                                   "memory_events_before": {"oom": 0, "oom_kill": 0},
@@ -8315,6 +8810,38 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                   "actual_runtime_pid": 100, "helper_main_pid": 99, "processes": processes,
                                   "actions": [{"action": action, "elapsed_seconds": 60 if action == "idle_stopped" else 1,
                                                "engine_pid": 103, "engine_start_ticks": 803} for action in actions]}}
+
+    def test_finite_receipt_counts_every_turn_of_the_crash_check(self):
+        valid = self.journey["finite_receipt_valid"]
+        before = ["engine_running", "engine_stopped", "engine_running", "idle_stopped", "engine_running"]
+        ended, crash, after = ["engine_running"], ["engine_running", "crash_engine", "engine_stopped"], ["engine_running"]
+
+        def row(actions, rounds):
+            receipt = self.finite_receipt(4)
+            stage = receipt["finite_memory"]["actions"][0]
+            receipt["finite_memory"]["actions"] = [dict(stage, action=action) for action in actions]
+            receipt["crash_rounds"] = rounds
+            return receipt
+
+        for rounds in ([crash], [ended, crash], [crash, crash], [ended, ended, crash], [ended, crash, crash],
+                       [crash, ended, crash], [crash, crash, crash]):
+            actions = before + sum(rounds, []) + after
+            for said in (1, 2, 3, 4, 0, None, True, "1"):
+                with self.subTest(rounds=rounds, said=said):
+                    self.assertIs(valid(row(actions, said), 4), said is not True and said == len(rounds))
+        for name, middle, said in (
+            ("no crash", ended, 1), ("the last turn was not crashed", crash + ended, 2),
+            ("the crashed engine was not seen to end", ["engine_running", "crash_engine"], 1),
+            ("a crash without a look at the engine", ["crash_engine", "engine_stopped"], 1),
+            ("two crashes of one turn", ["engine_running", "crash_engine", "crash_engine", "engine_stopped"], 1),
+            ("a fourth turn", ended * 3 + crash, 4), ("a fourth turn that is not counted", ended + crash * 3, 3),
+        ):
+            with self.subTest(name=name):
+                self.assertIs(valid(row(before + middle + after, said), 4), False)
+        with self.subTest(name="no engine after the crash"):
+            self.assertIs(valid(row(before + crash, 1), 4), False)
+        # The observer takes no more stages than the longest order has.
+        self.assertLessEqual(len(before + crash * 3 + after), 16)
 
     def test_finite_receipt_rejects_retired_guard_in_both_budgets(self):
         for gib in (1, 4):

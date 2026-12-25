@@ -45,8 +45,11 @@ async fn post_from(
     (status, body)
 }
 async fn register(app: &Router) -> Value {
+    register_key(app, 37).await
+}
+async fn register_key(app: &Router, seed: u8) -> Value {
     let did = crate::crypto::encode_did_key(
-        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+        &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key(),
     )
     .unwrap();
     let (status, record) = post(
@@ -139,7 +142,7 @@ async fn approval_requires_a_fresh_passkey_step() {
         now_ts() - 61,
     )
     .unwrap();
-    let other = register(&app).await;
+    let other = register_key(&app, 38).await;
     let wrong_intent = proof(dir.path(), &owner.home_token, &other);
     for token in ["".to_string(), old, wrong_intent] {
         let (status, _) = post(
@@ -308,15 +311,19 @@ async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
     let (status, waiting) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(waiting["requests"][0]["request_id"], first["request_id"]);
-    for _ in 1..8 {
-        register(&app).await;
+    for seed in 38..45 {
+        register_key(&app, seed).await;
     }
+    let overflow = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[45; 32]).verifying_key(),
+    )
+    .unwrap();
     assert_eq!(
         post(
             &app,
             "request",
             None,
-            json!({"did": first["did"], "app_name": "overflow", "requester_secret": SECRET})
+            json!({"did": overflow, "app_name": "overflow", "requester_secret": SECRET})
         )
         .await
         .0,
@@ -500,7 +507,7 @@ async fn publisher_trust_consumed_proof_stays_spent_after_write_failure_and_acro
     let owner = passkey_authority(dir.path());
     let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
-    let other = register(&app).await;
+    let other = register_key(&app, 38).await;
     let token = proof(dir.path(), &owner.home_token, &record);
     let body = json!({"request_id": record["request_id"], "step_up_token": token});
     std::fs::write(dir.path().join("config.toml"), "broken = [").unwrap();
@@ -709,8 +716,8 @@ async fn publisher_trust_config_writer_respects_installed_writer() {
 async fn publisher_trust_expired_requests_release_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state_without_source_mode(dir.path()));
-    for _ in 0..8 {
-        let row = register(&app).await;
+    for seed in 37..45 {
+        let row = register_key(&app, seed).await;
         super::super::gateway_home_publisher_trust::expire_for_test(
             dir.path(),
             row["request_id"].as_str().unwrap(),
@@ -750,4 +757,17 @@ async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_ti
             .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn a_second_request_for_the_same_publisher_keeps_one_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
+    let first = register(&app).await;
+    let second = register(&app).await;
+    assert_eq!(first["request_id"], second["request_id"]);
+    let (status, waiting) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(waiting["requests"].as_array().unwrap().len(), 1);
 }

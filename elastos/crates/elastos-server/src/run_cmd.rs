@@ -458,7 +458,22 @@ async fn run_staged_component(
         })
     };
     let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
-    let (handle, _) = calls.end_with(app).await?;
+    let (handle, _) = match calls.end_with(app).await {
+        Ok(started) => started,
+        Err(error) => {
+            if let Some(refusal) = error.downcast_ref() {
+                elastos_server::ask_publisher::after_run_refusal(
+                    &runtime,
+                    &data_dir,
+                    capsule_dir,
+                    expected_cid,
+                    refusal,
+                )
+                .await?;
+            }
+            return Err(error);
+        }
+    };
     eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
     Ok(())
 }

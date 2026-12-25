@@ -14,7 +14,7 @@ use axum::{
 };
 use std::path::PathBuf;
 
-const REFUSED: &str = "Guests cannot save on this Home.";
+pub(super) const REFUSED: &str = "Guests cannot save on this Home.";
 /// Provider operations share one route, so the operation decides.
 const PROVIDER: &str = "/api/provider/:scheme/:op";
 
@@ -78,7 +78,7 @@ pub(super) async fn refuse_guest_saves(
 }
 
 /// Somebody Home cannot look up counts as a visitor.
-fn is_visitor(data_dir: &std::path::Path, id: &str) -> bool {
+pub(super) fn is_visitor(data_dir: &std::path::Path, id: &str) -> bool {
     BridgePrincipal::visitor_id(data_dir, id).unwrap_or(true)
 }
 

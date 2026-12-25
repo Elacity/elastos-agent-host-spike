@@ -21,6 +21,7 @@ import {
   homeClipboardValidToken,
   homeClipboardValidWriteText,
 } from "./home-clipboard-protocol.js?v=home-20261111a";
+import { isTopQuestion } from "./home-top-question.js";
 
 export {
   HOME_CLIPBOARD_CANCEL_SCHEMA,
@@ -196,6 +197,17 @@ export function createHomeClipboardPrompt({
 
   allowButton.addEventListener("click", () => settle(true));
   cancelButton.addEventListener("click", () => settle(false));
+  const windowRef = globalThis.window;
+  if (windowRef && typeof windowRef.addEventListener === "function") {
+    windowRef.addEventListener("keydown", (event) => {
+      if (!active || event?.key !== "Escape" || !isTopQuestion(root)) {
+        return;
+      }
+      event.preventDefault?.();
+      event.stopImmediatePropagation?.();
+      settle(false);
+    });
+  }
 
   const promptCopy = {
     "browser:browser.text:read": [
@@ -259,18 +271,18 @@ export function createHomeClipboardPrompt({
       "Copy",
     ],
     "system:identity.did:write": [
-      "Copy device DID?",
-      "Continue to copy this bounded technical device identifier to this device clipboard.",
-      "Copy identifier",
+      "Copy this device's ID?",
+      "Continue to copy this device's ID to this device clipboard.",
+      "Copy",
     ],
     "people:profile.id:write": [
-      "Copy your DID?",
-      "Continue to copy your DID to this device clipboard so people can add you.",
+      "Copy your ID?",
+      "Continue to copy your ID to this device clipboard so people can add you.",
       "Copy",
     ],
     "chat-room:profile.id:write": [
-      "Copy DID?",
-      "Continue to copy this person's DID to this device clipboard.",
+      "Copy this person's ID?",
+      "Continue to copy this person's ID to this device clipboard.",
       "Copy",
     ],
     "chat-room:conversation.invite:write": [
@@ -314,7 +326,7 @@ export function createHomeClipboardPrompt({
       root.hidden = false;
       root.setAttribute("aria-hidden", "false");
       [title.textContent, copy.textContent, allowButton.textContent] = presentation;
-      allowButton.focus({ preventScroll: true });
+      cancelButton.focus({ preventScroll: true });
       return new Promise((resolve, reject) => {
         active = { requestId, resolve, reject };
       });
@@ -332,6 +344,19 @@ export function createHomeClipboardPrompt({
       return true;
     },
   };
+}
+
+// A text that Home itself shows for one of its own apps, on the person's press.
+export async function copyShownText(text, {
+  windowRef = globalThis.window,
+  clipboard = globalThis.navigator?.clipboard,
+} = {}) {
+  if (!windowRef || windowRef.top !== windowRef || typeof text !== "string" || !text ||
+      new TextEncoder().encode(text).length > MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES ||
+      typeof clipboard?.writeText !== "function") {
+    throw new Error("Home cannot copy this text");
+  }
+  await clipboard.writeText(text);
 }
 
 // The Home sign-in dialog owns this user-initiated copy before an app exists.

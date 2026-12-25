@@ -4,10 +4,15 @@ Archive enables a family only when `object-provider` provides bounded support.
 
 ## Runtime Boundary
 
-- Archive is a viewer capsule. It does not parse archive bytes in the
-  browser and does not call `/api/provider/object/*` directly.
-- Runtime injects the signed principal and mediates viewer routes for archive
-  stat, entry listing, safe entry preview, roots, and selected extraction.
+- Archive is a sealed app, a Bus v2 Component without a page of its own. It
+  never gets the archive.
+- Opening an archive in Library is the permission, for that file, that person
+  and that sign-in. Home keeps the record and answers three questions about the
+  file: `archive_entries`, `archive_preview_entry` and `archive_extract_entries`
+  (`elastos/crates/elastos-server/src/api/opened_archives.rs`).
+- Home copies items out only after the person confirmed it on Home's page, once
+  for each confirmation. The app names a folder by its short name in the list
+  that Home gave it.
 - `object-provider` owns archive byte reads, path normalization, unsafe-entry
   rejection, selected writes, conflict policy, progress/cancel receipts, and
   WebSpace write-back policy.
@@ -26,7 +31,9 @@ Archive enables a family only when `object-provider` provides bounded support.
 
 All enabled families must use relative UTF-8 paths only. Absolute paths,
 traversal, symlinks, devices, hardlinks, FIFOs, and other non-file entries are
-blocked or rejected before write.
+blocked or rejected before write. Library keeps no name that begins or ends with
+a space, so Archive blocks an entry with such a part in its path. Extract Here
+writes to a new folder and leaves that space out.
 
 ## Generic Family Review Gate
 

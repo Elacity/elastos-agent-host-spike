@@ -29,6 +29,15 @@ const HEAD: &str = "release-head.json";
 const RELEASE: &str = "release.json";
 pub(crate) const REPAIR: &str = "Installed release inputs require repair. Preserve the installation files and ask the operator to restore the verified signed pair.";
 
+/// How one check reads the installed pair and the program it names.
+#[derive(Clone, Copy)]
+struct Reading {
+    repair_version: bool,
+    /// A launch check may use the hash kept for an unchanged program file.
+    /// Setup, update, Undo and repair read the whole file.
+    launch: bool,
+}
+
 pub(crate) struct InstalledRelease {
     pub(crate) head: Vec<u8>,
     pub(crate) release: Vec<u8>,
@@ -241,7 +250,10 @@ fn read_signed_release_after_gate(
         &head,
         &release,
         private,
-        repair_version,
+        Reading {
+            repair_version,
+            launch: for_host_start,
+        },
     )
     .context("Installed release envelope verification failed")?;
     let components = read_regular(&data.join("components.json"), MAX_COMPONENTS, false)
@@ -292,7 +304,10 @@ pub(crate) fn read_for_setup(
         &installation_release_head_path(data),
         &installation_release_manifest_path(data),
         true,
-        false,
+        Reading {
+            repair_version: false,
+            launch: false,
+        },
     )
     .map(|(installed, _)| installed)
 }
@@ -369,8 +384,12 @@ fn read_pair(
     private: bool,
     repair_version: bool,
 ) -> Result<InstalledRelease> {
+    let reading = Reading {
+        repair_version,
+        launch: false,
+    };
     let (installed, release) =
-        read_pair_and_binary(data, binary, source, head, release, private, repair_version)?;
+        read_pair_and_binary(data, binary, source, head, release, private, reading)?;
     admit_complete_support(data, binary, &release).context(REPAIR)?;
     Ok(installed)
 }
@@ -396,7 +415,7 @@ fn read_pair_and_binary(
     head: &Path,
     release: &Path,
     private: bool,
-    repair_version: bool,
+    reading: Reading,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
     #[cfg(unix)]
     let (head_bytes, release_bytes) =
@@ -410,8 +429,7 @@ fn read_pair_and_binary(
             read_regular(release, MAX_METADATA, private)?,
         )
     };
-    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, repair_version)
-        .context(REPAIR)
+    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, reading).context(REPAIR)
 }
 
 fn admit_pair_and_binary(
@@ -419,16 +437,16 @@ fn admit_pair_and_binary(
     source: &TrustedSource,
     head_bytes: &[u8],
     release_bytes: &[u8],
-    repair_version: bool,
+    reading: Reading,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
-    let release = admit_pair(source, head_bytes, release_bytes, repair_version)?;
+    let release = admit_pair(source, head_bytes, release_bytes, reading.repair_version)?;
     anyhow::ensure!(
         fs::symlink_metadata(&source.install_path)?.is_file()
             && fs::canonicalize(&source.install_path)? == binary,
         "Installed source binary path differs from its writer"
     );
     let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
-    let (binary_sha256, binary_size) = file_digest(binary)?;
+    let (binary_sha256, binary_size) = program_digest(binary, reading.launch)?;
     admit_descriptor(&platform["binary"], &binary_sha256, binary_size)?;
     Ok((
         InstalledRelease {
@@ -438,6 +456,19 @@ fn admit_pair_and_binary(
         },
         release,
     ))
+}
+
+/// The file is opened under the same owner, mode and no-symlink rules either way.
+fn program_digest(binary: &Path, launch: bool) -> Result<(String, u64)> {
+    #[cfg(unix)]
+    if launch {
+        let checked = crate::program_digest::launch_digest(&mut open_regular(binary, false)?)?;
+        #[cfg(test)]
+        note_marketplace_check(binary);
+        return Ok(checked);
+    }
+    let _ = launch;
+    file_digest(binary)
 }
 
 /// The installer admits its candidate set before the shared writer stages it.
@@ -703,42 +734,25 @@ pub(crate) static MARKETPLACE_DIGESTS: std::sync::OnceLock<(
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = open_regular(path, false)?;
     let before = file.metadata()?;
-    let digest = program_sha256(&mut file)?;
+    let digest = crate::running_executable::sha256_of_all(&mut file)?;
     let after = file.metadata()?;
     anyhow::ensure!(
         before.len() == after.len() && before.modified()? == after.modified()?,
         "Installed artifact changed during admission"
     );
     #[cfg(all(test, unix))]
-    if let Some((watched, reads)) = MARKETPLACE_DIGESTS.get() {
-        if path == watched {
-            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
+    note_marketplace_check(path);
     Ok((digest, after.len()))
 }
 
-/// SHA-256 of an installed program, from the library that serves Home's TLS. It
-/// uses the processor's own SHA-256 instructions, which `sha2` uses on Intel but
-/// not on ARM. Home reads the Runtime's program for each app page it checks. For
-/// 156 MB in a release build that takes 0.09 instead of 0.37 seconds of processor
-/// time on Linux ARM64 (musl), and 0.06 instead of 0.32 on an Apple processor.
-/// A development build gains as much.
-pub(crate) fn program_sha256(program: &mut impl Read) -> std::io::Result<String> {
-    #[cfg(all(test, unix))]
-    tests::note_program_digest();
-    let sha256 = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
-        rustls::SupportedCipherSuite::Tls13(suite) => suite.common.hash_provider,
-        rustls::SupportedCipherSuite::Tls12(suite) => suite.common.hash_provider,
-    };
-    let mut digest = sha256.start();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let read = program.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(hex::encode(digest.finish()));
+/// Each time the watched program was checked against its signed release, whether
+/// its bytes were read for that or its unchanged file already had a kept hash.
+#[cfg(all(test, unix))]
+fn note_marketplace_check(path: &Path) {
+    if let Some((watched, checks)) = MARKETPLACE_DIGESTS.get() {
+        if path == watched {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        digest.update(&buffer[..read]);
     }
 }
 

@@ -174,6 +174,7 @@ verify:
     node scripts/run-node-tests.mjs scripts/assistant-markdown.test.mjs
     node scripts/run-node-tests.mjs scripts/home-two-runtime-acceptance.test.mjs
     node scripts/run-node-tests.mjs scripts/system-hosted-save.test.mjs
+    node scripts/run-node-tests.mjs scripts/system-connection.test.mjs
     node scripts/run-node-tests.mjs scripts/home-form-factor.test.mjs
     node scripts/run-node-tests.mjs scripts/home-keyboard-inset.test.mjs
     node scripts/run-node-tests.mjs scripts/home-capsule-layout.test.mjs
@@ -215,9 +216,8 @@ product-ui-source:
     node scripts/home-shell-regression-smoke.mjs
     node scripts/home-shell-bridge-smoke.mjs
     node scripts/home-shell-recovery-smoke.mjs
-    node scripts/people-discovery-smoke.mjs
+    node scripts/run-node-tests.mjs scripts/home-people-frame.test.mjs
     node scripts/inbox-product-behavior-smoke.mjs
-    node scripts/archive-product-behavior-smoke.mjs
     node scripts/marketplace-product-behavior-smoke.mjs
     node scripts/library-product-behavior-smoke.mjs
     node scripts/chat-room-product-behavior-smoke.mjs
@@ -227,7 +227,6 @@ product-ui-browser:
     node scripts/assistant-reply-layout-browser-smoke.mjs
     node scripts/people-product-layout-smoke.mjs
     node scripts/inbox-product-layout-smoke.mjs
-    node scripts/archive-product-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
     node scripts/marketplace-third-party-install-smoke.mjs

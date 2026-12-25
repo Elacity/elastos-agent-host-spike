@@ -40,15 +40,6 @@ function fixture() {
   return { context, requests, clips, renew() { assert.ok(options?.onHomeToken); options.onHomeToken("fresh"); } };
 }
 
-test("People requests and Clipboard use the replacement token", async () => {
-  const f = fixture(), source = read("capsules/people/browser/people.js");
-  vm.runInContext(source.slice(source.indexOf("const lockedShell"), source.indexOf("let localProfileId")), f.context);
-  vm.runInContext(fn(source, "fetchJson"), f.context);
-  await f.context.fetchJson("/people"); f.renew(); await f.context.fetchJson("/people");
-  assert.deepEqual(f.requests.map(r => r.token), ["old", "fresh"]);
-  assert.equal(f.clips.length, 1); assert.equal(f.clips[0].retired, false); assert.equal(f.clips[0].token, "fresh");
-});
-
 test("Assistant requests and token listeners receive the replacement", async () => {
   const f = fixture(), source = read("capsules/assistant/browser/harness-host.js");
   vm.runInContext(source.slice(source.indexOf("let homeToken"), source.indexOf("/* ---- shell-core")).replaceAll("export ", ""), f.context);

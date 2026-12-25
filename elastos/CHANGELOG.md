@@ -6,20 +6,53 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ## [Unreleased]
 
+### Added
+
+- System > Sharing shows what you share with your contacts: your AI model, hosted models, your Browser Engine and your Browser Exit. You can share each one and stop sharing it. Something you shared with an earlier version is listed there too.
+- In System > Sharing you can ask a contact for one of their AI models, their Browser Engine or their Browser Exit, and see their answer. They answer in Inbox.
+- When an agent asks to write a file, its card in Inbox names the agent and the file and shows the text. The exact step is one click away.
+- Files, beside an agent in System, shows the files that this agent wrote.
+
 ### Changed
 
+- In People and Chat, what you give to a friend so that they can add you is called your ID.
+- Archive is now an app of its own kind: it runs closed off from Home and from your files. It opens from Library as before, and Home tells it only what is inside the archive you opened. Nothing leaves the archive before you confirm it, each time.
+- In Archive you page through what is inside, in the order of folders and names, find items by name, look into a text file, and copy out one item, the ones you choose, the ones you found, or everything. You choose a folder from a list, and what happens to files with the same name. To copy into another folder, use Extract Here in Library or move the files afterwards. Archive lists up to 512 items, and copies others only with a folder that you choose. To copy out all of a larger archive, use Extract Here in Library. Archive does not copy an item when its name, or the name of its folder, begins or ends with a space. Extract Here copies it, without that space.
+- To make a ZIP, use Compress to ZIP in Library. Archive no longer has buttons that lead there.
+- Terminal, the other view of Home, is for everybody now. Choose it in System. You type commands or press buttons to see your apps, your news and your contacts, and it opens an app on the Desktop when you press its button. It needs no developer mode and works on a Home with a passphrase.
 - On a Home with a passphrase, `elastos run` starts an app only while Home runs and is unlocked. An app started with `elastos run` or `elastos capsule` ends within a few seconds when Home locks or stops.
 - When Home locks, all apps end, also those that run in the background. Home starts none until you unlock it.
+- When Home locks, an answer that Assistant is still writing ends, and Assistant says why. Closing the page does not end it.
+- If you share a model of this Home with other people, that goes on while Home is locked: their answers go on and they can start new ones. A lock does not take back what you share.
 - A page of an app that is still open when Home locks shows nothing more from that app.
-- If your Home has a passphrase, open it with `elastos home --browser`. Then these commands start nothing and say so: `elastos home` without `--browser`, `elastos chat`, `elastos capsule` with `--interactive`, `elastos serve` with an app or a folder, `elastos open` of a share, and `elastos run` with `--cid`, of a folder of files or of a provider. An app that Home already has still runs with `elastos run --bundle`. The Home terminal in the browser does not start either. A Home without a passphrase works as before.
+- If your Home has a passphrase, open it with `elastos home --browser`. Then these commands start nothing and say so: `elastos home` without `--browser`, `elastos chat`, `elastos capsule` with `--interactive`, `elastos serve` with an app or a folder, `elastos open` of a share, and `elastos run` with `--cid`, of a folder of files or of a provider. An app that Home already has still runs with `elastos run --bundle`. A Home without a passphrase works as before.
+- Library shows a link as a link. You can rename, move and delete it; Library does not open it, and deleting it leaves the file or folder it leads to. A folder that you move or delete takes its links along as they are. A copy leaves links out and says how many.
+- In Public, Local and the other folders of Home, an app follows a link only to a place in the same one of these folders. For a link that leads out of it it gets a message that says to open the file where it really is.
+- When you stop trusting a publisher, all open apps of that publisher end at once, and Home does not offer them any more.
+- An app that has the name of one of Home's own apps, in small or capital letters, does not open. Home says so. Remove it, and ask its publisher for it under another name.
+- Importing an older Recovery Kit keeps a Profile and contacts that are newer on this Home, and says so.
+- Home keeps the owner's newest 512 audit records also when other people of this Home fill the record. `elastos security verify-audit` checks them too.
 - `elastos capsule dev` shows a preview that has no files and no rights from Home, so it goes on while Home is locked.
+- A new chat in Assistant says where your messages go with the chosen model: "Private on this Home", or for example "Your messages go to OpenRouter".
+- In Assistant, only a model on this Home gets your notes. Online models and models of your contacts do not get them.
 - When an app waits for files of another person on this Home, its waiting card does not say who that is.
+- When an app wants your conversations with Assistant or something in your Library, Inbox asks you and nobody else, and says that they are meant.
+- When you upload a file and its name is already there, Library asks. Replace moves the old file to Trash, and Keep both gives the new file another name. A file that you drop on a folder goes into that folder.
+- An uploaded file keeps its name as you wrote it, also with letters such as ä.
+- Library moves a folder to Trash only when Home can open every file in it, and names the file that is in the way. If Home stops in between, what is in Trash can be restored.
+- You can restore a single file from a deleted folder. If Home does not know where something in Trash was before, it goes to Documents.
 - Inbox asks the owner of a folder when an app wants files from it, whoever opened the app. An app that asks for the folders of several people at once is refused.
 - If this Home stores files, an update also installs kubo, the program that keeps them. Before, Home could use a copy from another place on the computer.
 - Home answers HTTP first; the local-app file check runs in the background. The first start moves local app files onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops with a plain sentence when identity/device.key cannot be read.
 
 ### Fixed
 
+- On a Mac, when Home ended one of its programs just after starting it, for example because you closed Home while it was still opening, your Mac could stop opening new programs for up to 20 minutes, also programs that have nothing to do with Home. Home now waits for the Mac's own check of a program before it starts it, so this no longer happens.
+- A picture whose name has a special space, as screenshots on a Mac often have, is shown after you pick it.
+- Messages go on arriving when you remove one of several passkeys.
+- An app that you open from the desktop can send and receive messages after you allow it in Inbox.
+- When you choose a section of System while System is still loading, it stays open. Before, System went back to Accounts.
+- Home ends within a few seconds when you stop it, also with Community on. Before, it went on running, with its helper programs, until something ended it by force.
 - If a Home update stops, run elastos home --browser. In v2.0.2, this command starts automatic recovery once Home records the planned restart (CandidatePending or later). If the update stopped earlier, during Staging or Prepared, v2.0.2 asks you to run elastos update. This retries the upgrade from the command line. After it succeeds, run elastos home --browser again. Once this release's controller is installed, Home also recovers automatically during those two earlier stages.
 - Home, `elastos identity show` and Chat say when the stored nickname cannot be
   read, as "nickname unreadable" with the file path, including in Home State
@@ -27,8 +60,19 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   nickname change on such a Home is refused with the same reason and keeps the
   stored file.
 
+### Removed
+
+- A page of Home no longer starts a program on your computer. The web terminal of developer mode is gone. `elastos home` in a terminal window on your computer works as before.
+
 ### Developer detail
 
+- `home-cli` is a sealed Bus v2 app without rights. Home sends it the words to show, and Home's page does what a person presses in it (docs/HOME_SHELL_HOST_CONTRACT.md). The setting `developer_mode` is still accepted and changes nothing.
+- `scripts/setup-source-home.sh` installs from a checkout made under umask
+  0002, as Ubuntu sets it. Before, it ended after the whole build with
+  "unsafe_directory", and the Linux restart script with "unsafe_artifact". Setup
+  now takes the group's write from the checkout folder, from the pages of Home
+  and System there and from every app it installs. A checkout that everybody can
+  write is refused before the build, with the command that closes it.
 - The behaviour gate rejects incomplete or missing test results, early exits
   and stalled files. Its completion supervisor reports the file and first
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers

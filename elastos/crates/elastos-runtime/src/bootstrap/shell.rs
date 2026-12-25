@@ -40,6 +40,7 @@ impl Default for ShellConfig {
     }
 }
 
+#[cfg(test)]
 impl ShellConfig {
     /// Create a config for a local shell
     pub fn local(path: impl Into<PathBuf>) -> Self {
@@ -216,6 +217,7 @@ impl ShellManager {
 }
 
 /// Shell-related errors
+#[cfg(test)]
 #[derive(Debug)]
 pub enum ShellError {
     /// Shell is already running
@@ -228,6 +230,7 @@ pub enum ShellError {
     NotConfigured,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ShellError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -239,6 +242,7 @@ impl std::fmt::Display for ShellError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ShellError {}
 
 #[cfg(test)]

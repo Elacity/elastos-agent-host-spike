@@ -237,17 +237,39 @@ async fn launch_home_app(
         None
     };
 
-    let mut target_summary = {
+    // An app that runs in the app Runtime needs the running program checked
+    // first, every byte of it. That goes on beside the reading of the list and
+    // the package check. The manifest here decides only whether to begin early.
+    let early = crate::api::capsule_inventory::load_capsule_manifest(
+        &state.data_dir.join("capsules").join(target),
+        target,
+    )
+    .is_some_and(|manifest| {
+        crate::api::browser_capsules::is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            manifest.bus_contract.as_deref(),
+            &manifest.wit_interfaces,
+        )
+    })
+    .then(|| crate::binaries::EarlyAdmission::begin(&state.data_dir));
+    let read_target = || {
         let data = state.data_dir.clone();
         let target = target.to_string();
         let platform = platform.to_string();
         blocking_capsule_inventory(move || {
             home_launch_target_for_platform(&data, &target, &platform)
         })
-        .await
     };
+    // Reading the list opens every installed app. An installed target is read
+    // once, after its package check, which may repair it. Only for one that is
+    // not installed does the list say first whether its package is missing.
     let installed_target = state.data_dir.join("capsules").join(target).exists();
     let mut active_cid = None;
+    let mut target_summary = if installed_target {
+        None
+    } else {
+        read_target().await
+    };
     if target_summary.is_none() && !installed_target {
         let catalog = capsule_catalog_summary_async(&state.data_dir).await;
         let mut apps = catalog
@@ -256,8 +278,9 @@ async fn launch_home_app(
             .filter(|row| row.active_cid.is_some() && row.name == target);
         if let Some(row) = apps.next() {
             if !row.launchable {
-                let body = if row.revoked == Some(true) && apps.next().is_none() {
-                    serde_json::json!({"code":"bundle_revoked", "error":row.description})
+                let closed = row.closed_because();
+                let body = if let (Some(code), None) = (closed, apps.next()) {
+                    serde_json::json!({"code": code, "error": row.description})
                 } else {
                     serde_json::json!({
                         "code": "app_name_conflict",
@@ -273,24 +296,18 @@ async fn launch_home_app(
         }
     }
     let mut local_frame = false;
-    if active_cid.is_none() && (target_summary.is_none() || installed_target) {
+    if active_cid.is_none() && target_summary.is_none() {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
-        let required = target_summary.is_none() && !installed_target;
-        match ensure_home_target_package(&state.data_dir, target, required).await {
-            Ok(()) => {
-                let data = state.data_dir.clone();
-                let target = target.to_string();
-                let platform = platform.to_string();
-                target_summary = blocking_capsule_inventory(move || {
-                    home_launch_target_for_platform(&data, &target, &platform)
-                })
-                .await;
+        let checked = ensure_home_target_package(&state.data_dir, target, !installed_target).await;
+        if checked.is_ok() || installed_target {
+            target_summary = read_target().await;
+        }
+        if let Err(err) = checked {
+            if !runtime_owns_local_frame(target_summary.as_ref(), &err) {
+                return Err(home_target_package_error(err));
             }
-            Err(err) if runtime_owns_local_frame(target_summary.as_ref(), &err) => {
-                local_frame = true;
-            }
-            Err(err) => return Err(home_target_package_error(err)),
+            local_frame = true;
         }
     }
 
@@ -300,7 +317,17 @@ async fn launch_home_app(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
-    let input = if target_summary.attach_kind == "component" && target != "documents" {
+    #[cfg(unix)]
+    if target_summary.attach_kind == "component"
+        && target == super::super::opened_archives::ARCHIVE_APP
+    {
+        open_archive(&state, &context, &mut req.query).await?;
+    }
+    let input = if target_summary.attach_kind == "component" && is_trusted_home_shell_id(target) {
+        // No page can choose these words: Home takes them from its own summary.
+        let view = super::gateway_home_system::home_view(&state, &headers).await?;
+        HomeLaunchInput::Selector(LaunchSelector::HomeView(Box::new(view)))
+    } else if target_summary.attach_kind == "component" && target != "documents" {
         component_input(target, &mut req.query).ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -370,10 +397,22 @@ async fn launch_home_app(
         }
     }
 
+    // An own app of Home may call before its launch is answered. Its calls wait
+    // for the record below, also when it runs since an earlier sign-in.
+    #[cfg(unix)]
+    let _launching = if super::super::home_door::own_app(&target_summary.target).is_some() {
+        let home = state.data_dir.clone();
+        tokio::task::spawn_blocking(move || super::super::home_door::retire_ended(&home))
+            .await
+            .map_err(|error| gateway_internal_error(error.into()))?;
+        Some(super::super::home_door::launching(&state.data_dir))
+    } else {
+        None
+    };
     let launch = if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, input, true).await
+        launch_runtime_home_target(&state.data_dir, target, &context, input, true, early).await
     } else {
         launch_runtime_backed_home_target(
             &state.data_dir,
@@ -381,6 +420,7 @@ async fn launch_home_app(
             &context,
             input,
             active_cid.as_deref(),
+            early,
         )
         .await
         .map_err(home_package_error)?
@@ -391,6 +431,34 @@ async fn launch_home_app(
     {
         let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
         return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
+    // Only the app of Home's release has this name in Home's own folder, and the
+    // launch has just checked those files. An app with the name from anywhere
+    // else gets no record, and so neither contacts nor what a person shares.
+    #[cfg(unix)]
+    if let Some(id) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "launched" && active_cid.is_none() && !local_frame)
+        .and_then(|outcome| outcome.capsule_id.as_deref())
+    {
+        super::super::home_door::record_own_launch(
+            &state.data_dir,
+            id,
+            &target_summary.target,
+            &context,
+        );
+    }
+    // Home's page names an app by this opening when a person presses a button.
+    #[cfg(unix)]
+    if let Some(id) = launch
+        .as_ref()
+        .filter(|outcome| {
+            outcome.status == "launched"
+                && target_summary.target == super::super::opened_archives::ARCHIVE_APP
+        })
+        .and_then(|outcome| outcome.capsule_id.as_deref())
+    {
+        super::super::home_door::with_archives(&state.data_dir, |archives| archives.runs_as(id));
     }
     let executable_actor = target_summary
         .viewer
@@ -425,10 +493,14 @@ async fn launch_home_app(
             )
         })?
     };
+    let opening = launch
+        .as_ref()
+        .filter(|_| target_summary.attach_kind == "component")
+        .and_then(|summary| summary.capsule_id.clone());
     let capsule_id = launch.as_ref().and_then(|summary| {
         let id = summary.capsule_id.as_ref()?;
-        let single =
-            target_summary.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single);
+        let single = target_summary.role == CapsuleRole::Shell
+            || target_summary.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single);
         if target_summary.attach_kind == "component"
             && (single || target_summary.target == "documents")
         {
@@ -457,6 +529,7 @@ async fn launch_home_app(
         launch_status: launch.as_ref().map(|summary| summary.status.clone()),
         launch_detail: launch.as_ref().and_then(|summary| summary.detail.clone()),
         capsule_id,
+        opening,
     }))
 }
 
@@ -607,10 +680,23 @@ pub(super) fn home_launch_targets(data_dir: &std::path::Path) -> Vec<HomeTargetS
     home_launch_targets_for_platform(data_dir, &crate::setup::detect_platform())
 }
 
+#[cfg(all(test, unix))]
+static LISTS_MADE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How often the whole list of launch targets was put together for this Home.
+/// One time may open an app's manifest more than once.
+#[cfg(all(test, unix))]
+pub(super) fn launch_lists_made(data_dir: &std::path::Path) -> usize {
+    let reads = LISTS_MADE.lock().unwrap();
+    reads.iter().filter(|home| *home == data_dir).count()
+}
+
 fn home_launch_targets_for_platform(
     data_dir: &std::path::Path,
     platform: &str,
 ) -> Vec<HomeTargetSummary> {
+    #[cfg(all(test, unix))]
+    LISTS_MADE.lock().unwrap().push(data_dir.to_path_buf());
     let mut targets = home_browser_targets(data_dir, false, platform);
     targets.extend(home_viewer_targets(data_dir));
     targets.sort_by(|left, right| left.title.cmp(&right.title));
@@ -702,14 +788,15 @@ fn home_viewer_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
 }
 
 /// Targets Home shows in its launcher and on its desktop. Wallet connectors
-/// open from Wallet and Archive opens archives from Library, so both stay
-/// launchable but are not listed.
+/// open from Wallet, Archive opens archives from Library, and Sharing opens
+/// from System, so they stay launchable but are not listed.
 pub(super) fn is_home_visible_target(name: &str) -> bool {
     !matches!(
         name,
         WALLET_METAMASK_CAPSULE_ID
             | WALLET_UNISAT_CAPSULE_ID
             | WALLET_WALLETCONNECT_CAPSULE_ID
+            | SHARING_APP
             | "archive-manager"
             | "home-agent"
     )
@@ -784,12 +871,51 @@ pub(super) enum HomeLaunchInput<'a> {
     Selector(LaunchSelector),
 }
 
+/// Library names the archive to open. When it is this person's, Home notes
+/// that they opened it, which is what lets Archive ask about it.
+#[cfg(unix)]
+async fn open_archive(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    query: &mut BTreeMap<String, String>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    use super::super::{home_door::with_archives, opened_archives};
+    let refuse = |code, why: &str| Err((code, Json(serde_json::json!({ "error": why }))));
+    // The name and the kind of the file are Library's. Home looks them up.
+    for told in ["name", "mime", "contentCid", "archiveSupport"] {
+        query.remove(told);
+    }
+    let object = query.remove("objectUri");
+    let named = [query.remove("uri"), object];
+    let Some(uri) = named.into_iter().flatten().find(|uri| !uri.is_empty()) else {
+        return Ok(());
+    };
+    if !opened_archives::may_be_opened(&uri) {
+        return refuse(StatusCode::BAD_REQUEST, "This archive cannot be opened.");
+    }
+    let Some(registry) = state.provider_registry.as_ref() else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "Library is not available.");
+    };
+    if let Err(refusal) = opened_archives::is_theirs(&state.data_dir, registry, context, &uri).await
+    {
+        let why = refusal["message"].as_str().unwrap_or_default();
+        return refuse(StatusCode::BAD_REQUEST, why);
+    }
+    if with_archives(&state.data_dir, |archives| archives.open(context, &uri)).is_none() {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "Archive is not available.");
+    }
+    query.insert("archive".into(), uri);
+    Ok(())
+}
+
 /// The one query key a component app may carry besides `home_origin`.
 fn component_selector_key(target: &str) -> Option<&'static str> {
     match target {
         "people" => Some("did"),
         "chat-room" => Some("conversation_id"),
         "inbox" => Some("notification_id"),
+        SHARING_APP => Some("view"),
+        "archive-manager" => Some("archive"),
         _ => None,
     }
 }
@@ -801,6 +927,10 @@ fn component_input(
     query: &mut BTreeMap<String, String>,
 ) -> Option<HomeLaunchInput<'static>> {
     query.remove("home_origin");
+    if target == SHARING_APP && query.is_empty() {
+        // Sharing shows nothing until it knows which page was opened.
+        query.insert("view".into(), "mine".into());
+    }
     if query.is_empty() {
         return Some(HomeLaunchInput::Document(None));
     }
@@ -841,6 +971,7 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
     active_cid: Option<&str>,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Some(cid) = active_cid {
         let result = async {
@@ -848,6 +979,16 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
             let grant =
                 issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
             let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            // Home remembers who opened the app: its messages are for that person.
+            #[cfg(unix)]
+            let _launching = super::super::home_door::launching(data_dir);
+            let opened = |outcome: GatewayRuntimeLaunchOutcome| {
+                #[cfg(unix)]
+                if let ("launched", Some(id)) = (outcome.status.as_str(), &outcome.capsule_id) {
+                    super::super::home_door::record_launch(data_dir, id, cid, context);
+                }
+                outcome
+            };
             #[cfg(all(test, unix))]
             if let Ok((app, token)) = crate::bundle_start_tests::APP_RUNTIME.try_with(Clone::clone)
             {
@@ -855,18 +996,25 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
                 let json = request.to_string();
                 let (status, body) =
                     http(&app, &token, "POST", "/api/capsules", None, Some(&json)).await;
-                return runtime_launch_response(status, &body);
+                return runtime_launch_response(status, &body).map(opened);
             }
             crate::runtime_control::ensure_runtime_for_home(data_dir).await?;
-            send_runtime_capsule_launch(data_dir, request).await
+            send_runtime_capsule_launch(data_dir, request)
+                .await
+                .map(opened)
         }
         .await;
         return Ok(Some(result.unwrap_or_else(|error| {
             tracing::warn!(app = target, %error, "Runtime could not start the installed app");
+            // Home's page has its own words for a refused pass.
+            let pass = crate::access_gate::AccessDenial::from_code(&error.to_string());
             GatewayRuntimeLaunchOutcome {
                 status: "failed".into(),
                 capsule_id: None,
-                detail: Some("Runtime could not start this app.".into()),
+                detail: Some(
+                    pass.map_or("Runtime could not start this app.", |it| it.code())
+                        .into(),
+                ),
             }
         })));
     }
@@ -880,7 +1028,7 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
             detail: Some(format!("{err:#}")),
         }));
     }
-    Ok(launch_runtime_home_target(data_dir, target, context, input, false).await)
+    Ok(launch_runtime_home_target(data_dir, target, context, input, false, early).await)
 }
 
 async fn launch_runtime_home_target<'a>(
@@ -889,6 +1037,7 @@ async fn launch_runtime_home_target<'a>(
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
     local_frame: bool,
+    early: Option<crate::binaries::EarlyAdmission>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -947,7 +1096,7 @@ async fn launch_runtime_home_target<'a>(
         };
 
     let started = std::time::Instant::now();
-    if let Err(err) = crate::runtime_control::ensure_runtime_for_home(data_dir).await {
+    if let Err(err) = crate::runtime_control::ensure_runtime_for_home_after(data_dir, early).await {
         tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = ?err, "Home Runtime startup failed");
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
@@ -1183,9 +1332,6 @@ async fn post_runtime_capsule(
     if !status.is_success() {
         tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, %status, "Runtime refused Home launch");
         let text = response.text().await.unwrap_or_default();
-        if let Some(code) = crate::access_gate::AccessDenial::code_of(&text) {
-            anyhow::bail!(code);
-        }
         return runtime_launch_response(status, &text);
     }
     // A reply cut off after dispatch leaves the outcome open, like a lost one.
@@ -1225,6 +1371,9 @@ fn runtime_launch_response(
         }
     }
     if !status.is_success() {
+        if let Some(code) = crate::access_gate::AccessDenial::code_of(text) {
+            anyhow::bail!(code);
+        }
         anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
     }
     Ok(launched(serde_json::from_str(text)?))
@@ -1717,6 +1866,21 @@ pub(super) async fn ensure_home_target_package(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
 
+    // The app Runtime starts only an app that is in this Home's list of installed
+    // folders. After an update the repair may still have to write it there. An app
+    // that is in the list opens meanwhile.
+    #[cfg(unix)]
+    if crate::update_controller::signed_archive_repair_pending(data_dir) {
+        let data = data_dir.to_owned();
+        let name = target.to_owned();
+        let unlisted = blocking_capsule_inventory(move || {
+            let folder = resolve_capsule_dir(&data, &name)?;
+            crate::setup::unlisted_app(&data, &folder)
+        });
+        if unlisted.await.is_some() {
+            crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
+        }
+    }
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
         crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
@@ -2048,7 +2212,7 @@ pub(super) fn app_shell_title(name: &str) -> String {
         MARKETPLACE_CAPSULE_ID => "Marketplace".to_string(),
         PEOPLE_CAPSULE_ID => "People".to_string(),
         INBOX_CAPSULE_ID => "Inbox".to_string(),
-        SERVICES_CAPSULE_ID => "Services".to_string(),
+        SHARING_APP => "Sharing".to_string(),
         SYSTEM_CAPSULE_ID => "System".to_string(),
         BROWSER_CAPSULE_ID => "Browser".to_string(),
         WALLET_CAPSULE_ID => "Wallet".to_string(),
@@ -2070,7 +2234,7 @@ fn app_shell_description(name: &str, manifest_description: Option<String>) -> St
         }
         PEOPLE_CAPSULE_ID => "Manage people and local discovery.".to_string(),
         INBOX_CAPSULE_ID => "Review messages, requests, and approvals.".to_string(),
-        SERVICES_CAPSULE_ID => "Manage Browser Exit Node sharing and subscriptions.".to_string(),
+        SHARING_APP => "See and change what you share with your contacts.".to_string(),
         SYSTEM_CAPSULE_ID => "Manage passkeys, appearance, and Home settings.".to_string(),
         BROWSER_CAPSULE_ID => "Browse websites from this device.".to_string(),
         WALLET_CAPSULE_ID => {
@@ -2356,7 +2520,7 @@ pub(super) fn home_service_offers_for_people_contact(
         display_name: format!("{}'s Browser Engine", contact.display_name),
         provider_uri: Some("elastos://browser-engine/*".to_string()),
         provider_label: "Remote Engine".to_string(),
-        policy_summary: "Ask this person to run Browser pages with a profile stored on their Runtime. They must share their Browser Engine in Services and approve in Inbox before Browser can use it. Your Runtime keeps control of the page and its selected Exit. Existing profiles require an approved transfer.".to_string(),
+        policy_summary: "Ask this person to run Browser pages with a profile stored on their Runtime. They must share their Browser Engine in System > Sharing and approve in Inbox before Browser can use it. Your Runtime keeps control of the page and its selected Exit. Existing profiles require an approved transfer.".to_string(),
         status: "requestable".to_string(), enabled: false, grant_required: true,
         grant_scope: crate::carrier::browser_engine_binding::EXECUTION_SCOPE.to_string(),
         capsule_contract: "browser -> Runtime service grant -> owner-bound Engine page".to_string(),
@@ -3013,7 +3177,10 @@ pub async fn record_home_revocations(
     enforce_home_revocations(data_dir).await
 }
 
-async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
+/// Every Runtime of this Home stops what is withdrawn and what comes from a
+/// publisher whom it does not trust any more.
+pub(super) async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
+    crate::connection_module::stop_if_revoked(data_dir).await;
     stop_on_every_runtime(data_dir, HomeStop::Revoked).await
 }
 
@@ -3491,6 +3658,7 @@ mod tests {
                     &person.ctx,
                     None,
                     Some("test-cid"),
+                    None,
                 ),
             )
             .await
@@ -3825,10 +3993,16 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .unwrap();
         assert!(manifest.has_pinned_requirements());
-        let refusal =
-            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
-                .await
-                .expect_err("Home must check the pinned dependency before starting Runtime");
+        let refusal = launch_runtime_backed_home_target(
+            data_dir,
+            "pinned-fixture",
+            &context,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("Home must check the pinned dependency before starting Runtime");
         assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
         let reason = format!("{refusal:#}");
         assert!(
@@ -3938,10 +4112,11 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let outcome =
+            launch_runtime_backed_home_target(data_dir, "shell", &context, None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(outcome.status, "failed");
         assert!(outcome.capsule_id.is_none());
         assert!(outcome
@@ -4128,6 +4303,20 @@ mod tests {
             component_input("inbox", &mut inbox),
             Some(HomeLaunchInput::Selector(LaunchSelector::NotificationId(id))) if id == "contact:42"
         ));
+        for (asked, page) in [
+            (None, "mine"),
+            (Some("mine"), "mine"),
+            (Some("people"), "people"),
+        ] {
+            let mut sharing = BTreeMap::from([origin.clone()]);
+            sharing.extend(asked.map(|view| ("view".into(), view.into())));
+            assert!(matches!(
+                component_input("services", &mut sharing),
+                Some(HomeLaunchInput::Selector(LaunchSelector::View(view))) if view == page
+            ));
+        }
+        let mut other_page = BTreeMap::from([("view".into(), "all".into())]);
+        assert!(component_input("services", &mut other_page).is_none());
         let mut wrong_app = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
         assert!(component_input("people", &mut wrong_app).is_none());
         let mut invalid = BTreeMap::from([("did".into(), "did:key:invalid".into())]);
@@ -4240,6 +4429,148 @@ mod tests {
         let ended = wait_v2_status(&runtime, &ids[0], false).await;
         let report = ended.cause.unwrap();
         assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
+    }
+
+    /// Home notes an opened archive only for the person whose Library has it.
+    /// What Library says about the file beside its address does not count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_notes_an_opened_archive_only_for_the_person_who_has_it() {
+        use crate::api::opened_archives::tests::home;
+        let (_temp, reader, uri) = home().await;
+        let mut state = crate::api::gateway::gateway_tests::test_state(&reader.dir);
+        state.provider_registry = Some(reader.registry.clone());
+        let open = async |uri: &str| {
+            let told = [
+                "objectUri",
+                "uri",
+                "name",
+                "mime",
+                "contentCid",
+                "archiveSupport",
+            ];
+            let mut query = BTreeMap::from(told.map(|key| (key.to_string(), uri.to_string())));
+            let opened = open_archive(&state, &reader.context, &mut query).await;
+            opened.map(|()| query).map_err(|(code, _)| code)
+        };
+        let asks = async |uri: &str| {
+            let told = reader.ask(uri, "archive_entries", serde_json::json!({}));
+            told.await["status"] == "ok"
+        };
+        let root = crate::auth::principal_localhost_root(reader.context.principal_id());
+        let others = uri.replace(&root, "localhost://Users/somebody-else");
+        assert_ne!(others, uri);
+        for refused in [
+            others.as_str(),
+            &uri.replace("Trip", "Gone"),
+            &uri.replace("Trip.zip", "../Trip.zip"),
+            "https://example.org/Trip.zip",
+        ] {
+            assert_eq!(
+                open(refused).await,
+                Err(StatusCode::BAD_REQUEST),
+                "{refused}"
+            );
+            assert!(!asks(refused).await, "{refused}");
+        }
+        assert!(!asks(&uri).await, "nobody opened it yet");
+        let archive = BTreeMap::from([("archive".to_string(), uri.clone())]);
+        assert_eq!(open(&uri).await, Ok(archive));
+        assert!(asks(&uri).await);
+        let mut nothing = BTreeMap::new();
+        open_archive(&state, &reader.context, &mut nothing)
+            .await
+            .unwrap();
+        assert!(nothing.is_empty());
+    }
+
+    /// The shipped Archive, from the launch with the opened file to the copied
+    /// one: it asks Home through its bridge, and Home answers for that file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_shipped_archive_shows_and_copies_out_what_its_person_opened() {
+        use crate::api::opened_archives::tests::{home, EXTRACTED};
+        use crate::api::routes::launch_capsule;
+        use elastos_compute::providers::bus2_ui::Frame;
+        use elastos_runtime::primitives::audit::AuditLog;
+        let (_temp, reader, uri) = home().await;
+        let data = reader.dir.as_path();
+        let registry = reader.registry.clone();
+        let (runtime, folder) = crate::runtime::tests::archive_runtime(data, registry).await;
+        let runtime = Arc::new(runtime);
+        let launch = async |uri: Option<&str>| {
+            let mut query = BTreeMap::new();
+            if let Some(uri) = uri {
+                reader.open(uri);
+                query.insert("archive".to_string(), uri.to_string());
+            }
+            let input = component_input("archive-manager", &mut query).unwrap();
+            let send = |request| async {
+                let Json(reply) = launch_capsule(
+                    Extension(runtime.clone()),
+                    Extension(Arc::new(AuditLog::new())),
+                    Extension(Some(data.to_owned())),
+                    None,
+                    Json(serde_json::from_value(request)?),
+                )
+                .await
+                .map_err(|(_, why)| anyhow::anyhow!(why))?;
+                Ok(launched(serde_json::from_value(serde_json::json!(reply))?))
+            };
+            let app = "archive-manager";
+            let opened = launch_runtime_capsule(data, &folder, app, &reader.context, input, send);
+            opened.await.unwrap().capsule_id.unwrap()
+        };
+        let person = Some(reader.context.principal_id());
+        let guests = runtime.component_guests().unwrap();
+        let sees = async |app: &str, words: &str| -> Frame {
+            let mut shown = String::new();
+            for _ in 0..600 {
+                if let Some(frame) = guests.read_v2_frame(person, app).await {
+                    shown = format!("{:?}", frame.nodes);
+                    if shown.contains(words) {
+                        return frame;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("Archive never showed {words}: {shown}");
+        };
+        let app = launch(None).await;
+        sees(&app, "No archive is open").await;
+        assert_eq!(launch(Some(&uri)).await, app, "one Archive for one person");
+        let list = sees(&app, "3 items in this archive. 1 item blocked.").await;
+        assert!(!format!("{:?}", list.nodes).contains("localhost://"));
+
+        // By name, "day one/a.txt" is the last of the three.
+        let pick = serde_json::json!("3");
+        guests
+            .change_v2_frame(person, &app, list.revision, "archive.item", &pick)
+            .await
+            .unwrap();
+        let look = sees(&app, "\"one\"").await;
+        guests
+            .press_v2_frame(person, &app, look.revision, "archive.back")
+            .await
+            .unwrap();
+        // The app has the press, and Home no confirmation of this person.
+        let list = sees(&app, "Extract everything").await;
+        guests
+            .press_v2_frame(person, &app, list.revision, "archive.extract")
+            .await
+            .unwrap();
+        let list = sees(&app, "Home has no confirmation from you.").await;
+        reader.confirm();
+        guests
+            .press_v2_frame(person, &app, list.revision, "archive.extract")
+            .await
+            .unwrap();
+        sees(&app, "2 items copied to the folder of this archive.").await;
+        assert_eq!(
+            reader.text(&uri.replace("Trip.zip", EXTRACTED)).await,
+            "one"
+        );
+        runtime.stop_capsule_by_id(&app).await.unwrap();
     }
 
     #[cfg(unix)]

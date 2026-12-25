@@ -1,12 +1,12 @@
 import { sharedFileMarkup, sharedFileName } from "./shared-file.js?v=shared-size-20261122";
 import {
-  archiveLibraryObjectPayload,
   canPublishObject,
   escapeHtml,
   hasCapability,
   inTrash,
   isBlockedObject,
   isDirectory,
+  isLink,
   isProtectedContent,
   isSharingBroken,
   isRuntimeCustodyProtectable,
@@ -19,11 +19,11 @@ import {
   pathCrumbs,
   publishedLink,
   viewerOptions,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
 import { createLibraryRuntime } from "./api.js?v=library-20261028a";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
-import { createLibraryActions } from "./actions.js?v=library-20261029b";
-import { createLibraryDialog } from "./dialog.js?v=download-progress-20261112";
+import { createLibraryActions } from "./actions.js?v=home-sixth-1";
+import { createLibraryDialog } from "./dialog.js?v=home-sixth-1";
 import { createLibraryEditor } from "./editor.js";
 import { bindLibraryEvents } from "./events.js";
 import { createLibraryMenu } from "./menu.js";
@@ -225,6 +225,7 @@ import {
       showError,
     });
     const {
+      askSameName,
       bindDialogEvents,
       confirmDestructive,
       confirmPublish,
@@ -330,6 +331,7 @@ import {
       unpublishSelectedObjects,
       uploadFiles,
     } = createLibraryActions({
+      askSameName,
       clearSelection,
       closeSelf,
       confirmDestructive,
@@ -373,22 +375,6 @@ import {
         state.mode === "attach" &&
         (state.returnTarget === "chat-room" || state.returnTarget === "browser")
       );
-    }
-
-    function isArchiveOpenMode() {
-      return state.mode === "archive-open" && state.returnTarget === "archive-manager";
-    }
-
-    function isArchiveCreateMode() {
-      return state.mode === "archive-create" && state.returnTarget === "archive-manager";
-    }
-
-    function isArchivePickerMode() {
-      return isArchiveOpenMode() || isArchiveCreateMode();
-    }
-
-    function isPickerActionMode() {
-      return isAttachMode() || isArchivePickerMode();
     }
 
     function setStatus(text) {
@@ -454,10 +440,6 @@ import {
     }
 
     function setFolderStatus(text) {
-      if (isArchivePickerMode()) {
-        setStatus("");
-        return;
-      }
       if (isAttachMode()) {
         setStatus(attachStatusText());
         return;
@@ -478,7 +460,7 @@ import {
     }
 
     function syncToolbarChrome() {
-      const pickerMode = isPickerActionMode();
+      const pickerMode = isAttachMode();
       const readOnly = currentFolderReadOnly();
       elements.pickerActionButton.classList.toggle("hidden", !pickerMode);
       // New and Upload live in the "…" menu (New ▸ Folder, Upload Here) like Sort and Refresh.
@@ -498,16 +480,6 @@ import {
           state.returnTarget === "browser" ? "Select for Browser" : "Attach to Chat";
         setStatus(attachStatusText());
         elements.uploadButton.textContent = "Upload";
-        return;
-      }
-      if (isArchiveOpenMode()) {
-        elements.pickerActionButton.textContent = "Open in Archive";
-        setStatus("");
-        return;
-      }
-      if (isArchiveCreateMode()) {
-        elements.pickerActionButton.textContent = "Create ZIP";
-        setStatus("");
         return;
       }
       setStatus("Ready.");
@@ -631,62 +603,6 @@ import {
         return;
       }
       await openObject(selection[0]);
-    }
-
-    async function completeArchivePicker() {
-      if (isArchiveOpenMode()) {
-        const selection = selectedObjects();
-        if (selection.length !== 1) {
-          setStatus("Select one archive to open.");
-          return;
-        }
-        await openObject(selection[0]);
-        return;
-      }
-      if (!isArchiveCreateMode()) return;
-      const objects = archiveCreateSelection();
-      if (!objects.length) {
-        setStatus("Select one compressible item, or several same-folder items.");
-        return;
-      }
-      setStatus(objects.length === 1 ? `Creating ${objects[0].name}.zip...` : `Creating ZIP from ${objects.length} items...`);
-      const response = objects.length === 1
-        ? await providerApi("compress_archive", { uri: objects[0].uri, if_revision: objects[0].revision })
-        : await providerApi("compress_archive", { uris: objects.map((object) => object.uri) });
-      const archiveObject = response?.object;
-      await loadCurrentFolder();
-      if (archiveObject && await deliverArchiveToArchive(archiveObject)) {
-        setStatus(`Created ${archiveObject.name || "archive"} and opened it in Archive.`);
-        return;
-      }
-      setStatus("ZIP created. Select it and press Open in Archive.");
-    }
-
-    async function deliverArchiveToArchive(object) {
-      const payload = {
-        type: "archive:open-library-object",
-        object: archiveLibraryObjectPayload(object),
-      };
-      if (await deliverToTarget("archive-manager", payload)) {
-        closeSelf();
-        return true;
-      }
-      return false;
-    }
-
-    function archiveCreateSelection() {
-      const objects = selectedObjects();
-      const compressible = objects.filter((object) => (
-        object &&
-        !isBlockedObject(object) &&
-        !inTrash(object) &&
-        !isWebSpaceUri(object.uri) &&
-        hasCapability(object, "compress_archive")
-      ));
-      if (compressible.length !== objects.length || !compressible.length) return [];
-      if (compressible.length === 1) return compressible;
-      const parent = parentUri(compressible[0].uri);
-      return compressible.every((object) => parentUri(object.uri) === parent) ? compressible : [];
     }
 
     async function loadRoots() {
@@ -1030,7 +946,7 @@ import {
         if (!inTrash(object)) {
           actions.push(menuAction("Open in New Window", () => openTarget("library", { uri: object.uri })));
         }
-      } else {
+      } else if (!isLink(object)) {
         actions.push(menuAction(
           isAttachMode()
             ? (state.returnTarget === "browser" ? "Select for Browser" : "Attach to Chat")
@@ -1244,8 +1160,7 @@ import {
 
     function bindEvents() {
       elements.pickerActionButton.addEventListener("click", () => {
-        const action = isAttachMode() ? completeAttachPicker : completeArchivePicker;
-        action().catch(showError);
+        completeAttachPicker().catch(showError);
       });
       elements.searchToggleButton.addEventListener("click", () => {
         toggleSearch();

@@ -2,12 +2,13 @@
 """CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
 
 create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
-second round after a change. path-11 runs the same steps beside an installed Home, and also opens the preview in a real
-browser. On its own, with one program and the app worker that belongs to it in the same folder:
+second round after a change. path-11 runs the same steps beside an installed Home and on a clean machine, and also opens
+the preview in a real browser. On its own, with one program in the same folder as the app worker
+and the bundle-cid that belong to it:
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
-It copies both to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it was tried and works.
+It installs them as a signed release in an empty folder with its own HOME, and exits 1 unless all of it was tried and works.
 The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
 """
 import base64
@@ -28,6 +29,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from v3home import Home, browser_node
+
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
 
@@ -44,13 +47,16 @@ def one_line(text):
 
 
 class Program:
-    """The installed `elastos`, run as a developer runs it."""
+    """The installed `elastos`, run as a developer runs it; with a `machine` (clean_machine.py), run in that."""
 
-    def __init__(self, elastos, env, used=lambda what: None):
-        self.elastos, self.env, self.used = str(elastos), env, used
+    def __init__(self, elastos, env, used=lambda what: None, machine=None):
+        self.elastos, self.env, self.used, self.machine = str(elastos), env, used, machine
+
+    def words(self, *args, preview=False):
+        return [*(self.machine.before(preview) if self.machine else ()), self.elastos, *map(str, args)]
 
     def command(self, project, *args, env=None, stdin=""):
-        done = subprocess.run([self.elastos, *map(str, args)], cwd=project, env=dict(self.env, **(env or {})),
+        done = subprocess.run(self.words(*args), cwd=project, env=dict(self.env, **(env or {})),
                               input=stdin, capture_output=True, text=True, errors="replace", timeout=LIMIT)
         self.used(" ".join(map(str, args[:2])))
         assert done.returncode >= 0 and "panicked at" not in done.stderr, f"{args[:2]} crashed: {one_line(done.stderr)}"
@@ -69,8 +75,9 @@ class Preview:
         self.program = program
         self.tmp = tmp or Path(tempfile.mkdtemp(prefix="preview-", dir=project.parent))
         with (self.tmp.parent / f"{self.tmp.name}.log").open("wb") as errors:
-            self.process = subprocess.Popen([program.elastos, "capsule", "dev", "--no-open", "--json"], cwd=project,
-                                            env=dict(program.env, TMPDIR=str(self.tmp)), stdin=subprocess.DEVNULL,
+            notes = program.machine.notes() if program.machine else {}
+            self.process = subprocess.Popen(program.words("capsule", "dev", "--no-open", "--json", preview=True), cwd=project,
+                                            env=dict(program.env, TMPDIR=str(self.tmp), **notes), stdin=subprocess.DEVNULL,
                                             stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
         try:
             ready, _, _ = select.select([self.process.stdout], [], [], LIMIT)
@@ -191,24 +198,16 @@ def preview(program, project, data, built, signed):
 
 def in_browser(program, project, signed, script):
     """A real browser opens the preview's page, presses the button and sends a text, at desktop and phone size.
-    False when no browser for tests starts here. The script finds one as every product smoke does: first
-    ELASTOS_PLAYWRIGHT_MODULE, then what scripts/test-behaviour.sh installs. After that the lab's own copy is tried."""
+    False when no browser for tests starts here. run.py finds the node and the browser library."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
-    node = shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin")
+    node = browser_node()
     if not node:
         return False
     env = dict(os.environ, HOME=str(real))  # where the browser is; the program keeps the empty HOME
-    lab = real / ".local/pw/node_modules/playwright-core/index.js"
-    tries = [env]
-    if "ELASTOS_PLAYWRIGHT_MODULE" not in env and lab.is_file():
-        tries.append(dict(env, ELASTOS_PLAYWRIGHT_MODULE=str(lab)))
     with Preview(program, project) as shown:
-        for env in tries:
-            done = subprocess.run([node, str(script), shown.url, signed["cid"]], env=env, capture_output=True, text=True,
-                                  timeout=LIMIT)
-            if "BROWSER DID NOT START" not in done.stderr:
-                break
-        else:
+        done = subprocess.run([node, str(script), shown.url, signed["cid"]], env=env, capture_output=True, text=True,
+                              timeout=LIMIT)
+        if "BROWSER DID NOT START" in done.stderr:
             return False
         assert done.returncode == 0, f"the preview's page in a browser: {one_line(done.stderr)}"
         assert done.stdout.count("PASS desktop") == done.stdout.count("PASS phone") == 1, one_line(done.stdout)
@@ -317,54 +316,73 @@ def offline():
     return os.environ.get("CARGO_NET_OFFLINE") == "true"
 
 
-def with_new_developer(source, journey):
-    """Run journey(program, folder, data) with one program and its app worker, an empty HOME and no checkout. The
-    seconds it took."""
+def whole(program, folder, data, look=lambda project, signed: None):
+    """Every step of a developer, from no project to a second version. `look(project, signed)` is one more look at the preview."""
+    project = folder / "demo-app"
+    program.run(folder, "capsule", "init", "demo-app")
+    built = json.loads(program.run(project, "capsule", "build", "--json"))
+    check_build(program, project, built)
+    signed = json.loads(program.run(project, "capsule", "sign", "--json"))
+    preview(program, project, data, built, signed)
+    look(project, signed)
+    refusals(program, project, folder / "someone-else")
+    crash(program, project)
+    change(program, project)
+    assert record_refusal(program, project, data), "this program puts no record inside an app"
+
+
+def with_new_developer(journey, place=None, clean=None, used=lambda digest, what: None):
+    """Run journey(program, folder, data) with the release of V3_BIN as its installer leaves it, an empty HOME beside that,
+    and no checkout. The seconds it took, the installing included; no Home is started. `clean(folder)` gives (a clean
+    machine, its environment); without it nothing hides this computer."""
     began = time.monotonic()
-    folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-")).resolve()
-    home, elastos = folder / "home", folder / "elastos"
-    home.mkdir()
-    shutil.copy2(source, elastos)
-    real = Path.home()
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN") if key in os.environ}
-    # An empty crate cache, as on a new computer, unless this machine may not download.
-    env.update(HOME=str(home), RUSTUP_AUTO_INSTALL="0", RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
-               CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline() else str(folder / "cargo"))
-    data = home / ("Library/Application Support" if sys.platform == "darwin" else ".local/share") / "elastos"
-    worker = source.with_name("elastos-component-worker")
-    assert worker.is_file(), f"a preview runs its app in {worker.name}, and that is not beside {source.name}"
-    (data / "bin").mkdir(parents=True)
-    shutil.copy2(worker, data / "bin" / worker.name)
+    folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-", dir=place)).resolve()
+    crates, installed = folder / "cargo", Home(folder / "home")
     try:
-        journey(Program(elastos, env), folder, data)
+        installed.install()
+        if clean:
+            machine, env = clean(folder)
+            assert not crates.exists() and "CARGO_NET_OFFLINE" not in env, "the clean machine has crates, or may not fetch any"
+        else:
+            machine, real = None, Path.home()
+            env = {key: os.environ[key] for key in ("PATH", "LANG", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN") if key in os.environ}
+            # An empty crate cache, as on a new computer, unless this machine may not download.
+            env.update(HOME=str(installed.folder), RUSTUP_AUTO_INSTALL="0",
+                       RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
+                       CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline() else str(crates))
+        worker = installed.data / "bin/elastos-component-worker"
+        assert worker.is_file(), f"a preview runs its app in {worker.name}, and that is not in the release"
+        journey(Program(installed.elastos, env, lambda what: used(installed.installed(), what), machine), folder, installed.data)
         took = time.monotonic() - began
         assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
+        if machine:
+            assert list(crates.glob("registry/cache/*/*.crate")), "no crate was fetched, so they came from somewhere else"
+            machine.judge(folder / "demo-app/dist/bundle/capsule.json")
         return took
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def main(source):
+def on_its_own(journey):
+    """For a script that is started by hand or by CI with the path of a program."""
+    if len(sys.argv) != 2:
+        raise SystemExit(sys.modules["__main__"].__doc__)
+    source, safe = Path(sys.argv[1]).resolve(strict=True), Path.home() / ".cache/elastos-v3-acceptance"
+    for name in ("elastos-component-worker", "bundle-cid"):
+        if not source.with_name(name).is_file():
+            raise SystemExit(f"{name} is not beside {source}; the test release needs both")
+    os.umask(0o077)  # as the shared runner; Home refuses a release that others can write
+    safe.mkdir(mode=0o700, parents=True, exist_ok=True)  # the signer refuses a folder that others can write above
+    os.environ.update(V3_BIN=str(source.parent), V3_SAFE=str(safe))
+    return with_new_developer(journey)
 
-    def journey(program, folder, data):
-        project = folder / "demo-app"
-        program.run(folder, "capsule", "init", "demo-app")
-        built = json.loads(program.run(project, "capsule", "build", "--json"))
-        check_build(program, project, built)
-        signed = json.loads(program.run(project, "capsule", "sign", "--json"))
-        preview(program, project, data, built, signed)
-        refusals(program, project, folder / "someone-else")
-        crash(program, project)
-        change(program, project)
-        assert record_refusal(program, project, data), "this program puts no record inside an app"
 
-    took = with_new_developer(source, journey)
+def main():
+    took = on_its_own(whole)
     where = f"on {os.uname().sysname} {os.uname().machine}, " + (
         "with the crates of this machine" if offline() else "from an empty crate cache")
     print(f"app journey PASS in {took:.0f} s {where}: create, build, sign, preview, use, change, stop, and every refusal")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
-    main(Path(sys.argv[1]).resolve(strict=True))
+    main()

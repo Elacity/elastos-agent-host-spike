@@ -122,6 +122,12 @@ exec(compile(sys.stdin.read(), "check", "exec"))' "$@"
         (scaffold / "src").mkdir(parents=True)
         lib = scaffold / "src/lib.rs"
         lib.write_text('"Starter"')
+
+        def library_of(version, digest="ab" * 32):
+            """What elastos writes beside the app library in a new project."""
+            (scaffold / "lib").mkdir(exist_ok=True)
+            (scaffold / "lib/VERSION").write_text(f"elastos {version}\n{digest}\nThe library of that version.\n")
+        library_of("1.0.0")
         crate = b"locked crate bytes"
         # A mirror's stale copy sorts first and must not be picked.
         (scaffold / "Cargo.lock").write_text(
@@ -349,11 +355,11 @@ else:
         # Change one real input at a time. Each must stop the check and say how to remake the receipt.
         edits = (
             ("starter_source_sha256", scaffold / "src/lib.rs", '"Starter"', '"Starter" '),
+            ("starter_source_sha256", scaffold / "lib/VERSION", "of that", "of a"),
             ("cargo_lock_sha256", scaffold / "Cargo.lock", "[[package]]", "# changed\n[[package]]"),
             ("builder_pin_sha256", pin, "{", "{ "),
             ("wasm_std_tree_sha256", pin, hashlib.sha256(library).hexdigest(), "ab" * 32),
             ("builder_image", pin, "11" * 32, "12" * 32),
-            ("elastos_version", self.root / "version", "1.0.0", "1.0.1"),
         )
         remake = "scripts/cc2-remake-macos-receipt.sh"
         for name, path, old, new in edits:
@@ -372,6 +378,25 @@ else:
                 named = [line.split(":")[0].strip() for line in result.stderr.splitlines() if ": receipt " in line]
                 self.assertEqual(named, [name] if path != pin or name == "builder_pin_sha256"
                                  else ["builder_pin_sha256", name])
+
+        # Another version writes its own name into the starter. That is one changed input, not two: a release compares
+        # its starter with a record that a development build made. A name of anybody else is refused at once.
+        (self.root / "version").write_text("elastos 1.0.1")
+        library_of("1.0.1", "cd" * 32)
+        result = against(other)
+        self.assertNotEqual(result.returncode, 0)
+        named = [line.split(":")[0].strip() for line in result.stderr.splitlines() if ": receipt " in line]
+        self.assertEqual(named, ["elastos_version"])
+        made = dict(other, elastos_version="elastos 1.0.1")
+        self.assertEqual(against(made).returncode, 0)
+        for version, digest in (("1.0.0", "ab" * 32), ("1.0.1", "short")):
+            library_of(version, digest)
+            result = against(made)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lib/VERSION names", result.stderr)
+            self.assertEqual(calls.read_text(), "")
+        (self.root / "version").write_text("elastos 1.0.0")
+        library_of("1.0.0")
 
         # Newer build code: a pull request passes with a clear warning, a release check fails.
         older = "the Mac half is older than the build code; remake it before a release"

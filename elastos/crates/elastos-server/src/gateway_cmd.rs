@@ -88,13 +88,38 @@ fn verify_principal_roots_ready_and_report(data_dir: &std::path::Path) -> anyhow
     Ok(())
 }
 
+/// A stop during the start also ends a restart that a repair had planned.
+fn stopped_while_starting() -> bool {
+    let stopped = crate::stop_request::stop_asked();
+    #[cfg(unix)]
+    if stopped {
+        crate::update_controller::home_shutdown_started(
+            tokio::signal::unix::SignalKind::terminate(),
+        );
+    }
+    stopped
+}
+
+/// The refusal of the start check in the words of `elastos security verify-audit`,
+/// when the audit record is what is wrong. It is refused either way.
+fn audit_refusal(data_dir: &std::path::Path, error: anyhow::Error) -> anyhow::Error {
+    #[cfg(unix)]
+    if let Some(refusal) = crate::auth::reads::start_refusal(data_dir) {
+        tracing::debug!("the start check refused the audit record: {error:#}");
+        return anyhow::anyhow!(refusal);
+    }
+    let _ = data_dir;
+    error
+}
+
 /// One read of a refused prepare, then both start checks. The server calls
 /// [`verify_auth_audit_after_prepare`] again because that entry also loads auth.
 pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(());
     }
-    crate::auth::verify_auth_audit_chain_ready(data_dir)?;
+    crate::auth::verify_auth_audit_chain_ready(data_dir)
+        .map_err(|error| audit_refusal(data_dir, error))?;
     verify_principal_roots_ready_and_report(data_dir)?;
     #[cfg(unix)]
     if cfg!(feature = "passphrase-unlock")
@@ -107,7 +132,8 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
     if !crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
-        crate::auth::verify_auth_audit_chain_ready(data_dir)?;
+        crate::auth::verify_auth_audit_chain_ready(data_dir)
+            .map_err(|error| audit_refusal(data_dir, error))?;
     }
     Ok(())
 }
@@ -189,17 +215,37 @@ where
         };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
-    let GatewayControlPlane {
+    let Some(GatewayControlPlane {
         provider_registry,
         approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
-    } = setup_control_plane().await?;
+    }) = crate::stop_request::setup_or_stop(setup_control_plane()).await?
+    else {
+        stopped_while_starting();
+        enclave::shutdown_host_enclaves(enclaves.as_ref());
+        return Ok(());
+    };
     #[cfg(all(debug_assertions, unix))]
     if crate::update_controller::cutover_object_probe_handled(&provider_registry).await? {
         return Ok(());
+    }
+    // Stopped during the setup: close what it opened, and open nothing more.
+    if stopped_while_starting() {
+        if let Some(runtime) = &approved_provider_runtime {
+            crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
+        }
+        let result = finish_gateway_result(
+            Ok(()),
+            &mut collaboration_service,
+            &mut carrier_service,
+            None,
+        )
+        .await;
+        enclave::shutdown_host_enclaves(enclaves.as_ref());
+        return result;
     }
     let _dev_receipt = record_dev_mode_loopback_carrier(&data_dir, carrier_service.as_ref()).await;
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
@@ -296,18 +342,29 @@ where
     let registry: setup::ComponentsManifest = serde_json::from_str(&components_data)?;
     let mut teardown = None;
 
-    let GatewayControlPlane {
+    let Some(GatewayControlPlane {
         provider_registry,
         approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
-    } = setup_control_plane().await?;
-    let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
+    }) = crate::stop_request::setup_or_stop(setup_control_plane()).await?
+    else {
+        stopped_while_starting();
+        enclave::shutdown_host_enclaves(enclaves.as_ref());
+        return Ok(());
+    };
+    let started = approved_provider_runtime
+        .as_ref()
+        .filter(|_| !stopped_while_starting());
+    let provider_updates = started.map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
     let run_result: anyhow::Result<()> = async {
+        if stopped_while_starting() {
+            return Ok(());
+        }
         // Only tunnel setup is replaced. All hosts run the teardown below.
         #[cfg(all(
             test,
@@ -1474,6 +1531,52 @@ for line in sys.stdin:
         .await;
     }
 
+    /// A stop that comes while Home is being set up ends Home in order: it is
+    /// never reported ready, and its enclaves are wiped.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[tokio::test]
+    async fn a_stop_during_the_start_ends_home_before_it_is_ready() {
+        if std::env::var_os("ELASTOS_STOP_IN_START_CHILD").is_some() {
+            for public in [false, true] {
+                gateway_shutdown_child(public).await;
+                let slot = default_data_dir().join("enclaves/stop-slot");
+                assert!(!slot.try_exists().unwrap(), "public {public}");
+                let report = std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap();
+                let ready = Path::new(&report).join("host-ready");
+                assert!(!ready.exists(), "public {public}");
+            }
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let name = "gateway_cmd::tests::a_stop_during_the_start_ends_home_before_it_is_ready";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("ELASTOS_STOP_IN_START_CHILD", "1")
+            .env("ELASTOS_ENCLAVE_REPORT", home.path())
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > end {
+                let _ = child.kill();
+                panic!("Home went on after the stop: {}", child.wait().unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(status.success(), "{status}");
+        assert!(home.path().join("enclave-activated").is_file());
+        assert!(home.path().join("control-plane").is_file());
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -1497,6 +1600,9 @@ for line in sys.stdin:
             || async {
                 let report = PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
                 std::fs::write(report.join("control-plane"), b"started")?;
+                if std::env::var_os("ELASTOS_STOP_IN_START_CHILD").is_some() {
+                    crate::stop_request::note_stop();
+                }
                 Ok(GatewayControlPlane {
                     provider_registry: Arc::new(provider::ProviderRegistry::new()),
                     approved_provider_runtime: None,

@@ -1441,11 +1441,12 @@ unchanged; a Library save over it, Empty Trash, or a new or reset background
 image in System → Appearance (for a damaged background image) can still
 replace or delete it.
 
-An interrupted upload over 512 KiB can leave a readable copy in Home's
-`Runtime/ObjectUploadSessions/<id>/payload.bin`. Library cannot resume that
-upload, and uploading the file again leaves the old copy. Home deletes it only
-when a later chunked upload starts more than 24 hours after the interrupted one
-last received data. To remove it sooner, stop Home and delete that `<id>` folder.
+While an upload over 512 KiB arrives, Home keeps its parts in
+`Runtime/ObjectUploadSessions/<id>/payload.bin`, sealed with a key that is only
+in Home's memory. An interrupted upload cannot be resumed. Home removes it when
+it locks, when it starts and, at a later chunked upload, 24 hours after it last
+received data. Older versions kept these parts readable. This version removes
+what they left when it starts.
 
 Cleanup holds the installation writer lock and verifies the signed installed
 release, exact Home process and generation, host ownership, health response,

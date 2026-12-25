@@ -864,7 +864,7 @@
     },
     "assistant": {
       "install_path": "capsules/assistant",
-      "description": "Chat with an AI model that runs on this Home",
+      "description": "Chat with an AI model you choose",
       "platforms": {
         "*": {
           "cid": "",
@@ -892,7 +892,7 @@
     },
     "services": {
       "install_path": "capsules/services",
-      "description": "Services capsule for runtime service offers and Browser Exit management",
+      "description": "Sharing Bus v2 component, which System opens to show and change what a person shares",
       "platforms": {
         "*": {
           "cid": "",
@@ -1182,7 +1182,7 @@
     },
     "archive-manager": {
       "install_path": "capsules/archive-manager",
-      "description": "Archive capsule for opening and creating ZIP archives from Library",
+      "description": "Archive Bus v2 component for looking into archives and copying files out",
       "platforms": {
         "*": {
           "cid": "",
@@ -1602,6 +1602,7 @@
         "home-gui",
         "home",
         "system",
+        "services",
         "people",
         "wallet-metamask",
         "wallet-unisat",

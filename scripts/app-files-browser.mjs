@@ -226,9 +226,26 @@ async function signOut(first, known, running) {
   // and then its page is pointed at the first one's. From there on it is Home's page that reads and draws.
   const own = (await open(app)).capsule_id;
   await second.page.locator(`#home-v2-frame[data-app="${own}"]`).getByText("Shared file", { exact: true }).waitFor(wait);
-  await second.page.locator("#home-v2-frame").evaluate((frame, id) => { frame.dataset.app = id; }, running);
+  const asked = second.page.waitForRequest((r) => {
+    const url = new URL(r.url());
+    return url.pathname === "/api/apps/home/frame" && url.searchParams.get("app") === running;
+  }, wait).catch((error) => error);
+  await second.page.locator("#home-v2-frame").evaluate((frame, id) => {
+    frame.dataset.app = id;
+    if (frame.dataset.opening) frame.dataset.opening = id; // the page reads the screen of this opening first
+  }, running);
+  const late = await asked;
+  assert(!(late instanceof Error), `the second window never asks for the first one's app: ${late.message}`);
   const picture = ({ page }) => page.locator('#home-v2-frame iframe[title="The picture you chose"]');
-  for (const window of [first, second]) await picture(window).waitFor({ state: "visible", ...wait });
+  for (const [which, window] of [["first", first], ["second", second]]) {
+    try {
+      await picture(window).waitFor({ state: "visible", ...wait });
+    } catch (error) {
+      const shown = await window.page.locator("#home-v2-frame").evaluate((frame) => ({ ...frame.dataset, hidden: frame.hidden, text: frame.textContent }));
+      throw new Error(`the ${which} window shows no picture. The first one's app is ${running}, the second one's was ${own}: ${
+        JSON.stringify(shown)}. Last answers: ${window.answers.slice(-10).join(", ")}`, { cause: error });
+    }
+  }
   const { page } = first;
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   const homeToken = await shellToken(page);

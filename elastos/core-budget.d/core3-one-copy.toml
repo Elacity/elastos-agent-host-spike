@@ -1,0 +1,2 @@
+delta = 166
+reason = "CORE-3 starts every app worker of one run of Home on a Mac from one checked private copy, checks it again before each start and once more before the worker gets an app"

@@ -224,7 +224,8 @@ The existing step-up request/result schema names remain unchanged.
 
 The removal and role routes keep their names. Ordinary passkey removal and role
 changes from a wallet session require `x-elastos-step-up-token` with a fresh
-same-account passkey approval. Their exact approval request is
+same-account passkey approval. Promotion requires it from a passkey session too:
+an open Home makes nobody Admin without the passkey. The exact approval request is
 `{"proof_binding_id":"<target>"}`, where `<target>` is a passkey proof binding ID:
 
 | Route | Approval operation |
@@ -238,7 +239,7 @@ they take no role-change JSON body. An Admin changes another account's role.
 Promotion makes every passkey of the target account Admin. Demotion makes every
 passkey of that account Guest, requires another account with an active Admin
 passkey, and refuses the caller's own account. Passkey sessions keep their
-direct ordinary removal and role requests. Explicit Remove account requires
+direct ordinary removal and demotion requests. Explicit Remove account requires
 the distinct approved request below from either session type.
 
 Existing add-passkey and full Recovery Kit export contracts retain their step-up
@@ -274,7 +275,11 @@ access; the Inbox entry owns internet access.
 
 Every add/sign-in attempt, relay admission and live relay connection checks this
 grant. Without an active grant, begin returns HTTP 403 with
-`{"error":"walletconnect_internet_off"}`. The retired
+`{"error":"walletconnect_internet_off"}`. A grant from before an update waits
+while that update can still go back: the code is then
+`walletconnect_update_finishing`, and Home, Inbox and WalletConnect say
+"WalletConnect continues when the update finishes." A grant that fails a check
+does not wait, and Inbox says "WalletConnect is off on this Home." The retired
 `allow_temporary_internet` field is ignored and grants no authority. Turn Off
 cancels all open WalletConnect sockets, clears relay admissions and retires
 pending sign-in/add transports. Every new relay use requires Inbox Allow again.
@@ -294,9 +299,10 @@ also requires at least one compatible WalletConnect sign-in method on this Home.
 relay use. Removing the final compatible method ends anonymous pairing attempts
 that have yet to select an address.
 
-For wallet sessions, `/api/apps/system/access/guest-registration` requires a
-fresh passkey token in `x-elastos-step-up-token`, operation
-`auth.account.guest-registration`, request `{"enabled":true}` or false as sent.
+Turning guest creation on through `/api/apps/system/access/guest-registration`
+requires a fresh passkey token in `x-elastos-step-up-token`, operation
+`auth.account.guest-registration`, request `{"enabled":true}`, from every session.
+A wallet session also needs one to turn it off, with `{"enabled":false}`.
 Host terminal and host audit controls require a passkey session. Update approvals
 use the existing fresh passkey step-up flow from either sign-in session. Profile
 and Library account access accept the Runtime-verified wallet account binding.
@@ -350,7 +356,9 @@ account." If the target is the Home's final Admin passkey, Runtime instead retur
 "Add another admin passkey before removing this one." Both refusals use HTTP 409.
 
 A screen that offers Remove account shows the affected account and explains
-that all its passkeys, wallet sign-in methods and sessions will end. The caller
+that all its passkeys, wallet sign-in methods and sessions will end, and that
+its private files and built-in Wallet addresses cannot be opened again without a
+Recovery Kit. The caller
 can remove his own account; an Admin can remove another account.
 It sends JSON with `Content-Type: application/json` to
 `POST /api/auth/passkeys/<target>/revoke`:

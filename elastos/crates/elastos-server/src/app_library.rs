@@ -1,19 +1,22 @@
 //! The app library inside this program, and the copy of it in a project.
 //!
 //! `capsule init` writes the copy to `lib/`, so a project needs no checkout and
-//! no download for it. `lib/VERSION` names the elastos version it came from and
+//! no download for it. The interface packages an app can name in `wit_interfaces`
+//! come with it in `wit/`, for the same reason. `lib/VERSION` names the elastos version it came from and
 //! the digest of what was written. `capsule build` says when this program has a
 //! newer one, and `capsule renew` replaces a copy that nobody changed.
 
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use elastos_common::{wit_interface_sha256, PINNED_WIT_PACKAGES};
 use sha2::{Digest, Sha256};
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 const VERSION_FILE: &str = "lib/VERSION";
-const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
+/// The one interface file of a project from before the packages.
+const WHOLE_WIT: &str = "wit/elastos-bus-v2.wit";
 const MANIFEST: &str = "capsule.json";
 const FOLDERS: [&str; 2] = ["lib/elastos-capsule-os", "lib/elastos-frame-rules"];
 
@@ -63,7 +66,19 @@ const FILES: [(&str, &str); 10] = [
     ),
 ];
 
-const WIT: &str = include_str!("../../../wit-bus-v2/elastos-bus-v2.wit");
+/// The packages of the starter app. One with parts of its own names `PARTS` too.
+const STARTER: [&str; 2] = ["elastos:core@0.1", "elastos:ui@0.2"];
+const PARTS: &str = "elastos:modules@0.1";
+
+/// `wit_interfaces` of an app that `capsule init` writes: each interface package
+/// it uses, by the package's own version and digest.
+pub(crate) fn interfaces(with_parts: bool) -> serde_json::Value {
+    let names = STARTER.into_iter().chain(with_parts.then_some(PARTS));
+    names
+        .map(|id| (id.to_string(), wit_interface_sha256(id).into()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
 
 /// Path, NUL, text digest, for each file in order.
 fn digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
@@ -76,13 +91,28 @@ fn digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
     hex::encode(all.finalize())
 }
 
-fn own_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    FILES.into_iter().chain([(WIT_FILE, WIT)])
+/// Everything `init` and `renew` write, in the order of the digest.
+fn own_files() -> Vec<(String, &'static [u8])> {
+    let library = FILES.map(|(path, text)| (path.to_string(), text.as_bytes()));
+    let mut files: Vec<_> = PINNED_WIT_PACKAGES
+        .iter()
+        .map(|package| (package.project_path(), package.wit_bytes))
+        .chain(library)
+        .collect();
+    files.sort();
+    files
+}
+
+/// The folder of each interface package in a project, such as `wit/core-0.1`.
+fn package_folders() -> impl Iterator<Item = String> {
+    let paths = PINNED_WIT_PACKAGES.iter().map(|it| it.project_path());
+    paths.map(|path| path.trim_end_matches("/package.wit").to_string())
 }
 
 /// This program's library, as an elastos of `version` would have recorded it.
 fn own_digest(version: &str) -> String {
-    let files = own_files().map(|(path, text)| (path, text.as_bytes()));
+    let files = own_files();
+    let files = files.iter().map(|(path, bytes)| (path.as_str(), *bytes));
     digest(
         [(VERSION_FILE, version.as_bytes())]
             .into_iter()
@@ -100,24 +130,24 @@ fn version_text(version: &str, digest: &str) -> String {
     format!("{version}\n{digest}\n{VERSION_TAIL}")
 }
 
-/// Write the library and the interface into a new project.
+/// Write the library and the interface packages into a new project.
 pub(crate) fn write(dir: &Path) -> Result<()> {
-    for (path, text) in own_files() {
-        write_new(&dir.join(path), text)?;
+    for (path, bytes) in own_files() {
+        write_new(&dir.join(path), bytes)?;
     }
     let version = format!("elastos {ELASTOS_VERSION}");
     let text = version_text(&version, &own_digest(&version));
-    write_new(&dir.join(VERSION_FILE), &text)
+    write_new(&dir.join(VERSION_FILE), text.as_bytes())
 }
 
-fn write_new(path: &Path, text: &str) -> Result<()> {
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(path.parent().context("missing parent")?)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(file.write_all(text.as_bytes())?)
+    Ok(file.write_all(bytes)?)
 }
 
 /// What `lib/VERSION` says about a project's copy. The digest covers the version
@@ -160,16 +190,96 @@ pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
         }))
 }
 
-/// Every file that `renew` replaces, except `capsule.json` and `lib/VERSION`,
-/// in the order of the digest.
-fn library_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+/// What `renew` moves away, except `capsule.json` and `lib/VERSION`: the folders
+/// of the library, and the one interface file or the packages that came with it.
+fn library_places(dir: &Path) -> Vec<String> {
+    let there = |path: &String| std::fs::symlink_metadata(dir.join(path)).is_ok();
+    let mut places = FOLDERS.map(String::from).to_vec();
+    let whole = WHOLE_WIT.to_string();
+    if there(&whole) {
+        places.push(whole);
+    } else {
+        places.extend(package_folders().filter(there));
+    }
+    places
+}
+
+/// Every file in those places, in the order of the digest.
+fn library_files(dir: &Path, places: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
-    for folder in FOLDERS {
-        read_tree(dir, folder, &mut files)?;
+    for place in places {
+        if place == WHOLE_WIT {
+            files.push((place.clone(), read_file(dir, place)?));
+        } else {
+            read_tree(dir, place, &mut files)?;
+        }
     }
     files.sort();
-    files.push((WIT_FILE.to_string(), read_file(dir, WIT_FILE)?));
     Ok(files)
+}
+
+/// The manifest with the interfaces of this program. A project from before the
+/// packages named one whole file; it names each package instead.
+fn renewed_manifest(dir: &Path, manifest: &[u8], old: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut json: serde_json::Value = serde_json::from_slice(manifest).context(MANIFEST)?;
+    let keys = json.as_object_mut().context(MANIFEST)?;
+    let digest_in = |path: &str| {
+        let file = old.iter().find(|(known, _)| known == path);
+        file.map(|(_, bytes)| hex::encode(Sha256::digest(bytes)))
+    };
+    let named = |found: Option<&serde_json::Value>, path: &str| -> Result<()> {
+        let same = found.and_then(|it| it.as_str()) == digest_in(path).as_deref();
+        ensure!(
+            found.is_some() && same,
+            "{MANIFEST} does not name the interface in {path}"
+        );
+        Ok(())
+    };
+    if digest_in(WHOLE_WIT).is_some() {
+        named(keys.get("wit_world_sha256"), WHOLE_WIT)?;
+        keys.remove("wit_world_sha256");
+        keys.remove("bus_contract");
+        let parts = ["parts", "modules"].map(|folder| dir.join(folder).is_dir());
+        keys.insert("wit_interfaces".into(), interfaces(parts.contains(&true)));
+    } else {
+        let pins = keys.get_mut("wit_interfaces");
+        let pins = pins.and_then(|pins| pins.as_object_mut());
+        for (id, digest) in pins.with_context(|| format!("{MANIFEST} names no interface"))? {
+            // A name this program does not know stays, and the build says so.
+            if let Some(package) = elastos_common::pinned_wit_package(id) {
+                named(Some(digest), &package.project_path())?;
+                *digest = wit_interface_sha256(id).into();
+            }
+        }
+    }
+    Ok((serde_json::to_string_pretty(&json)? + "\n").into_bytes())
+}
+
+/// A source file that speaks the interface itself, without the app library.
+fn own_bindings(folder: &Path) -> Result<Option<PathBuf>> {
+    let named = |path: &Path| path.display().to_string();
+    for entry in std::fs::read_dir(folder).with_context(|| named(folder))? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if let Some(found) = own_bindings(&path)? {
+                return Ok(Some(found));
+            }
+            continue;
+        }
+        ensure!(!path.is_dir(), "{} is a link to a folder", named(&path));
+        if path.extension().is_some_and(|kind| kind == "rs") {
+            let bytes = std::fs::read(&path).with_context(|| named(&path))?;
+            let text = String::from_utf8_lossy(&bytes);
+            if ["wit_bindgen", "product-capsule-v2"]
+                .iter()
+                .any(|word| text.contains(word))
+            {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn digest_of(version: &str, files: &[(String, Vec<u8>)]) -> String {
@@ -183,7 +293,7 @@ fn digest_of(version: &str, files: &[(String, Vec<u8>)]) -> String {
     )
 }
 
-/// Replace an unchanged copy with this program's library and interface. Returns
+/// Replace an unchanged copy with this program's library and interfaces. Returns
 /// the version it replaced, or None when the copy is this program's already.
 ///
 /// What it takes away is looked at again before it is deleted. A file that
@@ -204,26 +314,41 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
     }
     let copy = recorded(&dir)?
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
-    let old = library_files(&dir)?;
+    let places = library_places(&dir);
+    let old = library_files(&dir, &places)?;
     ensure!(
         copy.text == version_text(&copy.version, &copy.digest).as_bytes()
             && digest_of(&copy.version, &old) == copy.digest,
-        "lib/ or {WIT_FILE} was changed by hand, and renewing would lose that. \
+        "lib/ or wit/ was changed by hand, and renewing would lose that. \
          Move your change to src/, or keep this copy"
     );
     if copy.digest == own_digest(&copy.version) {
         return Ok(None);
     }
+    if places.iter().any(|place| place == WHOLE_WIT) {
+        if let Some(file) = own_bindings(&dir.join("src"))? {
+            anyhow::bail!(
+                "{} uses {WHOLE_WIT} itself, and renewing would take that file away. \
+                 Nothing was changed. Keep this copy, or first write that source with the app library",
+                file.display()
+            );
+        }
+    }
 
-    // The manifest names the interface by its digest.
-    let manifest = String::from_utf8(read_file(&dir, MANIFEST)?).context(MANIFEST)?;
-    let old_wit = &old.last().context("missing interface")?.1;
-    let [old_pin, new_pin] =
-        [&old_wit[..], WIT.as_bytes()].map(|wit| hex::encode(Sha256::digest(wit)));
-    ensure!(
-        manifest.matches(&old_pin).count() == 1,
-        "{MANIFEST} does not name the interface in {WIT_FILE}"
-    );
+    // The manifest names the interfaces by their digest.
+    let manifest = read_file(&dir, MANIFEST)?;
+    let renewed = renewed_manifest(&dir, &manifest, &old)?;
+    let own: Vec<String> = FOLDERS
+        .map(String::from)
+        .into_iter()
+        .chain(package_folders())
+        .collect();
+    for place in own.iter().filter(|place| !places.contains(place)) {
+        ensure!(
+            std::fs::symlink_metadata(dir.join(place)).is_err(),
+            "{place} is where the renewed library goes; move yours away first"
+        );
+    }
 
     // Everything new is on disk before the first old file moves.
     let work = tempfile::Builder::new()
@@ -231,14 +356,17 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
         .tempdir_in(&dir)?;
     let [new, aside] = ["new", "old"].map(|name| work.path().join(name));
     write(&new)?;
-    std::fs::write(new.join(MANIFEST), manifest.replace(&old_pin, &new_pin))?;
+    std::fs::write(new.join(MANIFEST), renewed)?;
     for folder in ["lib", "wit"] {
         std::fs::create_dir_all(aside.join(folder))?;
     }
     before_the_swap();
     let swap = || -> std::io::Result<()> {
-        for path in FOLDERS.iter().chain(&[WIT_FILE, MANIFEST, VERSION_FILE]) {
+        let both = [MANIFEST.to_string(), VERSION_FILE.to_string()];
+        for path in places.iter().chain(&both) {
             std::fs::rename(dir.join(path), aside.join(path))?;
+        }
+        for path in own.iter().chain(&both) {
             std::fs::rename(new.join(path), dir.join(path))?;
         }
         Ok(())
@@ -250,8 +378,8 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
             kept.display()
         );
     }
-    let same = library_files(&aside).is_ok_and(|now| now == old)
-        && read_file(&aside, MANIFEST).is_ok_and(|now| now == manifest.as_bytes())
+    let same = library_files(&aside, &places).is_ok_and(|now| now == old)
+        && read_file(&aside, MANIFEST).is_ok_and(|now| now == manifest)
         && read_file(&aside, VERSION_FILE).is_ok_and(|now| now == copy.text);
     if !same {
         let kept = work.keep();
@@ -313,8 +441,33 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// A project whose library an earlier elastos wrote.
-    fn earlier_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    const CORE_WIT: &str = "wit/core-0.1/package.wit";
+
+    fn json(dir: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap()
+    }
+
+    /// A new app learns its names here, so no name in the library is one that Home only still
+    /// accepts. The library's own tests may use one, and the starter has no other source.
+    #[test]
+    fn the_app_library_uses_the_present_name_of_everything_local() {
+        let starter = include_str!("init/starter.rs.in");
+        for (path, text) in FILES.into_iter().chain([("src/lib.rs", starter)]) {
+            let product = text.split("#[cfg(test)]").next().unwrap();
+            for (at, _) in product.match_indices("elastos://") {
+                let name = product[at..]
+                    .split(|end: char| end.is_whitespace() || "\"`".contains(end))
+                    .next()
+                    .unwrap();
+                let present = elastos_common::localhost::canonicalize_resource_uri(name);
+                assert_eq!(present, name, "{path} teaches an old name");
+            }
+        }
+    }
+
+    /// A project whose library an earlier elastos wrote. `whole`: it is from
+    /// before the packages, with one interface file that the manifest names.
+    fn earlier_project(whole: bool) -> (tempfile::TempDir, std::path::PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         crate::init::init_bus2_capsule_in(temp.path(), "hello").unwrap();
         let dir = temp.path().join("hello");
@@ -328,11 +481,22 @@ mod tests {
             "// earlier\n",
         )
         .unwrap();
-        fs::write(dir.join(WIT_FILE), "// earlier\n").unwrap();
-        let manifest = fs::read_to_string(dir.join("capsule.json")).unwrap();
-        let [new, old] = [WIT, "// earlier\n"].map(|wit| hex::encode(Sha256::digest(wit)));
-        fs::write(dir.join("capsule.json"), manifest.replace(&new, &old)).unwrap();
-        let digest = digest_of("elastos 1.0", &library_files(&dir).unwrap());
+        let mut manifest = json(&dir);
+        let old: serde_json::Value = hex::encode(Sha256::digest("// earlier\n")).into();
+        if whole {
+            fs::remove_dir_all(dir.join("wit")).unwrap();
+            fs::create_dir(dir.join("wit")).unwrap();
+            fs::write(dir.join(WHOLE_WIT), "// earlier\n").unwrap();
+            manifest.as_object_mut().unwrap().remove("wit_interfaces");
+            manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+            manifest["wit_world_sha256"] = old;
+        } else {
+            fs::write(dir.join(CORE_WIT), "// earlier\n").unwrap();
+            manifest["wit_interfaces"]["elastos:core@0.1"] = old;
+        }
+        fs::write(dir.join(MANIFEST), manifest.to_string()).unwrap();
+        let files = library_files(&dir, &library_places(&dir)).unwrap();
+        let digest = digest_of("elastos 1.0", &files);
         let text = version_text("elastos 1.0", &digest);
         fs::write(dir.join(VERSION_FILE), text).unwrap();
         (temp, dir)
@@ -367,8 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn renew_replaces_an_unchanged_copy_and_the_interface() {
-        let (_temp, dir) = earlier_project();
+    fn renew_replaces_an_unchanged_copy_and_the_interfaces() {
+        for whole in [false, true] {
+            renews(whole);
+        }
+    }
+
+    fn renews(whole: bool) {
+        let (_temp, dir) = earlier_project(whole);
         let hint = renewal_hint(&dir).unwrap().unwrap();
         assert!(
             hint.contains("elastos 1.0") && hint.contains("elastos capsule renew"),
@@ -376,9 +546,10 @@ mod tests {
         );
         fs::write(dir.join("src/lib.rs"), "// mine").unwrap();
         assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
-        for (path, text) in own_files() {
-            assert_eq!(fs::read_to_string(dir.join(path)).unwrap(), text, "{path}");
+        for (path, bytes) in own_files() {
+            assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
         }
+        assert!(!dir.join(WHOLE_WIT).exists());
         assert!(!dir.join("lib/elastos-capsule-os/src/gone.rs").exists());
         assert_eq!(
             fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
@@ -387,6 +558,8 @@ mod tests {
         let manifest: elastos_common::CapsuleManifest =
             serde_json::from_slice(&fs::read(dir.join("capsule.json")).unwrap()).unwrap();
         manifest.validate().unwrap();
+        assert_eq!(json(&dir)["wit_interfaces"], interfaces(false));
+        assert_eq!(json(&dir)["name"], "hello");
         assert_eq!(renewal_hint(&dir).unwrap(), None);
         assert_eq!(renew(&dir).unwrap(), None);
         let left = fs::read_dir(&dir).unwrap().filter(|entry| {
@@ -397,15 +570,108 @@ mod tests {
     }
 
     #[test]
-    fn a_file_saved_while_renew_works_is_kept() {
-        for path in [
-            "lib/elastos-capsule-os/src/ui.rs",
-            "lib/elastos-frame-rules/mine.rs",
-            WIT_FILE,
-            MANIFEST,
-            VERSION_FILE,
+    fn renew_names_the_parts_interface_for_an_app_with_parts() {
+        for folder in ["parts", "modules"] {
+            let (_temp, dir) = earlier_project(true);
+            fs::create_dir(dir.join(folder)).unwrap();
+            renew(&dir).unwrap();
+            assert_eq!(json(&dir)["wit_interfaces"], interfaces(true));
+        }
+    }
+
+    #[test]
+    fn renew_leaves_a_project_whose_source_needs_the_whole_file() {
+        for (path, text) in [
+            (
+                "src/lib.rs",
+                "wit_bindgen::generate!({ path: \"wit\", world: \"product-capsule-v2\" });",
+            ),
+            ("src/host/mod.rs", "wit_bindgen::generate!();"),
+            (
+                "src/lib.rs",
+                "bindings::generate!({ world: \"product-capsule-v2\" });",
+            ),
         ] {
-            let (_temp, dir) = earlier_project();
+            let (_temp, dir) = earlier_project(true);
+            let source = dir.join(path);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, text).unwrap();
+            let project = || {
+                let mut files = Vec::new();
+                for folder in ["lib", "src", "wit"] {
+                    read_tree(&dir, folder, &mut files).unwrap();
+                }
+                files.push((MANIFEST.into(), fs::read(dir.join(MANIFEST)).unwrap()));
+                files.sort();
+                files
+            };
+            let before = project();
+            let said = renew(&dir).unwrap_err().to_string();
+            assert!(said.contains(path) && said.contains(WHOLE_WIT), "{said}");
+            assert!(project() == before, "{path}");
+        }
+        // The packages stay in a project, so its own bindings do not matter there.
+        let (_temp, dir) = earlier_project(false);
+        fs::write(dir.join("src/lib.rs"), "wit_bindgen::generate!();").unwrap();
+        assert!(renew(&dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn renew_keeps_the_names_an_app_chose() {
+        let (_temp, dir) = earlier_project(false);
+        let mut manifest = json(&dir);
+        let pins = manifest["wit_interfaces"].as_object_mut().unwrap();
+        pins.remove("elastos:ui@0.2");
+        pins.insert("elastos:later@0.1".into(), "of a later elastos".into());
+        fs::write(dir.join(MANIFEST), manifest.to_string()).unwrap();
+        renew(&dir).unwrap();
+        manifest["wit_interfaces"]["elastos:core@0.1"] =
+            interfaces(false)["elastos:core@0.1"].clone();
+        assert_eq!(json(&dir), manifest);
+    }
+
+    #[test]
+    fn renew_refuses_a_manifest_that_names_another_interface() {
+        for whole in [false, true] {
+            let (_temp, dir) = earlier_project(whole);
+            let text = fs::read_to_string(dir.join(MANIFEST)).unwrap();
+            let named = hex::encode(Sha256::digest("// earlier\n"));
+            let other = text.replace(&named, &"0".repeat(64));
+            assert_ne!(text, other);
+            fs::write(dir.join(MANIFEST), &other).unwrap();
+            let said = renew(&dir).unwrap_err().to_string();
+            assert!(
+                said.contains("does not name the interface in wit/"),
+                "{said}"
+            );
+            assert_eq!(fs::read_to_string(dir.join(MANIFEST)).unwrap(), other);
+        }
+    }
+
+    #[test]
+    fn renew_never_writes_over_a_folder_of_yours() {
+        let (_temp, dir) = earlier_project(true);
+        let mine = dir.join("wit/ui-0.2/mine.wit");
+        fs::create_dir(mine.parent().unwrap()).unwrap();
+        fs::write(&mine, "// mine").unwrap();
+        let said = renew(&dir).unwrap_err().to_string();
+        assert!(said.contains("move yours away first"), "{said}");
+        assert_eq!(fs::read_to_string(mine).unwrap(), "// mine");
+        assert!(dir.join(WHOLE_WIT).is_file());
+    }
+
+    #[test]
+    fn a_file_saved_while_renew_works_is_kept() {
+        for (whole, path) in [
+            (false, "lib/elastos-capsule-os/src/ui.rs"),
+            (false, "lib/elastos-frame-rules/mine.rs"),
+            (false, CORE_WIT),
+            (true, WHOLE_WIT),
+            (true, MANIFEST),
+            (false, MANIFEST),
+            (false, VERSION_FILE),
+        ] {
+            let (_temp, dir) = earlier_project(whole);
             let save = || fs::write(dir.join(path), "// mine").unwrap();
             let said = renew_with(&dir, save).unwrap_err().to_string();
             let kept = said.rsplit(" are in ").next().unwrap();
@@ -417,7 +683,7 @@ mod tests {
 
     #[test]
     fn any_change_to_the_version_file_stops_renewing() {
-        let (_temp, dir) = earlier_project();
+        let (_temp, dir) = earlier_project(false);
         let text = fs::read_to_string(dir.join(VERSION_FILE)).unwrap();
         for changed in [
             text.clone() + "my note\n",
@@ -448,16 +714,18 @@ mod tests {
     #[test]
     fn a_link_or_an_empty_folder_stops_renewing() {
         use std::os::unix::fs::symlink;
-        for path in [
-            "lib",
-            "wit",
-            FOLDERS[0],
-            "lib/elastos-capsule-os/src/ui.rs",
-            WIT_FILE,
-            MANIFEST,
-            VERSION_FILE,
+        for (whole, path) in [
+            (false, "lib"),
+            (false, "wit"),
+            (false, FOLDERS[0]),
+            (false, "lib/elastos-capsule-os/src/ui.rs"),
+            (false, "wit/core-0.1"),
+            (false, CORE_WIT),
+            (true, WHOLE_WIT),
+            (false, MANIFEST),
+            (false, VERSION_FILE),
         ] {
-            let (temp, dir) = earlier_project();
+            let (temp, dir) = earlier_project(whole);
             let real = temp.path().join("real");
             fs::rename(dir.join(path), &real).unwrap();
             symlink(&real, dir.join(path)).unwrap();
@@ -467,7 +735,7 @@ mod tests {
             let work = changes.filter(|e| e.file_name().to_string_lossy().starts_with(".renew-"));
             assert_eq!(work.count(), 0, "{path}");
         }
-        let (_temp, dir) = earlier_project();
+        let (_temp, dir) = earlier_project(false);
         let empty = dir.join("lib/elastos-frame-rules/mine");
         fs::create_dir(&empty).unwrap();
         assert!(renew(&dir).unwrap_err().to_string().contains("is empty"));
@@ -476,12 +744,14 @@ mod tests {
 
     #[test]
     fn renew_leaves_a_copy_that_somebody_changed() {
-        for path in [
-            "lib/elastos-capsule-os/src/ui.rs",
-            "lib/elastos-capsule-os/new.rs",
-            WIT_FILE,
+        for (whole, path) in [
+            (false, "lib/elastos-capsule-os/src/ui.rs"),
+            (false, "lib/elastos-capsule-os/new.rs"),
+            (false, CORE_WIT),
+            (false, "wit/ui-0.2/new.wit"),
+            (true, WHOLE_WIT),
         ] {
-            let (_temp, dir) = earlier_project();
+            let (_temp, dir) = earlier_project(whole);
             fs::write(dir.join(path), "// mine").unwrap();
             let error = renew(&dir).unwrap_err().to_string();
             assert!(error.contains("changed by hand"), "{path}: {error}");

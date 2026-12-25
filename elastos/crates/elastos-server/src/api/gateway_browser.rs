@@ -24,6 +24,9 @@ use tokio::sync::{oneshot, watch, Notify};
 mod gateway_browser_engine;
 #[path = "gateway_browser_operator.rs"]
 pub(crate) mod gateway_browser_operator;
+#[cfg(unix)]
+#[path = "gateway_browser_own_computer.rs"]
+mod gateway_browser_own_computer;
 #[path = "gateway_browser_remote.rs"]
 pub(crate) mod gateway_browser_remote;
 #[path = "gateway_browser_response.rs"]
@@ -41,6 +44,8 @@ mod gateway_browser_wallet;
 
 pub(in crate::api::gateway) use gateway_browser_engine::*;
 pub(in crate::api::gateway) use gateway_browser_response::*;
+#[cfg(unix)]
+pub(crate) use gateway_browser_sessions::browser_closed_with_home;
 pub(in crate::api::gateway) use gateway_browser_sessions::*;
 pub(in crate::api::gateway) use gateway_browser_stream::*;
 pub(in crate::api::gateway) use gateway_browser_transport::*;
@@ -160,6 +165,7 @@ enum BrowserOpenFailureBody {
 enum BrowserOpenFailureCode {
     RequestRejected,
     InternetGrantRequired,
+    UpdateFinishing,
     ExitOff,
     RuntimeError,
     ProviderError,
@@ -175,6 +181,7 @@ impl BrowserOpenFailureCode {
             Self::RequestRejected => "request_rejected",
             Self::ExitOff => "browser_exit_off",
             Self::InternetGrantRequired => "browser_internet_grant_required",
+            Self::UpdateFinishing => "browser_update_finishing",
             Self::RuntimeError => "runtime_error",
             Self::ProviderError => "provider_error",
             Self::ProfileTransferRequired => "profile_transfer_required",
@@ -292,6 +299,14 @@ impl BrowserOpenFailure {
     }
 
     fn permission(state: &GatewayState, input: &BrowserOpenRequest, error: anyhow::Error) -> Self {
+        if error.is::<crate::saved_permission::UpdateFinishing>() {
+            return Self::message(
+                StatusCode::FORBIDDEN,
+                BrowserOpenFailureCode::UpdateFinishing,
+                "Browser opens websites again when the update finishes.",
+                error,
+            );
+        }
         // An initial permission request still needs the grant prompt.
         if gateway_browser_internet::revoked(&state.data_dir)
             && input
@@ -1243,9 +1258,16 @@ pub(in crate::api::gateway) async fn execute_browser_open(
                     .with_outcome(outcome),
             );
         }
+        let session_ended = internet.cancelled.clone();
         if let Err(err) = if remote_choice.is_none() {
-            spawn_browser_vz_fixed_media_listener(&transport.authority).await
+            spawn_browser_vz_fixed_media_listener(&transport.authority, Some(session_ended)).await
         } else {
+            crate::carrier::browser_engine_media::end_ingress_with_session(
+                &state.data_dir,
+                launch_reservation.page_id(),
+                session_ended,
+            )
+            .await;
             Ok(())
         } {
             let outcome = release_browser_open_resources(
@@ -1259,11 +1281,28 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         }
     }
     let engine_stream_session = browser_engine_stream_session(&stream_session);
+    // The machine runs web pages, so it gets a key for its page's Wallet calls
+    // and never the token that opens all of Browser in Home.
+    let wallet_key = match home_token.as_deref() {
+        Some(token) => {
+            issue_browser_wallet_key(
+                &launch_reservation,
+                token,
+                stream_session
+                    .pointer("/adapter_ipc/runtime_stream_path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                browser_wallet_home_port(request_origin.as_deref()),
+            )
+            .await
+        }
+        None => None,
+    };
     let wallet = browser_wallet_bridge_payload(
         state,
         &context,
         &authority,
-        home_token.as_deref(),
+        wallet_key.as_ref().map(|key| key.as_str()),
         request_origin.as_deref(),
     )
     .await;
@@ -3588,6 +3627,8 @@ async fn reap_browser_open_effect_after_failure(
     owner_launch_id: &str,
     ownership_persisted: bool,
 ) -> serde_json::Value {
+    // The open failed, so its machine's key ends now, whatever cleanup finds.
+    end_browser_wallet_key(reservation).await;
     let page_cleanup = match browser_page_cleanup_for_principal(
         &state.data_dir,
         page_id,
@@ -5054,6 +5095,48 @@ mod browser_open_outcome_tests {
         assert!(!public
             .to_string()
             .contains("private listener configuration"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_open_ends_the_wallet_key_before_its_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::gateway_tests::test_state(dir.path());
+        let reservation = reserve_browser_launch(
+            dir.path(),
+            "person:local:key",
+            BrowserLaunchLifecycle {
+                owner_launch_id: "launch:key".to_string(),
+                browser_instance: None,
+                url: "https://ela.city/".to_string(),
+                exit_id: "local-runtime".to_string(),
+                engine_route_provider: "browser-engine".to_string(),
+                selected_engine_adapter: None,
+                service_selection: None,
+                profile_key_hash: None,
+                vm_key_hash: None,
+            },
+        )
+        .await
+        .unwrap();
+        let key = issue_browser_wallet_key(&reservation, "launch-token", "/s.sock", Some(8090))
+            .await
+            .unwrap();
+        let token = launch_token_for_browser_wallet_key(dir.path(), &key).await;
+        assert_eq!(token.unwrap().as_str(), "launch-token");
+        // Cleanup cannot find this page, so its record stays for a later try.
+        reap_browser_open_effect_after_failure(
+            &state,
+            &reservation,
+            "page:unknown",
+            "person:local:key",
+            "launch:key",
+            true,
+        )
+        .await;
+        assert!(launch_token_for_browser_wallet_key(dir.path(), &key)
+            .await
+            .is_none());
+        release_browser_launch(&reservation).await;
     }
 
     #[test]

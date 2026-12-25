@@ -149,6 +149,29 @@ test("recovery text says agents stay on the Home where they were created", async
   assert.equal(rust.includes(`const AGENTS_STAY_ON_THIS_HOME: &str = "${STAY}";`), true);
 });
 
+test("an import says what this Home kept and what came from the kit", () => {
+  const { success } = recoveryPage(false);
+  const imported = (people) => success({ people_identity_restore: { status: "restored", ...people } });
+  assert.equal(imported({ contact_store_restored: true }),
+    "Recovery Kit imported. Restored your Profile and contacts.");
+  assert.equal(imported({ profile_kept: true, contact_store_kept: true }),
+    "Recovery Kit imported. Kept the Profile and contacts already on this Home.");
+  assert.equal(imported({ profile_kept: true, contact_store_restored: true }),
+    "Recovery Kit imported. Kept the Profile already on this Home. Restored your contacts.");
+  assert.equal(imported({ contact_store_kept: true }),
+    "Recovery Kit imported. Kept the contacts already on this Home. Restored your Profile.");
+});
+
+test("an import says what happens to the account in use, and which kit to save first", () => {
+  const page = recoveryPage(false);
+  const asked = page.pendingText({ kitRoot: "localhost://Users/ab" });
+  assert.equal(asked, "This kit belongs to another Home account (localhost://Users/ab). Recover that account with this passkey? The passkey will then open that account, and no longer the one you use now.");
+  const first = "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.";
+  assert.equal(page.refusal({ message: `request failed: 409 Conflict ${first}` }), first);
+  const rust = readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8");
+  assert.equal(rust.includes(`const SAVE_THIS_KIT_FIRST: &str = "${first}";`), true);
+});
+
 test("the agents sentence is shown only for a confirmed agents answer", async () => {
   const plan = { kitRoot: "localhost://Users/ab" };
   assert.equal(recoveryPage(false).pendingText(plan).includes(STAY), false);
@@ -498,4 +521,22 @@ test("a Home whose Profile needs backup still sees files needing attention", () 
   assert.equal(shown.note, `Save a new kit that includes your Profile. 1 file(s) in your protected Home folders need attention: ${action}`);
   assert.equal(shown.button, "Save complete Recovery Kit");
   assert.equal(render({ ...ready, required_actions: ["download_recovery_kit_with_profile"] }).note, "Save a new kit that includes your Profile.");
+});
+
+test("a kit without every Wallet key is out of date in System", () => {
+  const note = "Save a new kit. A Wallet address was made or imported here after the last one was saved.";
+  const shown = render({ ...ready, root_encrypted: true, required_actions: ["download_recovery_kit_with_wallet_keys"] });
+  assert.equal(shown.status, "Kit is out of date");
+  assert.equal(shown.note, note);
+  assert.equal(shown.button, "Save complete Recovery Kit");
+  assert.equal(shown.disabled, false);
+  const both = render({ ...ready, required_actions: ["download_recovery_kit_with_profile", "download_recovery_kit_with_wallet_keys"] });
+  assert.equal(both.note, "Save a new kit that includes your Profile.");
+});
+
+test("System does not call a kit ready when Home cannot read its Wallet keys", () => {
+  const shown = render({ ...ready, root_encrypted: true, required_actions: ["check_wallet_keys"] });
+  assert.equal(shown.status, "Needs attention");
+  assert.equal(shown.note, "Home cannot read its list of Wallet keys, so it cannot tell if your last Recovery Kit has them all. Keep every kit you saved.");
+  assert.equal(shown.disabled, false);
 });

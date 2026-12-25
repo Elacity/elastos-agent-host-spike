@@ -17,6 +17,10 @@ One run speaks for one system only, and for one way to start Home (V3_START, see
 programs a release ships and with Home started as a person starts it: scripts/v3-acceptance/combine.py puts the
 results together.
 
+A run may be divided (--part): every part tries its own paths of PARTS, on a machine of its own, with the same programs.
+One machine builds them and hands them on in one file (hand_on, take). Each result names its part and its programs, and
+combine.py says which parts are missing and refuses parts that were made with different programs.
+
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
 """
@@ -30,9 +34,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -68,24 +75,126 @@ PATHS = {
     13: ("Install an app from another Home", ["CC-3"]),
     14: ("The local AI engine in its own box", ["SEC-CON-1"]),
     15: ("The app kit: files and images", ["KIT-1"]),
+    16: ("Documents and archives", ["APP-1"]),
+    17: ("Contacts, messages and requests", ["APP-2"]),
+    18: ("The everyday apps are sealed apps", ["APP-3"]),
+    19: ("Wallet, Browser, games, Home views", ["APP-4"]),
+    21: ("A person's first day", ["E2E-1"]),
+    22: ("A paid app from another person", ["E2E-2"]),
+    23: ("Writing to a friend", ["E2E-3"]),
+    24: ("An agent works for its owner", ["E2E-4"]),
+}
+# The parts of a divided run, each path in exactly one. By the closing runs of 25 December on Linux ARM64 and a Mac, with the
+# slower one for each path, every part takes 32 or 33 minutes; 23 of part 3 are path 10. A new path goes into the shortest.
+PARTS = {
+    1: (2, 4, 6, 8, 15, 16, 17, 18, 19),
+    2: (1, 5, 7, 9, 12, 14, 21, 24),
+    3: (3, 10, 11, 13, 22, 23),
+}
+# Whole journeys of a person, in steps: what each step is called, and what the table says when the installed program does
+# not offer it yet. A step has a word of its own, so that one thing that is missing hides neither what works nor what
+# breaks. The row is never better than its worst step, and a step that the test does not speak about is NO RESULT.
+JOURNEYS = {
+    "E2E-1": {
+        "Home greets a new person in plain words": "",
+        "a name, a passkey and a passphrase make the account": "",
+        "the key that set Home up is gone from the disk": "",
+        "the Recovery Kit is saved with a password": "",
+        "a wallet is made without leaving Home": "",
+        "People shows the person their own ID": "",
+        "Documents, Library, People, Chat, Assistant, Wallet and Marketplace open": "",
+        "signing in with the person's own wallet": "",
+        "Home's own screen and apps run in the worker without keys": "they are still pages of Home",
+    },
+    "E2E-2": {
+        "another person's paid app is in Marketplace, with what it asks": "",
+        "Marketplace shows a price and sells the pass": "Marketplace has no price and no Buy for an app",
+        "without the pass it is not installed, and Home says why": "",
+        "with the pass it is installed and opens, and the app itself checks the pass": "",
+        "a copy on a friend's Home does not open": "",
+    },
+    "E2E-3": {
+        "both people find their own ID and copy it": "",
+        "the ID is also a picture that a friend can scan": "People shows the ID as text only",
+        "a request goes out by that ID": "",
+        "the friend says yes in Inbox": "",
+        "a message arrives, and its writer sees when": "",
+        "the answer comes back": "",
+        "People, Inbox and Chat run in the worker without keys": "they are still pages of Home",
+    },
+    "E2E-4": {
+        "the owner turns agents on and makes one": "",
+        "Assistant hands a task to an agent": "the release has no app for an agent, and Assistant offers none",
+        "a card says what the agent wants to do": "",
+        "one card holds two readings, the model and one draft": "a plan has one step, and that step cannot ask the model",
+        "after the owner's yes only that draft is written, and the owner can read it": "",
+        "an agent that reaches for more gets nothing": "",
+        "Home goes on when the agent's process is killed": "",
+        "Stop ends the agent and its rights": "",
+    },
 }
 # Checks that need two Homes at the same time. The person's start has one port on a machine, so the second Home uses
 # `elastos gateway`. What is lost: whether the second person's Home also works when a person started it.
 TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the same person",
-             "BUS-2": "the other person's Home", "CC-3": "the publisher's Home"}
+             "BUS-2": "the other person's Home", "CC-3": "the publisher's Home", "PAID-1": "the publisher's Home",
+             "CARRIER-1": "the other person's Home", "APP-2": "the other person's Home", "APP-3": "the contact's Home",
+             "E2E-2": "the publisher's Home and the friend's", "E2E-3": "the friend's Home",
+             "UPG-1": "the contact's Home"}
 # Checks that are proven in two halves of one run: the name of the second half, and which half proves what. The first half
 # has the check's own name, and only its Homes say how Home was started. The row never says more than its worse half, so
 # a second half that is missing, fails or finds nothing out keeps the check open.
 HALVES = {"WEB-1": ("WEB-1/B", "WEB-1 itself, with the real public addresses, proves that the owner's yes opens them and "
                     "that taking it back closes them; WEB-1/B, with the test's own servers, proves that nobody was asked "
-                    "before the yes and after it was taken back")}
+                    "before the yes and after it was taken back"),
+          "APP-2": ("APP-2/PEOPLE", "APP-2 itself needs People, Chat and Inbox as apps that run apart; APP-2/PEOPLE proves it "
+                    "for People"),
+          "APP-1": ("APP-1/B", "APP-1 itself proves Documents and Archive; APP-1/B is the program that an owner makes an "
+                    "agent from")}
 WORST = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
 # Checks of the developer's commands alone, which no running Home answers. Every other check needs a Home.
 NO_HOME = {"CC-2"}
+# The paths in which a real browser clicks through Home's page.
+BROWSER = (8, 9, 11, 13, 15, 16, 17, 18, 19, 21, 22, 23, 24)
 # Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
 MEASURED = {"PERF-1": "Speed and size, by its own gate"}
-WITHOUT_ROW = ("v3 checks without a row: APP-1 to APP-4 and E2E-1 (planned for v3.1), E2E-2 to E2E-5 (the last proof, "
-               "after the core has landed), DEMO-RONG (a demo with a person).")
+WITHOUT_ROW = "v3 checks without a row: E2E-5 (the update, by path 10), DEMO-RONG (a demo with a person)."
+
+
+def node_program():
+    """The node that drives a browser: the one on PATH, or the first of its usual places. A shell that nobody logged in
+    to often has none of these on its PATH."""
+    found = shutil.which("node") or shutil.which("node", path=os.pathsep.join(
+        (f"{Path.home()}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")))
+    return found and os.path.abspath(found)
+
+
+def browser_module(tree):
+    """The library that drives a browser: the one that ELASTOS_PLAYWRIGHT_MODULE names, or the first of its usual places.
+    A named one that is not there is never replaced by another. The scripts load it with require(), so it is index.js."""
+    named = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE")
+    if named:
+        place = os.path.abspath(url2pathname(urlsplit(named).path) if named.startswith("file:") else named)
+        return place if os.path.exists(place) else None
+    # As in scripts/test-behaviour.sh, which installs the second one.
+    inputs = os.environ.get("BEHAVIOUR_INPUTS") or os.path.join(
+        os.environ.get("RUNNER_TEMP") or Path.home() / ".cache/elastos-runtime", "behaviour")
+    return next((os.path.abspath(place) for place in (
+        Path.home() / ".local/pw/node_modules/playwright-core/index.js",
+        Path(inputs) / "browser/node_modules/playwright/index.js",
+        tree / "elastos/tools/browser-playwright-engine/node_modules/playwright/index.js") if place.is_file()), None)
+
+
+def ready(tree, chosen):
+    """Asked before the long build: whether this machine has what the browser steps need. Nobody should learn that an
+    hour later. A run that is to close a check stops here; in CI, and in a quick run, those checks say it at the end."""
+    paths = [number for number in chosen or sorted(PATHS) if number in BROWSER]
+    lacking = [what for what, there in (("node", node_program()), ("a browser library (ELASTOS_PLAYWRIGHT_MODULE)", browser_module(tree)))
+               if not there]
+    if not paths or not lacking:
+        return 0
+    print(f"this machine lacks {' and '.join(lacking)}, so these paths would give no result: "
+          f"{', '.join(map(str, paths))}", file=sys.stderr)
+    return 2 if os.environ.get("V3_START") == "home" and not os.environ.get("CI") else 0
 
 
 def test_files(number, folder, tree):
@@ -95,6 +204,48 @@ def test_files(number, folder, tree):
         if files:
             return files, whose
     return [], "none"
+
+
+# The start of every test process. It notes each file under a scripts folder that the test opens, imports or starts, so
+# that the result can name the files that really asked the questions, and not only the path file.
+START = """
+import importlib.util, os, runpy, sys
+here, own, test, notes, *roots = sys.argv[1:]
+noted = set()
+def note(event, details):
+    names = [details[0]] if event == "open" else details[1] if event == "subprocess.Popen" else ()
+    for name in (names,) if isinstance(names, (str, bytes)) else names or ():
+        if not isinstance(name, (str, os.PathLike)):
+            continue
+        path = os.path.realpath(os.fspath(name))
+        if isinstance(path, str) and path not in noted and any(path.startswith(root + os.sep) for root in roots):
+            noted.add(path)
+            if path.endswith(".pyc"):
+                path = importlib.util.source_from_cache(path)
+            if os.path.isfile(path):
+                with open(notes, "a") as file:
+                    file.write(path + chr(10))
+sys.addaudithook(note)
+sys.path[:1] = [here]
+import v3home
+sys.path[:1] = [own]
+sys.argv = [test]
+runpy.run_path(test, run_name="__main__")
+"""
+
+
+def helpers(work, tree):
+    """{name in the repository: SHA-256} of every file under scripts/ that the test used, without the runner and the path
+    file, which a result names anyway. v3home.py is in every list, so an empty one says that nothing was noted. A page or
+    a program that such a file loads itself lies beside it, in the same checkout."""
+    notes, found = work / "used-files", {}
+    for line in sorted(set(notes.read_text().splitlines())) if notes.is_file() else ():
+        path = Path(line)
+        root = next((root for root in (tree, ROOT) if str(path).startswith(f"{root.resolve() / 'scripts'}{os.sep}")), None)
+        if root:
+            found[str(path.relative_to(root.resolve()))] = digest(path)
+    return {name: sha256 for name, sha256 in found.items()
+            if not re.fullmatch(r"scripts/v3-acceptance/(run|path-\d\d-.*)\.py", name)}
 
 
 def harness():
@@ -121,8 +272,12 @@ def outside(state, reason):
 
 
 def all_outside(check, found):
-    """The kinds when every part of this check that gave no result has a reason outside Home, else none."""
-    kinds = [outside(*found[name]) for name in (check, *HALVES.get(check, ())[:1]) if found[name][0] == "NO RESULT"]
+    """The kinds when every part of this check that gave no result has a reason outside Home and the others passed, else
+    none: a half that is not connected, or fails, is something that the run did find out."""
+    parts = [found[name] for name in (check, *HALVES.get(check, ())[:1])]
+    if any(state not in ("PASS", "NO RESULT") for state, _ in parts):
+        return []
+    kinds = [outside(*part) for part in parts if part[0] == "NO RESULT"]
     return sorted({kind for part in kinds for kind in part}) if kinds and all(kinds) else []
 
 
@@ -136,13 +291,40 @@ def both_halves(check, found, work):
             "; ".join(f"{name} {found[name][0]}: {found[name][1]}" for name in names), halves)
 
 
-def neutral(state, reason, check, halves):
+def with_steps(check, state, reason, work, expected):
+    """A journey with its steps: (state, reason, {step: state} or None). Two words about one step are no word, and a step
+    passes only in the installed program, as a check does."""
+    if check not in JOURNEYS:
+        return state, reason, None
+    told, said, unproven = work / "steps", {}, program_was_used(check, work, expected)
+    for line in told.read_text().splitlines() if told.is_file() else ():
+        about, step, word, why = (line.split("\t", 3) + [""] * 3)[:4]
+        if about == check and step in JOURNEYS[check] and word in STATES:
+            said[step] = ("NO RESULT", "the test spoke twice about this step") if step in said else \
+                ("NO RESULT", unproven) if word == "PASS" and unproven else (word, why)
+    steps = {step: said.get(step, ("NO RESULT", "the test did not get to this step")) for step in JOURNEYS[check]}
+    worst = min((word for word, _ in steps.values()), key=WORST.index)
+    return (min(state, worst, key=WORST.index),
+            "; ".join([reason, *(f"\n           {word:<14} {step}: {why}" for step, (word, why) in steps.items())]),
+            {step: word for step, (word, _) in steps.items()})
+
+
+def neutral(state, reason, check, halves, steps=None):
     """What the public table says. For a check in two halves also what each one proves and how each one ended."""
     words = NEUTRAL.get(state, reason)
+    if steps:
+        words = f"{sum(word == 'PASS' for word in steps.values())} of its {len(steps)} steps work, see below the table"
     if halves:
         ended = ", ".join(f"{name}: {half['state']}" for name, half in halves.items())
         words += f"; {HALVES[check][1]} ({ended})"
     return words
+
+
+def journey_lines(told):
+    """The steps of each journey, one to a line, with the reason for a step that the program does not offer yet."""
+    return [line for check, steps in told.items() for line in (f"{check}, step by step:", *(
+        f"  {word:<14} {step}{': ' if word == 'NOT CONNECTED' and JOURNEYS[check][step] else ''}"
+        f"{JOURNEYS[check][step] if word == 'NOT CONNECTED' else ''}" for step, word in steps.items()))]
 
 
 def alone(folder, start):
@@ -214,7 +396,7 @@ def program_was_used(check, work, expected):
     return None
 
 
-def run_path(number, files, work, expected=None):
+def run_path(number, files, work, expected=None, tree=None):
     """{check: (state, reason)} for one path. The second half of a check has a result of its own here."""
     checks = PATHS[number][1] + [HALVES[check][0] for check in PATHS[number][1] if check in HALVES]
     rows = {}
@@ -222,11 +404,13 @@ def run_path(number, files, work, expected=None):
         why = "no acceptance test is plugged in for this path" if not files else "more than one test file for this path"
         return {check: ("NOT CONNECTED" if not files else "NO RESULT", why) for check in checks}
     # Always with the v3home.py beside this runner, also when a branch has an older copy beside its own test.
-    command = [sys.executable, "-c", "import runpy, sys; here, own, test = sys.argv[1:]; sys.path[:1] = [here]; "
-               "import v3home; sys.path[:1] = [own]; sys.argv = [test]; runpy.run_path(test, run_name='__main__')",
-               str(HERE), str(files[0].parent), str(files[0])]
+    command = [sys.executable, "-c", START, str(HERE), str(files[0].parent), str(files[0]), str(work / "used-files"),
+               *dict.fromkeys(str((root / "scripts").resolve()) for root in (tree or ROOT, ROOT))]
     # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
-    env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
+    # Nor is this computer's screen: the browser of a test has no window, but its graphics driver still asks the screen
+    # server that is named here, and a server that never answers leaves the page without a single drawn frame.
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("PYTHON", "GIT_")) and name not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
     # Both streams go to files: a program the test left running would keep a pipe open for ever.
     with (work / "test.log").open("w") as log, (work / "results").open("w") as results:
@@ -284,6 +468,17 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
+def programs_of(folder):
+    """{name: SHA-256} of the programs in this folder."""
+    files = sorted(folder.iterdir()) if folder.is_dir() else ()
+    return {file.name: digest(file) for file in files if file.is_file() and os.access(file, os.X_OK)}
+
+
+def one_digest(programs):
+    """One SHA-256 for a whole set of programs: equal only when every name and every program is."""
+    return hashlib.sha256("".join(f"{name} {sha256}\n" for name, sha256 in sorted(programs.items())).encode()).hexdigest()
+
+
 def source(tree):
     """The commit these programs were built from, or a plain statement that nobody knows."""
     if os.environ.get("V3_BUILT") != "1":
@@ -321,6 +516,62 @@ def collect(folder):
             os.link(built["executable"], place)
 
 
+HANDED = "elastos.v3-programs/v1"
+SYSTEM = f"{os.uname().sysname}-{os.uname().machine}"
+
+
+def hand_on(file):
+    """Put the programs that this machine just built, and the two later releases of path 10, into one file for the machines
+    that try the paths, with a list that says which commit, build and system they are from. Prints the file's SHA-256."""
+    commit, places = source(Path(os.environ["V3_TREE"])), {"programs": Path(os.environ["V3_BIN"])}
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit != os.environ.get("V3_COMMIT"):
+        raise SystemExit(f"refused: nobody can tell which commit these programs are ({os.environ.get('V3_COMMIT')} before "
+                         f"the build, {commit} after it)")
+    if os.environ.get("V3_LATER"):
+        places["later"] = Path(os.environ["V3_LATER"])
+    made = {kind: programs_of(folder) for kind, folder in places.items()}
+    told = json.dumps(dict(made, schema=HANDED, commit=commit, build=os.environ["V3_BUILD"], platform=SYSTEM), indent=2)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder, tarfile.open(file, "w") as archive:
+        (Path(folder) / "programs.json").write_text(told + "\n")
+        archive.add(Path(folder) / "programs.json", "programs.json")
+        for kind, names in made.items():
+            for name in names:
+                archive.add(places[kind] / name, f"{kind}/{name}")
+    print(digest(file))
+
+
+def take(file, sha256, folder, later):
+    """The other end: put handed programs into these two folders. The file must be the one whose SHA-256 the building machine
+    gave, from this very commit, build and system, and hold exactly the programs of its own list, unchanged."""
+    def refuse(why):
+        raise SystemExit(f"refused: {file} {why}")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or digest(file) != sha256:
+        refuse("is not the file that the building machine handed on")
+    commit = source(Path(os.environ["V3_TREE"]))
+    with tarfile.open(file) as archive:
+        inside = {member.name: member for member in archive.getmembers()}
+        told = json.load(archive.extractfile("programs.json")) if "programs.json" in inside else {}
+        wanted = {"schema": HANDED, "commit": commit, "build": os.environ["V3_BUILD"], "platform": SYSTEM}
+        wrong = [f"{name} {told.get(name)} instead of {value}" for name, value in wanted.items() if told.get(name) != value]
+        if wrong:
+            refuse(f"does not fit: {', '.join(wrong)}")
+        listed = {f"{kind}/{name}": sha for kind in ("programs", "later") for name, sha in told.get(kind, {}).items()}
+        if set(inside) - {"programs.json"} != set(listed) or len(inside) != len(archive.getmembers()) or not all(
+                inside[name].isfile() and re.fullmatch(r"(programs|later)/[\w-][\w.-]*", name) for name in listed):
+            refuse("does not hold exactly the programs that it lists")
+        for name, sha in listed.items():
+            place = (folder if name.startswith("programs/") else later) / PurePosixPath(name).name
+            place.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(name) as packed, place.open("wb") as unpacked:
+                shutil.copyfileobj(packed, unpacked)
+            place.chmod(0o700)
+            if digest(place) != sha:
+                refuse(f"holds another {name} than it lists")
+    if told.get("later"):
+        (later / "commit").write_text(f"{commit}\n")  # as the build leaves it, last
+
+
 def drop(folder):
     """Remove the links that collect() made, and their folder. Never anything else, and nothing below it."""
     if os.environ.get("V3_BUILT") == "1" and folder.name.startswith("v3-programs-") and not folder.is_symlink():
@@ -335,9 +586,20 @@ def main():
     if sys.argv[1:] == ["--source"]:  # asked before the build
         print(source(Path(os.environ.get("V3_TREE") or ROOT)))
         return 0
+    if sys.argv[1:2] == ["--ready"]:  # asked before the build, with the --path options of the run
+        return ready(Path(os.environ.get("V3_TREE") or ROOT), [int(word) for word in sys.argv[2:] if word != "--path"])
+    if sys.argv[1:2] == ["--paths-of"]:
+        print(*PARTS[int(sys.argv[2])])
+        return 0
+    if sys.argv[1:2] == ["--hand-on"]:
+        return hand_on(Path(sys.argv[2]))
+    if sys.argv[1:2] == ["--take"]:
+        return take(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
+    which.add_argument("--part", type=int, choices=sorted(PARTS), help="only the paths of this part of a divided run")
     parser.add_argument("--require-all", action="store_true")
     parser.add_argument("--tests", type=Path, default=HERE, help=argparse.SUPPRESS)
     parser.add_argument("--private", type=Path, help="also write what the tests saw to this file")
@@ -351,10 +613,16 @@ def main():
     if build not in BUILDS:
         raise SystemExit(f"V3_BUILD is {build!r}; it can be {' or '.join(BUILDS)}")
     tree = Path(os.environ.get("V3_TREE") or ROOT)
+    # What ready() found is what the browser steps get, by v3home.browser_node(); they never look for themselves. Not by
+    # PATH: every Home under test gets that too, and would find programs there that its person does not have.
+    for name, found in (("V3_NODE", node_program()), ("ELASTOS_PLAYWRIGHT_MODULE", browser_module(tree))):
+        os.environ.pop(name, None)
+        if found:
+            os.environ[name] = found
     options.out.mkdir(parents=True, exist_ok=True)
     program = Path(os.environ["V3_BIN"]) / "elastos"
-    commit, expected = source(tree), digest(program)
-    rows, private, chosen = [], [], options.path or sorted(PATHS)
+    commit, expected, programs = source(tree), digest(program), one_digest(programs_of(program.parent))
+    rows, private, chosen = [], [], options.path or PARTS.get(options.part) or sorted(PATHS)
     # The signer's helper must not sit in /tmp: the signer refuses a folder that other users can write above.
     safe = Path(os.environ.get("RUNNER_TEMP") or Path.home() / ".cache") / "elastos-v3-acceptance"
     base = Path(os.environ["V3_WORK_ROOT"]) / "elastos-v3-acceptance" if os.environ.get("V3_WORK_ROOT") else safe
@@ -364,7 +632,9 @@ def main():
     for number, (title, checks) in PATHS.items():
         if number not in chosen:
             rows += [dict(check=check, path=number, title=title, state="NOT CONNECTED", ran=False, test="none",
-                          start="none", reason="not run this time (--path)") for check in checks]
+                          start="none", reason="not run this time (--path)" if not options.part else
+                          f"in part {next(part for part, paths in PARTS.items() if number in paths)} of this divided run")
+                     for check in checks]
             continue
         work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
         files, whose = test_files(number, options.tests, tree)
@@ -373,9 +643,11 @@ def main():
                  "test_sha256": digest(files[0]) if one else None}
         turn, late = alone(safe, start) if one else (None, None)
         began = time.monotonic()
-        found = run_path(number, files, work, expected) if not late else {
+        found = run_path(number, files, work, expected, tree) if not late else {
             name: ("NO RESULT", f"[port] {late}") for check in checks for name in (check, *HALVES.get(check, ())[:1])}
         joined = {check: both_halves(check, found, work) for check in checks}
+        journeys = {check: with_steps(check, *joined[check][:2], work, expected) if files else (*joined[check][:2], None)
+                    for check in checks}
         ways = {check: start_of(work, check) for check in checks}
         if turn:
             turn.close()
@@ -384,32 +656,37 @@ def main():
         if options.private and (work / "test.log").is_file():
             private.append(f"--- path {number} log, last lines\n" + "\n".join(
                 (work / "test.log").read_text(errors="replace").splitlines()[-40:]))
+        asked["helpers"] = helpers(work, tree)
+        if options.private and (work / "screens").is_dir():
+            shutil.copytree(work / "screens", options.private.parent / f"screens-{number}", dirs_exist_ok=True)
         clear(work, base)
         for check in checks:
-            state, reason, halves = joined[check]
+            (state, reason, steps), halves = journeys[check], joined[check][2]
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
-                             start=ways[check], reason=neutral(state, reason, check, halves), **asked,
+                             start=ways[check], reason=neutral(state, reason, check, halves, steps), **asked,
+                             **({"steps": steps} if steps else {}),
                              **({"halves": halves} if halves and files else {}),
                              **({"outside": kinds} if (kinds := all_outside(check, found)) and state == "NO RESULT" else {})))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
-              ", ".join(f"{check} {joined[check][0]}" for check in checks), file=sys.stderr, flush=True)
+              ", ".join(f"{check} {journeys[check][0]}" for check in checks), file=sys.stderr, flush=True)
     rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none", start="none",
                   reason="measured on three systems; combine.py --perf reads it") for check, title in MEASURED.items()]
     if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
         private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
                           f"and {source(tree)} after them, so nobody can tell what was tested")
         commit = "unknown (the source changed during the run)"
-    if digest(program) != expected:
+    if digest(program) != expected or one_digest(programs_of(program.parent)) != programs:
         for row in rows:
             if row["state"] == "PASS":
                 row.update(state="NO RESULT", reason=NEUTRAL["NO RESULT"])
-        private.insert(0, "the built program changed while the tests ran, so no PASS counts")
+        private.insert(0, "a built program changed while the tests ran, so no PASS counts")
     drop(program.parent)
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
     result = {"schema": SCHEMA, "harness": harness(), "commit": commit, "start": start, "build": build,
-              "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
+              "program_sha256": expected, "programs_sha256": programs, "platform": SYSTEM,
+              "part": {"number": options.part, "of": len(PARTS)} if options.part else None,
               "count": count, "passed": sorted(
                   row["check"] for row in rows if row["state"] == "PASS"
                   and not commit.startswith("unknown") and not commit.endswith("-dirty")), "rows": rows}
@@ -420,9 +697,12 @@ def main():
     shown = {row["check"]: f"PASS on {system}" if row["state"] == "PASS" else row["state"] for row in rows}
     lines += [f"{row['check']:<10} {row['path'] or '-':>2} {row['title']:<35} {shown[row['check']]:<20} {row['reason']}"
               for row in rows]
+    lines += journey_lines({row["check"]: row["steps"] for row in rows if row.get("steps")})
     lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
+    if options.part:
+        lines.append(f"This is part {options.part} of {len(PARTS)} of a divided run; the other checks are in the other parts.")
     lines.append(f"Home was started with {STARTS[start]}." + ("" if start == "home" else " That closes no check."))
     lines.append(f"The programs are {BUILDS[build]}." + ("" if build == "shipped" else " That closes no check."))
     other = [row["check"] for row in ran if start == "home" and row["start"] not in ("home", "none")]

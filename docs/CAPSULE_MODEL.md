@@ -9,19 +9,21 @@ For system context, see the [repository README](../README.md) and
 
 ## Current isolation and target boundary
 
-Home opens web projections in sandboxed frames. It uses a typed frame for
-Documents, a Bus v2 Component (`capsules/documents/capsule.json:9-10`).
+Home opens web projections in sandboxed frames. It uses typed frames for
+Documents and Archive, Bus v2 Components (`capsules/documents/capsule.json:9-10`,
+`capsules/archive-manager/capsule.json:9-10`).
 Runtime checks the launch token against the executable actor. Home can obtain
 each app's capability. The target gives each app a revocable capability and
 limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
-`gateway_home_runtime.rs:346-367,517` and `browser_capsules.rs:47-53,113`.
+`gateway_home_runtime.rs:352-373,523` and `browser_capsules.rs:47-53,113`.
 
-Runtime runs Components in-process with Wasmtime memory and fuel limits.
-The separate key-free worker can run Bus v1 and v2 guests. Home still uses
-Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1650,1863,3247`
-and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
-The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
-from the code that Home calls.
+Home runs each Component in a closed worker process of its own, with Wasmtime
+memory and fuel limits. Another worker compiles it. The worker holds none of Home's
+keys and sends the app's Bus v1 or v2 calls to Runtime, which checks them. The
+Component can come from the release or from a publisher that the owner approved.
+See `app_provider` in `elastos/crates/elastos-server/src/worker_load_home.rs` and
+`elastos/crates/elastos-component-worker/src/resident.rs`.
+The [wiring table](V3_WIRING_STATUS.md) names the calls.
 
 Native providers run as host processes. Runtime limits their rights according
 to the launch path. The following launch sites are in
@@ -43,9 +45,9 @@ to the launch path. The following launch sites are in
 Each box holds only the rights compiled into the signed Runtime. Boxes exist on
 macOS and on Linux x86-64 and ARM64.
 
-The web Terminal starts disabled. It requires host developer mode and closed
-guest registration. An enabled Terminal runs commands with the host user's
-rights (`elastos/crates/elastos-server/src/api/gateway_home_terminal.rs:80-122,1142`).
+Terminal in the browser is a sealed app. Home sends it the words to show, and it
+asks for no right (`capsules/home-cli/src/view/lib.rs`). No page starts a program
+on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
 Passkeys control sign-in; stored data and keys remain accessible to the Runtime
@@ -139,13 +141,14 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 
 ## Capsule kernel contract
 
-A Component uses the Bus contract in its manifest to request effects.
-Runtime supports `elastos:bus@v1` during migration and `elastos:bus@2.0.0`.
-The common manifest parser checks modular interface pins, and admission checks
+A Component names in its manifest the interfaces it uses to request effects, each
+by its own version and digest (`wit_interfaces`). Runtime also supports an app
+that names one whole contract: `elastos:bus@v1` during migration, and
+`elastos:bus@2.0.0`. The common manifest parser checks modular interface pins, and admission checks
 the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
-and `elastos/crates/elastos-server/src/component.rs:190`). Loading such a
-Component is still refused
-(`elastos/crates/elastos-compute/src/providers/component.rs:2136`).
+and `elastos/crates/elastos-server/src/component.rs:190`). The app's worker links
+the named interfaces and no other
+(`elastos/crates/elastos-compute/src/providers/component/worker.rs:327`).
 
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime
@@ -153,7 +156,7 @@ admits existing Bus v1 capsules and prints a deprecation notice, and
 `elastos init` can still scaffold Bus v1. On or after that day, `elastos init`
 refuses a Bus v1 scaffold and writes no project. Runtime refuses
 `elastos:bus@v1` and requires `elastos:bus@2.0.0`. See
-`elastos/crates/elastos-server/src/init.rs:88,99` and
+`elastos/crates/elastos-server/src/init.rs:164,175` and
 `elastos/crates/elastos-common/src/manifest.rs:581-589,1316`.
 
 Bus v1 imports the following interfaces and data

@@ -2,7 +2,6 @@ use std::fs::OpenOptions;
 use std::io::Read;
 
 use anyhow::Context as _;
-use sha2::{Digest as _, Sha256};
 
 /// Identity of the image executing this process, independent of its install path.
 pub struct RunningExecutable {
@@ -60,17 +59,8 @@ impl RunningExecutable {
                 && crate::setup::verified_executable::private_exec_dir(&path).is_some()
         };
 
-        let mut hasher = Sha256::new();
-        let mut buf = [0; 16 * 1024];
-        loop {
-            let count = file.read(&mut buf).context("read running Runtime image")?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buf[..count]);
-        }
         Ok(Self {
-            sha256: hex::encode(hasher.finalize()),
+            sha256: sha256_of_all(&mut file).context("read running Runtime image")?,
             #[cfg(target_os = "linux")]
             sealed,
             #[cfg(target_os = "macos")]
@@ -89,6 +79,74 @@ impl RunningExecutable {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has hashed with the library that Home links for TLS.
+    pub(crate) static FASTER_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes read in one turn while a file is hashed.
+const HASH_BUFFER: usize = 16 * 1024;
+
+/// SHA-256 of every remaining byte.
+///
+/// Home already links AWS-LC for TLS. That hash is used on Linux, macOS and
+/// Windows, including musl and ARM64. On any other target the `sha2` crate
+/// stays, chosen at build time. A read error is returned as an error.
+pub(crate) fn sha256_of_all(reader: &mut impl Read) -> anyhow::Result<String> {
+    Ok(hex::encode(sha256_bytes_of_all(reader)?))
+}
+
+fn sha256_bytes_of_all(reader: &mut impl Read) -> anyhow::Result<[u8; 32]> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        sha256_bytes_with_aws_lc(reader)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        sha256_bytes_with_sha2(reader)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn sha256_bytes_with_aws_lc(reader: &mut impl Read) -> anyhow::Result<[u8; 32]> {
+    #[cfg(test)]
+    FASTER_DIGESTS.set(FASTER_DIGESTS.get() + 1);
+    let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .context("AWS-LC offers no SHA-256")?
+        .common
+        .hash_provider;
+    let mut hasher = sha256.start();
+    let mut buf = [0; HASH_BUFFER];
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            let digest = hasher.finish();
+            let bytes = digest.as_ref();
+            anyhow::ensure!(bytes.len() == 32, "SHA-256 output is not 32 bytes");
+            let mut out = [0u8; 32];
+            out.copy_from_slice(bytes);
+            return Ok(out);
+        }
+        hasher.update(&buf[..count]);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn sha256_bytes_with_sha2(reader: &mut impl Read) -> anyhow::Result<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0; HASH_BUFFER];
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buf[..count]);
     }
 }
 
@@ -148,9 +206,160 @@ fn mapped_executable_identity() -> anyhow::Result<(u64, u64)> {
     Ok((u64::from(stat.vst_dev), stat.vst_ino))
 }
 
+#[cfg(test)]
+mod digest_tests {
+    use super::HASH_BUFFER;
+    use sha2::Digest as _;
+    use std::io::Read;
+
+    fn patterned(length: usize) -> Vec<u8> {
+        (0..length).map(|n| ((n * 31) >> 3) as u8).collect()
+    }
+
+    #[test]
+    fn known_digests_for_empty_one_byte_buffer_and_large() {
+        let one_buffer: Vec<u8> = (0..HASH_BUFFER).map(|n| (n & 0xff) as u8).collect();
+        let mut one_buffer_plus = one_buffer.clone();
+        one_buffer_plus.push(0x01);
+        let large = patterned(5_000_003);
+        for (bytes, expected) in [
+            (
+                &[][..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                &[0][..],
+                "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+            ),
+            (
+                one_buffer.as_slice(),
+                "a1f259d4365ed4320c377ce26f5c8c56dcdc9a89e7b641bfd8eabfbbeac86654",
+            ),
+            (
+                one_buffer_plus.as_slice(),
+                "b766b26add31ce36d662155ec7981bd768b656df6f0463244a6833344b9d6a03",
+            ),
+            (
+                large.as_slice(),
+                "4c77c412d3e11870cf13a0a1ffb79c4c79f6f66776fbc33662c9276a8f936b34",
+            ),
+        ] {
+            assert_eq!(
+                super::sha256_of_all(&mut &bytes[..]).unwrap(),
+                expected,
+                "{} bytes",
+                bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn file_digests_match_the_known_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload");
+        let one_buffer: Vec<u8> = (0..HASH_BUFFER).map(|n| (n & 0xff) as u8).collect();
+        for (bytes, expected) in [
+            (
+                Vec::new(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                vec![0],
+                "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+            ),
+            (
+                one_buffer.clone(),
+                "a1f259d4365ed4320c377ce26f5c8c56dcdc9a89e7b641bfd8eabfbbeac86654",
+            ),
+            (
+                {
+                    let mut bytes = one_buffer.clone();
+                    bytes.push(0x01);
+                    bytes
+                },
+                "b766b26add31ce36d662155ec7981bd768b656df6f0463244a6833344b9d6a03",
+            ),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            assert_eq!(super::sha256_of_all(&mut file).unwrap(), expected);
+        }
+        let large = patterned(5_000_003);
+        std::fs::write(&path, &large).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            super::sha256_of_all(&mut file).unwrap(),
+            "4c77c412d3e11870cf13a0a1ffb79c4c79f6f66776fbc33662c9276a8f936b34"
+        );
+    }
+
+    #[test]
+    fn a_read_error_is_an_error_and_never_a_digest() {
+        struct FailAfter {
+            left: usize,
+        }
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::Error::other("payload read failed"));
+                }
+                let count = buf.len().min(self.left);
+                buf[..count].fill(0);
+                self.left -= count;
+                Ok(count)
+            }
+        }
+
+        let immediate = super::sha256_of_all(&mut FailAfter { left: 0 }).unwrap_err();
+        assert!(
+            immediate.to_string().contains("payload read failed"),
+            "{immediate:#}"
+        );
+
+        let partial = super::sha256_of_all(&mut FailAfter { left: 8 }).unwrap_err();
+        assert!(
+            partial.to_string().contains("payload read failed"),
+            "{partial:#}"
+        );
+    }
+
+    #[test]
+    fn aws_lc_and_sha2_agree_on_every_kind_of_length() {
+        let bytes = patterned(5_000_003);
+        // Nothing, around the padding and the 64-byte block, around the read
+        // buffer, and a few megabytes.
+        for length in [
+            0,
+            1,
+            55,
+            56,
+            63,
+            64,
+            65,
+            128,
+            HASH_BUFFER - 1,
+            HASH_BUFFER,
+            HASH_BUFFER + 1,
+            bytes.len(),
+        ] {
+            let bytes = &bytes[..length];
+            assert_eq!(
+                super::sha256_of_all(&mut &bytes[..]).unwrap(),
+                hex::encode(sha2::Sha256::digest(bytes)),
+                "{length} bytes"
+            );
+        }
+        assert_eq!(
+            super::sha256_of_all(&mut std::io::empty()).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
     use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};

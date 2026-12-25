@@ -1485,6 +1485,29 @@ h3 {
   color: var(--ink-mute);
 }
 
+/* A long text is never cut: Approve stands below its end. Each value keeps its own reading direction. */
+.wallet-signing-text {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  user-select: text;
+}
+
+.wallet-request-review dt,
+.wallet-request-review dd {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  unicode-bidi: isolate;
+  user-select: text;
+}
+
+.wallet-signing-warning {
+  color: var(--danger, var(--ink));
+}
+
 .wallet-request-actions,
 .wallet-modal-actions {
   display: flex;

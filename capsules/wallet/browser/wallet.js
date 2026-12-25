@@ -1,12 +1,12 @@
-import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261115a";
+import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
+import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261224d";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20260715a";
-import { createWalletAccountActions } from "./wallet-account-actions.js?v=wallet-restore-2";
+} from "./wallet-api.js?v=wallet-20261224d";
+import { createWalletAccountActions } from "./wallet-account-actions.js?v=yes-no-sheet-3";
 import {
   BALANCE_NETWORKS,
   MANAGED_CHAIN_NAMESPACES,
@@ -27,17 +27,18 @@ import {
   methodForAccount,
   nextAccountName,
   readText,
+  servesAllEvmChains,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20260819f";
-import { createWalletFlows } from "./wallet-flows.js?v=wallet-restore-2";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20260711b";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261224a";
-import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261224a";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20260711b";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261222a";
+} from "./wallet-format.js?v=wallet-20261224d";
+import { createWalletFlows } from "./wallet-flows.js?v=yes-no-sheet-1";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=yes-no-sheet-1";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=home-sixth-1";
+import { createWalletRequests } from "./wallet-requests.js?v=home-sixth-1";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=home-sixth-1";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261224d";
 import { bindWebAccess } from "./wallet-web-access.js?v=wallet-20261222a";
-import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-20261224a";
+import { createWalletPreferences } from "./wallet-preferences.js?v=home-sixth-1";
 import {
   accountCard,
   copyButton,
@@ -126,6 +127,7 @@ const webAccess = bindWebAccess({
 });
 const {
   closeModal,
+  currentSheet,
   flowRow,
   flowStaticRow,
   modalButton,
@@ -186,6 +188,7 @@ const {
   refreshWalletState,
   requestsNode,
   shellHeaders,
+  showMayHaveLeft,
   showStatus,
 });
 const {
@@ -206,6 +209,7 @@ const {
 });
 const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow } = createWalletCreateAccountFlow({
   MANAGED_CHAIN_NAMESPACES,
+  currentSheet,
   buildViewAccounts,
   closeModal,
   fetchJson,
@@ -224,6 +228,7 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
 });
 const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   METHOD_LABELS,
+  currentSheet,
   accountDisplayBalance,
   buildViewAccounts,
   closeModal,
@@ -249,12 +254,14 @@ const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   },
   shellHeaders,
   shortAddress,
+  showMayHaveLeft,
   showStatus,
   textNode,
   validateAddress,
 });
 const { onAccountClick, onDocumentClick } = createWalletAccountActions({
   buildViewAccounts,
+  currentSheet,
   clearAccountSelection,
   closeModal,
   copyText,
@@ -682,8 +689,30 @@ function renderAll() {
   if (window.scrollY !== scrollY) window.scrollTo(0, scrollY);
 }
 
+// Something may have left without an answer. This stays until the person
+// closes it, and leads to Activity also while other requests wait.
+function showMayHaveLeft(title, message, hash = "") {
+  closeModal();
+  openFlowModal(title, message, hash ? [textNode("div", `Transaction hash\n${hash}`, "wallet-transaction")] : [], [
+    modalButton("Done", closeModal, true),
+    modalButton("Open Activity", () => {
+      closeModal();
+      openDrawer("activity");
+      refreshWalletState().catch(() =>
+        showStatus("Wallet could not load Activity. Try again before you send or approve anything.", "error"));
+    }),
+  ], { surface: "modal" });
+  refreshWalletState().catch(() => {});
+}
+
 function renderWalletReviewRequests() {
   const pending = pendingWalletRequests(currentRequests);
+  // An answered request, also one from another window, needs no review.
+  const chosen = currentRequests.find((request) => readText(request.request_id) === reviewWalletRequestId);
+  if (["completed", "rejected"].includes(readText(chosen?.status))) {
+    reviewWalletRequestId = "";
+    showStatus("This request is already answered. Activity shows it.", "muted");
+  }
   const reviewRequests = reviewWalletRequestId
     ? pending.filter((request) => readText(request.request_id) === reviewWalletRequestId)
     : pending;
@@ -761,17 +790,17 @@ function primaryAccountRecord(records) {
 }
 
 function namespacesForAccountGroup(records) {
-  if (records.some((account) => isEvmChainNamespace(account.chain_namespace))) {
+  if (records.some(servesAllEvmChains)) {
     return Object.keys(BALANCE_NETWORKS).filter((namespace) => namespace.startsWith("eip155:"));
   }
   return [...new Set(records.map((account) => account.chain_namespace))];
 }
 
 function accountNetworkLabel(records) {
-  if (records.some((account) => isEvmChainNamespace(account.chain_namespace))) {
+  if (records.some(servesAllEvmChains)) {
     return "EVM";
   }
-  return chainLabel(records[0]?.chain_namespace);
+  return namespacesForAccountGroup(records).map(chainLabel).join(" and ");
 }
 
 function assetForNamespace(records, namespace) {

@@ -223,6 +223,10 @@ pub(crate) const RUNTIME_CUSTODY_APPROVAL_CLOSED_SCHEMA_V1: &str =
     "elastos.protected-content.approval-closed/v1";
 pub(crate) const RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE: &str =
     "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
+/// A purchase or publication that Home once saw sent and no longer has on its
+/// list. Its attempt stays, so nothing asks for it as new.
+pub(crate) const RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE: &str =
+    "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
 
 /// Why an outstanding wallet approval will never complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +237,10 @@ pub(crate) enum RuntimeCustodyApprovalClosedReason {
     Expired,
     /// Local authority expired after dispatch; the wallet may still send.
     HandoffExpired,
+    /// Signed, and never to be mined: its number went to another payment.
+    PaymentNumberUsed,
+    /// It left Home's list of payments, and it may have been sent.
+    MaybeSent,
 }
 
 impl RuntimeCustodyApprovalClosedReason {
@@ -241,6 +249,8 @@ impl RuntimeCustodyApprovalClosedReason {
             Self::Rejected => "approval_rejected",
             Self::Expired => "approval_expired",
             Self::HandoffExpired => "handoff_expired",
+            Self::PaymentNumberUsed => "payment_number_used",
+            Self::MaybeSent => "maybe_sent",
         }
     }
 }
@@ -291,6 +301,14 @@ impl std::fmt::Display for RuntimeCustodyApprovalClosed {
             ),
             RuntimeCustodyApprovalClosedReason::HandoffExpired => {
                 formatter.write_str(RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE)
+            }
+            RuntimeCustodyApprovalClosedReason::PaymentNumberUsed => write!(
+                formatter,
+                "This transaction was not made, because the address used its number for another \
+                 payment, so the listing did not complete"
+            ),
+            RuntimeCustodyApprovalClosedReason::MaybeSent => {
+                formatter.write_str(RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE)
             }
         }
     }

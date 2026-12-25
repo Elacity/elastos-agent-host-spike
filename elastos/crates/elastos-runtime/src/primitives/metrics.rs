@@ -7,10 +7,15 @@
 //!
 //! Phase 3: Track only, no enforcement
 //! Later: Add configurable limits and enforcement
+//!
+//! The shipped Home starts no capsule through this manager. The limits and the
+//! counts that only the older launch path keeps are built only for tests.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(test)]
+use std::sync::RwLockReadGuard;
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Metrics for a single capsule
@@ -48,6 +53,27 @@ pub struct CapsuleMetrics {
 }
 
 impl CapsuleMetrics {
+    /// Record a capability request
+    pub fn record_capability_request(&mut self) {
+        self.capability_requests += 1;
+    }
+
+    /// Record a capability use
+    pub fn record_capability_use(&mut self) {
+        self.total_capability_uses += 1;
+    }
+
+    /// Reset per-period counters (for rate limiting windows)
+    pub fn reset_period_counters(&mut self) {
+        self.capability_requests = 0;
+        self.messages_sent = 0;
+        self.messages_received = 0;
+    }
+}
+
+/// Counts of the older launch path, which only tests build.
+#[cfg(test)]
+impl CapsuleMetrics {
     /// Create new metrics with current timestamp
     pub fn new() -> Self {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,16 +84,6 @@ impl CapsuleMetrics {
                 .unwrap_or(0),
             ..Default::default()
         }
-    }
-
-    /// Record a capability request
-    pub fn record_capability_request(&mut self) {
-        self.capability_requests += 1;
-    }
-
-    /// Record a capability use
-    pub fn record_capability_use(&mut self) {
-        self.total_capability_uses += 1;
     }
 
     /// Record a message sent
@@ -99,16 +115,10 @@ impl CapsuleMetrics {
     pub fn set_memory_bytes(&mut self, bytes: u64) {
         self.memory_bytes = bytes;
     }
-
-    /// Reset per-period counters (for rate limiting windows)
-    pub fn reset_period_counters(&mut self) {
-        self.capability_requests = 0;
-        self.messages_sent = 0;
-        self.messages_received = 0;
-    }
 }
 
 /// Resource limits for rate limiting (Phase 3: not enforced, just configured)
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceLimits {
     /// Max capability requests per minute
@@ -124,6 +134,7 @@ pub struct ResourceLimits {
     pub max_storage_bytes: u64,
 }
 
+#[cfg(test)]
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
@@ -135,46 +146,85 @@ impl Default for ResourceLimits {
     }
 }
 
+/// How long the per-period counts run before they start again
+const PERIOD: Duration = Duration::from_secs(60);
+
 /// Metrics manager for all capsules
+#[derive(Default)]
 pub struct MetricsManager {
     /// Per-capsule metrics
     metrics: Arc<RwLock<HashMap<String, CapsuleMetrics>>>,
 
     /// Default resource limits
+    #[cfg(test)]
     default_limits: ResourceLimits,
 
     /// Per-capsule limits overrides
+    #[cfg(test)]
     limits: Arc<RwLock<HashMap<String, ResourceLimits>>>,
 
-    /// When the current rate-limiting period started
-    period_start: Arc<RwLock<Instant>>,
-
-    /// Rate limit period duration
-    period_duration: Duration,
+    /// When the current rate-limiting period started; none before the first count
+    period_start: Arc<RwLock<Option<Instant>>>,
 }
 
 impl MetricsManager {
     /// Create a new metrics manager
     pub fn new() -> Self {
-        Self {
-            metrics: Arc::new(RwLock::new(HashMap::new())),
-            default_limits: ResourceLimits::default(),
-            limits: Arc::new(RwLock::new(HashMap::new())),
-            period_start: Arc::new(RwLock::new(Instant::now())),
-            period_duration: Duration::from_secs(60),
-        }
-    }
-
-    fn metrics_read(&self) -> RwLockReadGuard<'_, HashMap<String, CapsuleMetrics>> {
-        self.metrics.read().unwrap_or_else(|poisoned| {
-            tracing::warn!("metrics registry lock poisoned; recovering read access");
-            poisoned.into_inner()
-        })
+        Self::default()
     }
 
     fn metrics_write(&self) -> RwLockWriteGuard<'_, HashMap<String, CapsuleMetrics>> {
         self.metrics.write().unwrap_or_else(|poisoned| {
             tracing::warn!("metrics registry lock poisoned; recovering write access");
+            poisoned.into_inner()
+        })
+    }
+
+    fn period_start_write(&self) -> RwLockWriteGuard<'_, Option<Instant>> {
+        self.period_start.write().unwrap_or_else(|poisoned| {
+            tracing::warn!("metrics period lock poisoned; recovering write access");
+            poisoned.into_inner()
+        })
+    }
+
+    /// Record a capability request for a capsule
+    pub fn record_capability_request(&self, capsule_id: &str) {
+        self.check_period_reset();
+        let mut metrics = self.metrics_write();
+        if let Some(m) = metrics.get_mut(capsule_id) {
+            m.record_capability_request();
+        }
+    }
+
+    /// Record a capability use for a capsule
+    pub fn record_capability_use(&self, capsule_id: &str) {
+        let mut metrics = self.metrics_write();
+        if let Some(m) = metrics.get_mut(capsule_id) {
+            m.record_capability_use();
+        }
+    }
+
+    /// Check and reset period counters if period has elapsed
+    fn check_period_reset(&self) {
+        let mut period_start = self.period_start_write();
+        if period_start.get_or_insert_with(Instant::now).elapsed() >= PERIOD {
+            *period_start = Some(Instant::now());
+
+            // Reset all period counters
+            let mut metrics = self.metrics_write();
+            for m in metrics.values_mut() {
+                m.reset_period_counters();
+            }
+        }
+    }
+}
+
+/// Starts, counts and limits of the older launch path, which only tests build.
+#[cfg(test)]
+impl MetricsManager {
+    fn metrics_read(&self) -> RwLockReadGuard<'_, HashMap<String, CapsuleMetrics>> {
+        self.metrics.read().unwrap_or_else(|poisoned| {
+            tracing::warn!("metrics registry lock poisoned; recovering read access");
             poisoned.into_inner()
         })
     }
@@ -189,13 +239,6 @@ impl MetricsManager {
     fn limits_write(&self) -> RwLockWriteGuard<'_, HashMap<String, ResourceLimits>> {
         self.limits.write().unwrap_or_else(|poisoned| {
             tracing::warn!("metrics limits lock poisoned; recovering write access");
-            poisoned.into_inner()
-        })
-    }
-
-    fn period_start_write(&self) -> RwLockWriteGuard<'_, Instant> {
-        self.period_start.write().unwrap_or_else(|poisoned| {
-            tracing::warn!("metrics period lock poisoned; recovering write access");
             poisoned.into_inner()
         })
     }
@@ -216,23 +259,6 @@ impl MetricsManager {
     pub fn get_metrics(&self, capsule_id: &str) -> Option<CapsuleMetrics> {
         let metrics = self.metrics_read();
         metrics.get(capsule_id).cloned()
-    }
-
-    /// Record a capability request for a capsule
-    pub fn record_capability_request(&self, capsule_id: &str) {
-        self.check_period_reset();
-        let mut metrics = self.metrics_write();
-        if let Some(m) = metrics.get_mut(capsule_id) {
-            m.record_capability_request();
-        }
-    }
-
-    /// Record a capability use for a capsule
-    pub fn record_capability_use(&self, capsule_id: &str) {
-        let mut metrics = self.metrics_write();
-        if let Some(m) = metrics.get_mut(capsule_id) {
-            m.record_capability_use();
-        }
     }
 
     /// Record a message sent
@@ -325,26 +351,6 @@ impl MetricsManager {
         } else {
             false
         }
-    }
-
-    /// Check and reset period counters if period has elapsed
-    fn check_period_reset(&self) {
-        let mut period_start = self.period_start_write();
-        if period_start.elapsed() >= self.period_duration {
-            *period_start = Instant::now();
-
-            // Reset all period counters
-            let mut metrics = self.metrics_write();
-            for m in metrics.values_mut() {
-                m.reset_period_counters();
-            }
-        }
-    }
-}
-
-impl Default for MetricsManager {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -430,6 +430,9 @@ impl AppPort {
         actions: Vec<String>,
         reason: String,
     ) -> V2Result<Grant> {
+        // As in Home's own book: a revoke of everything while this request is
+        // open also ends what it brings.
+        let epoch = self.grants.lock().expect("grant book").epoch();
         let ask = Ask::Request {
             resource: resource.clone(),
             actions: actions.clone(),
@@ -446,26 +449,36 @@ impl AppPort {
         else {
             return Err(unexpected());
         };
-        if person_did.is_some() {
-            accessor.with(|mut access| access.get().launch.principal_did = person_did);
-        }
-        let action = actions.first().map(String::as_str).unwrap_or_default();
-        let held = self.grants.lock().expect("grant book").hold_limited(
-            &id,
-            &resource,
-            action,
-            None,
-            expires_at_ms,
-        );
-        if !held {
-            return Err(V2BusError::Denied("the grant was revoked".into()));
-        }
-        Ok(Grant {
+        let grant = Grant {
             id,
             resource,
             actions,
             expires_at_ms,
-        })
+        };
+        self.hold_asked(&grant, epoch)?;
+        if person_did.is_some() {
+            accessor.with(|mut access| access.get().launch.principal_did = person_did);
+        }
+        Ok(grant)
+    }
+
+    /// Holds an answered request, unless the person took grants back since
+    /// `epoch`. Home's own book follows the same rule.
+    fn hold_asked(&self, grant: &Grant, epoch: u64) -> V2Result<()> {
+        let action = grant.actions.first().map(String::as_str);
+        let mut book = self.grants.lock().expect("grant book");
+        if book.epoch() != epoch
+            || !book.hold_limited(
+                &grant.id,
+                &grant.resource,
+                action.unwrap_or_default(),
+                None,
+                grant.expires_at_ms,
+            )
+        {
+            return Err(V2BusError::Denied("the grant was revoked".into()));
+        }
+        Ok(())
     }
 
     pub(super) async fn present(
@@ -631,6 +644,8 @@ pub struct WorkerBus {
     line: Arc<()>,
     /// The app's one wait for a message. Dropping the sender ends it.
     waiting: Option<(u64, oneshot::Sender<()>)>,
+    /// The last wait the app gave up.
+    gave_up: u64,
 }
 
 type Finished = (Answer, Vec<u8>, Option<ReadHold>);
@@ -655,6 +670,7 @@ impl WorkerBus {
             line: Arc::default(),
             said: Arc::default(),
             waiting: None,
+            gave_up: 0,
         }
     }
 
@@ -700,6 +716,12 @@ impl WorkerBus {
         let (id, ask, bytes) = match unpack(message)? {
             (FromWorker::Ask { id, ask }, bytes) => (id, ask, bytes),
             (FromWorker::GaveUp { id }, _) => {
+                // Once for each call. A worker that repeats it keeps Home
+                // reading, and its app's own events never get their turn.
+                if id <= self.gave_up || id > self.last {
+                    return Err(WireError::Field("call"));
+                }
+                self.gave_up = id;
                 // The answer may be on its way already. Then this is late.
                 self.waiting.take_if(|(waiting, _)| *waiting == id);
                 return Ok(None);
@@ -785,6 +807,12 @@ impl WorkerBus {
                     (refused(V2BusError::Unavailable(why)), Vec::new(), None)
                 }
             };
+            // Home knows of a stop before the worker does, and the worker ends
+            // each open call when it hears of it. A refusal that got there first
+            // would look like the app's own failure, so none is sent.
+            if locked(&state).book_closed() {
+                std::future::pending::<()>().await;
+            }
             let instead = |why: V2BusError| {
                 let answer = refused(why);
                 pack(&FromHome::Answer { id, answer }, &[]).expect("a short refusal")
@@ -974,7 +1002,7 @@ async fn next_message(
 ) -> std::result::Result<Finished, V2MessagingError> {
     let pending = locked(state).begin_next_event(finished)?;
     let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await;
-    let event = locked(state).finish_messaging(pending, raw)?;
+    let event = locked(state).finish_next_event(pending, raw)?;
     inbox_event(&event)?;
     Ok((
         Answer::MessageEvent {},

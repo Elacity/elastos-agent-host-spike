@@ -6,6 +6,9 @@ at desktop and phone size, in an installed Home that runs `elastos gateway` with
 
 The kit itself, with kit_journey.py: a new project with the app library, every kind of block, a part of its own, and
 renewing the library.
+
+The apps in Home, and one with a part of its own, come out of the pinned builder (`capsule build --hermetic`), and each has
+the content ID that sealed_builder.py has on record for every system.
 """
 import base64
 import copy
@@ -20,6 +23,7 @@ from pathlib import Path
 
 import app_journey
 import kit_journey
+import sealed_builder
 import v3home
 from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
 
@@ -66,8 +70,16 @@ def program(home, used=lambda what: None):
 
 def ship_apps(home):
     """Put both apps in the release this Home's publisher signs, so every person here finds them in Home."""
+    home.no_builder = None
+    try:
+        sealed_builder.ask(json.loads(sealed_builder.PIN.read_text()), home.folder)
+    except NoResult as why:  # the rest still shows whether something is wrong; the check gives this answer at its end
+        home.no_builder = why
     for project in (make_app(home), kit_journey.make_every_block(program(home), home.folder)):
-        home.build_app(project)
+        if home.no_builder:
+            home.build_app(project)
+        else:
+            sealed_builder.build(home, project)
         shutil.copytree(project / "dist/bundle", home.data / "capsules" / project.name)
     path = home.data / "components.json"
     manifest = json.loads(path.read_text())
@@ -91,6 +103,27 @@ def ship_apps(home):
                                                      freeze_installed=True, bundle_cid_bin=helper)
 
     home.sign_release = sign_release
+
+
+def sealed_part(home):
+    """An app with a part of its own, from the pinned builder, signed and used. Its developer signs a record inside it, so
+    the content ID follows the key too: this developer has a key that everybody knows, in an installed release of their own."""
+    person = v3home.Home(home.folder / "known-key", home.record).install()
+    key = person.data / "publisher/signing.key"
+    key.parent.mkdir(mode=0o700)
+    key.touch(0o600)
+    key.write_text(bytes(range(32)).hex() + "\n")
+    developer = program(person)
+    developer.run(person.folder, "capsule", "init", "with-part", "--with-part")
+    project = person.folder / "with-part"
+    sealed_builder.build(person, project, "--sign-key-file", key)
+    developer.run(project, "capsule", "sign")
+    with app_journey.Preview(developer, project) as shown:
+        app, token = kit_journey.session(shown)
+        first = shown.screen("Starter")
+        assert shown.send("submit", app, first["revision"], "ask", token, text="hello there") == 204
+        shown.screen("The part read 2 words: ", "hello there", after=first["revision"])
+        shown.stop()
 
 
 def accept_app(home, app):
@@ -249,10 +282,8 @@ def after_sign_out(person):
 def browser(home, people):
     """The same in Home's own page, drawn and used in a real browser at two sizes."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
-    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") or next(
-        (str(path) for path in (real / ".local/pw/node_modules/playwright-core/index.js",) if path.is_file()), None)
-    node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
-    if not module or not node:
+    node = v3home.browser_node()
+    if not node:
         raise NoResult("this machine has no browser for tests, so nobody looked at Home's page")
     files = home.folder / "browser-files"
     files.mkdir()
@@ -260,7 +291,7 @@ def browser(home, people):
         (files / name).write_bytes(data)
     # The passkeys go through standard input: a command line can be read by others.
     done = subprocess.run([node, str(ROOT / "scripts/app-files-browser.mjs"), home.origin, str(files)],
-                          env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module),
+                          env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=os.environ["ELASTOS_PLAYWRIGHT_MODULE"]),
                           input=json.dumps([person.for_browser() for person in people]),
                           capture_output=True, text=True, timeout=600)
     home.record(home.running, "Home's page in a browser")
@@ -309,7 +340,11 @@ with Case("KIT-1") as case:
         kit = home.folder / "kit"
         kit.mkdir()
         kit_journey.journey(program(home, lambda what: home.record(home.installed(), what)), kit, home.data)
-        proven("a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
+        if home.no_builder:
+            raise home.no_builder
+        sealed_part(home)
+        proven("the apps came out of the pinned builder with the content ID that they have on every system, and so did an app with "
+               "a part; a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
                "each used every block in Home, in its page with the keyboard too; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
                "folder or a name; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
                "sign-out, and the picture left the pages that were open; and all of it was used in Home's page at desktop and phone size")

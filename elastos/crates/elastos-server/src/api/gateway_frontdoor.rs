@@ -210,9 +210,29 @@ pub(super) fn public_publisher_bootstrap(
 pub(super) async fn gateway_admission(
     State(state): State<GatewayState>,
     Extension(frontdoor): Extension<GatewayFrontDoor>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // A Browser machine's key stands for its launch token on Browser's Wallet
+    // routes, and is nothing anywhere else.
+    if let Some(key) = single_header(request.headers(), "x-elastos-home-token").filter(|value| {
+        value.starts_with(gateway_browser::BROWSER_WALLET_KEY_PREFIX)
+            && frontdoor.allows_host(request.headers())
+    }) {
+        let token = if gateway_browser::is_browser_wallet_path(request.uri().path()) {
+            gateway_browser::launch_token_for_browser_wallet_key(&state.data_dir, key).await
+        } else {
+            None
+        };
+        let Some(token) = token.and_then(|token| HeaderValue::from_str(&token).ok()) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "This key opens Wallet calls of one open Browser page only",
+            )
+                .into_response();
+        };
+        request.headers_mut().insert("x-elastos-home-token", token);
+    }
     let headers = request.headers();
     let path = request.uri().path();
     let method = request.method();
@@ -311,8 +331,6 @@ pub(super) async fn gateway_admission(
         && gateway_walletconnect::admit_attempt(&state, headers)
             .await
             .is_ok();
-    let ticket =
-        read && gateway_home_terminal::admitted_terminal_ticket(path, request.uri().query()).await;
     // An opaque connector cannot send a launch-token header on a WebSocket.
     // Its first bounded frame redeems capsule-scoped, single-use admission.
     let walletconnect_transport = method == Method::GET
@@ -369,7 +387,6 @@ pub(super) async fn gateway_admission(
         && !home_keys
         && !sign_in
         && !wallet_attempt
-        && !ticket
         && !walletconnect_transport
         && !runtime_session
         && !cli_mint_request

@@ -305,14 +305,17 @@ impl WalletProvider {
             }
         }
 
-        let active_request_count = self
-            .store
-            .approval_requests
-            .iter()
-            .filter(|request| request.principal_id == input.principal_id)
-            .filter(|request| approval_authority_is_active(request, now))
-            .count();
-        if active_request_count >= MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL {
+        let (mut active, mut from_sites) = (0, 0);
+        for request in self.store.approval_requests.iter().filter(|request| {
+            request.principal_id == input.principal_id && approval_authority_is_active(request, now)
+        }) {
+            active += 1;
+            from_sites += usize::from(request.requested_by_actor == SITE_REQUEST_ACTOR);
+        }
+        if active >= MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL
+            || (input.requested_by_actor == SITE_REQUEST_ACTOR
+                && from_sites >= MAX_ACTIVE_SITE_REQUESTS_PER_PRINCIPAL)
+        {
             return Response::error(
                 "approval_limit_reached",
                 "too many active wallet approval requests for this principal",

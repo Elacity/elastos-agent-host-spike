@@ -726,6 +726,8 @@ fn seed_mutation_targets(data_dir: &Path) -> (String, PathBuf) {
             original_uri: format!("{root}/Documents/old.txt"),
             original_name: "old.txt".to_string(),
             trashed_at: 1,
+            left_links: Vec::new(),
+            restored_to: None,
         })
         .unwrap(),
     );
@@ -1310,7 +1312,12 @@ fn last_event_op(data_dir: &Path, context: &LibraryContext<'_>) -> String {
     events.last().unwrap().op.clone()
 }
 
-/// Serves like `ExplicitStore` but refuses every content write.
+thread_local! {
+    static WRITES_BEFORE_THE_STOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Serves like `ExplicitStore` but refuses every content write, after the ones
+/// that `WRITES_BEFORE_THE_STOP` still allows.
 struct WriteRefusingStore;
 
 impl LibraryObjectStore for WriteRefusingStore {
@@ -1344,14 +1351,19 @@ impl LibraryObjectStore for WriteRefusingStore {
 
     fn write(
         &self,
-        _: &Path,
-        _: &ObjectAuthorityV1,
-        _: &str,
-        _: &Path,
-        _: &[u8],
-        _: bool,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+        bytes: &[u8],
+        create_only: bool,
     ) -> anyhow::Result<()> {
-        bail!("the store refused the write")
+        let left = WRITES_BEFORE_THE_STOP.get();
+        if left == 0 {
+            bail!("the store refused the write");
+        }
+        WRITES_BEFORE_THE_STOP.set(left - 1);
+        ExplicitStore.write(d, a, uri, p, bytes, create_only)
     }
 
     fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
@@ -1367,6 +1379,88 @@ impl LibraryObjectStore for WriteRefusingStore {
         key: Option<&str>,
     ) -> anyhow::Result<u64> {
         ExplicitStore.content_bound(d, a, uri, p, key)
+    }
+}
+
+/// Home may stop before any write while it moves a folder to Trash. What is in
+/// Trash then can be restored, and every file is there once.
+#[test]
+fn a_delete_that_stopped_anywhere_can_be_restored() {
+    let photos = ["a.jpg", "b.jpg", "inner/c.jpg"];
+    let mut stops_with_photos_in_trash = 0;
+    for writes in 0.. {
+        assert!(writes < 100, "the delete never ends");
+        let (dir, context) = archive_fixture();
+        let holiday = format!("{}/Documents/Holiday", context.root());
+        for photo in photos {
+            seed(dir.path(), &format!("{holiday}/{photo}"), photo.as_bytes());
+        }
+        let stopping = LibraryContext {
+            authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+            store: &WriteRefusingStore,
+        };
+        WRITES_BEFORE_THE_STOP.set(writes);
+        let trash = json!({"op":"trash", "uri":holiday});
+        let deleted = try_run(dir.path(), &stopping, trash);
+        WRITES_BEFORE_THE_STOP.set(0);
+
+        let in_trash = json!({"op":"list", "uri":format!("{}/.Trash", context.root())});
+        let in_trash = run(dir.path(), &context, in_trash);
+        for object in in_trash["objects"].as_array().unwrap() {
+            let restore = json!({"op":"restore", "uri":object["uri"]});
+            let restored = try_run(dir.path(), &context, restore);
+            assert!(restored.is_ok(), "stopped after {writes}: {restored:?}");
+        }
+        let documents = format!("{}/Documents", context.root());
+        let documents = rooted_localhost_fs_path(dir.path(), &documents).unwrap();
+        let mut found = Vec::new();
+        for folder in std::fs::read_dir(documents).unwrap() {
+            let folder = folder.unwrap().path();
+            for photo in photos.iter().filter(|photo| folder.join(photo).exists()) {
+                assert_eq!(std::fs::read(folder.join(photo)).unwrap(), photo.as_bytes());
+                found.push(*photo);
+                let was_in_trash = folder.file_name().unwrap() != "Holiday";
+                stops_with_photos_in_trash += usize::from(was_in_trash);
+            }
+        }
+        found.sort();
+        assert_eq!(found, photos, "stopped after {writes}");
+        if deleted.is_ok() {
+            break;
+        }
+    }
+    assert!(stops_with_photos_in_trash > 0, "no stop in the middle");
+}
+
+/// A thing in Trash whose old place Home does not know is restored too: it goes
+/// to Documents and replaces nothing there.
+#[test]
+fn a_restore_without_a_known_place_goes_to_documents() {
+    let (dir, context) = archive_fixture();
+    let root = context.root().to_string();
+    for photo in ["a.jpg", "b.jpg"] {
+        let uri = format!("{root}/.Trash/Holiday/{photo}");
+        seed(dir.path(), &uri, b"old");
+    }
+    seed(dir.path(), &format!("{root}/Documents/a.jpg"), b"new");
+    let restore = |uri: String| {
+        let restored = run(dir.path(), &context, json!({"op":"restore", "uri":uri}));
+        restored["object"]["uri"].as_str().unwrap().to_string()
+    };
+    let photo = restore(format!("{root}/.Trash/Holiday/a.jpg"));
+    assert!(
+        photo.starts_with(&format!("{root}/Documents/a (")),
+        "{photo}"
+    );
+    let folder = restore(format!("{root}/.Trash/Holiday"));
+    assert_eq!(folder, format!("{root}/Documents/Holiday"));
+    for (uri, bytes) in [
+        (photo, b"old"),
+        (format!("{folder}/b.jpg"), b"old"),
+        (format!("{root}/Documents/a.jpg"), b"new"),
+    ] {
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "{uri}");
     }
 }
 

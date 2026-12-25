@@ -21,6 +21,29 @@ pub struct PinnedWitPackage {
     pub wit_bytes: &'static [u8],
 }
 
+impl PinnedWitPackage {
+    /// Where an app's project keeps this package, for example
+    /// `wit/core-0.1/package.wit`.
+    pub fn project_path(&self) -> String {
+        let name = self.pin_id.trim_start_matches("elastos:");
+        format!("wit/{}/package.wit", name.replace('@', "-"))
+    }
+
+    /// The pin whose package holds an interface such as `elastos:ui/ui@0.2.0`.
+    pub fn holds(&self, interface: &str) -> bool {
+        self.package_name
+            .split_once('@')
+            .zip(interface.split_once('@'))
+            .is_some_and(|((package, version), (name, asked))| {
+                version == asked
+                    && name
+                        .strip_prefix(package)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|name| self.imports.contains(&name))
+            })
+    }
+}
+
 /// Registry of modular WIT packages pinned by this Runtime build.
 pub static PINNED_WIT_PACKAGES: &[PinnedWitPackage] = &[
     PinnedWitPackage {
@@ -44,6 +67,13 @@ pub static PINNED_WIT_PACKAGES: &[PinnedWitPackage] = &[
         imports: &["ui"],
         exports: &[],
         wit_bytes: include_bytes!("../../../wit/packages/ui-0.2/package.wit"),
+    },
+    PinnedWitPackage {
+        pin_id: "elastos:modules@0.1",
+        package_name: "elastos:modules@0.1.0",
+        imports: &["modules"],
+        exports: &[],
+        wit_bytes: include_bytes!("../../../wit/packages/modules-0.1/package.wit"),
     },
     PinnedWitPackage {
         pin_id: "elastos:messaging@0.1",
@@ -84,9 +114,10 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
     }
 
-    fn resolve_pinned_packages() -> (Resolve, PackageId, PackageId, PackageId) {
+    fn resolve_pinned_packages() -> (Resolve, [PackageId; 4]) {
         let core = pinned_wit_package("elastos:core@0.1").expect("core pin");
         let ui = pinned_wit_package("elastos:ui@0.2").expect("ui pin");
+        let modules = pinned_wit_package("elastos:modules@0.1").expect("modules pin");
         let messaging = pinned_wit_package("elastos:messaging@0.1").expect("messaging pin");
         let mut resolve = Resolve::default();
         let core_id = resolve
@@ -101,14 +132,20 @@ mod tests {
                 wit_text(ui.wit_bytes),
             )
             .expect("elastos:ui@0.2.0 resolves elastos:core/types@0.1.0");
+        let modules_id = resolve
+            .push_str(
+                "elastos/wit/packages/modules-0.1/package.wit",
+                wit_text(modules.wit_bytes),
+            )
+            .expect("elastos:modules@0.1.0 resolves elastos:core/types@0.1.0");
         let messaging_id = resolve
             .push_str(
                 "elastos/wit/packages/messaging-0.1/package.wit",
                 wit_text(messaging.wit_bytes),
             )
             .expect("elastos:messaging@0.1.0 parses");
-        assert_eq!(resolve.packages.iter().count(), 3);
-        (resolve, core_id, ui_id, messaging_id)
+        assert_eq!(resolve.packages.iter().count(), 4);
+        (resolve, [core_id, ui_id, modules_id, messaging_id])
     }
 
     fn defining_interface(
@@ -201,7 +238,7 @@ mod tests {
 
     #[test]
     fn pinned_wit_packages_resolve_versioned_core_dependency() {
-        let (resolve, core_id, ui_id, messaging_id) = resolve_pinned_packages();
+        let (resolve, [core_id, ui_id, modules_id, messaging_id]) = resolve_pinned_packages();
         let ui = pinned_wit_package("elastos:ui@0.2").expect("ui pin");
         let text = wit_text(ui.wit_bytes);
         assert!(
@@ -217,11 +254,15 @@ mod tests {
             resolve.packages[messaging_id].name.to_string(),
             "elastos:messaging@0.1.0"
         );
-        for type_name in ["bus-error", "grant-id"] {
+        for (package, interface, type_name) in [
+            (ui_id, "ui", "bus-error"),
+            (ui_id, "ui", "grant-id"),
+            (modules_id, "modules", "bus-error"),
+        ] {
             assert_eq!(
-                defining_interface(&resolve, ui_id, "ui", type_name),
+                defining_interface(&resolve, package, interface, type_name),
                 "elastos:core/types@0.1.0",
-                "{type_name}"
+                "{interface} {type_name}"
             );
         }
     }
@@ -243,6 +284,7 @@ mod tests {
                 "--",
                 "elastos/wit/packages/core-0.1/package.wit",
                 "elastos/wit/packages/ui-0.2/package.wit",
+                "elastos/wit/packages/modules-0.1/package.wit",
                 "elastos/wit/packages/messaging-0.1/package.wit",
             ])
             .current_dir(&root)
@@ -255,7 +297,7 @@ mod tests {
         );
         let text = String::from_utf8(output.stdout).expect("check-attr output is UTF-8");
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines.len(), 4, "{text}");
         for line in lines {
             assert!(
                 line.ends_with(": text: unset"),
@@ -274,9 +316,10 @@ mod tests {
 
     #[test]
     fn pinned_wit_package_lists_imports_and_exports() {
-        let (resolve, core_id, ui_id, messaging_id) = resolve_pinned_packages();
+        let (resolve, [core_id, ui_id, modules_id, messaging_id]) = resolve_pinned_packages();
         assert_pin_matches_package(&resolve, "elastos:core@0.1", core_id);
         assert_pin_matches_package(&resolve, "elastos:ui@0.2", ui_id);
+        assert_pin_matches_package(&resolve, "elastos:modules@0.1", modules_id);
         assert_pin_matches_package(&resolve, "elastos:messaging@0.1", messaging_id);
         assert!(pinned_wit_package("elastos:unknown@0.1").is_none());
         assert!(pinned_wit_package("").is_none());
@@ -293,9 +336,11 @@ mod tests {
             let folder = match pkg.pin_id {
                 "elastos:core@0.1" => "core-0.1",
                 "elastos:ui@0.2" => "ui-0.2",
+                "elastos:modules@0.1" => "modules-0.1",
                 "elastos:messaging@0.1" => "messaging-0.1",
                 other => panic!("unexpected pin id {other}"),
             };
+            assert_eq!(pkg.project_path(), format!("wit/{folder}/package.wit"));
             let path = root.join(folder).join("package.wit");
             let disk =
                 std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -311,5 +356,28 @@ mod tests {
             );
         }
         assert!(wit_interface_sha256("elastos:unknown@0.1").is_none());
+    }
+
+    #[test]
+    fn a_package_holds_its_own_interfaces_only() {
+        let holder = |interface: &str| {
+            let mut rows = PINNED_WIT_PACKAGES.iter();
+            rows.find(|pkg| pkg.holds(interface)).map(|pkg| pkg.pin_id)
+        };
+        assert_eq!(holder("elastos:ui/ui@0.2.0"), Some("elastos:ui@0.2"));
+        assert_eq!(
+            holder("elastos:modules/modules@0.1.0"),
+            Some("elastos:modules@0.1")
+        );
+        for other in [
+            "elastos:ui/ui@0.1.0",
+            "elastos:ui/other@0.2.0",
+            "elastos:uix/ui@0.2.0",
+            "elastos:bus/ui@2.0.0",
+            "elastos:core/lifecycle@0.1.0",
+            "elastos:ui/ui",
+        ] {
+            assert_eq!(holder(other), None, "{other}");
+        }
     }
 }
