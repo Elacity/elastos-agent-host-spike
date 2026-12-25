@@ -1518,6 +1518,8 @@ CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
 CLI_LOCALHOST_METADATA = "localhost-provider-capsule-metadata.tar.gz"
+# Home opens Wallet's connection to other wallets only when its package holds the project number of the relay service.
+CLI_CONNECTOR = "capsules/wallet-walletconnect/vendor/connector.json"
 CLI_RELEASE_SUPPORT = (*("bin/" + name for name in CLI_NATIVE_SETUP),
                        *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP)))
 
@@ -2431,6 +2433,24 @@ def cli_install_previous_release(home_path, output, pin_path=None):
     return receipt
 
 
+def cli_release_connector(support, published, scratch):
+    """The project number is no part of the source: whoever makes a release gives it. This source's package takes the one
+    of the published release, through the script that releases use, unless the source Home was built with its own."""
+    if (support / CLI_CONNECTOR).exists():
+        return None
+    need((published / CLI_CONNECTOR).is_file(), "the published release has no project number for Wallet's connection")
+    app, project = scratch / "connector", scratch / "connector-project"
+    shutil.copytree((support / CLI_CONNECTOR).parent, app / "vendor")
+    project.write_text(cli_json(published / CLI_CONNECTOR)["project_id"])
+    node = shutil.which("node")
+    need(node is not None, "node is required to pack Wallet's connection")
+    proc = subprocess.run([node, str(Path(__file__).with_name("stage-walletconnect-release.mjs")), str(app)],
+                          env={**cli_environment(scratch), "ELASTOS_WALLETCONNECT_PROJECT_FILE": str(project)},
+                          capture_output=True, timeout=120, check=False)
+    need(proc.returncode == 0, "the release's own script did not pack Wallet's connection")
+    return app / "vendor/connector.json"
+
+
 def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt, support_home, previous,
                      local_rehearsal=None, localhost_metadata=None, target_version=None, never_ready_runtime=None):
     """Generate a disposable signed hop from the pinned published release to this source
@@ -2585,6 +2605,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             relative = add(prefix + "home-support/" + target, path)
             content(relative, raw=True)
             mapping[target] = relative
+        if current.get("connector"):
+            mapping[CLI_CONNECTOR] = add(prefix + "home-support/" + CLI_CONNECTOR, current["connector"])
+            content(mapping[CLI_CONNECTOR], raw=True)
         if current["did_manifest"] is not None:
             target = "capsules/did-provider/capsule.json"
             relative = add(prefix + "home-support/" + target, current["did_manifest"])
@@ -2718,6 +2741,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         content(opener)
         fixture_records = fixture_records_module()
         helper = fixture_records.bundle_helper()
+        sets["new"]["connector"] = cli_release_connector(sets["new"]["support"], sets["old"]["support"], scratch)
         new = package_support("", sets["new"], catalogue)
         old = package_support("previous/", sets["old"], catalogue)
         manifest["setup"], manifest["qualified_capsules"] = new["setup"], new["qualified_capsules"]

@@ -101,9 +101,14 @@ SERVICES = {
                'request refused: BusError::NotFound("no content launch binds this name for this capsule")')}
 # Names for what Home's own pages do. No service behind them answers an app.
 PAGES = ("archive", "browser", "capsules", "chat", "creator", "custody", "documents", "home", "inbox", "library",
-         "marketplace", "namespace", "people", "services", "storage", "system")
+         "marketplace", "namespace", "storage", "system")
 SERVICES.update({name: ("status", "status", "read",
                         f'call refused: BusError::Invalid("Unsupported provider scheme: {name}")') for name in PAGES})
+# Home answers these only to an app of its own. Any other app may not even ask for them.
+SERVICES.update({name: (path, operation, "read", f'request refused: BusError::Denied("only {whose} can ask for this")')
+                 for name, path, operation, whose in (
+                     ("people", "app/summary", "summary", "Home's own People app"),
+                     ("services", "offers", "list", "the Sharing app that comes with this Home"))})
 # No app may even ask for these.
 SYSTEM_ONLY = ("exit", "ipfs", "net")
 
@@ -265,15 +270,18 @@ def every_name(home):
     if product != tried:
         raise NoResult(f"nobody tries these local names: {sorted(product - tried)}; gone from the product: "
                        f"{sorted(tried - product)}")
-    names = sorted(SERVICES)
+    services = dict(SERVICES)
+    if home.platform_key() == "linux-amd64":  # Browser has no Engine on this system, so Home starts no service for one.
+        services["browser-engine"] = (*SERVICES["browser-engine"][:3], FAILED)
+    names = sorted(services)
     built = build(home, "every-name", BOTH_SPELLINGS, [
-        (f"{name}/{SERVICES[name][0]}", *SERVICES[name][1:3]) for name in names])
+        (f"{name}/{services[name][0]}", *services[name][1:3]) for name in names])
     for scheme in ("localhost", "elastos"):
         cid = install(home, variant(home, built, f"every-{scheme}-name", asks=[
-            {"resource": f"{scheme}://{name}/*", "actions": [SERVICES[name][2]]} for name in names]))
+            {"resource": f"{scheme}://{name}/*", "actions": [services[name][2]]} for name in names]))
         told, _ = answers(home, start(home, cid), steps=len(names))
         wrong = {name: told[step] for step, name in enumerate(names)
-                 if not told[step].startswith("same " + SERVICES[name][3])}
+                 if not told[step].startswith("same " + services[name][3])}
         assert not wrong, f"asked for as {scheme}://, these names do not get the same under both spellings: {wrong}"
 
 

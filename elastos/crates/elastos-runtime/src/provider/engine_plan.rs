@@ -182,6 +182,8 @@ pub(super) fn with_copy(
             copies.insert(*index, dest);
         }
     }
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check(copies.into_values());
     Ok(EngineInputs {
         copy: binary.into(),
         lib_dir: lib_dir.into(),

@@ -12,4 +12,7 @@ pub fn copy_program(from: &Path, to: &Path, mode: u32) {
         .status();
     assert!(copied.unwrap().success());
     std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).unwrap();
+    // A test may end this program and remove its folder right after the start.
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check([to.to_path_buf()]);
 }

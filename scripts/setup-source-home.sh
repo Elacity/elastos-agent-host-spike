@@ -1716,6 +1716,8 @@ echo "[setup-source-home] install app capsules and manifest entrypoints"
 install_app_capsules
 if [[ -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
     node "${ROOT}/scripts/stage-walletconnect-release.mjs" "${DATA_DIR}/capsules/wallet-walletconnect"
+else
+    echo "[setup-source-home] No WalletConnect project number was given (ELASTOS_WALLETCONNECT_PROJECT_FILE is not set): a Home that has none will not offer WalletConnect"
 fi
 for retired_provider in "${RETIRED_SOURCE_HOME_PROVIDER_BINARIES[@]}"; do
     rm -f "${DATA_DIR}/bin/${retired_provider}"

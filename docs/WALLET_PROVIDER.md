@@ -486,9 +486,10 @@ complete dependency lock in `scripts/walletconnect/package-lock.json`. It builds
 the `connectWalletConnectEvm` adapter inside the capsule's `vendor` directory;
 release packaging includes those bytes in the verified capsule archive.
 
-The release workflow reads the operator's `REOWN_PROJECT_ID` secret. Independent
-operators can supply `ELASTOS_WALLETCONNECT_PROJECT_FILE` during release preparation or source-home
-setup. Staging checks the reviewed adapter hash and includes `vendor/connector.json`
+The release workflow reads the operator's `REOWN_PROJECT_ID` secret and stops without it. Independent
+operators supply `ELASTOS_WALLETCONNECT_PROJECT_FILE` during release preparation, which also stops
+without a valid project number; `publish-release.sh` checks the packed number once more. A source home
+can go without it: `setup-source-home.sh` then says that it was given no number, and that a Home that has none will not offer WalletConnect. Staging checks the reviewed adapter hash and includes `vendor/connector.json`
 before the capsule is hashed. An existing operator configuration in
 `ElastOS/SystemServices/WalletConnect/config.json` takes precedence. Source uses
 fixture IDs in tests and carries each operator's project ID only in that

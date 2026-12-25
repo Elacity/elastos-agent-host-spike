@@ -17,6 +17,7 @@ import hashlib
 import http.cookiejar
 import importlib.util
 import json
+import mmap
 import os
 import platform
 import re
@@ -54,6 +55,15 @@ def edit_manifest(folder, **changes):
     path.chmod(0o644)
     manifest = dict(json.loads(path.read_text()), **changes)
     path.write_text(json.dumps({key: value for key, value in manifest.items() if value is not None}, indent=2) + "\n")
+
+
+def let_macos_check(program):
+    """macOS checks a program file that it has not seen before, and holds the started program until then. Its
+    service for that crashes when the program is ended and its folder deleted meanwhile, and for up to 20 minutes
+    no new program starts on that Mac. So macOS checks this one now, as Home does before a start of its own."""
+    if sys.platform == "darwin":
+        with open(program, "rb") as file, contextlib.suppress(OSError):  # it is checked, not loaded
+            mmap.mmap(file.fileno(), 1, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_EXEC).close()
 
 
 def sha(path):
@@ -336,6 +346,7 @@ class Home:
         shipped = json.loads((ROOT / "components.json").read_text())
         key, kept = self.platform_key(), {}
         shutil.copy2(source / "elastos", self.elastos)
+        let_macos_check(self.elastos)
         for name, entry in shipped["external"].items():
             place = entry.get("install_path", "")
             if place != f"bin/{name}" or key not in entry.get("platforms", {}):

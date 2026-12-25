@@ -8982,7 +8982,8 @@ impl SeccompInstruction {
 /// What a runtime with threads needs beyond `LAUNCH_ESSENTIALS`, measured with
 /// strace on the model provider's `init`, `status` and `shutdown` on aarch64,
 /// kernel 7.0. did and wallet are single-threaded and have none of these, so
-/// their programs stay byte-equal apart from wallet's store replace below.
+/// their programs stay byte-equal apart from the musl file calls and wallet's
+/// store replace below.
 /// `clone`, `clone3` and `socketpair` are not here: they
 /// take the argument-checked rules in `seccomp_program_with_thread_rules`.
 /// `epoll_wait` is the x86-64 form of `epoll_pwait`, named by a run on GitHub's
@@ -9046,6 +9047,12 @@ const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[
 /// has, through the number table's empty cell for the other. did has no store
 /// replace, so its list stays as it is.
 const WALLET_RUNTIME_ESSENTIALS: &[&str] = &["rename", "renameat"];
+
+/// How the musl build that a release ships asks for a file's facts on x86-64,
+/// where glibc uses `statx` and `newfstatat`. aarch64 has neither call. did and
+/// wallet need them beside `LAUNCH_ESSENTIALS`, and the model lists its own.
+/// Both also open files with `open` there: `musl_open_rule`.
+const MUSL_FILE_FACTS: &[&str] = &["stat", "lstat"];
 
 /// Argument words in `seccomp_data`: each argument is 64 bits, low word first on
 /// both aarch64 and x86_64.
@@ -9145,6 +9152,7 @@ impl SeccompAllowList {
         for syscall in LAUNCH_ESSENTIALS
             .iter()
             .map(|(syscall, _)| *syscall)
+            .chain(MUSL_FILE_FACTS.iter().copied())
             .chain(runtime.iter().copied())
         {
             if seccomp_syscall_number(syscall, self.audit_arch).is_none() {
@@ -9161,7 +9169,7 @@ impl SeccompAllowList {
             program: if threaded {
                 seccomp_program_with_thread_rules(&syscalls, self.audit_arch)
             } else {
-                seccomp_program(&syscalls, self.audit_arch)
+                seccomp_program_with_musl_open(&syscalls, self.audit_arch)
             },
             syscalls,
             #[cfg(target_os = "linux")]
@@ -9302,6 +9310,36 @@ fn seccomp_program(syscalls: &[&'static str], audit_arch: u32) -> Vec<SeccompIns
     program
 }
 
+/// x86-64 musl opens files with `open`. Landlock checks its path; `O_PATH` and
+/// `O_TMPFILE` are refused. aarch64 has no such call.
+fn musl_open_rule(audit_arch: u32) -> Vec<SeccompInstruction> {
+    let Some(open) = seccomp_syscall_number("open", audit_arch) else {
+        return Vec::new();
+    };
+    vec![
+        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, open, 0, 5),
+        SeccompInstruction::stmt(SECCOMP_BPF_LD_W_ABS, SECCOMP_ARG1_LOW),
+        SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_PATH, 2, 0),
+        SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_TMPFILE_BIT, 1, 0),
+        SeccompInstruction::stmt(SECCOMP_BPF_RET_K, SECCOMP_RET_ALLOW),
+        SeccompInstruction::stmt(SECCOMP_BPF_RET_K, seccomp_deny_return()),
+    ]
+}
+
+/// `seccomp_program` with that one rule before the final denial: what did and
+/// wallet start with.
+fn seccomp_program_with_musl_open(
+    syscalls: &[&'static str],
+    audit_arch: u32,
+) -> Vec<SeccompInstruction> {
+    assert!(!syscalls.contains(&"open"), "open takes a checked rule");
+    let mut program = seccomp_program(syscalls, audit_arch);
+    let deny = program.pop().expect("the final denial");
+    program.extend(musl_open_rule(audit_arch));
+    program.push(deny);
+    program
+}
+
 /// `seccomp_program` with the argument-checked rules a threaded runtime needs,
 /// before the final denial. Each admits only the form the model was measured
 /// using:
@@ -9339,17 +9377,7 @@ fn seccomp_program_with_thread_rules(
     }
     let mut program = seccomp_program(syscalls, audit_arch);
     program.pop();
-    if audit_arch == 0xc000_003e {
-        // musl open keeps Landlock path checks; O_PATH and O_TMPFILE are refused.
-        program.extend([
-            SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("open"), 0, 5),
-            SeccompInstruction::stmt(SECCOMP_BPF_LD_W_ABS, SECCOMP_ARG1_LOW),
-            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_PATH, 2, 0),
-            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_TMPFILE_BIT, 1, 0),
-            allow,
-            deny,
-        ]);
-    }
+    program.extend(musl_open_rule(audit_arch));
     program.extend([
         SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("clone3"), 0, 1),
         SeccompInstruction::stmt(SECCOMP_BPF_RET_K, SECCOMP_RET_ENOSYS),
@@ -13511,7 +13539,7 @@ fn seccomp_wallet_program_adds_only_the_store_replace() {
         );
         assert_eq!(
             wallet.program,
-            seccomp_program(&expected, arch),
+            seccomp_program_with_musl_open(&expected, arch),
             "the {arch_name} wallet program must be that list"
         );
         assert_eq!(
@@ -16214,7 +16242,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
         );
         assert_eq!(
             wallet_allow.program,
-            seccomp_program(&expected, wallet_allow.audit_arch),
+            seccomp_program_with_musl_open(&expected, wallet_allow.audit_arch),
             "the wallet program must be that list"
         );
     }

@@ -1487,7 +1487,7 @@ fn argument_is_object(head: &str) -> bool {
 }
 
 /// Release musl helpers, started by `spawn_path_allow` on Linux. The CI step
-/// sets `ELASTOS_MUSL_HELPER_FENCE` and the three binary paths. A normal
+/// sets `ELASTOS_MUSL_HELPER_FENCE` and the five binary paths. A normal
 /// `cargo test` leaves the flag unset and does not look for those binaries.
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -1534,6 +1534,8 @@ async fn musl_release_helpers_start_under_the_fence() {
     let localhost_bin = binary("ELASTOS_MUSL_LOCALHOST");
     let object_bin = binary("ELASTOS_MUSL_OBJECT");
     let chain_bin = binary("ELASTOS_MUSL_CHAIN");
+    let did_bin = binary("ELASTOS_MUSL_DID");
+    let wallet_bin = binary("ELASTOS_MUSL_WALLET");
 
     let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
     let data = std::fs::canonicalize(home.path()).unwrap();
@@ -1932,6 +1934,89 @@ async fn musl_release_helpers_start_under_the_fence() {
     chain.bridge().shutdown().await.unwrap();
     eprintln!("musl helper fence: object recovery kit");
     recovery_kit_round_trip(&heavy, &object_bin).await;
+
+    // The two helpers with one storage folder of their own. Each reads back what
+    // an earlier run left there, and both write.
+    let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    heavy.keep_until_released([home.clone()]);
+    let data = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = async |component: &str, binary: &Path, storage: &Path, config| {
+        let confined = crate::test_support::on_provider_runtime(
+            elastos_runtime::provider::ProviderBridge::spawn_confined(
+                component,
+                &authority(),
+                &pinned(binary, &data),
+                storage,
+                config,
+            ),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("musl {component} init failed: {err}"));
+        let bridge = confined.bridge().clone();
+        heavy.on_release(async move {
+            bridge.shutdown().await.expect("confined provider cleanup");
+        });
+        confined
+    };
+
+    eprintln!("musl helper fence: did");
+    let did_config = || elastos_runtime::provider::BridgeProviderConfig {
+        base_path: data.display().to_string(),
+        encryption_key: hex::encode(elastos_identity::derive_storage_key(&[7; 32])),
+        extra: serde_json::json!({
+            "signing_seed": hex::encode(elastos_identity::derive_did_seed(&[7; 32])),
+        }),
+        ..Default::default()
+    };
+    let did = start("did-provider", &did_bin, &data.join("did"), did_config()).await;
+    let named = serde_json::json!({"op": "set_nickname", "nickname": "Ada"});
+    let named = exchange(did.bridge(), named).await;
+    assert_eq!(named["status"], "ok", "{named}");
+    did.bridge().shutdown().await.unwrap();
+    let did = start("did-provider", &did_bin, &data.join("did"), did_config()).await;
+    let kept = exchange(did.bridge(), serde_json::json!({"op": "get_nickname"})).await;
+    assert_eq!(
+        kept["data"]["nickname"], "Ada",
+        "the name after a new start: {kept}"
+    );
+    did.bridge().shutdown().await.unwrap();
+
+    eprintln!("musl helper fence: wallet");
+    let storage = data.join("ElastOS/SystemServices/Wallet");
+    for folder in ["ElastOS", "ElastOS/SystemServices"] {
+        std::fs::create_dir(data.join(folder)).unwrap();
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(data.join(folder), private).unwrap();
+    }
+    let wallet_config = || elastos_runtime::provider::BridgeProviderConfig {
+        base_path: data.display().to_string(),
+        ..Default::default()
+    };
+    let wallet = start("wallet-provider", &wallet_bin, &storage, wallet_config()).await;
+    let status = exchange(wallet.bridge(), serde_json::json!({"op": "status"})).await;
+    assert_eq!(status["status"], "ok", "{status}");
+    wallet.bridge().shutdown().await.unwrap();
+    // A question from before version 2 waits in the store. The next start reads
+    // it, refuses it and puts the new store in the old one's place.
+    let store = storage.join("wallet-state.json");
+    let waiting = serde_json::json!({"approval_requests": [{
+        "schema": "elastos.wallet.approval_request/v1", "request_id": "old", "kind": "approval",
+        "status": "pending", "principal_id": "person:local:ada", "account_id": "account",
+        "proof_binding_id": "proof", "chain_namespace": "eip155:20", "address": "0x01",
+        "intent": "transaction_intent", "requested_by_actor": "wallet", "resource": "wallet",
+        "reason": "test", "payload": {}, "payload_hash": "00", "created_at": 1,
+        "expires_at": 4_102_444_800_u64,
+    }]});
+    std::fs::write(&store, waiting.to_string()).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let wallet = start("wallet-provider", &wallet_bin, &storage, wallet_config()).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(
+        saved["approval_requests"][0]["status"], "rejected",
+        "the store after a new start: {saved}"
+    );
+    wallet.bridge().shutdown().await.unwrap();
     eprintln!("musl helper fence: started");
 }
 

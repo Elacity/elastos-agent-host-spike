@@ -6428,6 +6428,17 @@ async fn stage_pin(home: &Home, key: &SigningKey) -> String {
         .await
 }
 
+/// Another file under the name of a program, as an update puts it there. The
+/// one before is not touched: it may still run, or a Mac may be checking it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn replace_program(at: &Path, bytes: &[u8], mode: u32) {
+    let next = at.with_extension("next");
+    fs::write(&next, bytes).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    fs::set_permissions(&next, mode).unwrap();
+    fs::rename(next, at).unwrap();
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))

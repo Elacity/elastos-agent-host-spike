@@ -971,6 +971,11 @@ impl CheckedExecutable {
             #[cfg(target_os = "macos")]
             {
                 drop(copy);
+                let programs = self.companions.iter().map(|(name, _)| *name);
+                let programs = programs.chain(["provider"]);
+                elastos_common::first_check::let_macos_check(
+                    programs.map(|name| private_dir.path().join(name)),
+                );
                 Ok(PreparedExecutable {
                     _private_dir: Some(private_dir),
                     _liveness_lock: Some(liveness_lock),
@@ -1160,6 +1165,26 @@ int main(void) {
             .await
             .unwrap();
         assert!(status.success(), "provider received a regular descriptor");
+    }
+
+    /// Home may end a provider right after its start and remove its copy. macOS
+    /// must have checked the copy, and the programs beside it, before that.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_provider_from_its_private_copy_is_not_held_at_its_start() {
+        use elastos_common::first_check::{new_program, starts_held};
+        let home = tempfile::tempdir().unwrap();
+        let [provider, tool] = ["provider-1", "tool"].map(|name| home.path().join(name));
+        new_program(&provider);
+        new_program(&tool);
+        let prepared = CheckedExecutable::for_test(&provider)
+            .with_companion("tool", CheckedExecutable::for_test(&tool))
+            .verify_at_spawn()
+            .unwrap();
+        let copy = |name: &str| prepared.exec_path().with_file_name(name);
+        let mut held = vec!["provider", "tool"];
+        held.retain(|name| starts_held(&mut std::process::Command::new(copy(name))));
+        assert!(held.is_empty(), "macOS still had to check {held:?}");
     }
 
     #[cfg(target_os = "macos")]

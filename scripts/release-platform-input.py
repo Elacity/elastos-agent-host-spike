@@ -236,6 +236,21 @@ def admit_collaboration_network_artifact(manifest, template, artifact_root, refe
     referenced.add(RELEASE_NETWORK_FILE)
 
 
+def check_walletconnect(artifacts):
+    """Home offers WalletConnect only when its package holds a project number."""
+    try:
+        with tarfile.open(regular_file(artifacts, "wallet-walletconnect.tar.gz")) as archive:
+            config = json.loads(archive.extractfile("wallet-walletconnect/vendor/connector.json").read(64 * 1024))
+        number = config["project_id"]
+        valid = (config["schema"] == "elastos.walletconnect.connector/v1" and isinstance(number, str)
+                 and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", number))
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError):
+        valid = False
+    if not valid:
+        raise ValueError("the WalletConnect project number in this release is missing or not valid; build its inputs "
+                         "again with ELASTOS_WALLETCONNECT_PROJECT_FILE, or people lose WalletConnect with this release")
+
+
 def file_record(path):
     return {"sha256": digest(path), "size": path.stat().st_size,
             "executable": bool(path.stat().st_mode & 0o111)}
@@ -1392,6 +1407,8 @@ def changelog_changes(version):
         if size > 500:
             raise ValueError(f"elastos/CHANGELOG.md [{section_name}] bullet {number}: "
                              f"release changes exceed the 500-byte bound ({size} bytes)")
+    if not changes:
+        raise ValueError(f"elastos/CHANGELOG.md [{version}] says nothing; System would show people an update without its changes")
     return changes
 
 
@@ -1487,6 +1504,8 @@ def main():
     create.add_argument("--platform", choices=PLATFORMS, required=True)
     check = commands.add_parser("verify")
     check.add_argument("root", type=Path)
+    wallet = commands.add_parser("walletconnect", help="refuse release artifacts without a WalletConnect project number")
+    wallet.add_argument("artifacts", type=Path)
     floor = commands.add_parser("macos-floor", help="refuse Mach-O files whose minimum macOS exceeds the floor")
     floor.add_argument("--floor", required=True)
     floor.add_argument("files", nargs="+", type=Path)
@@ -1528,6 +1547,8 @@ def main():
             copy_support(args)
         elif args.command == "verify":
             print(json.dumps(verify(args.root), sort_keys=True))
+        elif args.command == "walletconnect":
+            check_walletconnect(args.artifacts)
         elif args.command == "macos-floor":
             for path in args.files:
                 check_macos_floor(run("otool", "-l", str(path)), args.floor, path.name)

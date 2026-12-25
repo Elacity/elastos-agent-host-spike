@@ -1512,6 +1512,17 @@ class CliFixtureTests(unittest.TestCase):
                 "entrypoint_size": document.stat().st_size, "platforms": ["darwin-arm64"],
                 "browser_assets": [{"path": path.relative_to(capsule).as_posix(), "sha256": "sha256:" + observer.digest(path),
                                     "size": path.stat().st_size} for path in sorted((capsule / "browser").rglob("*")) if path.is_file()]}
+        # WalletConnect's reviewed program is in the source. The project number comes from whoever makes a release.
+        vendor = (support / observer.CLI_CONNECTOR).parent
+        vendor.mkdir(exist_ok=True)
+        program = marker + b"WalletConnect program"
+        (vendor / "reown-appkit.js").write_bytes(program)
+        pinned = {"sdk_package": "@walletconnect/ethereum-provider", "sdk_version": "2.23.9",
+                  "sdk_sha256": hashlib.sha256(program).hexdigest()}
+        observer.write(vendor / "adapter.json", pinned)
+        if marker:
+            observer.write(support / observer.CLI_CONNECTOR,
+                           {"schema": "elastos.walletconnect.connector/v1", "project_id": "published-project", **pinned})
         # Release 2.0.2 names its services elastos://; this tree names them localhost://.
         local = "elastos" if marker else "localhost"
         for name, provides in (("ipfs-provider", local + "://ipfs/*"), ("localhost-provider", "localhost://*"),
@@ -3361,6 +3372,15 @@ class CliFixtureTests(unittest.TestCase):
             self.assertEqual(generated_manifest["setup"]["localhost_metadata"]["files"], sorted(expected))
             self.assertEqual({target: generated_manifest["files"][generated_manifest["consumer"]["files"][target]]["mode"]
                               for target in expected}, {target: 0o600 for target in expected})
+        # Home answers "Home target not found" for WalletConnect without a project number that fits the package's program.
+        for release, version_support in (("new", support), ("old", previous / "support")):
+            relative = observer.cli_support_view(generated_manifest, release)["setup"]["artifacts"]["wallet-walletconnect.tar.gz"]
+            with observer.tarfile.open(generated / relative) as archive:
+                member = archive.getmember(observer.CLI_CONNECTOR.removeprefix("capsules/"))
+                connector = json.loads(archive.extractfile(member).read())
+            self.assertEqual(connector, {"schema": "elastos.walletconnect.connector/v1", "project_id": "published-project",
+                "sdk_package": "@walletconnect/ethereum-provider", "sdk_version": "2.23.9",
+                "sdk_sha256": observer.digest(version_support / observer.CLI_CONNECTOR.replace("connector.json", "reown-appkit.js"))}, release)
         consumer_data = generated / "copied-consumer" / observer.CLI_DATA
         observer.cli_copy(generated, generated_manifest, generated_manifest["consumer"]["files"], consumer_data)
         self.assertEqual(components["external"]["home"]["platforms"]["darwin-arm64"]["release_path"], "home.tar.gz")
@@ -5179,6 +5199,10 @@ function browserApi(_, token, path, opts) {
     refusals++;
     return corrupt === "summary_open" ? {ok: true, status: 200, body: {}} : {ok: false, status: 423, body: {code: "home_locked"}};
   }
+  // Home answers 200 also when the app did not start. Then there is no opening, and the answer says why.
+  if (path === "/api/apps/home/launch" && opts.body.target === "people" && rows.rollback && launchFailures[corrupt]) {
+    return {ok: true, status: 200, body: {target: "people", route: "", attach_kind: "component", viewer: null, ...launchFailures[corrupt]}};
+  }
   if (path === "/api/apps/home/launch") return {ok: true, status: 200, body: {route: "/apps/chat-room/#home_token=chat"}};
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
@@ -5278,7 +5302,16 @@ async function fetch(path, options) {
 }
 const registration = /^Home did not register the terminal request$/;
 const delivery = /^Home did not deliver the approved terminal grant$/;
-const failures = {contact_lost: /^Home lost the contact at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
+// The reason is told, and nothing else of its text: not the folder, not the name, not the file.
+const launchFailures = {
+  app_refused: {launch_status: "failed", launch_detail: 'runtime launch failed (400 Bad Request): {"error":"app_not_prepared: /home/jo_ann/a_file of jo.ann stopped"}'},
+  app_unanswered: {launch_status: "unconfirmed", launch_detail: "launch_unconfirmed"},
+  no_runtime: {launch_status: "failed", launch_detail: "managed local runtime could not start"}};
+const notOpened = (launch_status, why) => 'Home did not open people at cutover, seen ' + JSON.stringify({status: 200,
+  attach_kind: "component", launch_status, why, held: ["attach_kind", "launch_detail", "launch_status", "target"]});
+const failures = {app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
+  app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
+  no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
   message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
@@ -5863,6 +5896,26 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
         self.assertEqual(set(self.root.iterdir()), paths)
         self.assertEqual(runtime.read_bytes(), original)
         self.assertEqual((runtime.stat().st_ino, runtime.stat().st_mode), (before.st_ino, before.st_mode))
+
+    def test_the_package_of_this_source_opens_wallet_connection_as_the_published_release_does(self):
+        support = self.qualified_home_support()
+        previous = self.qualified_home_support(self.root / "previous/support", b"published ")
+        def packed(name):
+            (self.root / name).mkdir()
+            return observer.cli_release_connector(support, previous, self.root / name)
+        self.assertEqual(observer.cli_json(packed("taken"))["project_id"], "published-project")
+        vendor = (support / observer.CLI_CONNECTOR).parent
+        program = (vendor / "reown-appkit.js").read_bytes()
+        (vendor / "reown-appkit.js").write_bytes(b"another program")
+        with self.assertRaisesRegex(ValueError, "the release's own script did not pack"):
+            packed("changed")
+        (vendor / "reown-appkit.js").write_bytes(program)
+        (previous / observer.CLI_CONNECTOR).unlink()
+        with self.assertRaisesRegex(ValueError, "the published release has no project number"):
+            packed("missing")
+        # A source Home that its owner built with a number of their own keeps it.
+        observer.write(support / observer.CLI_CONNECTOR, {"project_id": "of-the-owner"})
+        self.assertIsNone(packed("own"))
 
     def test_generator_command_failure_removes_keys_and_repository(self):
         support = self.qualified_home_support()

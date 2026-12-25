@@ -165,7 +165,8 @@ the version by the contract change (see Meaning) and update the changelog first;
 [`scripts/check-versioning.sh`](../scripts/check-versioning.sh).
 
 A new model catalogue is produced, signed and pinned before release preparation, with the same key.
-`components.json` carries no `model_catalog` until then: the release refuses a pin without `model-catalog.json`.
+The release refuses a pin without `model-catalog.json`, and a source whose `components.json` pins no model catalogue
+or no Community network, because people have both from earlier releases.
 (1) Prepare the pinned Kubo with `scripts/seed-kubo-cache.sh CACHE KUBO_DATA PLATFORM`. For each model, run
 `node scripts/ci-model-package.mjs produce FIXTURE OUT DID KUBO_DATA` with its pinned fixture (`scripts/pinned-smollm2-fixture.json`,
 `scripts/pinned-qwen2.5-1.5b-fixture.json`, `scripts/pinned-qwen3.5-9b-fixture.json`); it downloads and checks the pinned weights, builds `OUT/package`, prints its CID and
@@ -184,7 +185,7 @@ The Community network travels the same way. The custodian signs its initial prof
 which writes `collaboration-network-release-v1.json` and `collaboration-network-release-pin-v1.json`. Put the first at the
 repository root and merge the second's `collaboration_network` object into `components.json` through a reviewed pull request,
 then build the package. At prepare, set `RELEASE_COMMUNITY_DIR` to that signed output directory (canonical, owner-only, those
-two files only). Without it the release names no network, and prepare refuses a source that pins one.
+two files only). Without it prepare refuses, because the source pins the network.
 
 Before preparing a release, the operator creates an approval file in a protected
 directory outside the candidate inputs and `RELEASE_WORK`. Set `RELEASE_APPROVAL`
@@ -483,6 +484,12 @@ expected digest. Linux executes the open file. macOS checks a private copy
 before executing it. For recovery of an older macOS release, Runtime checks
 and uses the installed executable so the older release sees its installed
 path and mode.
+
+macOS makes a check of its own when it first sees a program file, and its
+service for that crashes when the file goes away meanwhile. Then no new program
+starts on this Mac for up to 20 minutes. Runtime removes a private copy with
+the program that ran from it, so it asks macOS for that check before the start
+(`elastos_common::first_check`). A start waits for it for at most 30 seconds.
 
 The digest check confirms the bytes that Runtime read. It does not make
 those bytes immutable. On Linux and macOS, another process with the same UID

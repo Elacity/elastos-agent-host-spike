@@ -750,7 +750,7 @@ fn sync_managed_runtime_child_components_manifest(
         eprintln!("Local AI model catalogue unavailable: {error:#}");
     }
     for (name, parent_binary) in verified_binaries {
-        std::fs::copy(parent_binary, child_bin_dir.join(name))?;
+        replace_program(&parent_binary, &child_bin_dir.join(name))?;
     }
     let parent_worker = parent_data_dir.join("bin").join(APP_WORKER);
     let child_worker = child_bin_dir.join(APP_WORKER);
@@ -760,7 +760,7 @@ fn sync_managed_runtime_child_components_manifest(
         &parent_worker,
     ) {
         Ok(()) => {
-            std::fs::copy(parent_worker, child_worker)?;
+            replace_program(&parent_worker, &child_worker)?;
         }
         Err(error) => {
             // No earlier copy outlives the parent's. Each app launch is refused.
@@ -1999,13 +1999,14 @@ async fn ensure_managed_runtime(
         use std::os::unix::process::CommandExt;
         child.process_group(0);
     }
+    // Before the lock: macOS may check the program first.
+    prepared.attach_std(&mut child, false)?;
     // Registration and owner retirement share a cross-process lock. There is no
     // await between acquiring this lock and publishing the complete child record.
     let ownership_lock = gateway_owner
         .as_ref()
         .map(|owner| owner.lock_start())
         .transpose()?;
-    prepared.attach_std(&mut child, false)?;
     let child = child
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to start runtime: {}", e))?;
@@ -2625,11 +2626,21 @@ fn repair_child_app_worker(data_dir: &Path, child_home: &Path) -> anyhow::Result
     if !child.join("components.json").is_file() || named_by_child(&to) || !named_by_child(&from) {
         return Ok(());
     }
-    // A launch sees the old file or the whole new one.
+    Ok(replace_program(&from, &to)?)
+}
+
+/// Give a program a new file under its old name. A launch sees the old file or
+/// the whole new one, and a program that still runs keeps the file it runs from.
+#[cfg(any(unix, test))]
+fn replace_program(from: &Path, to: &Path) -> std::io::Result<()> {
     let whole = to.with_extension("new");
+    // A copy that a stopped start left there may be read-only.
+    match std::fs::remove_file(&whole) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     std::fs::copy(from, &whole)?;
-    std::fs::rename(whole, to)?;
-    Ok(())
+    std::fs::rename(whole, to)
 }
 
 #[cfg(unix)]
@@ -3325,6 +3336,29 @@ mod tests {
 
         std::fs::write(&parent, b"worker").unwrap();
         sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        // The next start gives every program a new file. The one before, which
+        // may still run or be read, stays as it is.
+        let bin = child.parent().unwrap();
+        let before = [APP_WORKER, MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS[0]]
+            .map(|name| (name, std::fs::File::open(bin.join(name)).unwrap()));
+        // A start that was stopped in the middle left a read-only copy behind.
+        for (name, _) in &before {
+            use std::os::unix::fs::PermissionsExt as _;
+            let left = bin.join(name).with_extension("new");
+            std::fs::write(&left, b"half").unwrap();
+            std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        for (name, before) in before {
+            use std::os::unix::fs::MetadataExt as _;
+            let (before, now) = (
+                before.metadata().unwrap(),
+                bin.join(name).metadata().unwrap(),
+            );
+            assert_eq!(before.nlink(), 0, "{name} was written again in place");
+            assert_ne!(before.ino(), now.ino(), "{name}");
+        }
         assert_eq!(std::fs::read(&child).unwrap(), b"worker");
         std::fs::write(&parent, b"changed").unwrap();
         sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();

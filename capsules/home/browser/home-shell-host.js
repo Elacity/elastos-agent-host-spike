@@ -1,4 +1,4 @@
-import { homeKeysWanted, manageHomeKeys } from "./home-keys.js";
+import { homeKeysChanging, homeKeysWanted, manageHomeKeys } from "./home-keys.js";
 import { topQuestion } from "./home-top-question.js";
 import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
@@ -1827,6 +1827,13 @@ async function reloadOnceHomeHasItsPage() {
   requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
 }
 
+// Home locked behind this page. A reload shows only the unlock prompt. While this
+// page changes the keys itself, the lock is a part of that, so it asks Home again.
+function showLockedHomeAgain(reload) {
+  if (!homeKeysChanging()) return reload();
+  requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
+}
+
 // The Runtime version that served this page's code. After an update the page,
 // the shell and every open window keep running the code they loaded until the
 // page reloads (Home's files are never cached, so one reload loads it all).
@@ -1965,7 +1972,7 @@ async function tellHomeView(target, summary) {
     }
     homeView.show({ target, app: launched.capsule_id, title: shellDisplayName(target), facts });
   } catch (error) {
-    if (isHomeLockedError(error)) return reloadHomeShellHost();
+    if (isHomeLockedError(error)) return showLockedHomeAgain(reloadHomeShellHost);
     console.error("home could not tell the view what changed", error);
   }
 }
@@ -3311,7 +3318,7 @@ async function boot() {
     } catch (error) {
       if (homeHostLocked) return;
       if (isHomeLockedError(error)) {
-        reloadHomeShellHost();
+        showLockedHomeAgain(reloadHomeShellHost);
         return;
       }
       if (isHomeAuthError(error)) {
@@ -3377,8 +3384,7 @@ function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRES
       if (homeHostLocked) {
         return;
       }
-      // Home locked behind this page. A reload shows only the unlock prompt.
-      if (isHomeLockedError(error)) return reloadOnceHomeHasItsPage();
+      if (isHomeLockedError(error)) return showLockedHomeAgain(reloadOnceHomeHasItsPage);
       if (isHomeAuthError(error)) {
         showHostAuthGate().catch((unlockError) => {
           console.error("home unlock failed", unlockError);

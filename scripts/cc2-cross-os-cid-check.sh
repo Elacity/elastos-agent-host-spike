@@ -166,15 +166,23 @@ def builder_source_hash():
     return digest.hexdigest()
 
 
-def source_hash(root):
+def source_hash(root, version):
+    """The starter app that this elastos wrote. Its app library names that elastos in the first two lines of
+    lib/VERSION, with a digest of name and library. A release and a development build have other names and write the
+    same library, and the name is an input of its own. So here the name must be right, and only the rest counts."""
     # NUL delimits relative names. Each content digest has fixed length.
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         require(not path.is_symlink(), f"source symlink at {path}")
         # The lockfile is its own input, so a stale receipt names the one that changed.
         if path.is_file() and path != root / "Cargo.lock":
+            content = path.read_bytes()
+            if path == root / "lib/VERSION":
+                name, of_library, content = (content.split(b"\n", 2) + [b"", b""])[:3]
+                require(name.decode() == version and re.fullmatch(rb"[0-9a-f]{64}", of_library),
+                        f"lib/VERSION names {name.decode()!r} with {of_library.decode()!r}, and this is {version}")
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            digest.update(hashlib.sha256(content).digest())
     return digest.hexdigest()
 
 
@@ -257,10 +265,11 @@ def build(args, temp):
         return {".DS_Store", "target", "dist", ".git"} if Path(directory) == args.scaffold else {".DS_Store"}
 
     shutil.copytree(args.scaffold, first, symlinks=True, ignore=ignore)
+    version = subprocess.check_output([args.elastos, "--version"], text=True).strip()
     inputs = dict(
-        starter_source_sha256=source_hash(first),
+        starter_source_sha256=source_hash(first, version),
         cargo_lock_sha256=hashlib.sha256((first / "Cargo.lock").read_bytes()).hexdigest(),
-        elastos_version=subprocess.check_output([args.elastos, "--version"], text=True).strip(),
+        elastos_version=version,
         **pinned)
     host = platform.system().lower(), platform.machine()
     other = load_other_half(args.against, inputs, host, commit) if args.against is not None else None

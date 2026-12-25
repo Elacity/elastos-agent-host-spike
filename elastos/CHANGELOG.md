@@ -47,6 +47,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
+- On a Mac, when Home ended one of its programs just after starting it, for example because you closed Home while it was still opening, your Mac could stop opening new programs for up to 20 minutes, also programs that have nothing to do with Home. Home now waits for the Mac's own check of a program before it starts it, so this no longer happens.
 - A picture whose name has a special space, as screenshots on a Mac often have, is shown after you pick it.
 - Messages go on arriving when you remove one of several passkeys.
 - An app that you open from the desktop can send and receive messages after you allow it in Inbox.

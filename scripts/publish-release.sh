@@ -569,6 +569,9 @@ build_packaged_capsule_archive() {
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
         node scripts/stage-walletconnect-release.mjs "${stage_root}/${capsule_name}" || return
+    elif [[ "$capsule_name" == wallet-walletconnect ]]; then
+        # A release never comes here: prepare-release-platform.sh stops first.
+        warn "No WalletConnect project number was given (ELASTOS_WALLETCONNECT_PROJECT_FILE is not set): a Home that has none will not offer WalletConnect" >&2
     fi
     create_capsule_tar "$archive" "$stage_root" "$capsule_name" || return
     echo "$archive"
@@ -1788,6 +1791,7 @@ if [[ ${#PLATFORM_INPUTS[@]} -gt 0 ]]; then
     stage_platform_inputs "$PREPARED_INPUT_ROOT" "${PLATFORM_INPUTS[@]}"
     jq -e --arg p "$PLATFORM" '.platforms | index($p)' "$PREPARED_INPUT_ROOT/assembly.json" >/dev/null \
         || die "prepared inputs do not include this host platform: ${PLATFORM}"
+    python3 scripts/release-platform-input.py walletconnect "$PREPARED_INPUT_ROOT/artifacts"
     ELASTOS="$PREPARED_INPUT_ROOT/artifacts/elastos-${PLATFORM}"
     HOST_DATA_DIR="$(default_elastos_data_dir)"
     if [[ -z "$IPFS_PROVIDER_BIN" ]]; then

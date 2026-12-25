@@ -4725,8 +4725,15 @@ async function checkSystemUpdate(page, passkey) {
   const launchApp = (token, target) => browserApi(page, token, "/api/apps/home/launch",
     { method: "POST", body: { target, query: { home_origin: new URL(HOME_URL).origin } } });
   // Home's own codes may be told. Its sentences may name the person's folders, but for the one that is always the same.
-  const launchSaid = ({ status, body }) => "seen " + JSON.stringify({ status, code: body?.code,
-    error: body?.error === NOT_OFFERED ? NOT_OFFERED : undefined });
+  // Of the other fields only the names are told. An answer without an app says why in launch_status and launch_detail;
+  // the detail can hold a path or a name too, so only the Runtime's status, Home's one sentence and the codes are told.
+  const launchSaid = ({ status, body }) => {
+    const { code, error, attach_kind, launch_status, launch_detail } = body || {};
+    const why = String(launch_detail || "").match(/^managed local runtime could not start$|^runtime launch failed \(\d+|(?<![^\s"])[a-z]+(?:_[a-z]+)+(?=[\s":]|$)/g);
+    return "seen " + JSON.stringify({ status, code, error: error === NOT_OFFERED ? NOT_OFFERED : undefined,
+      attach_kind, launch_status, why: why || undefined,
+      held: Object.keys(body || {}).filter((name) => body[name] !== null && body[name] !== "").sort() });
+  };
   // What the person wrote in Chat's own room on this Home. It needs no other Home. The room has lines of its own too.
   const sentMessages = [];
   const checkMessages = async (name, token, write) => {

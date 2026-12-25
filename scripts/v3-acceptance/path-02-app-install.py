@@ -69,11 +69,12 @@ BROWSER_LINK = "does not lead to the program of this Home's release"
 BROWSER_SETTING = "is not one this Home's release accepts"
 BROWSER_MISSING = "is missing"
 UNNAMED = "Installed component differs from its signed checksum"
+UNAPPROVED = "Nobody on this Home has approved this app's publisher (key {did})."
 SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
 SERVER = "elastos/crates/elastos-server/src/"
 SAID_IN = {CHECKSUM: SERVER + "setup.rs", RECORD.split(": ", 1)[1]: SERVER + "bundle_admission.rs",
            EXECUTABLE: "elastos/crates/elastos-runtime/src/provider/checked_executable.rs",
-           UNNAMED: SERVER + "installed_release.rs",
+           UNNAMED: SERVER + "installed_release.rs", UNAPPROVED: SERVER + "ask_publisher.rs",
            **{words: SERVER + "setup/browser_config.rs" for words in
               (BROWSER_FILE, BROWSER_LINK, BROWSER_SETTING, BROWSER_MISSING)},
            **{words: SERVER + "server_infra.rs" for words in (BROWSER_STARTS, BROWSER_SKIPPED)},
@@ -625,6 +626,20 @@ def app_that_needs(home, bundle, name, part):
     return folder, seal, signed["cid"]
 
 
+def nobody_approved(home, bundle, signature, signed):
+    """An app whose publisher nobody approved stays out, whoever runs the command. Home then asks its owner about this
+    publisher and this app, and nobody else."""
+    asked, did = "/api/home/publisher-trust/waiting", signed["signer_did"]
+    assert not home.ok(asked, {})["requests"], "a new Home already asks its owner about a publisher"
+    accepted, why = home.stage(bundle, signature)
+    assert not accepted, "an app whose publisher nobody approved was let in"
+    assert UNAPPROVED.format(did=did) in why, f"refused, but not because nobody approved the publisher {did}: {why}"
+    waiting = [(row["did"], row["app_name"]) for row in home.ok(asked, {})["requests"]]
+    assert waiting == [(did, "notes-demo")], f"Home asks its owner about another publisher or app: {waiting}"
+    started = home.launch(signed["cid"])
+    assert started.status != 200, "an app that was refused at the install starts"
+
+
 def works(home, app, title):
     """The app that was opened really is this one, and it runs: only its screen has this heading, and it counts."""
     screen = home.frame(app, "Presses: 0.")
@@ -679,7 +694,7 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     signed, signature = home.sign(bundle)
 
     with case.check("CORE-1") as proven:
-        home.refused(bundle, signature, "bundle_signature_not_accepted", "bundle_trust_set_empty")
+        nobody_approved(home, bundle, signature, signed)
         home.trust_publisher(signed)
         changed = copy(bundle, "changed")
         with (changed / "notes-demo.component.wasm").open("ab") as wasm:

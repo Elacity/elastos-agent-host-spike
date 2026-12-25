@@ -367,8 +367,15 @@ class PrepareWorkerTest(unittest.TestCase):
         sign.parent.mkdir(parents=True)
         sign.write_text('#!/bin/sh\necho "$*" >> "$MOCK_SIGN_LOG"\n[ -z "${FAIL_SIGN:-}" ]\n')
         sign.chmod(0o755)
+        pins = {}
+        for pin, name in (("model_catalog", "model-catalog.json"),
+                          ("collaboration_network", "collaboration-network-release-v1.json")):
+            data = json.dumps({"fixture": pin}).encode()
+            (self.repo / name).write_bytes(data)
+            pins[pin] = {"head_cid": "b" + base64.b32encode(
+                b"\x01\x55\x12\x20" + hashlib.sha256(data).digest()).decode().lower().rstrip("=")}
         (self.repo / "components.json").write_text(json.dumps({
-            "schema": "elastos.components/v1", "external": external,
+            "schema": "elastos.components/v1", "external": external, **pins,
             "profiles": {"home": {"components": ["home", "shell", "media-tools", "media-provider"]},
                          "browser-host": host_profile}}))
         (self.repo / "elastos").mkdir(exist_ok=True)
@@ -409,7 +416,9 @@ class PrepareWorkerTest(unittest.TestCase):
                     "ELASTOS_LLAMA_ARM64_BUNDLE": str(self.arm64_engine),
                     "ELASTOS_LLAMA_AMD64_BUNDLE": str(self.amd64_engine)}
         self.env.pop("ELASTOS_WALLETCONNECT_PROJECT_ID", None)
-        self.env.pop("ELASTOS_WALLETCONNECT_PROJECT_FILE", None)
+        project = self.root / "walletconnect-project"
+        project.write_text("fixture-project-id")
+        self.env["ELASTOS_WALLETCONNECT_PROJECT_FILE"] = str(project)
         wc_vendor = self.repo / "capsules/wallet-walletconnect/vendor"
         wc_vendor.mkdir(parents=True, exist_ok=True)
         wc_sdk = b"export const fixture = true;"
@@ -840,6 +849,134 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(config["sdk_sha256"], hashlib.sha256(sdk).hexdigest())
         result = self.command("python3", "scripts/release-platform-input.py", "verify", str(output))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def without_walletconnect_number(self, root):
+        """The same input as packed without the project number, with matching hashes everywhere."""
+        path = root / "artifacts/wallet-walletconnect.tar.gz"
+        kept = io.BytesIO()
+        with tarfile.open(path) as old, tarfile.open(fileobj=kept, mode="w:gz") as new:
+            for member in old.getmembers():
+                if not member.name.endswith("/connector.json"):
+                    new.addfile(member, old.extractfile(member) if member.isfile() else None)
+        path.write_bytes(kept.getvalue())
+        record = {"sha256": hashlib.sha256(kept.getvalue()).hexdigest(), "size": len(kept.getvalue())}
+        components = json.loads((root / "components.json").read_text())
+        components["external"]["wallet-walletconnect"]["platforms"]["*"].update(
+            checksum="sha256:" + record["sha256"], size=record["size"])
+        (root / "components.json").write_text(json.dumps(components))
+        receipt = json.loads((root / "platform-input.json").read_text())
+        receipt["files"]["artifacts/wallet-walletconnect.tar.gz"].update(record)
+        data = (root / "components.json").read_bytes()
+        receipt["files"]["components.json"].update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        (root / "platform-input.json").write_text(json.dumps(receipt))
+        verified = self.command("python3", "scripts/release-platform-input.py", "verify", str(root))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_a_release_without_a_walletconnect_number_stops_before_it_builds(self):
+        project = self.root / "refused-project"
+        for case, number in (("unset", None), ("absent", None), ("empty", ""), ("short", "wc-7x"),
+                             ("two words", "refused number-of-people")):
+            with self.subTest(case=case):
+                env = {**self.env, "ELASTOS_WALLETCONNECT_PROJECT_FILE": str(project)}
+                if case == "unset":
+                    del env["ELASTOS_WALLETCONNECT_PROJECT_FILE"]
+                if number is not None:
+                    project.write_text(number)
+                output, result = self.prepare(env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, "The WalletConnect project number is missing or not valid: "
+                    "set ELASTOS_WALLETCONNECT_PROJECT_FILE to the file that holds it, "
+                    "or people lose WalletConnect with this release.\n")
+                if number:
+                    self.assertNotIn(number, result.stdout + result.stderr)
+                self.assertFalse((self.root / "cargo.log").exists())
+                self.assertFalse(output.exists())
+
+    def test_an_update_does_not_reuse_support_without_a_walletconnect_number(self):
+        m1 = self.qualified_support_input()
+        self.without_walletconnect_number(m1)
+        self.runtime_version_change()
+        self.clear_build_logs()
+        output, result = self.prepare("m2", version="0.7.2", reuse_support=m1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the WalletConnect project number in this release is missing or not valid", result.stderr)
+        self.assertFalse((self.root / "cargo.log").exists())
+        self.assertFalse(output.exists())
+
+    def test_unsigned_preparation_refuses_inputs_without_a_walletconnect_number(self):
+        output, result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        helper = self.root / "bundle-cid"
+        helper.write_text("#!/bin/sh\nexit 1\n")
+        # The provider answers with its own refusal: an input that passes gets that far, and no further.
+        provider = self.root / "ipfs-provider"
+        provider.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"status":"error","code":"fixture","message":"provider reached"}\'\n')
+        for path in (helper, provider):
+            path.chmod(0o755)
+        env = {**self.env, "ELASTOS_BUNDLE_CID_BIN": str(helper), "ELASTOS_DATA_DIR": str(self.root / "data")}
+        refusal = "the WalletConnect project number in this release is missing or not valid"
+        def publish():
+            unsigned = self.root / "unsigned"
+            result = self.command("/bin/bash", "scripts/publish-release.sh", "--version", "0.7.1", "--channel", "canary",
+                                  "--prepare-only", str(unsigned), "--publisher-did", "did:key:fixture",
+                                  "--ipfs-provider-bin", str(provider), "--preview-platform", "aarch64-darwin",
+                                  "--platform-input", f"aarch64-darwin={output}", env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(unsigned.exists())
+            self.assertNotIn("fixture-project-id", result.stdout + result.stderr)
+            return result.stderr
+        passed = publish()
+        self.assertIn("provider reached", passed)
+        self.assertNotIn(refusal, passed)
+        self.without_walletconnect_number(output)
+        stopped = publish()
+        self.assertIn(refusal, stopped)
+        self.assertNotIn("provider reached", stopped)
+
+    def test_a_build_from_source_says_that_it_got_no_walletconnect_number(self):
+        said = "No WalletConnect project number was given (ELASTOS_WALLETCONNECT_PROJECT_FILE is not set): a Home that has none will not offer WalletConnect"
+        pack = 'source scripts/publish-release.sh; TMPDIR="$1"; build_packaged_capsule_archive fixture wallet-walletconnect'
+        source = (SOURCE / "scripts/setup-source-home.sh").read_text()
+        step = "if " + source.split("\ninstall_app_capsules\nif ", 1)[1].split("\nfi\n", 1)[0] + "\nfi\n"
+        home = self.root / "source-home/capsules/wallet-walletconnect"
+        shutil.copytree(self.repo / "capsules/wallet-walletconnect", home)
+        # This Home already has a number of its own, which Home reads first, so WalletConnect stays.
+        own = self.root / "source-home/ElastOS/SystemServices/WalletConnect/config.json"
+        own.parent.mkdir(parents=True)
+        own.write_text('{"project_id": "own-project-id"}')
+        without = {key: value for key, value in self.env.items() if key != "ELASTOS_WALLETCONNECT_PROJECT_FILE"}
+        for name, script, argument in (("archive", pack, self.root),
+                                       ("source home", 'ROOT="$PWD" DATA_DIR="$1"\n' + step, self.root / "source-home")):
+            for env, times in ((without, 1), (self.env, 0)):
+                with self.subTest(name=name, times=times):
+                    result = self.command("/bin/bash", "-euc", script, "fixture", str(argument), env=env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((result.stdout + result.stderr).count(said), times)
+                    self.assertNotIn("WalletConnect will not be there", result.stdout + result.stderr)
+                    self.assertNotIn("fixture-project-id", result.stdout + result.stderr)
+                    if name == "archive":
+                        self.assertEqual(result.stdout.splitlines(),
+                                         [str(self.root / "support-assets-fixture/wallet-walletconnect.tar.gz")])
+
+    def test_a_release_without_the_catalogue_or_the_community_network_stops_before_it_builds(self):
+        whole = json.loads((self.repo / "components.json").read_text())
+        for pin in ("model_catalog", "collaboration_network"):
+            with self.subTest(pin=pin):
+                (self.repo / "components.json").write_text(json.dumps({k: v for k, v in whole.items() if k != pin}))
+                self.commit("without " + pin)
+                output, result = self.prepare()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must pin the model catalogue and the Community network", result.stderr)
+                self.assertFalse((self.root / "cargo.log").exists())
+                self.assertFalse(output.exists())
+
+    def test_a_release_without_a_meeting_point_says_so(self):
+        said = "This release has no meeting point (RELEASE_CARRIER_RELAY_URL is empty)"
+        for name, address, times in (("direct", "", 1), ("met", "https://meeting.fixture:4433/", 0)):
+            with self.subTest(name=name):
+                _, result = self.prepare(name, env={**self.env, "RELEASE_CARRIER_RELAY_URL": address})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.count(said), times)
 
     def test_packaging_refuses_a_projection_with_microvm_type(self):
         path = self.repo / "capsules/home-cli/capsule.json"

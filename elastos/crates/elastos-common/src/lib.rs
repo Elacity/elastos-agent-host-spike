@@ -24,6 +24,8 @@ pub mod document_model;
 pub mod durable_file;
 pub mod elf_needed;
 mod error;
+#[cfg(target_os = "macos")]
+pub mod first_check;
 mod free_space;
 pub mod held_path;
 pub mod host_memory;

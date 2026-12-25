@@ -85,8 +85,7 @@ async fn a_chosen_module_connects_two_homes_and_a_damaged_one_does_not() {
     let slot = bundle_slot(&alice.data(), &cid.parse().unwrap()).join(ENTRYPOINT);
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    fs::set_permissions(&slot, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    fs::write(&slot, changed).unwrap();
+    replace_program(&slot, &changed, 0o600);
     let a = start(&alice, 0xA1).await;
     let seen = view(&alice.data()).unwrap();
     assert_eq!((seen.in_use, seen.chosen), (None, Some(cid)));
@@ -125,14 +124,13 @@ async fn home_loads_only_the_file_it_checked() {
     .unwrap();
     let other = library(&source);
     assert_ne!(other, bytes);
-    fs::set_permissions(&slot, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    fs::write(&slot, other).unwrap();
+    replace_program(&slot, &other, 0o600);
     let refused = module::load(before, [7; 32]).err().unwrap();
     assert_eq!(
         refused.to_string(),
         "The file of this module differs from the one that was approved."
     );
-    fs::write(&slot, bytes).unwrap();
+    replace_program(&slot, &bytes, 0o600);
     assert!(module::load(checked().await.unwrap(), [7; 32]).is_ok());
 }
 

@@ -214,12 +214,15 @@ async function run() {
       const blockedSend=await api(ac,'/api/apps/chat-room/direct/messages/send',{request_id:'two-home:'+crypto.randomUUID(),conversation_id:conversation.conversation_id,text:blockedText});
       assert.equal(blockedSend.status,'pending');
       assert(Date.now()-started<15000,'failed attempt returns within its dial and receipt budgets');
+      const row=direct.locator('#message-list li.message.self-message').filter({has:direct.locator('.message-body').filter({hasText:blockedText})});
+      let explanation='';
       const reason=await until('bounded visible delivery failure',async()=>{
         const message=await senderMessage(blockedText);
-        return message?.delivery_issue==='peer_unreachable' && await detail(blockedText)==='Unconfirmed' && message;
+        if(message?.delivery_issue!=='peer_unreachable' || await detail(blockedText)!=='Unconfirmed') return false;
+        // Until the page reads its messages again, it shows the reason of the try before.
+        explanation=await row.innerText();
+        return /Check that both Homes and their networks are on/.test(explanation) && message;
       },85000);
-      const row=direct.locator('#message-list li.message.self-message').filter({has:direct.locator('.message-body').filter({hasText:blockedText})});
-      const explanation=await row.innerText();
       assert.match(explanation,/Check that both Homes and their networks are on/);
       assert.match(explanation,/Your Home keeps trying while it is on, for up to 24 hours/);
       assert.equal(explanation.match(/\btrying\b/g)?.length,1,'one retry claim');

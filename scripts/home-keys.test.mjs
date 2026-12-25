@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const PHRASE = "a passphrase for Home";
@@ -84,6 +85,73 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       assert.equal(home.locked, false);
       await view.page.waitForFunction(() => document.body.dataset.homeStatus === "ready");
       assert.equal(await view.dialog.isVisible(), false);
+      assert.deepEqual(view.errors, []);
+    });
+
+    // The page reads its summary once the app Runtime started, and at each piece of
+    // news. Either can fall into the moment in which the new passphrase locks Home.
+    for (const news of ["the app Runtime has started", "Home has news"]) {
+      await t.test(`setup leaves Home open also when ${news} while it is locked for a moment`, async () => {
+        const home = { ...fresh }, view = await openPage(browser, home), { page } = view;
+        const hold = async path => {
+          let open;
+          const held = new Promise(resolve => { open = resolve; });
+          await page.route(path, async route => { await held; await route.fallback(); });
+          return open;
+        };
+        await view.button("Set passphrase").waitFor();
+        await page.waitForLoadState("networkidle");
+        const started = await hold("**/api/apps/home/runtime/ensure");
+        await page.reload();
+        await view.button("Set passphrase").waitFor();
+        const finish = await hold("**/api/auth/home/unlock");
+        let loads = 0;
+        page.on("domcontentloaded", () => { loads += 1; });
+        for (const index of [0, 1]) await view.dialog.locator("input").nth(index).fill(PHRASE);
+        const unlock = page.waitForRequest("**/api/auth/home/unlock");
+        await view.button("Set passphrase").click();
+        await unlock;
+        assert.equal(home.locked, true);
+        const refused = page.waitForResponse(answer => answer.url().endsWith("/api/apps/home/summary") && answer.status() === 423);
+        if (news === "Home has news") await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        else started();
+        await refused;
+        await page.waitForTimeout(300);
+        assert.equal(loads, 0, "the page stays until its own unlock is answered");
+        const reloaded = page.waitForEvent("domcontentloaded");
+        finish();
+        await reloaded;
+        started();
+        await page.waitForFunction(() => document.body.dataset.homeStatus === "ready");
+        assert.deepEqual(view.asked, [["wrap-keys", PHRASE], ["unlock", PHRASE]]);
+        assert.equal(home.locked, false);
+        assert.equal(await view.dialog.isVisible(), false);
+        assert.deepEqual(view.errors, []);
+      });
+    }
+
+    await t.test("an installed journey does not take a locked Home for an open one", async () => {
+      const home = { ...fresh }, { page, button } = await openPage(browser, home);
+      await button("Set passphrase").waitFor();
+      // The page is lost before its unlock is answered, so Home stays locked.
+      await page.route("**/api/auth/home/unlock", () => page.evaluate(() => { location.reload(); }));
+      await assert.rejects(openInstalledHomeKeys(page, "Set passphrase", 5_000, PHRASE), { name: "TimeoutError" });
+      assert.equal(home.locked, true);
+      assert.deepEqual(await page.evaluate(() => [document.body.dataset.homeStatus, document.body.dataset.homeAuthority]), ["ready", "signed"]);
+      assert.equal(await button("Unlock Home").isVisible(), true);
+    });
+
+    await t.test("an open page shows the locked Home after a change of the keys that failed", async () => {
+      const home = { ...fresh, stuck: true }, view = await openPage(browser, home);
+      await view.button("Set passphrase").waitFor();
+      await view.page.waitForLoadState("networkidle");
+      for (const index of [0, 1]) await view.dialog.locator("input").nth(index).fill(PHRASE);
+      await view.button("Set passphrase").click();
+      await view.message.getByText("The wallet did not answer").waitFor();
+      const reloaded = view.page.waitForEvent("domcontentloaded");
+      await view.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await reloaded;
+      await view.button("Unlock Home").waitFor();
       assert.deepEqual(view.errors, []);
     });
 

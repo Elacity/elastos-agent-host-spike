@@ -14,7 +14,7 @@ const NUMBERS: &str = concat!(
     "lseek:8:62 mkdir:83:- mkdirat:258:34 mmap:9:222 mprotect:10:226 munmap:11:215 ",
     // `set_tid_address` is musl 1.2.5 `__init_tp` on both arches. It stores this
     // thread's clear_child_tid and returns the thread id. Localhost, object, and
-    // chain list it. Model also needs it for release musl startup; Did and Wallet keep their goldens.
+    // chain list it. Model also needs it for release musl startup; Did and Wallet do without it.
     "set_tid_address:218:96 ",
     "newfstatat:262:79 openat:257:56 openat2:437:437 poll:7:- ppoll:271:73 pread64:17:67 ",
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
@@ -95,11 +95,8 @@ pub(super) fn program(
         let nr = number(name, arch).expect("listed syscall needs an architecture number");
         code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
     }
-    // These providers allow `openat`; x86_64 musl uses `open` for the same calls.
-    if matches!(
-        provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain | RuntimeProviderId::Model
-    ) {
+    // Every helper with files allows `openat`; x86_64 musl uses `open` for the same calls.
+    if !matches!(provider, RuntimeProviderId::Worker) {
         code.extend(musl_open_rule(arch));
     }
     if matches!(provider, RuntimeProviderId::Worker) {
@@ -1356,12 +1353,12 @@ mod tests {
         }
     }
 
-    /// x86_64 musl `open` for the four helpers. `O_PATH` and `__O_TMPFILE`
-    /// stay denied. `O_CREAT` stays allowed because Landlock checks it.
-    /// aarch64 has no `open`. Did does not get the row. `stat` and `lstat`
-    /// are the older metadata calls and are not on Did.
+    /// x86_64 musl `open` for every helper with files. `O_PATH` and
+    /// `__O_TMPFILE` stay denied. `O_CREAT` stays allowed because Landlock
+    /// checks it. aarch64 has no `open`. `stat` and `lstat` are the older
+    /// metadata calls. The worker opens no file and gets none of the three.
     #[test]
-    fn musl_open_stat_and_lstat_are_only_the_four_helpers() {
+    fn musl_open_stat_and_lstat_are_every_helper_with_files() {
         const O_CLOEXEC: u64 = 0x80000;
         const O_CREAT: u64 = 0x40;
         const O_PATH: u64 = 0x200000;
@@ -1384,6 +1381,8 @@ mod tests {
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
             RuntimeProviderId::Model,
+            RuntimeProviderId::Did,
+            RuntimeProviderId::Wallet,
         ] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
             let prog = program(provider, &admitted, AuditArch::X86_64);
@@ -1405,13 +1404,18 @@ mod tests {
         }
         let chain_prog = program(RuntimeProviderId::Chain, &chain, AuditArch::X86_64);
         let did_prog = program(RuntimeProviderId::Did, &did, AuditArch::X86_64);
+        // A service from another publisher has did's floor, here too.
+        let bundle_prog = program(RuntimeProviderId::BundleProvider, &did, AuditArch::X86_64);
+        assert_eq!(bundle_prog, did_prog);
+        let worker = super::super::rights::admit_runtime_grant(RuntimeProviderId::Worker);
+        let worker = program(RuntimeProviderId::Worker, &worker, AuditArch::X86_64);
         assert_eq!(
-            interpret(&did_prog, open_nr, [0, O_CLOEXEC, 0, 0, 0, 0], audit),
+            interpret(&worker, open_nr, [0, O_CLOEXEC, 0, 0, 0, 0], audit),
             super::DENY
         );
         for name in ["stat", "lstat"] {
             let nr = number(name, AuditArch::X86_64).unwrap();
-            assert_eq!(interpret(&did_prog, nr, [0; 6], audit), super::DENY, "did {name}");
+            assert_eq!(interpret(&worker, nr, [0; 6], audit), super::DENY, "worker {name}");
         }
         let bind_nr = number("bind", AuditArch::X86_64).unwrap();
         let recv_nr = number("recvmsg", AuditArch::X86_64).unwrap();

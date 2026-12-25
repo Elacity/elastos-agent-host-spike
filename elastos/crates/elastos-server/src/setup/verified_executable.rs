@@ -281,6 +281,8 @@ impl VerifiedExecutable {
             use std::os::unix::process::CommandExt;
             let _ = clear_env;
             command.arg0(&self.installed_path);
+            // This value may go, with its copy, as soon as the program runs.
+            elastos_common::first_check::let_macos_check([self.exec_path.clone()]);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -405,6 +407,8 @@ mod tests {
             VerifiedExecutable::prepare(&program, &format!("sha256:{checksum}")).unwrap();
         let copy = prepared.exec_path().to_path_buf();
         let dir = copy.parent().unwrap().to_path_buf();
+        // It is ended below, and must not be held by macOS any more by then.
+        elastos_common::first_check::let_macos_check([copy.clone()]);
         let mut child = std::process::Command::new(&copy)
             .args(["--exact", "setup::verified_executable::tests::a_running_copy_whose_program_does_not_know_the_lock_is_kept_until_it_ends"])
             .env(RUNS, "1")
@@ -460,6 +464,8 @@ mod tests {
             fs::symlink_metadata(dir.join(EXEC_COPY_LOCK)).is_err(),
             "the lockless copy still has a lock file"
         );
+        // It is ended below, and must not be held by macOS any more by then.
+        elastos_common::first_check::let_macos_check([copy.clone()]);
         let child = std::process::Command::new(&copy)
             .args(["--exact", "setup::verified_executable::tests::a_running_lockless_copy_is_kept_until_the_program_ends"])
             .env(RUNS, "1")
@@ -634,6 +640,23 @@ mod tests {
         let _ = fs::remove_dir_all(&young);
         let _ = fs::remove_dir_all(&wrong_mode);
         let _ = fs::remove_dir_all(&wrong_name);
+    }
+
+    /// Home may end a program right after its start and remove its copy. macOS
+    /// must have checked the copy before that.
+    #[test]
+    fn a_program_from_its_private_copy_is_not_held_at_its_start() {
+        use elastos_common::first_check::{new_program, starts_held};
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        new_program(&installed);
+        let digest = sha256_hex(&mut File::open(&installed).unwrap()).unwrap();
+        let checksum = format!("sha256:{digest}");
+        let image = VerifiedExecutable::prepare(&installed, &checksum).unwrap();
+        assert_ne!(image.exec_path(), installed);
+        let mut command = std::process::Command::new(image.exec_path());
+        image.attach_std(&mut command, false).unwrap();
+        assert!(!starts_held(&mut command), "macOS still had to check it");
     }
 
     #[test]

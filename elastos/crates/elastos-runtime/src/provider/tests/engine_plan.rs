@@ -79,6 +79,33 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     assert_eq!(first_meta.mode() & 0o777, 0o700);
 }
 
+/// The folder of an engine goes when the engine ends, also in the middle of
+/// its start. macOS must have checked the libraries in it before that. Two
+/// programs stand for them, because a program can tell when it is held.
+#[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+#[test]
+fn macos_has_checked_the_libraries_of_an_engine_before_it_starts() {
+    use elastos_common::first_check::{new_program, starts_held};
+    use sha2::{Digest, Sha256};
+    let (temp, inputs) = fixture();
+    let staging = temp.path().join("private-libraries");
+    fs::create_dir(&staging).unwrap();
+    let library = |name: &str| {
+        let built = temp.path().join(name);
+        new_program(&built);
+        let digest = format!("sha256:{:x}", Sha256::digest(fs::read(&built).unwrap()));
+        (fs::File::open(built).unwrap(), digest)
+    };
+    let staged = StagedLibraries {
+        files: vec![library("one"), library("two")],
+        entries: vec![("libone.dylib".into(), 0), ("libtwo.dylib".into(), 1)],
+    };
+    with_copy(&inputs, &inputs.copy, &staging, &staged).unwrap();
+    let mut held = vec!["libone.dylib", "libtwo.dylib"];
+    held.retain(|name| starts_held(&mut std::process::Command::new(staging.join(name))));
+    assert!(held.is_empty(), "macOS still had to check {held:?}");
+}
+
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(

@@ -1,0 +1,2 @@
+delta = 7
+reason = "On a Mac, Runtime lets macOS check a provider's private copy, its companions and an engine's libraries before their start, so that ending one early and removing its folder cannot crash the check"

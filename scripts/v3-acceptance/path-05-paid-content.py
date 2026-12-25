@@ -599,12 +599,14 @@ def paid_path(case, chain):
         reply = home.launch(cid)
         assert reply.status == 200, f"no third session: {reply}"
         third = Screen(home, reply.json["id"])
-        opened = time.monotonic()  # the first proof was made between `began` and now
+        opened, dated = time.monotonic(), time.time()  # the first proof was made between `began` and now
         good = third.press("first")
         if time.monotonic() - began > 55:
             raise NoResult("this machine is too slow to use a proof within its minute")
         assert good.open, f"the first proof was refused while it was still good: {good.why!r}"
-        time.sleep(max(0, 62 - (time.monotonic() - opened)))
+        # The proof names its end by the date. A computer that sets its clock back gets there later.
+        if not home.until(lambda: min(time.monotonic() - opened, time.time() - dated) >= 62):
+            raise NoResult("this machine's clock does not go on")
         third.press("first").locked("has expired", "a proof older than a minute")
         assert third.press("again").open, "a fresh proof is refused"
 

@@ -26,6 +26,8 @@ verified before Cargo runs and enters the signed release with the support assets
 --reuse-support retains the admitted image. Build and qualify guest images on
 the native target outside CI; CI keeps the existing fast source and package tests.
 Generic provider microVM rootfs and Browser substrate acceptance are separate.
+Fresh support requires ELASTOS_WALLETCONNECT_PROJECT_FILE to name a file with the
+WalletConnect project number; reused support must already carry it.
 Fresh Linux ARM64 support requires ELASTOS_LLAMA_ARM64_BUNDLE to name the reviewed b10516
 archive. The archive is verified against its build recipe before any build.
 Use --reuse-support to build a new Runtime while keeping the exact support,
@@ -102,6 +104,9 @@ fi
 SOURCE_COMMIT=$(git rev-parse HEAD)
 SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "Source checkout must be clean"
+# People have these from earlier releases, so a release without one of them stops here, before it builds.
+[[ -n "$REUSE_SUPPORT" ]] || node scripts/stage-walletconnect-release.mjs --check
+jq -e '.model_catalog and .collaboration_network' components.json >/dev/null || die "components.json must pin the model catalogue and the Community network, or people lose them with this release"
 
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) PLATFORM=x86_64-linux; SETUP_PLATFORM=linux-amd64 ;;
@@ -156,6 +161,7 @@ REUSE_SUPPORT_ARGS=()
 if [[ -n "$REUSE_SUPPORT" ]]; then
     python3 scripts/release-platform-input.py copy-support \
         --input "$REUSE_SUPPORT" --root "$STAGING" --platform "$PLATFORM" --version "$VERSION"
+    python3 scripts/release-platform-input.py walletconnect "$STAGING/artifacts"
     python3 - "$STAGING/support-input.json" "$WORK_DIR/omissions.json" <<'PY'
 import json, pathlib, sys
 receipt = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -264,6 +270,8 @@ if [[ -n "${RELEASE_CARRIER_RELAY_URL:-}" ]]; then
 import os, runpy
 runpy.run_path("scripts/release-platform-input.py")["relay_build_identity"](os.environ)
 PINS
+else
+  warn "This release has no meeting point (RELEASE_CARRIER_RELAY_URL is empty): Homes that cannot reach each other directly stay apart" >&2
 fi
 # Read the whole list first: with pipefail, `grep -q` can exit on the first
 # match and rustup then fails writing to the closed pipe, which reads as a

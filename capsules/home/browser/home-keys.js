@@ -8,6 +8,11 @@ const work = elastosSheet.run(() => {
   if (dialog?.open) dialog.close();
 });
 
+// Setting the passphrase locks Home for a moment. The page must not load again
+// then: that would cut off the unlock, and the owner would have to type it again.
+let changes = 0;
+export const homeKeysChanging = () => changes > 0;
+
 // `done` runs once Home took the change. Closing the prompt first calls `closed`.
 export async function manageHomeKeys(done, closed = () => {}) {
   const dialog = document.querySelector("#home-keys");
@@ -61,6 +66,7 @@ export async function manageHomeKeys(done, closed = () => {}) {
   const finish = () => { if (shown.live()) dialog.close(); if (finished) done(); };
   const change = async (actions, key) => {
     button.disabled = true;
+    changes += 1;
     try {
       let result = null;
       for (const action of actions) {
@@ -100,6 +106,8 @@ export async function manageHomeKeys(done, closed = () => {}) {
       show(repeat, false);
       show(accept, true);
       form.onsubmit = event => { event.preventDefault(); void change(actions, key); };
+    } finally {
+      changes -= 1;
     }
   };
   later.onclick = () => dialog.close();

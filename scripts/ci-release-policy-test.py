@@ -82,6 +82,8 @@ SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "sourc
 JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
 # The per-arch musl release checks use the journey release profile.
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
+# The helpers that those jobs start as a release ships them.
+MUSL_HELPERS = ("localhost-provider", "object-provider", "chain-provider", "did-provider", "wallet-provider")
 ARM_FENCE = "musl-check-linux-arm64"
 COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
@@ -1642,7 +1644,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 target = f"{arch}-unknown-linux-musl"
                 release = fixture / target / "release"
                 release.mkdir(parents=True)
-                helpers = ("localhost-provider", "object-provider", "chain-provider")
+                helpers = MUSL_HELPERS
                 for name in helpers:
                     (release / name).touch()
                 for tool, body in {
@@ -1684,7 +1686,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     ])
                 arm = arch == "aarch64"
                 with self.subTest(check="effective deadlines"):
-                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * 3 +
+                    self.assertEqual((fixture / "limits").read_text().splitlines(), ["2100s cargo"] * len(helpers) +
                                      (["4200s cargo", "5s sccache"] if arm else ["2340s cargo"]) + ["2340s bash"])
                     self.assertIn("fence budget 99m" if arm else "fence budget 64m", result.stdout)
                     self.assertEqual((fixture / "start").read_text().splitlines(),
@@ -1702,8 +1704,8 @@ class ReleasePolicyTests(unittest.TestCase):
             target = "aarch64-unknown-linux-musl"
             release = fixture / target / "release"
             release.mkdir(parents=True)
-            # Even with all three files present, a failed rebuild must stop the fence.
-            for name in ("localhost-provider", "object-provider", "chain-provider"):
+            # Even with all files present, a failed rebuild must stop the fence.
+            for name in MUSL_HELPERS:
                 (release / name).touch()
             # A successful start would mask the failed compile if the fence continued.
             for tool, body in {
@@ -1723,7 +1725,7 @@ class ReleasePolicyTests(unittest.TestCase):
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
             # A query one second over its 5s cap, a nonzero exit or malformed
             # output cannot mask the failure or publish a partial percentage.
-            cases = [(name, 0, 42, "", "") for name in ("localhost-provider", "object-provider", "chain-provider")]
+            cases = [(name, 0, 42, "", "") for name in MUSL_HELPERS]
             cases += [("", 41, 41, rate, "unavailable") for rate in ("23.45", "99.99", "100.01", "bad")]
             cases += [("", 124, 123, "0.00", "0.00%"), ("", 0, 0, "100.00", "100.00%")]
             for broken, status, expected, rate, reported in cases:
@@ -1754,7 +1756,7 @@ class ReleasePolicyTests(unittest.TestCase):
             fixture = Path(directory)
             release = fixture / "probe/release"
             release.mkdir(parents=True)
-            for name in ("localhost-provider", "object-provider", "chain-provider"):
+            for name in MUSL_HELPERS:
                 (release / name).touch()
             for tool, body in {
                 "rustc": "echo 'host: x86_64-unknown-linux-gnu'",
@@ -2452,6 +2454,9 @@ class ReleasePolicyTests(unittest.TestCase):
                         output = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
                         output.mkdir(parents=True)
                         with open(os.environ['BUILD_CALLS'], 'a') as log:
+                            number = pathlib.Path(os.environ['ELASTOS_WALLETCONNECT_PROJECT_FILE'])
+                            assert number.stat().st_mode & 0o777 == 0o600 and 'REOWN_PROJECT_ID' not in os.environ
+                            assert number.read_text() == 'fixture-project-id'
                             log.write(json.dumps({'target': str(target), 'build': str(build),
                                                   'args': sys.argv[1:]}) + '\\n')
                         """))
@@ -2473,9 +2478,22 @@ class ReleasePolicyTests(unittest.TestCase):
                            "INSTALL_VERSION": "1.2.3", "UPDATE_VERSION": "1.2.4", "BUILD_CALLS": str(calls),
                            "BROWSER_IMAGE_CID": "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                            "BROWSER_IMAGE_SHA256": "ab" * 32, "BROWSER_IMAGE_SIZE": "1024",
-                           "RELEASE_PLATFORM": platform}
+                           "RELEASE_PLATFORM": platform, "REOWN_PROJECT_ID": "fixture-project-id"}
+                    if existing is None:
+                        for number in (None, ""):
+                            without = {k: v for k, v in env.items() if k != "REOWN_PROJECT_ID"}
+                            if number is not None:
+                                without["REOWN_PROJECT_ID"] = number
+                            refused = subprocess.run(["bash", "-c", script], cwd=root, env=without,
+                                                     capture_output=True, text=True, timeout=10)
+                            self.assertNotEqual(refused.returncode, 0)
+                            self.assertEqual(refused.stderr, "The secret REOWN_PROJECT_ID with the WalletConnect project number "
+                                             "is missing, so people would lose WalletConnect with this release\n")
+                            self.assertFalse(calls.exists())
                     result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
                                             capture_output=True, text=True, timeout=10)
+                    self.assertNotIn("fixture-project-id", result.stdout + result.stderr)
+                    self.assertEqual(list(root.glob("wc-project.*")), [], "the number stayed on the runner")
                     self.assertEqual(result.returncode == 0, existing is None, result.stderr)
                     if existing:
                         self.assertFalse(calls.exists())
