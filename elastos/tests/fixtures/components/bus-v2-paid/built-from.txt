@@ -4,8 +4,8 @@
 # The installed test, scripts/v3-acceptance/path-05-paid-content.py, builds the app from source instead.
 ff8a90ce5e036e5553ba471e0cfa0e354be1c22a64bcb37b3486f5ee8be42374 tests/fixtures/components/bus-v2-paid/src/lib.rs
 75786d8ed7f677933405ae8aae0ca4f11bb679860f76e743b0af52d3ef34c43e tests/fixtures/components/bus-v2-paid/Cargo.toml
-e0f76b976b8d5d770145f854ba601eca0f0ed0190b8e88e1c5377c2aac678360 tests/fixtures/components/bus-v2-paid/Cargo.lock
-1c3976c76f229fee336dbf08b8056f88adcbfab26740cc66b12bd59a9142a905 tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm
+7408a1e4b4988aa90e7e1ee57695ae0bfc92e8df04fb5809f06cbc03c68b3fbf tests/fixtures/components/bus-v2-paid/Cargo.lock
+d694283066032604563bb7d1b4a7e09f0217a378cde9f95000b0f6401af1d1c5 tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm
 b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28 wit-bus-v2/elastos-bus-v2.wit
 70a97dbd3348fa592e6c8f0c742e2e72c55fdb5b351256a3738f0957dec6feb5 wit-access/elastos-access-v0-1.wit
 22d2c9985ba31eaef02d4467c936180489731df4b6bdf923ad418cf4dafdd3f3 crates/elastos-common/src/access_proof.rs
