@@ -395,7 +395,10 @@ def run_path(number, files, work, expected=None, tree=None):
     command = [sys.executable, "-c", START, str(HERE), str(files[0].parent), str(files[0]), str(work / "used-files"),
                *dict.fromkeys(str((root / "scripts").resolve()) for root in (tree or ROOT, ROOT))]
     # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
-    env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
+    # Nor is this computer's screen: the browser of a test has no window, but its graphics driver still asks the screen
+    # server that is named here, and a server that never answers leaves the page without a single drawn frame.
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("PYTHON", "GIT_")) and name not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
     # Both streams go to files: a program the test left running would keep a pipe open for ever.
     with (work / "test.log").open("w") as log, (work / "results").open("w") as results:

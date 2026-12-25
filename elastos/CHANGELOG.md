@@ -67,6 +67,12 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 ### Developer detail
 
 - `home-cli` is a sealed Bus v2 app without rights. Home sends it the words to show, and Home's page does what a person presses in it (docs/HOME_SHELL_HOST_CONTRACT.md). The setting `developer_mode` is still accepted and changes nothing.
+- `scripts/setup-source-home.sh` installs from a checkout made under umask
+  0002, as Ubuntu sets it. Before, it ended after the whole build with
+  "unsafe_directory", and the Linux restart script with "unsafe_artifact". Setup
+  now takes the group's write from the checkout folder, from the pages of Home
+  and System there and from every app it installs. A checkout that everybody can
+  write is refused before the build, with the command that closes it.
 - The behaviour gate rejects incomplete or missing test results, early exits
   and stalled files. Its completion supervisor reports the file and first
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers

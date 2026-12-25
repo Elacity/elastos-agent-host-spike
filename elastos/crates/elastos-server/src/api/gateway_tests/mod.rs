@@ -334,6 +334,67 @@ async fn only_a_local_component_frame_passes_a_refused_package_check() {
     assert_eq!(launch_lists_made(&data) - before, 1);
 }
 
+/// A press right after an update opens the app: the launch waits until the repair
+/// has listed the app, which the updater of release 2.0.2 does not do. An app
+/// that is listed opens while a repair still waits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_waits_for_the_repair_that_lists_its_app() {
+    use crate::update_controller::{
+        begin_signed_archive_repair_for_test, end_signed_archive_repair_for_test,
+        repair_signed_archives_after_cutover, signed_archive_repair_pending, tests as controller,
+    };
+    // The repair of this process is one for all of its Homes.
+    if !crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+        return;
+    }
+    let program = tempfile::tempdir().unwrap();
+    let binary = program.path().canonicalize().unwrap().join("runtime");
+    controller::copy_of_this_program(&binary);
+    let home = controller::home_with_an_app_that_an_earlier_updater_placed();
+    let data = home.data.canonicalize().unwrap();
+    controller::resign_installed_runtime(&data, &binary);
+    let source = crate::sources::load_trusted_sources(&data).unwrap();
+    let source = source.default_source().unwrap().clone();
+    // The apps of the test state are not in the signed release: they stay out.
+    let unsigned = tempfile::tempdir().unwrap();
+    let mut state = test_state_without_source_mode(unsigned.path());
+    (state.data_dir, state.cache_dir) = (data.clone(), data.clone());
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(&data, bus, "after-update").await;
+    let app = gateway_router(state);
+    let token = granted_home_app_token(&data);
+    let name = controller::PLACED_APP;
+    let folder = data.join("capsules").join(name);
+    let listed = || crate::setup::recorded_install_cid(&data, &folder);
+    assert_eq!(listed(), None);
+
+    begin_signed_archive_repair_for_test(&data);
+    let press = launch_from_home(&app, &token, name);
+    tokio::pin!(press);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(5), &mut press).await;
+    assert!(early.is_err(), "it did not wait for the repair: {early:?}");
+    assert!(runtime.launch_requests.lock().await.is_empty());
+    repair_signed_archives_after_cutover(&data, &binary, &source)
+        .await
+        .unwrap();
+    assert_eq!(listed(), crate::stage_cmd::bundle_cid(&folder).ok());
+    let (status, opened) = press.await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["launch_status"], "launched", "{opened}");
+
+    begin_signed_archive_repair_for_test(&data);
+    // Less than the wait for a repair, so an app that waits fails here.
+    let limit = std::time::Duration::from_secs(30);
+    let (status, opened) = tokio::time::timeout(limit, launch_from_home(&app, &token, name))
+        .await
+        .expect("a listed app waited for the repair");
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["launch_status"], "launched", "{opened}");
+    assert!(signed_archive_repair_pending(&data));
+    end_signed_archive_repair_for_test(&data);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_reports_package_refusal_for_an_unavailable_platform() {

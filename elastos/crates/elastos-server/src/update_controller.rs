@@ -1163,7 +1163,9 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
             );
         }
     } else {
-        repair_signed_archives_after_cutover(&data, &binary, &source).await?;
+        repair_signed_archives_after_cutover(&data, &binary, &source)
+            .await
+            .or_else(crate::setup::go_on_without_listed_apps)?;
     }
     if opened_by_controller {
         return Ok(());
@@ -1722,6 +1724,13 @@ async fn repair_signed_archives_until(
                     }
                 }
                 tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
+            }
+            // The rest of the repair is done and may need the second start,
+            // which also tries again to list the apps.
+            #[cfg(unix)]
+            Err(error) if error.is::<crate::setup::AppsNotListed>() => {
+                request_home_restart_after_archive_repair(data, binary, source)?;
+                return Err(error);
             }
             Err(error) => return Err(error),
         }

@@ -2249,12 +2249,13 @@ async fn run_upgrade_with_restart(
 }
 
 /// A pre-records Home has no support that repair may admit. The updater
-/// admits and stages the next release instead; launch keeps the refusal.
+/// admits and stages the next release instead; launch keeps the refusal. An app
+/// that could not be listed does not keep the next release out either.
 pub(crate) fn allow_pre_records_update(error: anyhow::Error) -> anyhow::Result<bool> {
     if error.is::<crate::capsule_record::UpdateRequired>() {
         Ok(false)
     } else {
-        Err(error)
+        crate::setup::go_on_without_listed_apps(error)
     }
 }
 

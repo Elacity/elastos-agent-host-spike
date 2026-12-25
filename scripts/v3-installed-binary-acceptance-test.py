@@ -233,6 +233,13 @@ class TableTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-O", "-c", "import v3home"], capture_output=True, cwd=SOURCE)
         self.assertNotEqual(done.returncode, 0)
 
+    def test_the_tests_get_no_screen(self):
+        text = RAN + 'import os\n  seen = [name for name in ("DISPLAY", "WAYLAND_DISPLAY") if name in os.environ]\n' \
+            '  assert not seen, f"the test got {seen}"\n  assert os.environ["V3_KEPT"] == "yes"\n  proven("fine")\n'
+        extra = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "V3_KEPT": "yes"}
+        state, private, _, _ = self.one(text, extra=extra)
+        self.assertEqual(state, "PASS", private)
+
     def test_a_crash_is_not_a_refusal(self):
         state, private, _, _ = self.one(
             CHECK + 'code, _, _ = install(c).command("crash")\n  assert code\n  proven("refused")\n')

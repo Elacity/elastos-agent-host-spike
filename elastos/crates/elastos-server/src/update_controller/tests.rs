@@ -12420,7 +12420,7 @@ fn replace_keeping_mode(path: &Path, bytes: &[u8]) {
 }
 
 /// Point the closure fixture's signed runtime at `runtime` without changing its publisher key.
-fn resign_installed_runtime(data: &Path, runtime: &Path) {
+pub(crate) fn resign_installed_runtime(data: &Path, runtime: &Path) {
     use elastos_common::localhost::{
         installation_release_head_path, installation_release_manifest_path,
         publisher_release_head_path, publisher_release_manifest_path,
@@ -12931,6 +12931,119 @@ async fn a_look_finds_what_a_repair_would_change() {
     // The updater of an earlier release keeps no archive of the app.
     take_home_archive(&data);
     assert!(!whole().await.unwrap());
+}
+
+/// The folder name of the app in [`home_with_an_app_that_an_earlier_updater_placed`].
+pub(crate) const PLACED_APP: &str = "people";
+
+pub(crate) fn home_with_an_app_that_an_earlier_updater_placed(
+) -> crate::installed_release::tests::Fixture {
+    let app = include_str!("../../../../../capsules/people/capsule.json");
+    let app: Value = serde_json::from_str(app).unwrap();
+    let program = crate::runtime::tests::quiet_component();
+    let entrypoint = app["entrypoint"].as_str().unwrap();
+    let archive = crate::setup::tests::pack_manifest(&app, &[(entrypoint, &program)]);
+    crate::setup::release_closure_tests::install_browser_admission_fixture(PLACED_APP, archive).0
+}
+
+/// Release 2.0.2 places the apps of the next release and does not note them in
+/// this Home's list, which a start of an app reads. After the update the archives
+/// can be saved before Home looks. It then finds every file whole, and still has
+/// to note the app, or the app never opens.
+#[tokio::test]
+async fn an_app_that_an_earlier_updater_placed_is_noted_after_the_update() {
+    let home = home_with_an_app_that_an_earlier_updater_placed();
+    let data = fs::canonicalize(&home.data).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let folder = data.join("capsules").join(PLACED_APP);
+    let noted = || crate::setup::recorded_install_cid(&data, &folder);
+    let signed = crate::stage_cmd::bundle_cid(&folder).unwrap();
+    assert_eq!(noted(), None);
+
+    // As in a Home that an update started: the look decides whether to repair.
+    begin_signed_archive_repair_for_test(&data);
+    let restart = repair_signed_archives_after_cutover(&data, &binary, &source).await;
+    assert!(!restart.unwrap(), "a note needs no second start of Home");
+    assert_eq!(noted(), Some(signed.clone()));
+    let whole = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(whole.unwrap().is_some(), "the next start has nothing to do");
+
+    // An Undo and another update can leave the note of another release.
+    let list = data.join("capsules/install-cids.json");
+    let other = fs::read_to_string(&list).unwrap().replace(&signed, "other");
+    fs::write(&list, other).unwrap();
+    assert_eq!(noted().as_deref(), Some("other"));
+    let whole = installed_support_is_whole(&data, &binary, &source).await;
+    assert!(whole.unwrap().is_none(), "the look missed the other note");
+    let restart = repair_signed_archives_after_cutover(&data, &binary, &source).await;
+    assert!(!restart.unwrap());
+    assert_eq!(noted(), Some(signed));
+}
+
+/// Home cannot write its list of installed apps. The repair says so and is not
+/// finished: Home starts a second time and tries again. It opens nevertheless,
+/// and an update or an Undo goes on. A start that can write lists the app.
+#[tokio::test]
+async fn a_repair_that_cannot_list_an_app_says_so_and_home_opens() {
+    const CHILD: &str = "ELASTOS_TEST_APP_NOT_LISTED";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let runtime = root.join("runtime");
+        copy_of_this_program(&runtime);
+        let home = home_with_an_app_that_an_earlier_updater_placed();
+        resign_installed_runtime(&home.data, &runtime);
+        let data = isolated_elastos_data(&root);
+        copy_tree_modes(&home.data, &data);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&runtime)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env(HOST_ENV, "1")
+            .env(CHILD, "1")
+            .env_remove(HOME_ARCHIVE_REPAIR_RESTARTED)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let data = fs::canonicalize(crate::sources::default_data_dir()).unwrap();
+    let source = installed_source(&data).unwrap();
+    let binary = PathBuf::from(&source.install_path);
+    let folder = data.join("capsules").join(PLACED_APP);
+    let noted = || crate::setup::recorded_install_cid(&data, &folder);
+    // A folder where Home wants to lock its list.
+    let blocked = data.join("capsules/.install-cids.lock");
+    fs::create_dir(&blocked).unwrap();
+
+    begin_signed_archive_repair_for_test(&data);
+    let until = tokio::time::Instant::now() + signed_archive_repair_budget();
+    let error = repair_signed_archives_until(&data, &binary, &source, until)
+        .await
+        .expect_err("a repair that listed nothing counts as finished");
+    assert!(error.is::<crate::setup::AppsNotListed>(), "{error:#}");
+    assert!(error.to_string().contains(PLACED_APP), "{error:#}");
+    assert_eq!(noted(), None);
+    let second_start = home_restart().restart.take();
+    assert!(second_start.is_some(), "Home does not try again");
+    let update = crate::update::allow_pre_records_update(error);
+    assert!(!update.expect("the update or Undo stopped"));
+
+    enter_browser_home(true)
+        .await
+        .expect("Home stayed closed because of one app");
+    assert_eq!(noted(), None);
+
+    fs::remove_dir(&blocked).unwrap();
+    enter_browser_home(true).await.unwrap();
+    assert_eq!(noted(), crate::stage_cmd::bundle_cid(&folder).ok());
 }
 
 /// Home stops at once while the repair after an update waits. Here a page that

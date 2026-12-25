@@ -4435,7 +4435,71 @@ pub(crate) async fn installed_support_is_whole(
     }
     let replaced = std::collections::BTreeSet::new();
     verify_kept_release_closures(data_dir, None, &manifest, &replaced, &records).await?;
-    Ok(true)
+    Ok(unlisted_release_apps(data_dir, &manifest, &records.next).is_empty())
+}
+
+/// The apps of this release that run in the app Runtime and that this Home's list
+/// of installed folders lacks, or holds with another CID. A start refuses such an
+/// app. Release 2.0.2 has no such list, so its updater places them and notes none.
+/// Only a folder that is the signed one counts.
+#[cfg(unix)]
+fn unlisted_release_apps(
+    data_dir: &Path,
+    manifest: &ComponentsManifest,
+    admission: &crate::capsule_record::Admission,
+) -> Vec<PathBuf> {
+    let Some(pins) = admission.pins.as_deref() else {
+        return Vec::new();
+    };
+    let unlisted = |name: &String| {
+        let row = pins.resolve(name, false).ok()?;
+        let folder = data_dir.join(row.info().install_path.as_deref()?);
+        let signed = &pins.record(&row).ok()?.bundle_cid;
+        (recorded_install_cid(data_dir, &folder).as_ref() != Some(signed)
+            && unlisted_app(data_dir, &folder).as_ref() == Some(signed))
+        .then_some(folder)
+    };
+    manifest.external.keys().filter_map(unlisted).collect()
+}
+
+/// The CID of an app that runs in the app Runtime, when a start would refuse it
+/// because this Home's list of installed folders does not name the folder with it.
+#[cfg(unix)]
+pub(crate) fn unlisted_app(data_dir: &Path, folder: &Path) -> Option<String> {
+    let app = elastos_common::capsule_manifest_file::read(&folder.join("capsule.json")).ok()?;
+    let app = crate::bundle_admission::ordinary_manifest(&app).ok()?;
+    if !app.is_component_capsule() {
+        return None;
+    }
+    let cid = walk_install_bundle(folder).ok()?.cid().to_string();
+    (recorded_install_cid(data_dir, folder).as_ref() != Some(&cid)).then_some(cid)
+}
+
+/// Apps whose files are whole and that Home could not write into its list of
+/// installed folders. They stay closed, and the repair is not finished.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct AppsNotListed(String);
+
+#[cfg(unix)]
+impl std::fmt::Display for AppsNotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "These apps do not open, because Home could not write them into its list of installed apps: {}", self.0)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for AppsNotListed {}
+
+/// Home opens, updates and goes back to its earlier version also with apps that
+/// it could not list. It says so, and its next start tries again.
+pub(crate) fn go_on_without_listed_apps(error: anyhow::Error) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    if error.is::<AppsNotListed>() {
+        eprintln!("  {error:#}");
+        return Ok(false);
+    }
+    Err(error)
 }
 
 /// Completes the installed release's own support before admission: an older updater
@@ -4498,6 +4562,18 @@ pub(crate) async fn repair_installed_support(
             "  Repaired installed support from this release: {}",
             repaired.join(", ")
         );
+    }
+    #[cfg(unix)]
+    {
+        let mut failed = Vec::new();
+        for folder in unlisted_release_apps(data_dir, &manifest, &records.next) {
+            if let Err(error) = write_install_cid(data_dir, &folder, &folder) {
+                failed.push(format!("{} ({error:#})", folder.display()));
+            }
+        }
+        if !failed.is_empty() {
+            return Err(AppsNotListed(failed.join(", ")).into());
+        }
     }
     #[cfg(unix)]
     return Ok(repaired

@@ -4048,7 +4048,7 @@ class CliFixtureTests(unittest.TestCase):
             "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new, "elapsed_ms": 1000,
                                      "authenticated_health": True, "preserved": True, "v3_paths": v3_data},
             "v3_migration": {
-                "admission": {"cid": app, "untrusted_refused": "bundle_trust_set_empty", "changed_refused": "bundle_signature_names_another_cid",
+                "admission": {"cid": app, "untrusted_refused": "publisher_not_approved", "changed_refused": "bundle_signature_names_another_cid",
                               "accepted": True, "kept_after_rollback": True},
                 "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": "passphrase-argon2id"},
                 "workers": {"did_provider_started": True, "component_worker_installed": True, "component_worker_ready": True},
@@ -4768,6 +4768,9 @@ class CliFixtureTests(unittest.TestCase):
         (store / "earlier").mkdir(parents=True)
         (store / "earlier/capsule.json").write_text("staged before the update")
         did = "did:key:z" + observer.cli_base58(b"\xed\x01" + b"k" * 32)
+        # The words of the command itself, so the journey and the command cannot part.
+        words = Path(observer.__file__).resolve().parents[1] / "elastos/crates/elastos-server/src/ask_publisher.rs"
+        sentence = re.search(r'^fn sentence.*?"([^"]*\{did\}[^"]*)"', words.read_text(), re.M | re.S)[1]
         (directory / "identity/device.key").chmod(0o600)
         worker.write_text("""#!/bin/sh
 read line; [ "$line" = '{"op":"launch_verified"}' ] || exit 1
@@ -4793,7 +4796,10 @@ echo '{"ready":true}'
             elif label == "v3-bundle-run":
                 out = json.dumps({"cid": "bafyfixture", "ended": "ok"})
             elif label == "v3-bundle-untrusted":
-                reply["exit"], out = 1, "Error: bundle_trust_set_empty: no publisher"
+                # The command asks the running Home itself, as an asker of its own.
+                observer.cli_publisher_ask(self.publisher.url, "request", {
+                    "requester_secret": "of the command", "did": did, "app_name": "asks-nothing"})
+                reply["exit"], out = 1, "Error: " + sentence.replace("{did}", did)
             elif label == "v3-bundle-changed":
                 reply["exit"], out = 1, "Error: bundle_signature_names_another_cid: changed"
             else:
@@ -4803,13 +4809,48 @@ echo '{"ready":true}'
             texts[label] = out
             return reply
         texts = {}
+        self.publisher = self.publisher_home()
         manager = SimpleNamespace(output=self.root, text=lambda label, stream="stdout": texts[label])
         return home, directory, worker, manager, command, calls
+
+    def publisher_home(self):
+        """Home's side of the question about a publisher (gateway_home_publisher_trust.rs): one question for each
+        publisher, and the answer only for the asker whose secret came first."""
+        home = SimpleNamespace(asked=[], approves=True, questions={})
+
+        class Home(observer.http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                route = self.path.rsplit("/", 1)[1]
+                home.asked.append((route, body, self.headers["Origin"]))
+                if route == "request":
+                    home.questions.setdefault(body["did"], body["requester_secret"])
+                    status, answer = 200, {"request_id": body["did"]}
+                elif home.questions.get(body["request_id"]) == body["requester_secret"]:
+                    status, answer = 200, {"approved": home.approves}
+                else:
+                    status, answer = 403, {"error": "publisher request unavailable"}
+                raw = json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        server = observer.http.server.HTTPServer(("127.0.0.1", 0), Home)
+        observer.threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        home.origin = "http://127.0.0.1:" + str(server.server_address[1])
+        home.url = home.origin + "/home/"
+        return home
 
     def v3_protections(self, manager, home, command, before):
         """The journey's order: signed and refused, approved, taken while Home is stopped, run while it is open."""
         manager.output = Path(tempfile.mkdtemp(dir=self.root))
-        signed = observer.cli_sign_app(manager, self.manifest, home, command)
+        signed = observer.cli_sign_app(manager, self.manifest, home, command, self.publisher.url)
         proof = observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner", signed)
         proof["app_kit"]["signed_app_ended"] = observer.cli_run_signed_app(manager, self.manifest, command, signed.named)
         return proof
@@ -4818,7 +4859,7 @@ echo '{"ready":true}'
         home, directory, _, manager, command, calls = self.v3_protection_fixture({})
         before = observer.cli_home_snapshot(self.manifest, home)
         proof = self.v3_protections(manager, home, command, before)
-        self.assertEqual(proof["admission"], {"cid": "bafyfixture", "untrusted_refused": "bundle_trust_set_empty",
+        self.assertEqual(proof["admission"], {"cid": "bafyfixture", "untrusted_refused": "publisher_not_approved",
                                               "changed_refused": "bundle_signature_names_another_cid", "accepted": True})
         self.assertEqual(proof["app_kit"], {"signed_app_ended": "ok"})
         # The next rollback must keep the staged app: the baseline now names its files.
@@ -4833,29 +4874,13 @@ echo '{"ready":true}'
 
     def test_the_owner_approves_the_publisher_of_the_signed_app(self):
         """The runner asks a running Home, the owner approves on the page, and Home confirms it to the asker."""
-        named, asked = {"signer_did": "did:key:zpublisher", "fingerprint": "87cb-1b77"}, []
-
-        class Home(observer.http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                asked.append((self.path.rsplit("/", 1)[1], body, self.headers["Origin"]))
-                answer = {"request_id": "one"} if self.path.endswith("/request") else {"approved": approves}
-                raw = json.dumps(answer).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def log_message(self, *_):
-                pass
-
-        server = observer.http.server.HTTPServer(("127.0.0.1", 0), Home)
-        observer.threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        origin = "http://127.0.0.1:" + str(server.server_address[1])
+        home, _, _, manager, command, _ = self.v3_protection_fixture({})
 
         def ask(answers=True):
+            manager.output = Path(tempfile.mkdtemp(dir=self.root))
+            self.publisher.questions.clear()
+            self.publisher.asked.clear()
+            signed = observer.cli_sign_app(manager, self.manifest, home, command, self.publisher.url)
             stages = Path(tempfile.mkdtemp(dir=self.root))
 
             def poll():
@@ -4863,15 +4888,16 @@ echo '{"ready":true}'
                     self.assertEqual(observer.cli_json(stages / "publisher-request.json"), {"fingerprint": "87cb-1b77"})
                     (stages / "publisher-approved.json").write_text("{}")
                 return None if answers else 1
-            observer.cli_publisher_approval(origin + "/home/", stages, SimpleNamespace(poll=poll), named)
+            observer.cli_publisher_approval(self.publisher.url, stages, SimpleNamespace(poll=poll), signed)
+            return signed
 
-        approves = True
-        ask()
-        (first, request, sent), (then, claim, _) = asked
-        self.assertEqual((first, then, sent), ("request", "claim", origin))
-        self.assertEqual((request["did"], request["app_name"]), ("did:key:zpublisher", "asks-nothing"))
-        self.assertEqual(claim, {"request_id": "one", "requester_secret": request["requester_secret"]})
-        approves = False
+        signed = ask()
+        (first, request, sent), (second, other, _), (then, claim, _) = self.publisher.asked
+        self.assertEqual((first, second, then, sent), ("request", "request", "claim", self.publisher.origin))
+        self.assertEqual((request["did"], request["app_name"]), (signed.named["signer_did"], "asks-nothing"))
+        self.assertNotEqual(other["requester_secret"], request["requester_secret"])
+        self.assertEqual(claim, {"request_id": request["did"], "requester_secret": request["requester_secret"]})
+        self.publisher.approves = False
         with self.assertRaisesRegex(ValueError, "did not confirm the owner's approval"):
             ask()
         with self.assertRaisesRegex(ValueError, "could not approve the publisher"):
@@ -4881,6 +4907,8 @@ echo '{"ready":true}'
         for label, answer, message in (
                 ("v3-bundle-untrusted", (0, "{}"), "untrusted"),
                 ("v3-bundle-untrusted", (1, "Error: disk full"), "untrusted"),
+                ("v3-bundle-untrusted", (1, "Error: Start Home first."), "untrusted"),
+                ("v3-bundle-untrusted", (1, "Error: " + observer.CLI_UNTRUSTED_SAYS.format(did="did:key:zother")), "untrusted"),
                 ("v3-bundle-changed", (0, "{}"), "changed"),
                 ("v3-bundle-stage", (1, "Error: refused"), "accept the signed app"),
                 ("v3-bundle-run", (1, "Error: refused"), "run the signed app"),

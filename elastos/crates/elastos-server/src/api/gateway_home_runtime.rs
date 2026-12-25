@@ -1866,6 +1866,21 @@ pub(super) async fn ensure_home_target_package(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
 
+    // The app Runtime starts only an app that is in this Home's list of installed
+    // folders. After an update the repair may still have to write it there. An app
+    // that is in the list opens meanwhile.
+    #[cfg(unix)]
+    if crate::update_controller::signed_archive_repair_pending(data_dir) {
+        let data = data_dir.to_owned();
+        let name = target.to_owned();
+        let unlisted = blocking_capsule_inventory(move || {
+            let folder = resolve_capsule_dir(&data, &name)?;
+            crate::setup::unlisted_app(&data, &folder)
+        });
+        if unlisted.await.is_some() {
+            crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
+        }
+    }
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
         crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
