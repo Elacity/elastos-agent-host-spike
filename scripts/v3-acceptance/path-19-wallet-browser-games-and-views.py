@@ -16,7 +16,7 @@ from pathlib import Path
 import people_app
 import terminal_view
 import v3home
-from app_workers import workers
+from app_workers import lasting
 from terminal_view import VIEW
 from v3home import ROOT, Case, NotConnected, Outside, browser_node, confined, one_line
 
@@ -89,7 +89,7 @@ def buttons(screen):
 # -- the parts of the check --------------------------------------------------------------------------
 def terminal(home, owner, guest):
     """Terminal is an app like any other: sealed, without a right, and each person has their own."""
-    quiet = set(workers(home))
+    quiet = set(lasting(home))
     for person, others in ((owner, "Guest"), (guest, "Owner")):
         active, offered = person.views()
         assert VIEW in offered, f"Home does not offer Terminal to {person.name}: {offered}"
@@ -99,7 +99,7 @@ def terminal(home, owner, guest):
         screen = person.screen(f"Hello, {person.name}")
         assert others not in json.dumps(screen), f"{person.name} sees something of {others}"
         assert {DESKTOP, SIGN_OUT} <= buttons(screen), f"no way back from Terminal: {buttons(screen)}"
-    ran = set(workers(home)) - quiet
+    ran = set(lasting(home)) - quiet
     assert len(ran) == 2, f"two people's views run in {len(ran)} processes of their own"
     assert all(confined(pid) for pid in ran), "a view is not held in by the operating system"
 

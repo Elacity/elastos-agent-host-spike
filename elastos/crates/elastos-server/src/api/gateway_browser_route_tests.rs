@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use super::browser_reconciliation::with_manual_test_clock;
 use super::*;
 use crate::api::gateway::gateway_browser::{
     wait_for_browser_open_job_for_owner, BrowserOpenJobSnapshot,
@@ -2730,8 +2731,7 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
     assert_eq!(close.status(), StatusCode::OK);
 }
 
-// The clock is paused: it does not count the time that a slow machine takes.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_browser_async_open_rejects_second_owner_for_same_browser_instance() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
@@ -2746,7 +2746,7 @@ async fn test_browser_async_open_rejects_second_owner_for_same_browser_instance(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
                 .uri("/api/apps/browser/open")
-                .header("x-elastos-home-token", first_token)
+                .header("x-elastos-home-token", first_token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(body))
                 .unwrap(),
@@ -2754,6 +2754,11 @@ async fn test_browser_async_open_rejects_second_owner_for_same_browser_instance(
         .await
         .unwrap();
     assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let first_body = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let accepted: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
+    let open_id = accepted["open_id"].as_str().unwrap();
 
     let second = app
         .oneshot(
@@ -2783,19 +2788,31 @@ async fn test_browser_async_open_rejects_second_owner_for_same_browser_instance(
         "instance_open_in_flight"
     );
 
-    for _ in 0..20 {
+    // The open waits for the registry that all Homes of this process share, so
+    // its own end is waited for and no number of looks. The guard only ends a
+    // test that hangs.
+    let owner =
+        runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &first_token);
+    with_manual_test_clock(async {
+        let ended = wait_for_browser_open_job_for_owner(
+            dir.path(),
+            open_id,
+            owner.verified_context().principal_id(),
+            owner.verified_context().launch_id(),
+        )
+        .await;
         let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
         let requested = auth_state
             .audit
             .iter()
             .filter(|event| event.event_type == "browser.open.requested")
             .count();
-        if requested == 1 {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("exactly one Browser open reached Runtime dispatch");
+        assert_eq!(
+            requested, 1,
+            "exactly one Browser open reached Runtime dispatch: {ended:?}"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

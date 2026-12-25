@@ -4,6 +4,7 @@
 import copy
 import contextlib
 import base64
+import errno
 import hashlib
 import http.client
 import http.server
@@ -13,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shlex
+import socket
 import sys
 import tempfile
 import threading
@@ -78,6 +81,74 @@ class RunExitTests(unittest.TestCase):
                 self.assertEqual(observer.run_exit(result, False), 1)
             self.assertEqual(stderr.getvalue(),
                              "update hop failed: installed closure failed claimed generation required\n")
+
+    def failure_of(self, step, processes=None):
+        """The words for the error that a step ends with."""
+        try:
+            step()
+        except (OSError, subprocess.SubprocessError) as error:
+            return observer.cli_safe_error(error, processes)
+        self.fail("the step did not fail")
+
+    def test_an_unexpected_system_error_names_its_word_operation_and_steps_without_a_path(self):
+        with tempfile.TemporaryDirectory(prefix="private-") as folder:
+            missing, there = Path(folder) / "absent", Path(folder) / "there"
+            there.write_text("{}")
+            processes = observer.CliProcesses(Path(folder))
+            processes.command(["/bin/sh", "-c", "exit 0"], {}, folder, "m1-version")
+            words = os.strerror
+            for step, expected in (
+                (lambda: observer.digest(missing),
+                 rf"\(FileNotFoundError ENOENT, {words(errno.ENOENT)}, in \S+\._?open\w*, steps digest:\d+\)"),
+                # No outside function stands between the step and the system: then the step's own line says which call it was.
+                (lambda: observer.cli_write_private(there, b""),
+                 rf"\(FileExistsError EEXIST, {words(errno.EEXIST)}, in descriptor = os\.open\(.*, steps cli_write_private:\d+\)"),
+                (lambda: processes.command([str(missing)], {}, folder, "m1-setup"),
+                 rf"\(FileNotFoundError ENOENT, .*, in subprocess\._execute_child, steps command:\d+ > spawn:\d+, "
+                 r"last program m1-version, number 1\)"),
+                (lambda: observer.cli_home_response("http://127.0.0.1:" + str(self.closed_port()) + "/api", 10),
+                 rf"\(URLError ECONNREFUSED, {words(errno.ECONNREFUSED)}, in request\.do_open, steps cli_home_response:\d+\)"),
+            ):
+                said = self.failure_of(step, processes if "m1-version" in expected else None)
+                self.assertRegex(said, "^fixture operation failed " + expected)
+                self.assertNotIn("private-", said)
+
+    @staticmethod
+    def closed_port():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def test_an_error_without_a_system_number_gets_no_wrong_word(self):
+        private = "/private/person"
+
+        def raising(error):
+            def step():
+                raise error
+            return step
+
+        for error, expected in (
+            # A name service counts its own errors from 1 to 15; 8 is another error for the system.
+            (urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided " + private)), "(URLError)"),
+            (urllib.error.HTTPError("http://localhost" + private, 403, "Forbidden", {}, None), "(HTTPError 403)"),
+            (subprocess.TimeoutExpired([private], 5), "(TimeoutExpired)"),
+            (observer.shutil.Error([(private, private, "why")]), "(Error)"),
+        ):
+            # Raised outside the tool, so none of its own steps is named.
+            self.assertEqual(self.failure_of(raising(error)), "fixture operation failed " + expected)
+
+    def test_an_error_that_says_little_names_its_step(self):
+        for step, expected in ((lambda: observer.need(*[True]), r"^fixture field type invalid$"),
+                               (lambda: observer.digest(None), r"^fixture field type invalid, in \S+, steps digest:\d+$"),
+                               (lambda: observer.source({"root": "/", "mode": None}, "role"), r"^StopIteration, in .*, steps source:\d+$")):
+            with patch.object(observer, "read", return_value={"sources": [], "default_source": "default"}), \
+                 patch.object(observer, "data", return_value=Path("/")):
+                try:
+                    step()
+                except (TypeError, StopIteration) as error:
+                    self.assertRegex(observer.cli_safe_error(error), expected)
+                else:
+                    self.fail("the step did not fail")
 
     def test_cleanup_and_path_failures_have_a_reason(self):
         for result, reason in (
@@ -2606,6 +2677,19 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(now, 0 if invalid is not None else 481)
         self.assertEqual(observations, ["before", "rollback"])
         self.assertFalse((stage / "controller-updated.json").exists())
+
+    def test_initial_home_names_a_system_error_without_its_path(self):
+        home, _, _, _, _, _, _ = self.initial_home_fixture()
+
+        def spawn(*_):
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), str(home))
+
+        with patch.object(observer, "cli_port_released"), self.assertRaises(ValueError) as refused:
+            observer.cli_initial_home(SimpleNamespace(roots={}, spawn=spawn), self.manifest, home)
+        said = str(refused.exception)
+        self.assertRegex(said, rf"^fixture operation failed \(OSError EMFILE, {os.strerror(errno.EMFILE)}, in .*, "
+                               r"steps cli_initial_home:\d+ > start:\d+\); controller exit None$")
+        self.assertNotIn(str(home), said)
 
     def test_initial_home_reports_wrong_parent_before_stop(self):
         home, directory, process, _, identities, _, _ = self.initial_home_fixture()
@@ -5662,8 +5746,22 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
         finally:
             os.umask(inherited)
         self.assertEqual((reply["exit"], processes.text("child").strip()), (0, "0002"))
-        for stream in processes.streams:
-            stream.close()
+
+    def test_the_programs_of_a_whole_journey_fit_into_a_macs_open_files(self):
+        # A journey starts more than 130 programs on Linux and more than 120 on a Mac, where one process may hold 256 files.
+        output = self.root / "many"
+        output.mkdir()
+        processes = observer.CliProcesses(output)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        try:
+            for number in range(140):
+                self.assertEqual(processes.command(["/bin/sh", "-c", "echo $0; echo $0 >&2", str(number)], {}, output,
+                                                   f"program-{number}")["exit"], 0)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual({processes.text(f"program-{number}", stream).strip() == str(number)
+                          for number in range(140) for stream in ("stdout", "stderr")}, {True})
 
     def test_ubuntu_layout_gives_umask_002_only_to_children_and_keeps_this_homes_data(self):
         manifest = {"files": {"opener": {"sha256": "o"}}, "consumer": {"files": {observer.CLI_OPENER: "opener"}},
@@ -6008,7 +6106,7 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
             def __init__(self, argv, **kwargs):
                 nonlocal initial_holder_config
                 self.argv, self.home = argv, Path(kwargs["cwd"])
-                self.stderr = kwargs["stderr"]
+                self.stderr = Path(kwargs["stderr"].name)  # a program keeps its own output, the tool closes its side
                 self.pid, self.returncode = 20000 + len(processes), 0
                 calls.append((argv, kwargs["env"]))
                 processes.append(self)
@@ -6166,8 +6264,8 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
         def stop(pid, sig):
             proc = next(proc for proc in processes if proc.pid == pid)
             if proc.argv[1] == "gateway" and holder_shutdown_stderr:
-                proc.stderr.write(holder_shutdown_stderr.encode())
-                proc.stderr.flush()
+                with proc.stderr.open("ab") as own:
+                    own.write(holder_shutdown_stderr.encode())
             proc.returncode = 0
         def census():
             if cleanup_error:

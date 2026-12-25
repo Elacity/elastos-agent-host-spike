@@ -17,6 +17,10 @@ One run speaks for one system only, and for one way to start Home (V3_START, see
 programs a release ships and with Home started as a person starts it: scripts/v3-acceptance/combine.py puts the
 results together.
 
+A run may be divided (--part): every part tries its own paths of PARTS, on a machine of its own, with the same programs.
+One machine builds them and hands them on in one file (hand_on, take). Each result names its part and its programs, and
+combine.py says which parts are missing and refuses parts that were made with different programs.
+
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
 """
@@ -30,9 +34,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -78,6 +83,13 @@ PATHS = {
     22: ("A paid app from another person", ["E2E-2"]),
     23: ("Writing to a friend", ["E2E-3"]),
     24: ("An agent works for its owner", ["E2E-4"]),
+}
+# The parts of a divided run, each path in exactly one. By the closing runs of 25 December on Linux ARM64 and a Mac, with the
+# slower one for each path, every part takes 32 or 33 minutes; 23 of part 3 are path 10. A new path goes into the shortest.
+PARTS = {
+    1: (2, 4, 6, 8, 15, 16, 17, 18, 19),
+    2: (1, 5, 7, 9, 12, 14, 21, 24),
+    3: (3, 10, 11, 13, 22, 23),
 }
 # Whole journeys of a person, in steps: what each step is called, and what the table says when the installed program does
 # not offer it yet. A step has a word of its own, so that one thing that is missing hides neither what works nor what
@@ -456,6 +468,17 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
+def programs_of(folder):
+    """{name: SHA-256} of the programs in this folder."""
+    files = sorted(folder.iterdir()) if folder.is_dir() else ()
+    return {file.name: digest(file) for file in files if file.is_file() and os.access(file, os.X_OK)}
+
+
+def one_digest(programs):
+    """One SHA-256 for a whole set of programs: equal only when every name and every program is."""
+    return hashlib.sha256("".join(f"{name} {sha256}\n" for name, sha256 in sorted(programs.items())).encode()).hexdigest()
+
+
 def source(tree):
     """The commit these programs were built from, or a plain statement that nobody knows."""
     if os.environ.get("V3_BUILT") != "1":
@@ -493,6 +516,62 @@ def collect(folder):
             os.link(built["executable"], place)
 
 
+HANDED = "elastos.v3-programs/v1"
+SYSTEM = f"{os.uname().sysname}-{os.uname().machine}"
+
+
+def hand_on(file):
+    """Put the programs that this machine just built, and the two later releases of path 10, into one file for the machines
+    that try the paths, with a list that says which commit, build and system they are from. Prints the file's SHA-256."""
+    commit, places = source(Path(os.environ["V3_TREE"])), {"programs": Path(os.environ["V3_BIN"])}
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit != os.environ.get("V3_COMMIT"):
+        raise SystemExit(f"refused: nobody can tell which commit these programs are ({os.environ.get('V3_COMMIT')} before "
+                         f"the build, {commit} after it)")
+    if os.environ.get("V3_LATER"):
+        places["later"] = Path(os.environ["V3_LATER"])
+    made = {kind: programs_of(folder) for kind, folder in places.items()}
+    told = json.dumps(dict(made, schema=HANDED, commit=commit, build=os.environ["V3_BUILD"], platform=SYSTEM), indent=2)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder, tarfile.open(file, "w") as archive:
+        (Path(folder) / "programs.json").write_text(told + "\n")
+        archive.add(Path(folder) / "programs.json", "programs.json")
+        for kind, names in made.items():
+            for name in names:
+                archive.add(places[kind] / name, f"{kind}/{name}")
+    print(digest(file))
+
+
+def take(file, sha256, folder, later):
+    """The other end: put handed programs into these two folders. The file must be the one whose SHA-256 the building machine
+    gave, from this very commit, build and system, and hold exactly the programs of its own list, unchanged."""
+    def refuse(why):
+        raise SystemExit(f"refused: {file} {why}")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or digest(file) != sha256:
+        refuse("is not the file that the building machine handed on")
+    commit = source(Path(os.environ["V3_TREE"]))
+    with tarfile.open(file) as archive:
+        inside = {member.name: member for member in archive.getmembers()}
+        told = json.load(archive.extractfile("programs.json")) if "programs.json" in inside else {}
+        wanted = {"schema": HANDED, "commit": commit, "build": os.environ["V3_BUILD"], "platform": SYSTEM}
+        wrong = [f"{name} {told.get(name)} instead of {value}" for name, value in wanted.items() if told.get(name) != value]
+        if wrong:
+            refuse(f"does not fit: {', '.join(wrong)}")
+        listed = {f"{kind}/{name}": sha for kind in ("programs", "later") for name, sha in told.get(kind, {}).items()}
+        if set(inside) - {"programs.json"} != set(listed) or len(inside) != len(archive.getmembers()) or not all(
+                inside[name].isfile() and re.fullmatch(r"(programs|later)/[\w-][\w.-]*", name) for name in listed):
+            refuse("does not hold exactly the programs that it lists")
+        for name, sha in listed.items():
+            place = (folder if name.startswith("programs/") else later) / PurePosixPath(name).name
+            place.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(name) as packed, place.open("wb") as unpacked:
+                shutil.copyfileobj(packed, unpacked)
+            place.chmod(0o700)
+            if digest(place) != sha:
+                refuse(f"holds another {name} than it lists")
+    if told.get("later"):
+        (later / "commit").write_text(f"{commit}\n")  # as the build leaves it, last
+
+
 def drop(folder):
     """Remove the links that collect() made, and their folder. Never anything else, and nothing below it."""
     if os.environ.get("V3_BUILT") == "1" and folder.name.startswith("v3-programs-") and not folder.is_symlink():
@@ -509,9 +588,18 @@ def main():
         return 0
     if sys.argv[1:2] == ["--ready"]:  # asked before the build, with the --path options of the run
         return ready(Path(os.environ.get("V3_TREE") or ROOT), [int(word) for word in sys.argv[2:] if word != "--path"])
+    if sys.argv[1:2] == ["--paths-of"]:
+        print(*PARTS[int(sys.argv[2])])
+        return 0
+    if sys.argv[1:2] == ["--hand-on"]:
+        return hand_on(Path(sys.argv[2]))
+    if sys.argv[1:2] == ["--take"]:
+        return take(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
+    which.add_argument("--part", type=int, choices=sorted(PARTS), help="only the paths of this part of a divided run")
     parser.add_argument("--require-all", action="store_true")
     parser.add_argument("--tests", type=Path, default=HERE, help=argparse.SUPPRESS)
     parser.add_argument("--private", type=Path, help="also write what the tests saw to this file")
@@ -533,8 +621,8 @@ def main():
             os.environ[name] = found
     options.out.mkdir(parents=True, exist_ok=True)
     program = Path(os.environ["V3_BIN"]) / "elastos"
-    commit, expected = source(tree), digest(program)
-    rows, private, chosen = [], [], options.path or sorted(PATHS)
+    commit, expected, programs = source(tree), digest(program), one_digest(programs_of(program.parent))
+    rows, private, chosen = [], [], options.path or PARTS.get(options.part) or sorted(PATHS)
     # The signer's helper must not sit in /tmp: the signer refuses a folder that other users can write above.
     safe = Path(os.environ.get("RUNNER_TEMP") or Path.home() / ".cache") / "elastos-v3-acceptance"
     base = Path(os.environ["V3_WORK_ROOT"]) / "elastos-v3-acceptance" if os.environ.get("V3_WORK_ROOT") else safe
@@ -544,7 +632,9 @@ def main():
     for number, (title, checks) in PATHS.items():
         if number not in chosen:
             rows += [dict(check=check, path=number, title=title, state="NOT CONNECTED", ran=False, test="none",
-                          start="none", reason="not run this time (--path)") for check in checks]
+                          start="none", reason="not run this time (--path)" if not options.part else
+                          f"in part {next(part for part, paths in PARTS.items() if number in paths)} of this divided run")
+                     for check in checks]
             continue
         work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
         files, whose = test_files(number, options.tests, tree)
@@ -586,16 +676,17 @@ def main():
         private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
                           f"and {source(tree)} after them, so nobody can tell what was tested")
         commit = "unknown (the source changed during the run)"
-    if digest(program) != expected:
+    if digest(program) != expected or one_digest(programs_of(program.parent)) != programs:
         for row in rows:
             if row["state"] == "PASS":
                 row.update(state="NO RESULT", reason=NEUTRAL["NO RESULT"])
-        private.insert(0, "the built program changed while the tests ran, so no PASS counts")
+        private.insert(0, "a built program changed while the tests ran, so no PASS counts")
     drop(program.parent)
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
     result = {"schema": SCHEMA, "harness": harness(), "commit": commit, "start": start, "build": build,
-              "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
+              "program_sha256": expected, "programs_sha256": programs, "platform": SYSTEM,
+              "part": {"number": options.part, "of": len(PARTS)} if options.part else None,
               "count": count, "passed": sorted(
                   row["check"] for row in rows if row["state"] == "PASS"
                   and not commit.startswith("unknown") and not commit.endswith("-dirty")), "rows": rows}
@@ -610,6 +701,8 @@ def main():
     lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
+    if options.part:
+        lines.append(f"This is part {options.part} of {len(PARTS)} of a divided run; the other checks are in the other parts.")
     lines.append(f"Home was started with {STARTS[start]}." + ("" if start == "home" else " That closes no check."))
     lines.append(f"The programs are {BUILDS[build]}." + ("" if build == "shipped" else " That closes no check."))
     other = [row["check"] for row in ran if start == "home" and row["start"] not in ("home", "none")]

@@ -17,6 +17,12 @@ port was taken before the start, a public service was down, a test tool was miss
 same commit passed as above. The check's row names every such run. A hang, a time-out, a crash or a program that was
 left running is never set aside.
 
+A run may be divided into parts that several machines make at the same time (run.PARTS). Give all of them. The last lines
+name a part that has no result, with its paths that no other result of that system tried either (a quick one does not
+stand in for a shipped one); when nothing of a part is left, it is not named. All parts of one system must have tried the
+same programs: parts of two runs that are both whole may stand beside each other, but a part of one never fills a gap in
+the other.
+
 A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
 origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
 what main has today, and a branch, or a test that nobody has merged, can show that a check works but cannot close it.
@@ -80,6 +86,13 @@ def inspect(path, result):
         refuse(f"does not say what was tested ({result['commit']})")
     if not re.fullmatch(r"[0-9a-f]{64}", result.get("program_sha256") or ""):
         refuse("does not say which program was tested")
+    if not re.fullmatch(r"[0-9a-f]{64}", result.get("programs_sha256") or ""):
+        refuse("does not say which programs lay beside it")
+    part = result.get("part")
+    if part is not None and (not isinstance(part, dict) or part not in [
+            {"number": number, "of": len(run.PARTS)} for number in run.PARTS] or
+            any(row["ran"] and row["path"] not in run.PARTS[part["number"]] for row in result["rows"])):
+        refuse("does not say truly which part of a divided run it is")
 
     def told(start):
         """Whether a row or a half says how its Homes were started, in words that fit this run."""
@@ -132,6 +145,28 @@ def inspect(path, result):
     passed = sorted(row["check"] for row in result["rows"] if row["state"] == "PASS")
     if passed != result["passed"] or any(row["state"] == "PASS" and not row["ran"] for row in result["rows"]):
         refuse("has a PASS that its own runner did not count")
+
+
+def gaps_of(results):
+    """{system: {part without a result: its paths that nobody tried}} of the divided runs. Parts are one run only with the same
+    programs, the same build and the same start. Beside parts of another run nothing may be missing: together two runs with
+    gaps look whole. Another result tried a path as well when it can close a check, or has the build and start of the parts."""
+    runs, tried, gaps = {}, {}, {}
+    for result in results:
+        tried.setdefault((SYSTEMS[result["platform"]], result["build"], result["start"]), set()).update(
+            row["path"] for row in result["rows"] if row["ran"])
+        if result.get("part"):
+            of = tuple(result[name] for name in ("program_sha256", "programs_sha256", "build", "start"))
+            runs.setdefault(SYSTEMS[result["platform"]], {}).setdefault(of, set()).add(result["part"]["number"])
+    for system, made in runs.items():
+        if len(made) > 1 and any(there != set(run.PARTS) for there in made.values()):
+            raise SystemExit(f"refused: the parts from {system} are not one run, with the same programs, build and start: " + " and ".join(sorted(
+                f"{', '.join(map(str, sorted(there)))} with programs {of[1][:12]}, {of[2]}, {of[3]}" for of, there in made.items())))
+        there = tried.get((system, "shipped", "home"), set()).union(*(tried[system, of[2], of[3]] for of in made))
+        left = {part: [path for path in paths if path not in there] for part, paths in run.PARTS.items()
+                if part not in set.union(*made.values())}
+        gaps[system] = {part: paths for part, paths in left.items() if paths}
+    return gaps
 
 
 SHARED = "scripts/v3-acceptance/v3home.py"
@@ -207,6 +242,7 @@ def main(argv=None):
     if len(commits) != 1:
         raise SystemExit(f"refused: these results are for different commits: {', '.join(sorted(commits))}")
     commit = commits.pop()
+    absent = {system: parts for system, parts in gaps_of(results).items() if parts}
     # Every check is in the table, also one that no result names.
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
     seen["PERF-1"], second, reasons, unknown, found = {}, {}, {}, [], {}
@@ -268,7 +304,7 @@ def main(argv=None):
     closed = sorted(row["check"] for row in rows if row["closed"])
     every = sum(row["state"] == "PASS" for row in rows)
     combined = {"schema": "elastos.v3-acceptance-combined/v5", "commit": commit, "newest_on_main": on_main,
-                "closed": closed, "rows": rows}
+                "closed": closed, "parts_without_result": {system: list(parts) for system, parts in absent.items()}, "rows": rows}
     lines = [f"{'check':<10} {'all 3 systems':<16}" + "".join(f"{system:<15}" for system in SYSTEMS.values())]
     for row in rows:
         word = "closed" if row["closed"] else "passes on all 3" if row["state"] == "PASS" else row["state"]
@@ -287,6 +323,8 @@ def main(argv=None):
             "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
             "the test that ran, or a helper file of it, is not the one in this commit."))
+    lines += [f"{system}: part {part} of {len(run.PARTS)} has no result (paths {', '.join(map(str, paths))})."
+              for system, parts in absent.items() for part, paths in parts.items()]
     lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")

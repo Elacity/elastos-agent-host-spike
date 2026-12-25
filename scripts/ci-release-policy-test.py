@@ -1987,6 +1987,17 @@ class ReleasePolicyTests(unittest.TestCase):
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("lab-standin") if step.startswith("name: ")]
         self.assertLess(order.index(cap), order.index("generated Bus v2 scaffold journey"))
         self.assertEqual(order[-3:], [report, remove, "save the list of repeated tests"])
+        # The holder canary compiles the lib-test on the same size of runner, in its own workflow.
+        holder = steps("holder", jobs(CANARY.read_text()))
+        for name in (cap, report, remove):
+            found = [step for step in holder if step.startswith(f"name: {name}\n")]
+            self.assertEqual(found, [named("musl-check-linux", name)], name)
+        gateway = "test the gateway role and private IPFS dispatch"
+        self.assertEqual([step for step in holder if "cargo test" in step and "elastos-server --lib" in step],
+                         [step for step in holder if step.startswith(f"name: {gateway}\n")])
+        self.assertIn("          set -euo pipefail\n" + join, next(step for step in holder if step.startswith(f"name: {gateway}\n")))
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in holder if step.startswith("name: ")]
+        self.assertEqual((order[0], order[order.index(gateway) + 1:][:2]), (cap, [report, remove]))
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
         self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
@@ -3099,20 +3110,69 @@ class ReleasePolicyTests(unittest.TestCase):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
         job = jobs(source)["v3-installed-paths"]
         self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
-        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has.
+        # Both Linux systems get the same steps, each on a machine of its own kind with the target its release has. One job
+        # builds the programs, once, and the others try the parts of the paths with them.
         platforms = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/release-platform-input.py"))["PLATFORMS"].values()
-        rows = [dict(re.findall(r"(\w+): (\S+)", row))
-                for row in job.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
-        self.assertEqual(rows, [
-            {"result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine, "arch": arch, "target": target}
-            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))
-            for name, target, _ in platforms if name == "linux-" + arch])
-        self.assertEqual((field(job, "fail-fast"), field(job, "runs-on")), ("false", "${{ matrix.os }}"))
-        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", job)
+        maker = jobs(source)["v3-programs"]
+
+        def rows(block):
+            return [dict(re.findall(r"(\w+): (\S+)", row))
+                    for row in block.split("        include:\n", 1)[1].split("    runs-on:", 1)[0].split("          - ")[1:]]
+        self.assertEqual(rows(maker), [
+            {"arch": arch, "os": "ubuntu-24.04" + machine, "target": target}
+            for machine, arch in (("", "amd64"), ("-arm", "arm64")) for name, target, _ in platforms if name == "linux-" + arch])
+        self.assertEqual(rows(job), [
+            {"arch": arch, "result": "v3-installed-paths" + suffix, "os": "ubuntu-24.04" + machine}
+            for suffix, machine, arch in (("", "", "amd64"), ("-arm64", "-arm", "arm64"))])
+        for block in (maker, job):
+            self.assertEqual((field(block, "fail-fast"), field(block, "runs-on"), field(block, "V3_BUILD")),
+                             ("false", "${{ matrix.os }}", "shipped"))
+            self.assertLessEqual(int(field(block, "timeout-minutes")), 120)
+        # Every part has a job and a result of its own, for each system.
+        parts = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/v3-acceptance/run.py"))["PARTS"]
+        self.assertEqual((field(job, "arch"), field(job, "part")), ("[amd64, arm64]", str(list(parts))))
+        own = "${{ matrix.result }}-part-${{ matrix.part }}"
+        self.assertEqual(field(job, "name"), own)
+        upload, = [step for step in steps("v3-installed-paths", jobs(source)) if "actions/upload-artifact@" in step]
+
+        def given(step):  # below "with:", where "name" is the artifact's
+            return step.split("        with:\n", 1)[1]
+        self.assertEqual((field(upload, "if"), field(given(upload), "name")), ("always()", own))
+        # Nothing but the file of the build job is tried, and that job says itself, not in the file, what its SHA-256 is.
+        building = steps("v3-programs", jobs(source))
+        build, = [step for step in building if "--hand-on" in step]
+        send, = [step for step in building if "actions/upload-artifact@" in step]
+        fetch, = [step for step in steps("v3-installed-paths", jobs(source)) if "v3-programs-${{ matrix.arch }}" in step]
+        attempt, = [step for step in steps("v3-installed-paths", jobs(source)) if "v3-installed-binary-acceptance.sh --out" in step]
+        for step in (send, fetch):
+            self.assertEqual(field(given(step), "name"), "v3-programs-${{ matrix.arch }}")
+        self.assertEqual(field(send, "path"), "${{ runner.temp }}/v3-programs/programs.tar")
+        self.assertEqual(field(fetch, "path"), "${{ runner.temp }}/v3-programs")
+        self.assertNotIn("continue-on-error", build + send + fetch + attempt)
+        self.assertEqual(field(attempt, "PROGRAMS_SHA256"), "${{ needs.v3-programs.outputs[format('sha256-{0}', matrix.arch)] }}")
+        self.assertEqual(field(attempt, "PART"), "${{ matrix.part }}")
+        self.assertIn('--part "$PART" --handed "$RUNNER_TEMP/v3-programs/programs.tar" "$PROGRAMS_SHA256"',
+                      " ".join(run_script(attempt).replace("\\\n", " ").split()))
+        for arch in ("amd64", "arm64"):
+            self.assertEqual(field(maker, f"sha256-{arch}"), f"${{{{ steps.build.outputs.sha256-{arch} }}}}")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "scripts").mkdir()
+            script = folder / "scripts/v3-installed-binary-acceptance.sh"
+            script.write_text('#!/bin/sh\n[ "$1 $2" = "--build-only --hand-on" ] || exit 9\nmkdir -p "$(dirname "$3")"\nprintf x > "$3"\n')
+            script.chmod(0o755)
+            (folder / "sha256sum").write_text("#!/bin/sh\nexec shasum -a 256 \"$@\"\n")
+            (folder / "sha256sum").chmod(0o755)
+            subprocess.run(["bash", "-e", "-c", run_script(build)], cwd=folder, check=True, timeout=30, env={
+                **os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "RUNNER_TEMP": directory, "ARCH": "arm64",
+                "GITHUB_OUTPUT": str(folder / "output")})
+            self.assertEqual((folder / "output").read_text(), f"sha256-arm64={hashlib.sha256(b'x').hexdigest()}\n")
+        self.assertIn("          targets: wasm32-unknown-unknown,${{ matrix.target }}\n", maker)
+        self.assertIn("          targets: wasm32-unknown-unknown\n", job)
         only_one = [step for step in steps("v3-installed-paths", jobs(source)) if "matrix.arch ==" in step]
         self.assertEqual([field(step, "if") for step in only_one], ["matrix.arch == 'amd64'"])
         self.assertIn("docker pull --platform=linux/amd64", only_one[0])
-        self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
+        self.assertNotIn("CARGO_PROFILE", maker + job)  # a release has no profile of its own
         # The browser of the paths, with ci.yml's pins, before the paths run. A browser that does not install costs
         # its own rows, never the table.
         def packages(block, name):
@@ -4707,6 +4767,34 @@ class ReleasePolicyTests(unittest.TestCase):
         platform = "linux" if arch == "amd64" else "linux-arm64"
         self.assertIn(f"name: {platform}-cli-update-hop-receipt", upload)
 
+    def test_a_job_says_how_near_its_compiles_came_to_the_end_of_the_swap(self):
+        """Run 51729383651 lost musl-check-linux to a full swap; two days before it had passed at 85 %, and nobody was told."""
+        def room(peak, total):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if peak is not None:
+                    (root / "memory.swap.peak").write_text(f"{peak}\n")
+                if total is not None:
+                    (root / "meminfo").write_text(f"MemTotal: 16366592 kB\nSwapTotal:  {total} kB\nSwapFree: 1 kB\n")
+                result = subprocess.run(["bash", str(REPO / "scripts/ci-swap-room.sh"), str(root), str(root / "meminfo")],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                return result.stdout
+        gib = 1024 ** 2
+        # The run of 23 December, the same need with today's swap file, and the edge of the warning.
+        self.assertIn("::warning::the Rust compiles needed 84 % of the swap", room(10025164800, 11 * gib + 256))
+        self.assertEqual(room(10025164800, 27 * gib), "Rust compiles needed 9560 of 27648 MiB of swap at most (34 %)\n")
+        self.assertNotIn("::warning::", room(74 * 1024 ** 2, 100 * 1024))
+        self.assertIn("::warning::the Rust compiles needed 75 %", room(75 * 1024 ** 2, 100 * 1024))
+        self.assertNotIn("::warning::", room(0, 27 * gib))
+        # What could not be read is said, and is not taken for room.
+        for peak, total in ((None, 27 * gib), ("n/a", 27 * gib), (5, None), (5, 0)):
+            self.assertIn("::warning::could not read how much swap", room(peak, total), (peak, total))
+        # Every compile report asks, and every job that caps its compiles makes the same swap file.
+        for source in (SOURCE, CANARY.read_text()):
+            self.assertEqual(source.count('for f in memory.peak memory.swap.peak;'), source.count('bash scripts/ci-swap-room.sh "$cg"\n'))
+            self.assertEqual(set(re.findall(r"fallocate -l (\S+) /ci-swapfile", source)), {"24G"})
+
     def run_free_disk(self, *arguments, free=("100",)):
         """Run ci-free-disk.sh with a df that reports these GiB in turn and a sudo that only
         writes down what it was asked; return (status, sudo calls, output)."""
@@ -4980,7 +5068,7 @@ class ReleasePolicyTests(unittest.TestCase):
         workflow_jobs = jobs(source)
         self.assertEqual(source.count("uses: ./.github/workflows/engine-llama-amd64.yml\n"), 1)
         # A failed engine job must not take the other rows of the table with it.
-        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64]")
+        self.assertEqual(field(workflow_jobs["v3-installed-paths"], "needs"), "[engine-llama-amd64, engine-llama-arm64, v3-programs]")
         # The ARM64 engine: the machine, the container and the recipe of ci.yml, whose cache this job reads but never writes.
         def recipe(source_jobs):
             job = source_jobs["engine-llama-arm64"]
@@ -4995,7 +5083,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertNotIn("actions/cache/save@", source)
         self.assertEqual(field(workflow_jobs["v3-installed-paths"], "if"), "${{ !cancelled() }}")
         all_steps = steps("v3-installed-paths", workflow_jobs)
-        download, = [step for step in all_steps if "actions/download-artifact@" in step]
+        download, = [step for step in all_steps if "actions/download-artifact@" in step and "name: llama-" in step]
         check, = [step for step in all_steps if "V3_ENGINE_ARCHIVE=" in step]
         install, = [step for step in all_steps if "scripts/v3-installed-binary-acceptance.sh --out" in step]
         self.assertLess(all_steps.index(download), all_steps.index(check))

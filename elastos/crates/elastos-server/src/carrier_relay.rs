@@ -651,6 +651,16 @@ pub(super) async fn configured_server(
     Ok(Some(server))
 }
 
+/// Ends the relay of a stopping Home. Address discovery waits for the answers
+/// of its clients as long as their connections suggest, so Home bounds it.
+pub(super) async fn finish(server: iroh_relay::server::Server) {
+    match tokio::time::timeout(super::GOODBYE_TIMEOUT, server.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("Carrier relay shutdown: {error:#}"),
+        Err(_) => tracing::info!("carrier: not every relay client answered the goodbye in time"),
+    }
+}
+
 fn source_byte_limits(config: &toml::Table) -> Result<iroh_relay::server::ClientRateLimit> {
     let rate = setting(config, "carrier_relay_network_bytes_per_second", 16 * 1024)?;
     anyhow::ensure!(
@@ -1990,6 +2000,74 @@ mod tests {
         assert!(!pins.accepts(&CertificateDer::from(vec![0; 32])));
         assert!(RelayPins::parse("").is_err());
         assert!(RelayPins::parse(&format!("{0},{0},{0}", "ab".repeat(32))).is_err());
+    }
+
+    /// Every packet of the client reaches the relay's address discovery one
+    /// second late, and none after the connection stands. The relay then alone
+    /// waits nine seconds for an answer to its goodbye.
+    #[tokio::test]
+    async fn the_relay_of_a_stopping_home_does_not_wait_for_a_client_that_cannot_answer() {
+        let (_, tls) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
+        let mut quic = iroh_relay::server::QuicConfig::new(([127, 0, 0, 1], 0));
+        quic.server_config = Some(tls);
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.quic = Some(quic);
+        let server = iroh_relay::server::Server::spawn(config).await.unwrap();
+        let relay = server.quic_addr().unwrap();
+        let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let entry = near.local_addr().unwrap();
+        let (cut, is_cut) = tokio::sync::watch::channel(false);
+        let path = tokio::spawn(async move {
+            let (mut to_relay, mut to_client) = ([0u8; 2048], [0u8; 2048]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    got = near.recv_from(&mut to_relay) => {
+                        let (size, from) = got.unwrap();
+                        client = Some(from);
+                        let (packet, far, is_cut) =
+                            (to_relay[..size].to_vec(), far.clone(), is_cut.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if !*is_cut.borrow() {
+                                far.send_to(&packet, relay).await.unwrap();
+                            }
+                        });
+                    }
+                    got = far.recv_from(&mut to_client) => {
+                        let (size, _) = got.unwrap();
+                        near.send_to(&to_client[..size], client.unwrap()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let endpoint = noq::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        let client = iroh_relay::quic::QuicClient::new(
+            endpoint,
+            CaTlsConfig::insecure_skip_verify()
+                .client_config(Arc::new(rustls::crypto::ring::default_provider()))
+                .unwrap(),
+        );
+        let _connection = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.create_conn(entry, "localhost"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while server.metrics().server.qad_connections.get() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay accepted its client");
+        cut.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finish(server))
+            .await
+            .expect("the relay ends without the answer");
+        path.abort();
     }
 
     #[test]

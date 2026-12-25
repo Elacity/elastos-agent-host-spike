@@ -185,6 +185,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import typing
 import urllib.error
 import urllib.request
@@ -475,18 +476,17 @@ def run(config, output):
         return cli_run(config, output)
     artifacts = inspect(config)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    processes, logs = [], []
+    processes = []
     result = {"schema": "elastos.update-hop.result/v1", "proof_kind": config["proof_kind"],
               "source": config["source"], "old": config["old"], "new": config["new"],
               "approval": config["approval"], "artifacts": artifacts,
               "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "paths": {}}
 
     def spawn(role, args, label):
-        log = (output / (label + ".log")).open("wb")
-        logs.append(log)
-        proc = subprocess.Popen([str(binary(config, role)), *args], env=environment(config, role),
-                                cwd=home(config, role), stdout=log, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+        with (output / (label + ".log")).open("wb") as log:  # the program keeps its own
+            proc = subprocess.Popen([str(binary(config, role)), *args], env=environment(config, role),
+                                    cwd=home(config, role), stdout=log, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
         processes.append(proc)
         return proc
 
@@ -615,8 +615,6 @@ def run(config, output):
             except subprocess.TimeoutExpired:
                 cleanup_errors.append("process survived cleanup: " + str(proc.pid))
             cleanup.append({"pid": proc.pid, "exit": proc.returncode})
-        for log in logs:
-            log.close()
         result["cleanup"] = {"owned_processes": cleanup, "errors": cleanup_errors, "fixtures": "retained for inspection; no fixture deletion or reset",
                              "locks": {r: lock_state(data(config, r) / "host-process.lock") for r in ("publisher", "cli", "operator")},
                              "health": {r: health(config["ports"][r]) for r in ("publisher", "cli", "operator")}}
@@ -1111,14 +1109,40 @@ def cli_missing_field(error):
     return "required field " + (error.args[0] if error.args and isinstance(error.args[0], str) else "unnamed") + " missing"
 
 
-def cli_safe_error(error):
+def cli_error_place(error):
+    """Where an error began: the outside function that failed, or else this file's own line, and the steps of this file
+    that led there. Names and line numbers only: the error's own words can hold a private path."""
+    frames = traceback.extract_tb(error.__traceback__)
+    own = [frame for frame in frames if frame.filename == cli_error_place.__code__.co_filename]
+    if not own:
+        return ""
+    last = frames[-1]
+    operation = " ".join((last.line or "").split())[:120] if last is own[-1] else Path(last.filename).stem + "." + last.name
+    return ", in " + operation + ", steps " + " > ".join(frame.name + ":" + str(frame.lineno) for frame in own)
+
+
+def cli_safe_error(error, processes=None):
+    """An error in public words. processes: names the last program that was started before it."""
     if isinstance(error, (OSError, subprocess.SubprocessError)):
-        return "fixture operation failed (" + type(error).__name__ + ")"
+        said = type(error).__name__
+        # A failed request keeps the system's own error inside, and an answer has a number instead.
+        cause = error.reason if isinstance(getattr(error, "reason", None), OSError) else error
+        number = getattr(cause, "errno", None)
+        # Other libraries put numbers of their own there. Only the system's come with the system's words.
+        if number in errno.errorcode and cause.strerror == os.strerror(number):
+            said += " " + errno.errorcode[number] + ", " + cause.strerror
+        elif isinstance(error, urllib.error.HTTPError):
+            said += " " + str(error.code)
+        said += cli_error_place(error)
+        started = getattr(processes, "processes", None)
+        if started:
+            said += ", last program " + getattr(started[-1], "label", "") + ", number " + str(len(started))
+        return "fixture operation failed (" + said + ")"
     if isinstance(error, KeyError):
         return cli_missing_field(error)
     if isinstance(error, TypeError):
-        return "fixture field type invalid"
-    return str(error)
+        return "fixture field type invalid" + cli_error_place(error)
+    return str(error) or type(error).__name__ + cli_error_place(error)
 
 
 def cli_inspect(config, local_rehearsal=None):
@@ -2910,15 +2934,16 @@ def cli_descendant_pids(rows, roots):
 
 class CliProcesses:
     def __init__(self, output):
-        self.output, self.processes, self.streams, self.roots = output, [], [], {}
+        self.output, self.processes, self.roots = output, [], {}
         self.providers = {}
         self.ended = []
     def spawn(self, argv, env, cwd, label, umask=-1):
-        """umask applies only in the child (Popen sets it after fork); the observer keeps its own."""
-        stdout, stderr = ((self.output / (label + suffix)).open("wb") for suffix in (".stdout", ".stderr"))
-        self.streams.extend((stdout, stderr))
-        proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
+        """umask applies only in the child (Popen sets it after fork); the observer keeps its own.
+        The child has the two output files for itself. The observer closes its side at once: it starts more than 120
+        programs, and a Mac lets one process hold 256 files."""
+        with (self.output / (label + ".stdout")).open("wb") as stdout, (self.output / (label + ".stderr")).open("wb") as stderr:
+            proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                    stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
         proc.label = label
         self.processes.append(proc)
         identity = self.process_identity(proc.pid)
@@ -3107,8 +3132,6 @@ class CliProcesses:
             except subprocess.TimeoutExpired:
                 errors.append("owned process survived cleanup")
             owned.append({"label": getattr(proc, "label", ""), "pid": proc.pid, "exit": proc.returncode})
-        for stream in self.streams:
-            stream.close()
         try:
             remaining = census()
             if remaining:
@@ -4918,10 +4941,10 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
             if cleanup_failure is None:
                 cleanup_failure = ValueError("initial Home log evidence is unavailable")
     if failure is not None or cleanup_failure is not None or exit_code != 0:
-        detail = str(failure) if failure is not None else "installed Home controller did not stop cleanly"
+        detail = cli_safe_error(failure, processes) if failure is not None else "installed Home controller did not stop cleanly"
         detail += "; controller exit " + str(exit_code)
         if cleanup_failure is not None:
-            detail += "; cleanup: " + str(cleanup_failure)
+            detail += "; cleanup: " + cli_safe_error(cleanup_failure)
         detail += cli_ci_stderr_detail(processes, manifest, label, "controller")
         raise ValueError(detail) from failure
     need(proof is not None, "initial Home readiness proof is absent")
@@ -5647,7 +5670,7 @@ def cli_run(config, output, local_rehearsal=None):
         for entry in result["paths"].values():
             entry["status"] = "passed"
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        result["failure"] = cli_safe_error(error)
+        result["failure"] = cli_safe_error(error, processes)
         failed_homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
         result["diagnostics"] = cli_failure_diagnostics(processes, manifest, failed_homes, "after-failure")
     finally:

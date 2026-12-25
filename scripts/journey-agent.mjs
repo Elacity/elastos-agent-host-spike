@@ -58,9 +58,9 @@ await journey(screens, async ({ person, step }) => {
     await maya.look("1-agents", system);
   });
 
-  let inbox;
+  let inbox, id;
   await step("a card says what the agent wants to do", async () => {
-    const id = await (await agents()).locator("[data-agent-id]").getAttribute("data-agent-id");
+    id = await (await agents()).locator("[data-agent-id]").getAttribute("data-agent-id");
     await ask("before", { id });
     inbox = await plan();
     await approve(inbox).waitFor({ state: "visible", ...WAIT });
@@ -90,6 +90,7 @@ await journey(screens, async ({ person, step }) => {
   });
 
   await step("Stop ends the agent and its rights", async () => {
+    await ask("before", { id }); // People, opened since the first look, runs on in a process of its own
     inbox = await plan();
     await ask("running", {});
     const { system, row } = await press("Stop");

@@ -155,6 +155,15 @@ const GOSSIP_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds one hand-off to the local gossip actor (a connection, a shutdown);
 /// a stalled actor never answers either.
 const GOSSIP_ACTOR_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a stopping Home waits for answers to its goodbye: from its
+/// connections, then from the clients of the relay it runs. The connections
+/// are closed before the wait, so its end loses only answers. The network
+/// library has no limit of its own: without an answer it waits for a multiple
+/// of the slowest round trip, which is many seconds after an outage.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The same for a short-lived client, whose caller waits, unless its port is
+/// a configured one. A dial that nobody answered is closed after 3.1 seconds.
+const CLIENT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A gossip recovery that cannot take the state within this gives up rather
 /// than running later, right after another one.
 const GOSSIP_RECOVERY_START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -812,15 +821,22 @@ impl CarrierNode {
             }
             Err(_) => tracing::warn!("carrier gossip did not shut down in time; dropping it"),
         }
-        self.endpoint.close().await;
+        if tokio::time::timeout(GOODBYE_TIMEOUT, self.endpoint.close())
+            .await
+            .is_err()
+        {
+            info!("carrier: not every connection answered the goodbye in time");
+            // This process ends. Dropping an endpoint that is still closing
+            // does nothing more, but the library then reports an error, as if
+            // Home had never closed it.
+            std::mem::forget(self.endpoint.clone());
+        }
         crate::api::gateway::forget_served_browser_pages(&home).await;
         if let Some(home) = self.module_home {
             crate::connection_module::finish(&home).await;
         }
         if let Some(server) = self.relay_server {
-            if let Err(error) = server.shutdown().await {
-                tracing::warn!("Carrier relay shutdown: {error:#}");
-            }
+            relay::finish(server).await;
         }
     }
 }
@@ -2541,7 +2557,7 @@ async fn start_carrier_node_with_network(
         Ok(endpoint) => endpoint,
         Err(error) => {
             if let Some(server) = relay_server {
-                let _ = server.shutdown().await;
+                relay::finish(server).await;
             }
             return Err(error);
         }
@@ -2550,13 +2566,13 @@ async fn start_carrier_node_with_network(
         Ok(endpoint_did) if endpoint_did == did => {}
         Ok(_) => {
             if let Some(server) = relay_server {
-                let _ = server.shutdown().await;
+                relay::finish(server).await;
             }
             anyhow::bail!("Carrier endpoint does not authenticate as the Runtime DID");
         }
         Err(error) => {
             if let Some(server) = relay_server {
-                let _ = server.shutdown().await;
+                relay::finish(server).await;
             }
             return Err(error);
         }
@@ -2605,7 +2621,7 @@ async fn start_carrier_node_with_network(
     if let Err(error) = policy.install(&endpoint) {
         endpoint.close().await;
         if let Some(server) = relay_server {
-            let _ = server.shutdown().await;
+            relay::finish(server).await;
         }
         return Err(error);
     }
@@ -10944,6 +10960,8 @@ pub struct CarrierClient {
 struct CarrierEndpointDrain {
     signal: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// How long `close` holds its caller.
+    limit: Duration,
 }
 
 impl CarrierEndpointDrain {
@@ -10956,9 +10974,12 @@ impl CarrierEndpointDrain {
         Self {
             signal: std::sync::Mutex::new(Some(signal)),
             task: Mutex::new(Some(task)),
+            limit: CLIENT_CLOSE_TIMEOUT,
         }
     }
 
+    /// Waits for the close up to the limit: a peer that does not answer
+    /// leaves the task to finish by itself.
     async fn close(&self) {
         self.signal
             .lock()
@@ -10966,8 +10987,15 @@ impl CarrierEndpointDrain {
             .take();
         let mut task = self.task.lock().await;
         if let Some(running) = task.as_mut() {
-            if let Err(error) = running.await {
-                warn!(%error, "temporary Carrier endpoint close task failed");
+            match tokio::time::timeout(self.limit, running).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "temporary Carrier endpoint close task failed");
+                }
+                Err(_) => {
+                    debug!("temporary Carrier endpoint goes on closing in the background");
+                    return;
+                }
             }
         }
         task.take();
@@ -11292,13 +11320,14 @@ impl CarrierClient {
         bind_addr: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
         let (endpoint, addr) = bind_short_lived_carrier_dial_bound(addr, bind_addr).await?;
-        Self::connect_owned_endpoint(endpoint, addr, timeout_secs).await
+        Self::connect_owned_endpoint(endpoint, addr, timeout_secs, bind_addr).await
     }
 
     async fn connect_owned_endpoint(
         endpoint: Endpoint,
         addr: iroh::EndpointAddr,
         timeout_secs: u64,
+        bind_addr: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
         let closing = endpoint.clone();
         let close = async move { closing.close().await };
@@ -11308,7 +11337,13 @@ impl CarrierClient {
             .ok()
             .flatten()
             .unwrap_or_else(|| Box::pin(close));
-        let drain = CarrierEndpointDrain::new(close);
+        let mut drain = CarrierEndpointDrain::new(close);
+        if bind_addr.is_some_and(|address| address.port() != 0) {
+            // The next client needs the same port. The network library lets it
+            // go only when the close is over; cutting the close off does not
+            // free it. So here the caller waits for the whole close.
+            drain.limit = Duration::MAX;
+        }
         match Self::connect_known_endpoint(&endpoint, addr, timeout_secs).await {
             Ok(mut client) => {
                 client.owns_endpoint = true;
@@ -15263,7 +15298,7 @@ pub(crate) mod tests {
             }
             conn.closed().await
         });
-        let client = CarrierClient::connect_owned_endpoint(endpoint, address, 5)
+        let client = CarrierClient::connect_owned_endpoint(endpoint, address, 5, None)
             .await
             .unwrap();
         let result = fetch_and_close(
@@ -15362,7 +15397,7 @@ pub(crate) mod tests {
             let _ = send.finish();
             conn.closed().await
         });
-        let client = CarrierClient::connect_owned_endpoint(endpoint, address, 5)
+        let client = CarrierClient::connect_owned_endpoint(endpoint, address, 5, None)
             .await
             .unwrap();
         let result = match cid {
@@ -15430,7 +15465,7 @@ pub(crate) mod tests {
             let observer = endpoint.clone();
             let unavailable = iroh::EndpointAddr::from(SecretKey::from_bytes(&[137; 32]).public());
             let result = if owned {
-                CarrierClient::connect_owned_endpoint(endpoint, unavailable, 1).await
+                CarrierClient::connect_owned_endpoint(endpoint, unavailable, 1, None).await
             } else {
                 CarrierClient::connect_known_endpoint(&endpoint, unavailable, 1).await
             };
@@ -15452,7 +15487,7 @@ pub(crate) mod tests {
         let observer = endpoint.clone();
         let address = iroh::EndpointAddr::from(SecretKey::from_bytes(&[138; 32]).public())
             .with_addrs([iroh::TransportAddr::Ip(blackhole.local_addr().unwrap())]);
-        let result = CarrierClient::connect_owned_endpoint(endpoint, address, 1).await;
+        let result = CarrierClient::connect_owned_endpoint(endpoint, address, 1, None).await;
         let closed_before_return = observer.is_closed();
         observer.close().await;
         assert!(result.is_err());
@@ -15473,7 +15508,7 @@ pub(crate) mod tests {
                 .with_addrs([iroh::TransportAddr::Ip(blackhole.local_addr().unwrap())]);
             let dial = tokio::spawn(async move {
                 if owned {
-                    CarrierClient::connect_owned_endpoint(endpoint, address, 10).await
+                    CarrierClient::connect_owned_endpoint(endpoint, address, 10, None).await
                 } else {
                     CarrierClient::connect_known_endpoint(&endpoint, address, 10).await
                 }
@@ -15514,7 +15549,7 @@ pub(crate) mod tests {
             .with_addrs([iroh::TransportAddr::Ip(blackhole.local_addr().unwrap())]);
         let (expire, expired) = tokio::sync::oneshot::channel();
         let dial = tokio::spawn(async move {
-            let connect = CarrierClient::connect_owned_endpoint(endpoint, address, 10);
+            let connect = CarrierClient::connect_owned_endpoint(endpoint, address, 10, None);
             tokio::pin!(connect);
             tokio::select! {
                 result = &mut connect => panic!("blackhole dial returned before cancellation: {}", result.is_ok()),
@@ -15636,6 +15671,119 @@ pub(crate) mod tests {
             .unwrap();
         assert!(drain.task.lock().await.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_lived_client_does_not_wait_for_ever_for_a_silent_peer() {
+        let (answer, unanswered) = tokio::sync::oneshot::channel::<()>();
+        let (closed, finished) = tokio::sync::oneshot::channel();
+        let drain = CarrierEndpointDrain::new(async move {
+            let _ = unanswered.await;
+            let _ = closed.send(());
+        });
+        let before = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), drain.close())
+            .await
+            .expect("the caller goes on without the answer");
+        assert_eq!(before.elapsed(), CLIENT_CLOSE_TIMEOUT);
+        // The close itself is not cut off: it ends when the answer comes.
+        drop(drain);
+        answer.send(()).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), finished)
+            .await
+            .expect("the close goes on in the background")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_client_on_a_configured_port_waits_for_its_whole_close() {
+        let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .alpns(vec![CARRIER_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let address = wait_for_direct_endpoint_addr(&server).await;
+        for (bind_addr, limit) in [
+            (Some(port_of_this_process()), Duration::MAX),
+            (Some(([127, 0, 0, 1], 0).into()), CLIENT_CLOSE_TIMEOUT),
+            (None, CLIENT_CLOSE_TIMEOUT),
+        ] {
+            let accept = async { server.accept().await.unwrap().await.unwrap() };
+            let connect = CarrierClient::connect_endpoint_addr_bound(address.clone(), 5, bind_addr);
+            let (_connection, client) = tokio::join!(accept, connect);
+            let client = client.unwrap();
+            assert_eq!(client.endpoint_drain.as_ref().unwrap().limit, limit);
+            client.close().await;
+        }
+        server.close().await;
+    }
+
+    /// The path is so slow that the close takes nine seconds. The next
+    /// download of a setup asks for the same port as soon as this one returns.
+    #[tokio::test]
+    async fn the_next_client_gets_the_configured_port_after_a_silent_peer() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let contact = iroh::EndpointAddr::from(SecretKey::from_bytes(&[144; 32]).public())
+            .with_addrs([iroh::TransportAddr::Ip(silent.local_addr().unwrap())]);
+        let port = port_of_this_process();
+        let slow = iroh::endpoint::QuicTransportConfig::builder()
+            .initial_rtt(Duration::from_secs(1))
+            .build();
+        let first = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .transport_config(slow)
+            .bind_addr(port)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let dial = CarrierClient::connect_owned_endpoint(first, contact.clone(), 1, Some(port));
+        assert_eq!(dial.await.err().unwrap().to_string(), "connect timed out");
+        let (next, _) = bind_short_lived_carrier_dial_bound(contact, Some(port))
+            .await
+            .expect("the port is free for the next client");
+        assert_eq!(next.bound_sockets(), vec![port]);
+        next.close().await;
+    }
+
+    /// A connection whose other side no longer answers, on a path as slow as
+    /// one that was just interrupted: the library alone waits 90 seconds.
+    #[tokio::test]
+    async fn a_stopping_carrier_does_not_wait_for_a_contact_that_cannot_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[141; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let node =
+            start_isolated_carrier_node_with_registry(&key, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let contact = iroh::EndpointAddr::from(SecretKey::from_bytes(&[142; 32]).public())
+            .with_addrs([iroh::TransportAddr::Ip(silent.local_addr().unwrap())]);
+        let slow = iroh::endpoint::QuicTransportConfig::builder()
+            .initial_rtt(Duration::from_secs(10))
+            .build();
+        let options = iroh::endpoint::ConnectOptions::new().with_transport_config(slow);
+        let _open = node
+            .endpoint
+            .connect_with_opts(contact, CARRIER_ALPN, options)
+            .await
+            .unwrap();
+        let mut packet = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(5), silent.recv(&mut packet))
+            .await
+            .expect("the connection is under way")
+            .unwrap();
+        let mut service = CarrierRuntimeService::new(node);
+        tokio::time::timeout(Duration::from_secs(8), service.shutdown())
+            .await
+            .expect("Home ends without the answer")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from app_interfaces import whole_interface
-from app_workers import workers
+from app_workers import lasting
 from locked_memory import MAC, PAGE, copies, held, locked, opens
 from on_disk import Disk, holds, windows
 from v3home import ROOT, Case, NoResult, edit_manifest
@@ -461,7 +461,7 @@ with Case("SEC-ENC") as case:
         # The next visitor's app crashes, and Home goes on.
         people.visit("Second visitor")
         assert home.until(lambda: len(kept_files(home)) == 1, 60), "opening the app again left the earlier storage"
-        visit, host, running = Visit(home, disk, "the second visitor"), home.host, workers(home)
+        visit, host, running = Visit(home, disk, "the second visitor"), home.host, lasting(home)
         if not running:
             raise NoResult("the visitor's app has no process of its own that could crash")
         for pid in running:

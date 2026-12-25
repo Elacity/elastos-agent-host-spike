@@ -99,14 +99,14 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-NSU stops the running apps when Home locks | wired `stop_apps` at `elastos/crates/elastos-server/src/wallet_key_custody.rs:147` | Yes on Unix |
 | BUS-2 resolves a guest message recipient to a device | wired `resolve` at `elastos/crates/elastos-server/src/collaboration_direct_messages/app_inbox.rs:399` | Yes. The app's call comes from its worker through `app_bus.rs`. |
 | WEB-1 checks the owner's list of allowed hosts for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2099-2101`). Without a saved list every host is refused (`carrier_www.rs:147-173`). |
-| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2391` | Yes. This reads local TOML. |
+| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2407` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
 | Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:285` | Yes |
 | Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2516` | Yes. CARRIER-1 loads them. |
 | CARRIER-1 loads the connection module the owner chose, and only that one | wired `open_chosen` at `elastos/crates/elastos-server/src/server_infra.rs:2602` | Yes on macOS. The released Linux program is one static file, cannot load a library and says so in System (`connection_module.rs`, `SUPPORTED`). |
 | CARRIER-1 checks the approved module again at each start | wired `approved_carrier_library` at `elastos/crates/elastos-server/src/connection_module.rs:198` | Yes. The loaded file is a private copy of the checked bytes. |
 | CARRIER-1 saves the choice the owner confirmed in System | wired `choose` at `elastos/crates/elastos-server/src/api/gateway_home_connection.rs:109` | Yes. The way back to the built-in connection needs no passkey. |
-| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:3187` | Yes |
+| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:3203` | Yes |
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:208` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1469` | Yes |
 | UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:406` | Yes |

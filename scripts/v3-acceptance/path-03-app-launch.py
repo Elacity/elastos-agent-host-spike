@@ -15,11 +15,10 @@ import signal
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 
 import v3home
 from app_interfaces import whole_interface
-from app_workers import WORKER, Watch, workers
+from app_workers import WORKER, Watch, apps, workers
 from v3home import ROOT, Case, NoResult, NotConnected, confined
 
 facts = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))
@@ -146,18 +145,7 @@ def page_press(home, app, revision):
 
 def recorded(home, app):
     """(status, cause) of one app, from the Runtime below the gateway that runs it."""
-    coords = json.loads((home.data / "home-runtime-coords.json").read_text())
-
-    def ask(path, body=None, token=None):
-        headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})}
-        request = urllib.request.Request(coords["api_url"].rstrip("/") + path, headers=headers,
-                                         data=None if body is None else json.dumps(body).encode())
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=30) as reply:
-            return json.load(reply)
-
-    token = ask("/api/auth/attach", {"secret": coords["attach_secret"], "scope": "shell"})["token"]
-    row, = [row for row in ask("/api/capsules", token=token)["capsules"] if row["id"] == app]
+    row, = [row for row in apps(home) if row["id"] == app]
     return row["status"], row.get("cause")
 
 

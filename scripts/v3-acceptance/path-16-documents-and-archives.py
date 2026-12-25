@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 import v3home
-from app_workers import workers
+from app_workers import lasting
 from v3home import ROOT, Case, NoResult, NotConnected, confined, one_line
 
 APPS = ("documents", "archive-manager")
@@ -214,10 +214,10 @@ def documents(owner, guest):
 
 def archives(owner, guest):
     """All that a person could do with an archive in 2.0.2, in the sealed app."""
-    before = set(workers(owner.home))
+    before = set(lasting(owner.home))
     page = owner.open(ARCHIVE, "Downloads/Trip.zip")
     first = page.see(f"{MANY + 4} items in this archive.", "1 item blocked.", "Trip.zip")
-    new = set(workers(owner.home)) - before
+    new = set(lasting(owner.home)) - before
     assert len(new) == 1 and confined(new.pop()) is True, "Archive does not run in a confined process of its own"
     assert "localhost://" not in page.text(first), f"the page names an address: {page.text(first)}"
     seen = rows(first)

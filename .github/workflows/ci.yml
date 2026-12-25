@@ -487,7 +487,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -568,6 +568,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
@@ -743,7 +744,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -821,6 +822,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
@@ -1109,16 +1111,20 @@ jobs:
       - name: build provider process binaries for tests
         run: bash scripts/prepare-providers.sh
       # The elastos-server lib-test compile below, and again in test-elastos-agents,
-      # is one rustc whose peak RSS is 14.5 GB (VmHWM), on a runner with 16 GB
-      # for everything. Swap alone (run 47742317828) still lost the runner: pressure on
-      # the whole machine starves the runner agent. So the compile steps below and
-      # the sccache daemon run in one cgroup capped at 12 GB with swap allowed: reclaim
+      # is one rustc whose peak RSS grows with the tests: 14.5 GB (VmHWM) on 6 Dec, 19 GB on
+      # 25 Dec, on a runner with 16 GB for everything. Swap alone (run 47742317828) still
+      # lost the runner: pressure on the whole machine starves the runner agent. So the
+      # compile steps below and the sccache daemon run in one cgroup capped at 12 GB with swap allowed: reclaim
       # and swapping hit only the compile, and the agent keeps its memory. Lab (lima1,
       # 4-CPU cgroup, baa54dbeb): 12 GB + swap passes in 257 s with 2.6 GB swapped, vs
       # 245-256 s uncapped; 13 GB without swap is OOM-killed, so no cap without swap.
       # zswap keeps swapped pages compressed in RAM first, so less disk I/O. The hosted
       # probes (runs 47761193346, 47762287542) moved only the daemon: the cgroup's
       # memory.peak was 2.0 GB after the lib-test build, so that rustc ran outside it.
+      # Swap: run 51729383651 built the same program twice under this cap. test-elastos-agents
+      # needed 10.0 GB of swap; in musl-check-linux all 11.8 GB (3 GB of the image, 8 GB of
+      # this step) were full, the group stood 2.9 GB above its cap, and the kernel ended
+      # the compile. So the file has 24 GB, and every report warns from 75 % on.
       - name: cap Rust compile memory below the runner's
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
@@ -1129,7 +1135,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -1157,8 +1163,8 @@ jobs:
           swapon --show
           free -m
           df -h /
-      # Build the elastos-server lib-test alone first: its single rustc peaks near
-      # 14 GB, and overlapping it with the workspace links pushed the 16 GB runner
+      # Build the elastos-server lib-test alone first: its single rustc was near
+      # 14 GB then, and overlapping it with the workspace links pushed the 16 GB runner
       # past its limit ("hosted runner lost communication"). Measured on a 16 GB,
       # 4-CPU cgroup: peak 14.4 GB this way vs up to 16.4 GB in one step. Its
       # features match the workspace build, so the next step reuses it (no rebuild).
@@ -1179,6 +1185,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: prove stock Ubuntu AppArmor refusal then allow confined engine tests
         if: runner.environment == 'github-hosted'
         working-directory: elastos
@@ -1241,6 +1248,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
@@ -1362,7 +1370,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -1477,6 +1485,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
@@ -3495,7 +3504,7 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/ci-apt-prerequisites.sh
       # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
-      # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
+      # same rustc as in test-elastos. Run 47819202349 lost this 16 GB hosted
       # runner in that step ("The hosted runner lost communication"). So both Cargo steps
       # run in test-elastos's cgroup: 12 GB with swap allowed, zswap on. This job runs no
       # compile cache daemon, so the cap step moves none; each Cargo step joins the cgroup.
@@ -3509,7 +3518,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -3548,6 +3557,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |
@@ -3604,7 +3614,7 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/ci-apt-prerequisites.sh
       # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
-      # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
+      # same rustc as in test-elastos. Run 47819202349 lost this 16 GB hosted
       # runner in that step ("The hosted runner lost communication"). So both Cargo steps
       # and the compile cache daemon run in test-elastos's cgroup: 12 GB with swap
       # allowed, zswap on. Each Cargo step joins the cgroup.
@@ -3618,7 +3628,7 @@ jobs:
             # Not ours: leave it alone, and the removal step below will too.
             echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
             exit 0
-          elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \
+          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
               && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
             echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
           else
@@ -3666,6 +3676,7 @@ jobs:
           cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
           grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
           free -m
+          bash scripts/ci-swap-room.sh "$cg"
       - name: remove the lib-test swap
         if: always() && env.CI_LIBTEST_SWAP == '1'
         run: |

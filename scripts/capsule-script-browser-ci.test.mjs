@@ -65,7 +65,7 @@ function assertCapStep(source, { daemon }) {
     'bash scripts/ci-free-disk.sh 60\n',
     'if test -e /ci-swapfile || test -L /ci-swapfile; then',
     'exit 0',
-    'elif sudo fallocate -l 8G /ci-swapfile && sudo chmod 600 /ci-swapfile \\',
+    'elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \\',
     '&& sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then',
     'echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"',
     'sudo swapoff /ci-swapfile 2>/dev/null || true',
@@ -115,6 +115,7 @@ function assertReports(source, names) {
       'for f in memory.peak memory.swap.peak; do',
       'cat "$cg/memory.events" "$cg/memory.swap.events"',
       "grep -E '^(zswap|zswapped|zswpout|zswpin) ' \"$cg/memory.stat\"",
+      'bash scripts/ci-swap-room.sh "$cg"',
     ]) {
       assert.ok(reportLive.includes(command), `${name} runs ${command}`);
     }

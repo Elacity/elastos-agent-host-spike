@@ -4,6 +4,7 @@ CC-2 builds the starter app in it (path 11), KIT-1 the apps of the app kit (path
 what the machine lacks; whatever goes wrong afterwards counts as the program's fault.
 """
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -16,7 +17,8 @@ from v3home import ROOT, NoResult, Outside, said
 ROOM = 2 * 1024 ** 3
 PIN = ROOT / "tools/capsule-builder/builder-pin.json"
 # What the builder makes of the kit's apps, the same on every system. Written by hand from the words of a failed run, after
-# the app, the app library or the pin was changed on purpose; never to make two systems agree.
+# the app, the app library or the pin was changed on purpose; never to make two systems agree. `source_sha256` is the
+# source that the record was made from, so a run that fails can tell a record that is too old from a builder that differs.
 RECORD = Path(__file__).with_name("kit_sealed.json")
 
 
@@ -64,10 +66,21 @@ def ours():
         raise AssertionError(f"{why} (if this computer lost its builder in the middle, repeat the run)") from error
 
 
+def source_of(project):
+    """One digest over the files that a project is built from. lib/VERSION is not one: it names the elastos that wrote them."""
+    whole = hashlib.sha256()
+    for path in sorted(project.rglob("*")):
+        name = path.relative_to(project).as_posix()
+        if path.is_file() and name != "lib/VERSION" and not {"target", "dist"} & set(name.split("/")):
+            whole.update(f"{name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    return whole.hexdigest()
+
+
 def build(home, project, *options):
     """Build this app in the pinned builder and compare what it made with the record of every system."""
     pin, record = json.loads(PIN.read_text()), json.loads(RECORD.read_text())
     with ours():
+        source, known = source_of(project), record.get(project.name) or {}
         for crate in (project, *sorted(project.glob("parts/*"))):  # the builder has no network
             subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", str(crate / "Cargo.toml")], env=home.env,
                            capture_output=True, text=True, check=True)
@@ -80,5 +93,7 @@ def build(home, project, *options):
         for name in ("builder_image", "wasm_std_tree_sha256"):
             assert made[name] == pin[name], f"{project.name} was built with {name} {made[name]}, and the pin is {pin[name]}"
         live = {name: made[name] for name in ("bundle_cid", "component_sha256")}
-        assert live == record.get(project.name), \
-            f"{project.name} built in the pinned builder is {live} here, and the record of every system says {record.get(project.name)}"
+        why = ("this builder makes something else from the recorded source" if source == known.get("source_sha256") else
+               f"the app or its library changed after the record was made; its source_sha256 is {source} now")
+        assert live == {name: known.get(name) for name in live}, \
+            f"{project.name} built in the pinned builder is {live} here, and the record of every system says {known}: {why}"

@@ -18,7 +18,7 @@ from pathlib import Path
 import people_app
 import terminal_view
 import v3home
-from app_workers import workers
+from app_workers import lasting, workers
 from on_disk import Disk, holds, made_of, windows
 from v3home import LIMIT, ROOT, Case, NoResult, Passkey, one_line, said, script
 
@@ -461,10 +461,10 @@ with Case("SEC-NSU") as case:
             code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
             assert code == 0, f"Home did not unlock: {said(err)}"
             view = {"target": "home-cli", "query": {"shell_mode": "root"}}
-            others = set(workers(home))
+            others = set(lasting(home))
             opened = home.ok("/api/apps/home/launch", view)
             screen = "/api/apps/home/frame?app=" + opened["capsule_id"]
-            program = set(workers(home)) - others
+            program = set(lasting(home)) - others
             running = lambda: program & set(workers(home))
             shown = home.frame(opened["capsule_id"], "Hello, Owner")
             expect("an open terminal runs and shows its screen", len(program) == 1 and running() and shown["nodes"])
@@ -552,7 +552,8 @@ with Case("SEC-NSU") as case:
             assert started.status == 200, f"the agent does not start: {started}"
             plans = home.data / "inspect-actions"
             six["approve_until"](home, lambda: next(iter(plans.glob("*.json")), None), "the agent's plan")
-            expect("an agent runs before the lock", running() == 1, f"{running()} workers")
+            alone = len(lasting(home))
+            expect("an agent runs before the lock", alone == 1, f"{alone} workers")
             shell, client = six["attached"](home), six["attached"](home, "client")
             start = lambda: shell("/api/capsules", "POST", {"path": str(folder)})
             status, answer = start()

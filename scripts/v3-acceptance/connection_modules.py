@@ -177,9 +177,12 @@ def part(alice, bob):
         for row in people_app.connected(home):
             try:
                 people_app.People(home).remove(row["display_name"])
-            except AssertionError:
-                # Home may have heard from the other person's Home, after this list was read, that they are parted.
-                assert not home.until(lambda: people_app.connected(home), 5), "a contact cannot be removed"
+            except (AssertionError, NoResult):
+                # Home may have heard from the other person's Home, after this list was read, that they are parted. Then
+                # People has no such contact, or its open page says "No longer connected" and has no Remove any more.
+                # Else what went wrong stays what it was: a wait that ran out is no failure of Home.
+                if not home.until(lambda: not people_app.connected(home), 5):
+                    raise
         assert not people_app.connected(home), "a removed contact is still there"
 
 
@@ -255,7 +258,7 @@ def prove(case):
         f"Home does not say that the module is damaged: {now}"
     assert not NOT_FOR_A_PERSON.search(now["problem"]), f"System has a word that no person should have to know: {now}"
     assert not is_open(built_in(alice)) and not ports(alice), "Home connects in another way than its owner chose, without a word"
-    assert contacts(alice), "Alice's contacts are gone"
+    assert people_app.connected(alice), "Alice's contacts are gone"
     for home in (alice, bob):
         reply = save(home, None)
         assert reply.status == 200 and reply.json["chosen"] is None, f"the owner cannot go back: {reply}"

@@ -13,12 +13,16 @@
 #   5. Try it: scripts/v3-installed-binary-acceptance.sh --bin DIR --path 4
 #
 # Usage: v3-installed-binary-acceptance.sh [--tree DIR] [--bin DIR] [--path N]... [--out DIR] [--require-all]
-#          [--build-only]
+#          [--build-only [--hand-on FILE]] [--part N] [--handed FILE SHA256]
 #   --tree DIR     the checkout to build and test (default: this one). Its own path files are used when it has them
 #   --bin DIR      programs that are already built, for trying a test out. Nobody can tell which source made
 #                  them, so the table names no commit and closes no check (default: build them with cargo)
 #   --out DIR      where v3-acceptance.json and v3-acceptance.txt go (default: target/v3-acceptance)
 #   --build-only   build the programs and stop, so that a run that has to wait for its turn holds nothing up
+#   --hand-on FILE with --build-only: put the programs into FILE for other machines, and print its SHA-256
+#   --handed FILE SHA256  build nothing: try the programs of that file. It must have that SHA-256 and be from this very
+#                  commit, system and V3_BUILD, so the table names the commit and can close a check as any other
+#   --part N       only the paths of part N of a divided run (PARTS in run.py). combine.py takes all parts together
 #   --private FILE what the tests saw, in full. Never commit or upload it; refused in CI
 #   V3_START=home  in front of the command starts Home as a person does, with `elastos home --browser`. Only that
 #                  closes a check; one path at a time on a machine. Without it: `elastos gateway`, the quick way
@@ -29,8 +33,8 @@
 set -euo pipefail
 umask 077
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bin="" built=0 only="" perf="" tree="$root" out="$root/target/v3-acceptance" paths=() require=()
-usage() { sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+bin="" built=0 only="" onward="" handed="" sha256="" part="" perf="" tree="$root" out="$root/target/v3-acceptance" paths=() require=()
+usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 while (( $# )); do
   case "$1" in
     --tree) tree="$(cd "$2" && pwd)"; shift 2 ;;
@@ -39,6 +43,9 @@ while (( $# )); do
     --path) paths+=(--path "$2"); shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --build-only) only=1; shift ;;
+    --hand-on) onward="$2"; shift 2 ;;
+    --handed) handed="$2" sha256="$3"; shift 3 ;;
+    --part) part="$2"; shift 2 ;;
     --perf) perf=1; shift ;;
     --require-all) require+=(--require-all); shift ;;
     -h|--help) usage; exit 0 ;;
@@ -47,6 +54,15 @@ while (( $# )); do
 done
 kind="${V3_BUILD:-quick}"
 [[ "$kind" == quick || "$kind" == shipped ]] || { echo "V3_BUILD is $kind; it can be quick or shipped" >&2; exit 2; }
+[[ -z "$onward" || -n "$only" && -z "$bin" ]] || { echo "--hand-on needs --build-only, and no --bin" >&2; exit 2; }
+[[ -z "$handed" || -z "$bin$only$perf" ]] || { echo "--handed goes with none of --bin, --build-only and --perf" >&2; exit 2; }
+chosen=(${paths[@]+"${paths[@]}"})  # what run.py is told; a part knows its own paths
+if [[ -n "$part" ]]; then
+  [[ ${#paths[@]} == 0 ]] || { echo "--part names its paths itself; use it without --path" >&2; exit 2; }
+  numbers="$(python3 "$root/scripts/v3-acceptance/run.py" --paths-of "$part")" || { echo "there is no part $part" >&2; exit 2; }
+  for number in $numbers; do paths+=(--path "$number"); done
+  chosen=(--part "$part")
+fi
 # What the browser steps need, asked before the build.
 V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --ready ${paths[@]+"${paths[@]}"}
 if [[ -n "$bin" ]]; then
@@ -62,6 +78,13 @@ else
   # The programs of this build only: the files Cargo names itself, in a folder that starts empty.
   mkdir -p "$target"
   bin="$(mktemp -d "$target/v3-programs-XXXXXX")"
+fi
+if [[ -n "$handed" ]]; then
+  rm -rf "$target/v3-later-$kind"
+  V3_BUILT=1 V3_BUILD="$kind" V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --take "$handed" "$sha256" \
+    "$bin" "$target/v3-later-$kind" || { rm -rf "$bin" "$target/v3-later-$kind"; exit 2; }
+  built=1
+elif [[ "$kind" != given ]]; then
   compile() {
     (cd "$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release \
       --message-format=json-render-diagnostics "${@:3}") | python3 "$root/scripts/v3-acceptance/run.py" --collect "$2"
@@ -154,14 +177,18 @@ print(*(name for name, entry in json.load(open(sys.argv[1]))["external"].items()
     done
   }
   ("$kind")
-  if [[ -n "$only" ]]; then rm -f -- "$bin"/*; rmdir "$bin"; exit 0; fi  # the links; Cargo keeps the programs
   built=1
 fi
-[[ -x "$bin/bundle-cid" ]] || { echo "bundle-cid is missing in $bin; build it with -p elastos-bundle-identity" >&2; exit 2; }
-[[ -x "$bin/elastos" ]] || { echo "elastos is missing in $bin" >&2; exit 2; }
 # Path 10's own programs, and where git keeps the record of the tested tree when that is not in the tree.
 if [[ "$built" == 1 && "$(cat "$target/v3-later-$kind/commit" 2>/dev/null)" == "$V3_COMMIT" ]]; then export V3_LATER="$target/v3-later-$kind"; fi
 export V3_GIT_DIR="${GIT_DIR:-}"
 export V3_BUILD="$kind" V3_BUILT="$built" V3_TREE="$tree" V3_BIN="$bin" V3_REAL_HOME="$HOME"
+if [[ -n "$only" && "$kind" != given ]]; then
+  ended=0
+  [[ -z "$onward" ]] || python3 "$root/scripts/v3-acceptance/run.py" --hand-on "$onward" || ended=$?
+  rm -f -- "$bin"/*; rmdir "$bin"; exit "$ended"  # the links; Cargo keeps the programs
+fi
+[[ -x "$bin/bundle-cid" ]] || { echo "bundle-cid is missing in $bin; build it with -p elastos-bundle-identity" >&2; exit 2; }
+[[ -x "$bin/elastos" ]] || { echo "elastos is missing in $bin" >&2; exit 2; }
 [[ -z "$perf" ]] || exec python3 "$tree/scripts/perf-gate.py" "$out"
-exec python3 "$root/scripts/v3-acceptance/run.py" --out "$out" ${paths[@]+"${paths[@]}"} ${require[@]+"${require[@]}"}
+exec python3 "$root/scripts/v3-acceptance/run.py" --out "$out" ${chosen[@]+"${chosen[@]}"} ${require[@]+"${require[@]}"}

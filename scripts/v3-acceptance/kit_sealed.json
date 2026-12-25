@@ -1,14 +1,17 @@
 {
   "every-block": {
-    "bundle_cid": "bafybeia5hmjuavhrn73xgsqxp7netufrib2br7y6falqx3tnxdml2b2ssi",
-    "component_sha256": "7fb1389faa043e34875bb5ffcae7f412337665611feb0789b8d994ad5c0e4865"
+    "bundle_cid": "bafybeievmlslzgbu2sqevcivddpfbeuayx6ddpw5wxshypmc3zd56kn6fy",
+    "component_sha256": "535c24e9ca498a10f993247b6ab83c6f7e33f2be2b236989a10327d7eed52955",
+    "source_sha256": "1cc4fab0dd5e67c7428d7a41fc7d2511a607838228901afefe21b77064f9ea4c"
   },
   "files-demo": {
-    "bundle_cid": "bafybeigzagrhfw4p34gn3f36dtmszuld5xtmf4ok7zhnzr2axi4d4vqw2a",
-    "component_sha256": "5484697dae8d3214e6c37a0c0d72b194c97188e552c76d53f59a92c77e12fb6b"
+    "bundle_cid": "bafybeieq3enhqpzmllaboee56f3mdipsvakh2mito6i4adpcbivbtua464",
+    "component_sha256": "b9ba1036139b6534b63a5cd874f2de74737880a90133bf5a0127d871fde7312a",
+    "source_sha256": "f6be5e5bac35e4d535a2d3086fe963ae703aaff24d925df3cc8471c6aa7dcc5c"
   },
   "with-part": {
-    "bundle_cid": "bafybeietnx6ta5gmtgfvncqx74huainovvrjxim3bzfnbpzufhbtu5mvsy",
-    "component_sha256": "6f3f840410bfa62e0c1c7af08f71b46e4d6ea1351312a0ab1c86b44c87d88ef9"
+    "bundle_cid": "bafybeiatflm7mkct6gscjoxyqpmghkrh6lliin22n7k335xuib23cziq4m",
+    "component_sha256": "492dc3575ffd0f66d3b02afd1b905fdb6c62a71443ec26a43c21e4ac026b4475",
+    "source_sha256": "7e90877ed0aa3a85e0dce6f622a250af358231066971b027274dcc35976faf1b"
   }
 }

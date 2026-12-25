@@ -777,7 +777,8 @@ async function assertSignedOutShell(page, state) {
     () => document.URL === "about:blank" && document.head?.childNodes.length === 0
       && document.body?.childNodes.length === 0,
     null,
-    { timeout: 5_000 },
+    // A hidden frame is never drawn, and without this the look is made at a drawing only.
+    { timeout: 5_000, polling: 100 },
   );
 }
 

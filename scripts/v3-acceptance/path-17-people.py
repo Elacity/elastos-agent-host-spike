@@ -10,7 +10,7 @@ import re
 
 import people_app
 from app_interfaces import whole_interface
-from app_workers import workers
+from app_workers import lasting
 import v3home
 from people_app import IDENTITY, People, connected, in_browser, rows, words
 from two_homes import DIRECT, fixed_home, join_homes
@@ -160,10 +160,10 @@ def people(case):
     alice.enrol("Alice")
     bob.enrol("Bob")
     the_page_is_gone(alice)
-    before = set(workers(alice))
+    before = set(lasting(alice))
     app = People(alice)
     app.contacts()
-    running = set(workers(alice)) - before
+    running = set(lasting(alice)) - before
     assert len(running) == 1 and confined(running.pop()) is True, "People does not run in one confined worker of its own"
     nobody_was_asked(alice)
     another_app_gets_nothing(alice)

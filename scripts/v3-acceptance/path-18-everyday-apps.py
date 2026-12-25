@@ -14,7 +14,7 @@ import subprocess
 
 import people_app
 import v3home
-from app_workers import workers
+from app_workers import lasting
 from notes_app import NOTES_APP
 from two_homes import fixed_home, join_homes
 from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest, one_line
@@ -108,14 +108,14 @@ def share_and_stop(home, thing):
     text = app.read(f"{thing}: not shared")
     for word in ("internet", "network", "carrier", "did:"):
         assert word not in text.lower(), f"Sharing says {word!r}: {one_line(text)}"
-    found = workers(home)
+    found = lasting(home)
     assert len(found) == 1, f"Sharing runs in {len(found)} worker processes, not in one of its own"
     assert confined(next(iter(found))) is True, "the process that runs Sharing is not confined by the operating system"
     first = app.id
     app.press(f"Share: {thing}", f"{thing}: shared")
     # Opened once more it is the same running app, and it looks at the list again.
     app.open("mine")
-    assert app.id == first and len(workers(home)) == 1, "opening Sharing once more starts a second one"
+    assert app.id == first and len(lasting(home)) == 1, "opening Sharing once more starts a second one"
     app.read(f"{thing}: shared")
     home.stop()
     home.start()

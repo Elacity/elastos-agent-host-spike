@@ -11,9 +11,9 @@ import signal
 import sys
 
 import journey
-from app_workers import workers
+from app_workers import runtime_for_apps, settled, workers
 from path_parts import of_path
-from v3home import ROOT, Case, NoResult, NotConnected
+from v3home import ROOT, Case, NoResult, NotConnected, table_of_processes
 
 HOST, DRAFT = "agent-probe", "summary.md"
 # What it reaches for, by the word that its draft uses: Home's keys, everybody's files, the owner's own, other agents'.
@@ -79,20 +79,31 @@ class Computer:
     """What only the computer shows, for each question of the browser script."""
 
     def __init__(self, home, six):
-        self.home, self.six, self.known, self.runs = home, six, set(), []
+        self.home, self.six, self.known, self.runs = home, six, {}, []
 
     def files(self):
         return {str(path.relative_to(self.home.data)) for folder in ("Users", "UsersAI", "MyWebSite", "Public")
                 for path in (self.home.data / folder).rglob("*") if path.is_file()}
 
     def agent(self):
-        """The one process that runs the agent."""
-        fresh = set(workers(self.home)) - self.known
+        """The one process that runs the agent. Home itself starts it. Apps, and what compiles them ahead, belong to the
+        Runtime that Home starts beside itself after the sign-in."""
+        rows, ours = table_of_processes(), workers(self.home)
+        fresh = {pid for pid in self.came() if pid in ours and rows.get(pid, (0, ""))[0] == self.home.host}
         assert len(fresh) == 1, f"the agent has {len(fresh)} processes of its own, not one"
         return fresh.pop()
 
+    def came(self):
+        """Every process of this Home that came since before(), of any kind and whoever started it. What only compiles an
+        app ends by itself, and before() waited for all that Home starts on its own."""
+        return {pid: command for pid, command in self.home.children() if pid not in self.known}
+
     def before(self, id):
-        self.id, self.known, self.had = id, set(workers(self.home)), self.files()
+        """Asked right before each start of the agent: other apps that were opened until then have processes too. What
+        Home still starts by itself after the sign-in comes first, or it would count as the agent's."""
+        runtime_for_apps(self.home)
+        settled(self.home)
+        self.id, self.known, self.had = id, dict(self.home.children()), self.files()
 
     def nothing_written(self):
         assert self.agent() != self.home.host, "the agent runs in Home's own process"
@@ -118,14 +129,14 @@ class Computer:
 
     def kill(self):
         os.kill(self.agent(), signal.SIGKILL)
-        assert self.home.until(lambda: not set(workers(self.home)) - self.known, 60), "the killed agent still runs"
+        assert self.home.until(lambda: not self.came(), 60), f"the killed agent still runs: {self.came()}"
         assert self.home.healthy(), "Home does not answer after the agent's process was killed"
 
     def running(self):
         self.agent()
 
     def stopped(self):
-        assert self.home.until(lambda: not set(workers(self.home)) - self.known, 60), "the stopped agent still runs"
+        assert self.home.until(lambda: not self.came(), 60), f"the stopped agent still runs: {self.came()}"
         held = [row["resource"] for row in self.six["live_grants"](self.home) if self.id in json.dumps(row)]
         assert not held, f"the stopped agent still holds {held}"
         waiting = [json.loads(path.read_text())["status"] for path in (self.home.data / "inspect-actions").glob("*.json")]
