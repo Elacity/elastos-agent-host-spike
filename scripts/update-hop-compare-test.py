@@ -6711,6 +6711,10 @@ class PreviousReleaseInstallTests(unittest.TestCase):
             archive.parent.mkdir(exist_ok=True)
             subprocess.run(["bash", "-c", builder + 'create_capsule_tar "$@"', "bash", str(archive), str(stage), name], check=True)
             archives[name] = archive.read_bytes()
+            if name == "wallet-walletconnect":
+                # Release 2.0.2 packed one file of this app for its owner alone. An installed Home does not show that.
+                archives[name] = observer.cli_capsule_archive(stage / name, name, name + "/browser/app.js")[0]
+                self.assertNotEqual(archives[name], archive.read_bytes())
             release_path = name + ".tar.gz" if web else observer.CLI_LOCALHOST_METADATA
             signed = entry(archives[name], release_path, extract_path=name, install_path="capsules/" + name)
             for receipt, value in zip(observer.CLI_HOME_CACHE, (signed["cid"], signed["checksum"].removeprefix("sha256:"))):

@@ -2171,11 +2171,12 @@ def cli_previous_members(archive, prefix, destination):
     need(extracted, "previous release archive is empty")
 
 
-def cli_capsule_archive(folder, name):
+def cli_capsule_archive(folder, name, private=None):
     """A capsule archive as releases build it (publish-release.sh create_capsule_tar), from
     the files setup extracted, without setup's cache receipts. Returns each encoding a
     release may have used: the stored-deflate gzip of 2.0.0-rc.2 and later, then the host
-    deflate of earlier releases; the caller keeps the one the signed descriptor names."""
+    deflate of earlier releases; the caller keeps the one the signed descriptor names.
+    Setup keeps no mode of a file, so `private` names the one that a release packed for its owner alone."""
     def normalize(info):
         if Path(info.name).name in CLI_HOME_CACHE:
             return None
@@ -2183,6 +2184,8 @@ def cli_capsule_archive(folder, name):
         info.uname = info.gname = ""
         info.pax_headers = {}
         info.mode = 0o777 if info.issym() else (0o755 if info.isdir() or info.mode & 0o111 else 0o644)
+        if info.name == private:
+            info.mode = 0o600
         return info
     tar = io.BytesIO()
     with tarfile.open(fileobj=tar, mode="w", format=tarfile.PAX_FORMAT) as package:
@@ -2395,7 +2398,9 @@ def cli_install_previous_release(home_path, output, pin_path=None):
         installed, name = cli_path(data, selected["install_path"]), "artifacts/" + selected["release_path"]
         if not selected.get("extract_path"):
             return take(installed, name, selected["checksum"].removeprefix("sha256:"))
-        raw = next((candidate for candidate in cli_capsule_archive(installed, selected["extract_path"])
+        files = sorted(path.relative_to(installed).as_posix() for path in installed.rglob("*") if path.is_file())
+        raw = next((candidate for private in (None, *(selected["extract_path"] + "/" + file for file in files))
+                    for candidate in cli_capsule_archive(installed, selected["extract_path"], private)
                     if len(candidate) == selected["size"] and "sha256:" + hashlib.sha256(candidate).hexdigest() == selected["checksum"]), None)
         need(raw is not None, name + " differs from its signed hash")
         target = cli_path(output, name)
