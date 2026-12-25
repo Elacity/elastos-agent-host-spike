@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { keptByUpdates } from "./lib/update-hop-kept.mjs";
+import { BROWSER_MACHINES, keptByUpdates, NOT_OFFERED } from "./lib/update-hop-kept.mjs";
 
 const HOST = "api.coingecko.com";
 // The sentence that Home writes when its list does not name the address, read from the code that writes it.
@@ -12,8 +12,10 @@ const [, REFUSAL] = /fn refusal_text\([^)]*\) -> String \{\s*format!\(\s*"([^"]+
   readFileSync(new URL("../elastos/crates/elastos-server/src/carrier_www.rs", import.meta.url), "utf8"));
 const NOT_CONFIGURED = "wallet price source is not configured; use a typed oracle/provider source";
 
+const source = (path) => readFileSync(new URL("../elastos/crates/elastos-server/src/" + path, import.meta.url), "utf8");
+
 /** A Home: `lose` is what is gone from the first step after `before` on, or wrong from the start. */
-function home(lose = "") {
+function home(lose = "", hasBrowser = true) {
   const at = { version: 2, contact: null, prices: null, internet: null, connector: null, hosts: [], notice: false, messages: [], step: 0, waits: lose === "never finishes" ? 1e9 : 1 };
   const gone = (name) => lose === name && at.step > 0;
   const contacts = () => !at.contact || gone("contact") ? [] : [{ contact_id: gone("contact changed") || at.version === 3 && lose === "contact changed later" ? "two" : "one",
@@ -69,7 +71,15 @@ function home(lose = "") {
     return Array.isArray(said) ? { status: said[0], body: said[1] } : { status: 200, body: said };
   };
   // An app that Home draws itself has no token, and Home's own page asks for what is on its screen.
-  const launch = async (app) => app === "people" && at.version === 3 && lose !== "still a page" ? { opening: "people-7" } : app;
+  const launch = async (app) => {
+    assert(app !== "browser" || hasBrowser, "the journey opened Browser where Home has none");
+    return app === "people" && at.version === 3 && lose !== "still a page" ? { opening: "people-7" } : app;
+  };
+  launch.refused = async (app) => {
+    assert.equal(app, "browser");
+    return hasBrowser || gone("the answer about Browser") ? { status: 200, opened: true }
+      : lose === "another refusal" ? { status: 502 } : { status: 404, error: NOT_OFFERED };
+  };
   launch.home = async (path) => {
     assert.equal(at.version, 3);
     const said = { "/api/apps/home/summary": { people: { contacts: contacts() } },
@@ -82,12 +92,12 @@ function home(lose = "") {
   return { at, launch, request, page: { evaluate: async (_, { operation }) => "proof:" + operation } };
 }
 
-async function journey(lose = "") {
+async function journey(lose = "", machine = "linux-arm64") {
   const folder = mkdtempSync(join(tmpdir(), "update-hop-kept-"));
   try {
     writeFileSync(join(folder, "person.json"), JSON.stringify({ name: "Friend", profile_id: "did:key:zfriend" }));
-    const { at, launch, request, page } = home(lose);
-    const kept = keptByUpdates({ page, folder, request, patience: lose === "never finishes" || /^contact|screen$/.test(lose) ? 0 : 1 });
+    const { at, launch, request, page } = home(lose, BROWSER_MACHINES.includes(machine));
+    const kept = keptByUpdates({ page, folder, request, machine, patience: lose === "never finishes" || /^contact|screen$/.test(lose) ? 0 : 1 });
     const rows = [await kept.check("before", launch)];
     at.step += 1;
     rows.push(await kept.check("rollback", launch));
@@ -132,5 +142,31 @@ for (const [lose, said] of Object.entries({
 })) {
   test(`a Home with this fault is named: ${lose}`, async () => {
     await assert.rejects(journey(lose), said);
+  });
+}
+
+test("the machines with Browser, and Home's answer on the others, are the ones that Home names", () => {
+  const [, named] = /fn browser_available\(platform: &str\) -> bool \{\s*matches!\(platform, ([^)]+)\)/.exec(source("setup/browser_config.rs"));
+  assert.deepEqual(named.split("|").map((name) => JSON.parse(name)).sort(), [...BROWSER_MACHINES].sort());
+  assert(source("api/gateway_home_runtime.rs").includes(`"error": "${NOT_OFFERED}"`));
+});
+
+test("where Home has no Browser it says so at each step, and the other answers are compared", async () => {
+  const { at, rows } = await journey("", "linux-x64");
+  for (const row of rows) assert.deepEqual(row, { ...rows[0], app_yes_works: true, app_no_refuses: true, browser_offered: false });
+  assert.deepEqual([at.prices, at.connector, at.internet, at.hosts], ["yes", "refused", null, [HOST]]);
+  assert.equal((await journey()).rows[0].browser_offered, true);
+});
+
+for (const [lose, said] of Object.entries({
+  "another refusal": /^Error: Home did not say at before that it has no Browser on this machine, seen \{"status":502\}$/,
+  "the answer about Browser": /^Error: Home did not say at rollback that it has no Browser on this machine/,
+  prices: /^Error: Home lost the person's yes to prices for Wallet at rollback/,
+  address: /^Error: Home lost the person's yes to prices for Wallet at undo/,
+  no: /^Error: Home lost the person's no to Wallet's connection at rollback/,
+  "asked again": /^Error: Home asks the person again at rollback/,
+})) {
+  test(`a Home without Browser and with this fault is named: ${lose}`, async () => {
+    await assert.rejects(journey(lose, "linux-x64"), said);
   });
 }

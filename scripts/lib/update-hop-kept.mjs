@@ -14,7 +14,12 @@ const PRICES_NOT_ALLOWED = /price source is not configured|price HTTP source is 
 const WEB_LIST_REFUSES = `This Home does not allow web access to ${PRICES_HOST}. A Home owner can allow it in System > Models > Web access.`;
 // Browser's answer while the update can still go back by itself (gateway_browser.rs).
 const UPDATE_FINISHES = "browser_update_finishing";
-const REQUESTS = ["browser_internet_request", "walletconnect_internet_request", "external_http_request"];
+const BROWSER_REQUEST = "browser_internet_request";
+const REQUESTS = [BROWSER_REQUEST, "walletconnect_internet_request", "external_http_request"];
+// The machines on which Home has Browser, in both releases (browser_available in setup/browser_config.rs). On Intel
+// Linux the package is there and Home refuses to open it, always with this answer.
+export const BROWSER_MACHINES = ["darwin-arm64", "linux-arm64"];
+export const NOT_OFFERED = "Home target not found";
 
 const rows = (value) => Array.isArray(value) ? value.flatMap(rows)
   : value && typeof value === "object" ? [value, ...Object.values(value).flatMap(rows)] : [];
@@ -44,10 +49,11 @@ function stepUp(page, token, operation, request) {
 /**
  * `folder` holds what the contact's own Home writes (update-hop-contact.mjs). `launch(app)` answers the token of a
  * freshly opened app, or {opening} for one that Home draws itself, and `launch.home(path)` asks what Home's own page
- * asks. `request(path, token, body)` asks an app's route and answers {status, body}. A test without a real Home has no
- * `patience`.
+ * asks. `launch.refused(app)` answers {status, error} of an app that Home does not open. `request(path, token, body)`
+ * asks an app's route and answers {status, body}. A test without a real Home has no `patience`.
  */
-export function keptByUpdates({ page, folder, request, patience = 1 }) {
+export function keptByUpdates({ page, folder, request, patience = 1, machine = `${process.platform}-${process.arch}` }) {
+  const hasBrowser = BROWSER_MACHINES.includes(machine);
   const contact = JSON.parse(readFileSync(join(folder, "person.json"), "utf8"));
   let conversation, contactSha, internetAnswer, internetGrant, renewed = false, listed = false;
   const need = (condition, message, seen) => {
@@ -125,19 +131,24 @@ export function keptByUpdates({ page, folder, request, patience = 1 }) {
     return { status, off: status === 403 && body?.error === "walletconnect_internet_off" };
   };
 
-  // The published release's apps ask, and the person answers in Inbox: Browser may use the internet, Wallet may
-  // fetch prices, and Wallet's connection to other wallets may not use the internet.
+  // The published release's apps ask, and the person answers in Inbox: Browser may use the internet (where Home has
+  // Browser), Wallet may fetch prices, and Wallet's connection to other wallets may not use the internet.
   async function decide(apps) {
     need((await prices(apps.wallet)).allowed === false, "Wallet already fetched prices that nobody allowed");
-    const website = await openWebsite(apps.browser);
-    need(website.refused, "Browser already opened websites that nobody allowed", website);
+    if (hasBrowser) {
+      const website = await openWebsite(apps.browser);
+      need(website.refused, "Browser already opened websites that nobody allowed", website);
+    }
     const wanted = await request("wallet-walletconnect/internet", apps.connector, { action: "request" });
     need(wanted.status === 200 && wanted.body.status === "requested", "Wallet could not ask for its connection", { status: wanted.status });
     const kinds = (await inboxOf(apps.inbox)).map((entry) => entry.kind).filter((kind) => REQUESTS.includes(kind)).sort();
-    need(kinds.join() === [...REQUESTS].sort().join(), "Inbox does not show the three requests of the apps", kinds);
-    const { body: internet } = await request("browser/internet", apps.browser);
-    const proof = await stepUp(page, apps.inbox, "browser.internet.grant", internet.request);
-    await answer(apps.inbox, `browser-internet-allow:${internet.request.request_id}`, proof);
+    const expected = REQUESTS.filter((kind) => hasBrowser || kind !== BROWSER_REQUEST);
+    need(kinds.join() === expected.sort().join(), "Inbox does not show each request of the apps once", kinds);
+    if (hasBrowser) {
+      const { body: internet } = await request("browser/internet", apps.browser);
+      const proof = await stepUp(page, apps.inbox, "browser.internet.grant", internet.request);
+      await answer(apps.inbox, `browser-internet-allow:${internet.request.request_id}`, proof);
+    }
     await answer(apps.inbox, "wallet-price-http-approve:coingecko");
     await answer(apps.inbox, `walletconnect-internet-deny:${wanted.body.request.id}`);
   }
@@ -161,21 +172,15 @@ export function keptByUpdates({ page, folder, request, patience = 1 }) {
     listed = true;
   }
 
-  async function checkPermissions(name, launch, initial) {
-    const apps = { inbox: await launch("inbox"), browser: await launch("browser"), wallet: await launch("wallet"),
-      connector: await launch("wallet-walletconnect") };
-    const published = PUBLISHED.includes(name);
-    if (initial) await decide(apps);
-    if (!published && !listed) await allowAddress(apps);
-
+  async function checkBrowser(name, browser, published) {
     // 3.0 reads the permission that 2.0.2 saved and renews it once, when the update can no longer go back by itself
     // (saved_permission.rs). Until then Browser says that it waits for the update. It must not wait for long, the answer
     // must stay the one that the person gave, and only the first step on 3.0 may show another number of the permission.
     const website = await until(async () => {
-      const said = await openWebsite(apps.browser);
+      const said = await openWebsite(browser);
       return (published || said.code !== UPDATE_FINISHES) && said;
     }, `Browser still waited for the update at ${name}`, 60 * patience);
-    const internet = (await request("browser/internet", apps.browser)).body;
+    const internet = (await request("browser/internet", browser)).body;
     const answered = JSON.stringify([internet?.request_id, internet?.request?.issued_at]);
     internetAnswer ??= answered;
     internetGrant ??= internet?.request?.grant_id;
@@ -184,6 +189,19 @@ export function keptByUpdates({ page, folder, request, patience = 1 }) {
       `Home lost the person's yes to the internet for Browser at ${name}`, { status: internet?.status, website });
     need(internet.request_id && internet.request.issued_at > 0 && answered === internetAnswer,
       `Home shows another yes for Browser than the person gave at ${name}`);
+  }
+
+  async function checkPermissions(name, launch, initial) {
+    const apps = { inbox: await launch("inbox"), wallet: await launch("wallet"), connector: await launch("wallet-walletconnect") };
+    if (hasBrowser) apps.browser = await launch("browser");
+    else {
+      const seen = await launch.refused("browser");
+      need(seen.status === 404 && seen.error === NOT_OFFERED, `Home did not say at ${name} that it has no Browser on this machine`, seen);
+    }
+    const published = PUBLISHED.includes(name);
+    if (initial) await decide(apps);
+    if (!published && !listed) await allowAddress(apps);
+    if (hasBrowser) await checkBrowser(name, apps.browser, published);
     const fetched = await prices(apps.wallet);
     need(fetched.allowed && fetched.listed, `Home lost the person's yes to prices for Wallet at ${name}`, fetched);
     const connector = (await request("wallet-walletconnect/internet", apps.connector)).body;
@@ -206,7 +224,7 @@ export function keptByUpdates({ page, folder, request, patience = 1 }) {
       const initial = name === "before";
       const contact_sha256 = await checkContact(name, launch, initial);
       await checkPermissions(name, launch, initial);
-      return { contact_sha256, app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true };
+      return { contact_sha256, app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true, browser_offered: hasBrowser };
     },
 
     // A message to the contact, whose Home still has the published release, and that person's answer.

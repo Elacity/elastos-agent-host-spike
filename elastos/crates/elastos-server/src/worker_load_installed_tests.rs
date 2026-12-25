@@ -884,13 +884,14 @@ async fn an_app_too_large_with_its_parts_is_not_installed() {
     let data = home.path().canonicalize().unwrap();
     let key = SigningKey::from_bytes(&[0x72; 32]);
     crate::bundle_start_tests::write_approved_publishers_config(&data, &[&key]);
-    let calls = "i32.const 0 call_indirect (param i32) (result i32) ".repeat(400);
-    let one = format!("(func (param i32) (result i32) local.get 0 {calls})");
-    for (functions, opens) in [(20, true), (500, false)] {
+    // The app alone takes most of the limit, and `wide_guest` says why a slow
+    // computer makes it in time. Its parts are data, which needs no compiling.
+    let wide = wide_guest(4);
+    for (bytes, opens) in [(1, true), (1_900_000, false)] {
         let part = |mark: &str| {
-            let wide = one.repeat(functions);
+            let data = "x".repeat(bytes);
             wat::parse_str(format!(
-                r#"(module (table 1 funcref) {wide} (memory (export "memory") 1)
+                r#"(module (memory (export "memory") 32) (data (i32.const 0) "{data}")
                     (func (export "alloc") (param i32) (result i32) i32.const 16)
                     (func (export "run") (param i32 i32) (result i64) i64.const 0)
                     (@custom "marker" "{mark}"))"#
@@ -898,13 +899,8 @@ async fn an_app_too_large_with_its_parts_is_not_installed() {
             .unwrap()
         };
         let (a, b) = (part("a"), part("b"));
-        let app = recorded(
-            parked_guest(),
-            "parts-app",
-            &[("one", &a), ("two", &b)],
-            &key,
-        );
-        let folder = home.path().join(format!("offer-{functions}"));
+        let app = recorded(wide.clone(), "parts-app", &[("one", &a), ("two", &b)], &key);
+        let folder = home.path().join(format!("offer-{bytes}"));
         fs::create_dir_all(folder.join("modules")).unwrap();
         let manifest = crate::bundle_start_tests::v2_manifest("parts-app", Value::Null);
         fs::write(folder.join("capsule.json"), manifest).unwrap();

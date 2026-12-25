@@ -4108,15 +4108,18 @@ def cli_passphrase_undo_refusal(installed, version):
 
 # What the person answered the apps on the published release (update-hop-kept.mjs).
 CLI_APP_ANSWERS = ("app_yes_works", "app_no_refuses", "apps_ask_nothing_again")
+# Where Home has Browser (browser_available in setup/browser_config.rs). There Browser's yes is one of these answers;
+# elsewhere the journey demands that Home refuses to open Browser.
+CLI_BROWSER_MACHINES = ("darwin-arm64", "linux-arm64")
 
 
 def cli_check_data_row(name, row):
     flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS}
-    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "wallet_account_sha256", "messages_sha256", "contact_sha256", "theme", "revision"}
+    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "wallet_account_sha256", "messages_sha256", "contact_sha256", "theme", "revision", "browser_offered"}
          and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
          and CLI_SHA256.test(row["wallet_account_sha256"]) and CLI_SHA256.test(row["messages_sha256"]) and CLI_SHA256.test(row["contact_sha256"])
          and row["theme"] == ("light" if name == "undo" else "auto")
-         and type(row["revision"]) is int and row["revision"] > 0,
+         and type(row["revision"]) is int and row["revision"] > 0 and type(row["browser_offered"]) is bool,
          "Home user data changed at " + name)
 
 
@@ -5885,7 +5888,8 @@ def cli_good_result(result, target, next_version):
     system = home["system"]
     revision = cli_rule("a saved revision", lambda value: value > 0, int)
     data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS), True),
-                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "wallet_account_sha256": CLI_SHA256, "messages_sha256": CLI_SHA256, "contact_sha256": CLI_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision}
+                   "localhost_file_sha256": CLI_DOCUMENT_SHA256, "wallet_account_sha256": CLI_SHA256, "messages_sha256": CLI_SHA256, "contact_sha256": CLI_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision,
+                   "browser_offered": cli_component_platform(result["platform"]) in CLI_BROWSER_MACHINES}
             for name in ("before", "rollback", "cutover", "next", "undo")}
     later = {"theme": "light", "revision": cli_rule("a later revision", lambda value: value > home["user_data_zero_loss"]["before"]["revision"], int)}
     older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}

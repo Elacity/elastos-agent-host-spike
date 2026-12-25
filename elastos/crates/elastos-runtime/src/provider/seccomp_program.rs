@@ -37,7 +37,8 @@ const NUMBERS: &str = concat!(
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
-    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212",
+    // `restart_syscall` goes on with a timed wait after a stop. See `ENGINE_ONLY`.
+    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 restart_syscall:219:128",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -619,6 +620,8 @@ mod tests {
                 assert_eq!(interpret(&code, number(name, arch).unwrap(), [1, 1, 0, 0, 0, 0], audit), DENY, "{name}");
             }
             assert!(code.len() <= 256, "{arch:?}: {}", code.len());
+            let restart = match arch { AuditArch::X86_64 => 219, AuditArch::Aarch64 => 128 };
+            assert_eq!(interpret(&code, restart, [0;6], audit), ALLOW, "a stopped wait goes on");
             let sendmsg = match arch { AuditArch::X86_64 => 46, AuditArch::Aarch64 => 211 };
             assert_eq!(interpret(&code, sendmsg, [0;6], audit), DENY);
             for name in ["accept", "accept4", "shutdown"] {

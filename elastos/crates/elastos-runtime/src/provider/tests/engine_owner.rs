@@ -758,6 +758,56 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
     std::env::set_current_dir(previous).unwrap();
 }
 
+/// A stop does not end an engine that waits with a time limit: the wait goes on.
+/// Refused, it ends at once with EACCES, and glibc ends the engine for that.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_engine_goes_on_with_its_timed_wait() {
+    async fn until(what: &str, seen: impl Fn() -> bool) {
+        let limit = Instant::now() + FIXTURE_READY;
+        while !seen() {
+            assert!(Instant::now() < limit, "{what}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, (pid, birth)) = owner.ensure("slot-a").await.unwrap();
+    // The number of the system call that the engine's one thread sits in.
+    let sits_in = |call: libc::c_long| {
+        let seen = fs::read_to_string(format!("/proc/{pid}/syscall")).unwrap();
+        seen.split_whitespace().next() == Some(call.to_string().as_str())
+    };
+    let signal = |signal| assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    stream
+        .write_all(b"POST /timed-wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
+    until("the engine did not wait", || sits_in(libc::SYS_futex)).await;
+    signal(libc::SIGSTOP);
+    until("the engine did not stop", || {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit(')')
+            .next()
+            .unwrap()
+            .trim_start()
+            .starts_with('T')
+    })
+    .await;
+    signal(libc::SIGCONT);
+    // Only a wait that the stop met goes on as this call.
+    let mut reply = Vec::new();
+    tokio::select! {
+        _ = stream.read_to_end(&mut reply) => {
+            panic!("the stop ended the wait: {}", String::from_utf8_lossy(&reply))
+        }
+        () = until("the wait did not go on", || sits_in(libc::SYS_restart_syscall)) => {}
+    }
+    assert_eq!(local_model_broker::process_birth(pid), Some(birth));
+    owner.release(None).await.unwrap();
+}
+
 // Start through the same engine fence as the owner, retaining stdout before
 // child::start consumes the spec. No output drainer competes with the witness.
 #[cfg(target_os = "linux")]

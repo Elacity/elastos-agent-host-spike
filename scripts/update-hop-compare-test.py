@@ -3993,7 +3993,8 @@ class CliFixtureTests(unittest.TestCase):
         flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "guests_allowed": True, "sentinels_match": True,
                  "app_yes_works": True, "app_no_refuses": True, "apps_ask_nothing_again": True}
         document = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
-        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "messages_sha256": self.MESSAGES, "contact_sha256": self.CONTACT, "theme": "auto", "revision": 1} for name in ("before", "rollback", "cutover", "next", "undo")}
+        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "messages_sha256": self.MESSAGES, "contact_sha256": self.CONTACT, "theme": "auto", "revision": 1,
+                       "browser_offered": observer.cli_component_platform(platform) in observer.CLI_BROWSER_MACHINES} for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
         crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
@@ -4941,7 +4942,7 @@ echo '{"ready":true}'
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
         for stage in ("before", "rollback", "cutover", "next", "undo"):
             for field in proof[stage]:
-                value = {"theme": "dark", "revision": 3, "localhost_file_sha256": "b" * 64}.get(field, False)
+                value = {"theme": "dark", "revision": 3, "localhost_file_sha256": "b" * 64, "browser_offered": True}.get(field, False)
                 with patch.dict(proof[stage], {field: value}):
                     refused((stage, field))
 
@@ -5151,11 +5152,12 @@ const openDesktopAppWindow = async (_, target) => {
   return {evaluate: (fn, args) => fn(args)};
 };
 // update-hop-kept.test.mjs tests this for real; here only that every step asks it, with an app that Home opened.
+const NOT_OFFERED = "Home target not found";
 const keptByUpdates = ({folder, request}) => ({
   check: async (name, launch) => {
     check.deepEqual([folder, request, locked, await launch("people")], ["contact", appRequest, false, "chat"]);
     if (corrupt === "contact_lost" && rows.before) throw new Error(`Home lost the contact at ${name}`);
-    return {contact_sha256: "c".repeat(64), app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true};
+    return {contact_sha256: "c".repeat(64), app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true, browser_offered: false};
   },
   message: async launch => { check.equal(await launch("chat-room"), "chat"); return {delivered: true, answered: true}; },
 });
@@ -5540,6 +5542,8 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
                   "closed Home's refusal says something else": lambda value: home(value)["undo"]["refused_closed_home"].update(boundary="busy"),
                   "another wallet account after the update": lambda value: home(value)["user_data_zero_loss"]["next"].update(
                       wallet_account_sha256="c" * 64),
+                  "Browser's answers of another machine": lambda value: [row.update(browser_offered=not row["browser_offered"])
+                      for row in home(value)["user_data_zero_loss"].values() if isinstance(row, dict)],
                   "pre-records rollback skipped": lambda value: home(value)["undo"].pop("refused_pre_records"),
                   "pre-records rollback applied": lambda value: home(value)["undo"]["refused_pre_records"].update(exit=0),
                   "pre-records rollback timed out": lambda value: home(value)["undo"]["refused_pre_records"].update(timed_out=True),

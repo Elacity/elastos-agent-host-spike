@@ -28,7 +28,7 @@ import { censusBrowserViewerReload, diagnoseBrowserViewerReload, readBrowserView
 import { runBrowserOperatorJourney } from "./lib/browser-journey-operator.mjs";
 import { qualificationOptions, createQualificationHarness, createQualificationCancellation, qualificationInteraction } from "./lib/browser-qualification-observer.mjs";
 import { readSystemUpdateState } from "./lib/system-update-observer.mjs";
-import { keptByUpdates } from "./lib/update-hop-kept.mjs";
+import { keptByUpdates, NOT_OFFERED } from "./lib/update-hop-kept.mjs";
 import { launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 import { cleanupVirtualPasskey, shouldRetainVirtualAuthProfile, retainedFirstOwnerProfileMessage,
@@ -4722,13 +4722,17 @@ async function checkSystemUpdate(page, passkey) {
     guests_allowed = (await systemGuests(token)).allowed === true;
     assert(guests_allowed, `Home lost the owner's permission for guests at ${name}`);
   };
+  const launchApp = (token, target) => browserApi(page, token, "/api/apps/home/launch",
+    { method: "POST", body: { target, query: { home_origin: new URL(HOME_URL).origin } } });
+  // Home's own codes may be told. Its sentences may name the person's folders, but for the one that is always the same.
+  const launchSaid = ({ status, body }) => "seen " + JSON.stringify({ status, code: body?.code,
+    error: body?.error === NOT_OFFERED ? NOT_OFFERED : undefined });
   // What the person wrote in Chat's own room on this Home. It needs no other Home. The room has lines of its own too.
   const sentMessages = [];
   const checkMessages = async (name, token, write) => {
-    const launched = await browserApi(page, token, "/api/apps/home/launch",
-      { method: "POST", body: { target: "chat-room", query: { home_origin: new URL(HOME_URL).origin } } });
+    const launched = await launchApp(token, "chat-room");
     const chat = launched.ok && launchTokenFromRoute(launched.body?.route || "");
-    assert(chat, `Home did not open Chat at ${name}`, { status: launched.status });
+    assert(chat, `Home did not open Chat at ${name}, ${launchSaid(launched)}`);
     const ask = (path, body) => appRequest("chat-room/" + path, chat, body);
     assert((await ask("session/start", {})).status === 200, `Chat did not open its room at ${name}`);
     for (const text of write ? ["First message before the update.", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d."] : []) {
@@ -4746,14 +4750,19 @@ async function checkSystemUpdate(page, passkey) {
   // The person's contact, and what the person allowed and refused the apps.
   const kept = keptByUpdates({ page, folder: process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT || "", request: appRequest });
   const launcher = (name, token) => Object.assign(async (target) => {
-    const launched = await browserApi(page, token, "/api/apps/home/launch",
-      { method: "POST", body: { target, query: { home_origin: new URL(HOME_URL).origin } } });
+    const launched = await launchApp(token, target);
     const { attach_kind, opening, route } = launched.body || {};
     // An app that Home draws itself has no page and no token. Home's page asks for its screen by this opening.
     const app = launched.ok && (attach_kind === "component" && opening ? { opening } : launchTokenFromRoute(route || ""));
-    assert(app, `Home did not open ${target} at ${name}`, { status: launched.status, code: launched.body?.code });
+    assert(app, `Home did not open ${target} at ${name}, ${launchSaid(launched)}`);
     return app;
-  }, { home: (path) => browserApi(page, token, path) });
+  }, {
+    home: (path) => browserApi(page, token, path),
+    refused: async (target) => {
+      const { status, body } = await launchApp(token, target);
+      return { status, error: body?.error === NOT_OFFERED ? NOT_OFFERED : undefined, opened: Boolean(body?.route || body?.opening) };
+    },
+  });
   const checkData = async (name, token) => {
     const initial = name === "before";
     if (passphraseSet) wasLocked(name);
