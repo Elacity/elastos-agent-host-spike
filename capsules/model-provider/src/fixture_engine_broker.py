@@ -24,6 +24,15 @@ if sys.platform.startswith('linux'):
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
 lock = threading.RLock()
 child = None
+# While this file is there, an engine that ignores TERM ends by itself: a test
+# looks at its run between the two.
+hold = model.rsplit('.', 1)[0] + '.hold'
+parent = os.getppid()
+ending = False
+
+
+def held():
+    return not ending and os.getppid() == parent and os.path.exists(hold)
 
 
 def stop():
@@ -39,6 +48,8 @@ def stop():
                 child.wait(timeout=.25)
             except subprocess.TimeoutExpired:
                 pass
+            while held() and child.poll() is None:
+                time.sleep(.01)
             try:
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -58,6 +69,8 @@ def stop():
 
 
 def shutdown(_signal, _frame):
+    global ending
+    ending = True
     stop()
     os._exit(0)
 

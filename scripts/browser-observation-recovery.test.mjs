@@ -364,3 +364,9 @@ for (const kind of ["display_status", "malformed_response", "timeout", "no_first
  assert.equal(result.state,"pending");assert.equal(h.failures.length,1);
  assert.equal(h.messages.at(-1),"This page stopped working. Close this Browser window, then open Browser again.");
 });
+
+test("a viewer on another computer reads where Browser shows websites", async()=>{
+ const h=harness();await h.state.failRuntimeOwnedPage("viewer_elsewhere","fixture failure");
+ assert.equal(h.failures.length,1);
+ assert.equal(h.messages.at(-1),"Browser shows websites only on the computer that runs Home. On that computer, close this Browser window, then open Browser again.");
+});

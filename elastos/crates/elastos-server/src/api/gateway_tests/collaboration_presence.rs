@@ -836,14 +836,27 @@ async fn only_the_persons_inbox_or_system_answer_mints_a_presence_grant() {
         "requested"
     );
     assert_eq!(grants(), 0);
-    // The request reaches Home promptly and counts in its badge.
+    // The request reaches Home promptly. Home asks it in Community, so it is no
+    // news in Inbox and no number in the badge.
     assert!(home_inbox_changed(&app, &authority.home_token, &mut home_cursor).await);
     let home = home_summary_notifications(&app, &authority.home_token).await;
+    let requests = home_entries_of_kind(&home, "community_presence_request");
+    assert_eq!(requests.len(), 1, "{home}");
+    assert_eq!(requests[0]["asked_in"], CHAT_ROOM_CAPSULE_ID, "{home}");
+    // Home opens Inbox by this name when the question cannot stand in Community.
+    let name = format!("{}", requests[0]["id"]);
+    assert_eq!(name, "\"community-presence:permission\"", "{home}");
+    assert!(
+        include_str!("../../../../../../capsules/home-gui/browser/shell-window-question.js")
+            .contains(&name)
+    );
     assert_eq!(
-        home_entries_of_kind(&home, "community_presence_request").len(),
-        1,
+        requests[0]["request_binding"],
+        json!({ "name": "Alice" }),
         "{home}"
     );
+    assert_eq!(home["unread_count"], 0, "{home}");
+    assert_eq!(home["attention_count"], 0, "{home}");
 
     let summary = app
         .clone()

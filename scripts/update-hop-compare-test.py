@@ -1679,7 +1679,7 @@ class CliFixtureTests(unittest.TestCase):
             elif fault == "oversized member":
                 member = observer.tarfile.TarInfo("localhost-provider/oversized")
                 member.size, member.mode = 16 * 1024**2 + 1, 0o644
-                archive.addfile(member)
+                archive.addfile(member, io.BytesIO(bytes(member.size)))  # whole, so only its size is wrong
         path = self.root / observer.CLI_LOCALHOST_METADATA
         path.write_bytes(b"invalid archive bytes" if fault == "invalid tar" else output.getvalue())
         path.chmod(0o600)
@@ -2573,7 +2573,7 @@ class CliFixtureTests(unittest.TestCase):
         browser = SimpleNamespace(poll=browser_poll)
         crashes = unittest.mock.Mock()
         def spawn(*args):
-            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "data-cutover",
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "data-cutover", "looked-cutover", "looked-next",
                          "updater-offer", "updater-from-before",
                          "refused", "installer-required", "tampered-offer", "installer-offer",
                          "next-offer", "next-updated"):
@@ -3218,6 +3218,9 @@ class CliFixtureTests(unittest.TestCase):
     def test_local_generator_binds_reference_and_keeps_key_support_and_signature_gates(self):
         self.assert_generated_signed_fixture("local-rehearsal:" + "a" * 40 + ":UP-03-test")
 
+    def test_a_handed_on_bundle_cid_is_used_and_cargo_is_not_asked(self):
+        self.assert_generated_signed_fixture(ready_helper=True)
+
     def test_generator_preserves_qualified_localhost_metadata_archive_and_complete_setup_closure(self):
         self.assert_generated_signed_fixture(metadata=True)
 
@@ -3282,7 +3285,8 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "unsigned rollback" if fault == "signed head" else "target version"):
                 observer.cli_admit(config)
 
-    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, target_version=None):
+    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, target_version=None,
+                                        ready_helper=False):
         spec = importlib.util.spec_from_file_location("fixture_records_test", Path(__file__).with_name("release-fixture-records.py"))
         records_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(records_module)
@@ -3290,6 +3294,12 @@ class CliFixtureTests(unittest.TestCase):
         helper.write_text("#!/bin/sh\nprintf '%s\\n' '" + ("b" + base64.b32encode(b"\x01\x55\x12\x20" + hashlib.sha256(b"folder").digest()).decode().lower().rstrip("=")) + "'\n")
         helper.chmod(0o700)
         records_module.bundle_helper = lambda: helper
+        if ready_helper:  # as on a machine that only tries programs: no crates, so Cargo builds nothing there
+            records_module.bundle_helper = lambda: self.fail("Cargo was asked for a program that was handed on")
+            stage = patch.object(records_module, "stage_bundle_helper", side_effect=lambda source: Path(shutil.copy2(source, self.root / "staged")))
+            staged = stage.start()
+            self.addCleanup(stage.stop)
+            self.addCleanup(lambda: staged.assert_called_once_with(helper))
         context = patch.object(observer, "fixture_records_module", return_value=records_module, create=True)
         context.start()
         self.addCleanup(context.stop)
@@ -3378,7 +3388,8 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertFalse((generated / "generator").exists())
                 return
             receipt = observer.cli_generate_hop(generated, native, next_runtime, system_runtime, build_receipt, support, previous,
-                                                local_rehearsal, metadata_path, target_version=target_version)
+                                                local_rehearsal, metadata_path, target_version=target_version,
+                                                **({"bundle_cid": helper} if ready_helper else {}))
         self.assertEqual(receipt["proof_scope"], "local-rehearsal" if local_rehearsal is not None else "ci-rehearsal")
         if local_rehearsal is not None:
             self.assertEqual(receipt["reference"], local_rehearsal)
@@ -4019,8 +4030,10 @@ class CliFixtureTests(unittest.TestCase):
                                           [3, "Owner", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d.", 1700000000]],
                                          ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     CONTACT = "c" * 64  # update-hop-kept.test.mjs has the contact and the apps; the page test has a stand-in for them.
+    # update-hop-made.test.mjs has what the person made; the page test has a stand-in for it.
+    MADE = {name + "_sha256": str(at) * 64 for at, name in enumerate(("talk", "published", "large_file", "photo", "linked_wallet"))}
     WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
-
+    # The one chat that the page test saves: its id, its title, and who said what.
     def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
                    rehearsal=False):
         """A good result with every record a run writes, spelled out here and not taken
@@ -4095,9 +4108,9 @@ class CliFixtureTests(unittest.TestCase):
         gone = [{"pid": 77, "reason": "gone, zombie or not owned"}]
         command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
         flags = {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True, "root_encrypted": True, "guests_allowed": True, "sentinels_match": True,
-                 "app_yes_works": True, "app_no_refuses": True, "apps_ask_nothing_again": True}
+                 "app_yes_works": True, "app_no_refuses": True, "apps_ask_nothing_again": True, "linked_wallet_signs_in": True}
         document = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
-        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "messages_sha256": self.MESSAGES, "contact_sha256": self.CONTACT, "theme": "auto", "revision": 1,
+        data = {name: {**flags, "localhost_file_sha256": document, "wallet_account_sha256": self.WALLET_ACCOUNT, "messages_sha256": self.MESSAGES, "contact_sha256": self.CONTACT, "theme": "auto", "revision": 1, **self.MADE,
                        "browser_offered": observer.cli_component_platform(platform) in observer.CLI_BROWSER_MACHINES} for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
@@ -4128,7 +4141,8 @@ class CliFixtureTests(unittest.TestCase):
             "desktop_opener": {"suppressed": True, "sha256": "8" * 64, "manual_ux": "requires operator acceptance"},
             "cleanup": {"controller_exit": 0, "reaped": True, "groups_absent": True, "ports_released": True, "locks_released": True,
                         "coordinates_removed": True, "data_preserved": True},
-            "contact_message": {"delivered": True, "answered": True}, "user_data_zero_loss": data, "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
+            "contact_message": {"delivered": True, "answered": True, "document_received": True},
+            "seen_by_person": {step: {"desk": True, "phone": True} for step in ("offer", "done", "photo", "screens")}, "user_data_zero_loss": data, "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
             "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new, "elapsed_ms": 1000,
                                      "authenticated_health": True, "preserved": True, "v3_paths": v3_data},
             "v3_migration": {
@@ -4146,13 +4160,13 @@ class CliFixtureTests(unittest.TestCase):
                     "up-to-date": stage(pinned, status="Home is up to date."), "new-offer": stage(pinned, new, "Fixture new"),
                     "retry-offer": stage(pinned, new, "Fixture new", "The previous Runtime is ready. Check the update and approve it again."),
                     "updated": stage(new, status=f"Updated to {new}. Reload Home to finish."),
-                    "updater-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
+                    "updater-offer": stage(new, following, "Fixture tampered-binary"),
                     "updater-from-before": stage(new, following, "Fixture tampered-binary", "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.", True),
-                    "tampered-offer": stage(new, following, "Fixture tampered-binary", f"Updated to {new}. Reload Home to finish."),
+                    "tampered-offer": stage(new, following, "Fixture tampered-binary"),
                     "refused": stage(new, following, "Fixture tampered-binary", mismatch, True),
-                    "installer-offer": stage(new, following, "Fixture unknown-kind", mismatch, True),
+                    "installer-offer": stage(new, following, "Fixture unknown-kind", same=True),
                     "installer-required": stage(new, following, "Fixture unknown-kind", installer, True),
-                    "next-offer": stage(new, following, "Fixture next", installer, True),
+                    "next-offer": stage(new, following, "Fixture next", same=True),
                     "next-updated": stage(following, status=f"Updated to {following}. Reload Home to finish."),
                     "post-update-item": {"theme": "light", "revision": 2}}},
             "undo": {
@@ -5119,7 +5133,10 @@ echo '{"ready":true}'
         # The smoke helper keeps details on the error. Node 26 appends extra arguments to the message.
         smoke_assert, = re.findall(r"^function assert\(.*?^}", source, re.M | re.S)
         functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
-        script = r"""
+        # The words of an offer that the smoke waits for, as it imports them.
+        seen = Path(__file__).with_name("lib").joinpath("update-hop-seen.mjs").read_text()
+        available, = re.findall(r"^export (const AVAILABLE = .*\n)", seen, re.M)
+        script = available + r"""
 import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
@@ -5249,7 +5266,7 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
     return {ok: () => corrupt !== "approval"};
   } };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
-  ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
+  ({ shown: true, can_apply: true, offer: true, status: AVAILABLE, changes: "Fixture " + changes, current_version, new_version });
 const updated = installed_version => ({ shown: true, installed_version, current_version: installed_version,
   same_window: false, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
@@ -5266,7 +5283,7 @@ let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked =
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
-  return states.length === 1 ? states[0] : states.shift();
+  return shownState = states.length === 1 ? states[0] : states.shift();
 };
 // A page that loads again has lost its windows before its load is counted.
 const capsuleFrameForTarget = () => missing() || loading ? null : ({locator: selector => ({evaluate: async () => {
@@ -5286,13 +5303,32 @@ const openDesktopAppWindow = async (_, target) => {
 // update-hop-kept.test.mjs tests this for real; here only that every step asks it, with an app that Home opened.
 const NOT_OFFERED = "Home target not found";
 const keptByUpdates = ({folder, request}) => ({
+  contact: "Friend",
   check: async (name, launch) => {
     check.deepEqual([folder, request, locked, await launch("people")], ["contact", appRequest, false, "chat"]);
     if (corrupt === "contact_lost" && rows.before) throw new Error(`Home lost the contact at ${name}`);
     return {contact_sha256: "c".repeat(64), app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true, browser_offered: false};
   },
-  message: async launch => { check.equal(await launch("chat-room"), "chat"); return {delivered: true, answered: true}; },
+  message: async (launch, {link}) => { check.deepEqual([await launch("chat-room"), link], ["chat", "elastos://made"]); return {delivered: true, answered: true}; },
 });
+// update-hop-made.test.mjs and update-hop-seen.test.mjs test these two for real; here only that every step asks them, and
+// that the journey goes on in System afterwards: the card is still there when a look at it is over.
+const madeBeforeUpdates = () => ({
+  walletAddress: "0xlinked", shared: () => ({link: "elastos://made"}),
+  check: async (name, launch, about) => {
+    check.deepEqual([locked, await launch("library"), about], [false, "chat", {root, account: "owner", homeToken: "home"}]);
+    if (corrupt === "document_lost" && rows.before) throw new Error(`Library lost the publication of the person's document at ${name}`);
+    return {...Object.fromEntries(["talk", "published", "large_file", "photo", "linked_wallet"].map((what, at) => [what + "_sha256", String(at).repeat(64)])),
+      linked_wallet_signs_in: true};
+  },
+});
+const seenByPerson = () => {
+  const again = () => { check(!locked, "looked at a locked Home"); states.unshift(shownState); };
+  const look = what => async (...about) => { check(!locked, "looked at a locked Home"); looked.push([what, ...about]); };
+  return {offer: async (...about) => { looked.push(["offer", ...about]); again(); }, hold: async () => {},
+    done: look("done"), photo: look("photo"), screens: look("screens")};
+};
+let looked = [], shownState;
 process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT = "contact";
 let trusted = [];
 const readFileSync = name => {
@@ -5315,7 +5351,11 @@ function browserApi(_, token, path, opts) {
   if (path === "/api/apps/home/launch" && opts.body.target === "people" && rows.rollback && launchFailures[corrupt]) {
     return {ok: true, status: 200, body: {target: "people", route: "", attach_kind: "component", viewer: null, ...launchFailures[corrupt]}};
   }
-  if (path === "/api/apps/home/launch") return {ok: true, status: 200, body: {route: "/apps/chat-room/#home_token=chat"}};
+  if (path === "/api/apps/home/launch") {
+    const app = opts.body.target;
+    check(["chat-room", "people", "library"].includes(app), "another app was opened: " + app);
+    return {ok: true, status: 200, body: {route: `/apps/${app}/#home_token=chat`}};
+  }
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
   // A status read after that export no longer shows the planted loss.
@@ -5363,7 +5403,9 @@ async function fetch(path, options) {
     const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
     if (rows.before && corrupt === "wallet_changed") account.address = "0xother";
     const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
-    return Response.json({available: true, accounts: [account, ...second]});
+    // The wallet of another program that the person linked stands beside Home's own.
+    const linked = {...account, account_id: "wallet:linked", address: "0xLinked", connector_id: "wallet-metamask"};
+    return Response.json({available: true, accounts: [account, ...(rows.before ? [linked] : []), ...second]});
   }
   if (path === "http://localhost:8090/api/apps/system/access/guest-registration") {
     guests = JSON.parse(options.body).enabled;
@@ -5423,7 +5465,7 @@ const notOpened = (launch_status, why) => 'Home did not open people at cutover, 
   attach_kind: "component", launch_status, why, held: ["attach_kind", "launch_detail", "launch_status", "target"]});
 const failures = {app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
   app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
-  no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
+  no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, document_lost: /^Library lost the publication of the person's document at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
   message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
@@ -5433,6 +5475,7 @@ const failures = {app_refused: notOpened("failed", ["runtime launch failed (400"
   never_answers: /^page\.evaluate: Execution context was destroyed/,
   publisher: /87cb-1b77/,
   summary_open: /^Home did not refuse its apps before the owner unlocked it at cutover$/,
+  old_words: /^System did not offer the next signed version within 150s, .*"status":"install"/,
   request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
   id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
   profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
@@ -5452,7 +5495,10 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   states = journeyStates();
   if (!retry) states.splice(2, 1);
   else states.splice(4, 0, ...updaterStates());
+  // The next release is there, and the card still says why the one before it did not work.
+  if (corrupt === "old_words") states.splice(-3, 3, {...offer("next"), status: "install"});
   delete files["updated.json"];
+  looked = [];
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) {
     await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
@@ -5467,6 +5513,15 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     check.deepEqual([loading, cutLook, cutOff, uncounted, aborted], [false, false, false, 0, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
+    // Each offer is read before the person approves it, the next one with a phone, and the things are looked at after both
+    // updates and after Undo.
+    const person = {contact: "Friend", wallet: "0xlinked"};
+    check.deepEqual(looked, [["offer", "new-offer", "3.0.0", "Fixture new", undefined], ["done", "cutover", "3.0.0", "desk"],
+      ["photo", "cutover", ["desk"], false], ["photo", "cutover", ["phone"], false], ["screens", "cutover", ["phone", "desk"], person, false],
+      ...(retry ? [["offer", "updater-offer", "3.0.1", "Fixture tampered-binary", {own: true, last: "desk"}]] : []),
+      ["offer", "next", "3.0.1", "Fixture next", {own: true, sizes: ["phone"], last: "phone"}], ["done", "next", "3.0.1", "phone"],
+      ["photo", "next", ["desk"], false], ["photo", "next", ["phone"], true], ["screens", "next", ["phone", "desk"], person, true],
+      ["photo", "undo", ["desk"], true]]);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
@@ -5687,6 +5742,13 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
                   "closed Home's refusal says something else": lambda value: home(value)["undo"]["refused_closed_home"].update(boundary="busy"),
                   "another wallet account after the update": lambda value: home(value)["user_data_zero_loss"]["next"].update(
                       wallet_account_sha256="c" * 64),
+                  **{name + " after " + step: lambda value, key=key, step=step: home(value)["user_data_zero_loss"][step].update({key: "e" * 64})
+                     for key, name in observer.CLI_MADE.items() for step in ("cutover", "next", "undo")},
+                  "the linked wallet no longer signs in": lambda value: home(value)["user_data_zero_loss"]["next"].update(linked_wallet_signs_in=False),
+                  "the contact did not get the document": lambda value: home(value)["contact_message"].pop("document_received"),
+                  "nobody looked": lambda value: home(value).pop("seen_by_person"),
+                  "nobody looked with a phone": lambda value: home(value)["seen_by_person"]["photo"].pop("phone"),
+                  "a look that failed": lambda value: home(value)["seen_by_person"]["offer"].update(desk="the card does not say what is new"),
                   "Browser's answers of another machine": lambda value: [row.update(browser_offered=not row["browser_offered"])
                       for row in home(value)["user_data_zero_loss"].values() if isinstance(row, dict)],
                   "pre-records rollback skipped": lambda value: home(value)["undo"].pop("refused_pre_records"),
@@ -5702,6 +5764,9 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
                   "CLI refusal failed": lambda value: value["paths"]["m2-discovery"]["checks"]["wrong-platform"].update(status="failed"),
                   "install command case failed": lambda value: value["paths"]["m2-discovery"]["checks"][observer.CLI_INSTALLER_CASE].update(status="failed"),
                   "install command case missing": lambda value: value["paths"]["m2-discovery"]["checks"].pop(observer.CLI_INSTALLER_CASE),
+                  **{f"the card at {name} says how an earlier update ended": lambda value, name=name:
+                      home(value)["system"]["stages"][name].update(status=installer_status)
+                      for name in ("updater-offer", "tampered-offer", "installer-offer", "next-offer")},
                   "System install command offer missing": lambda value: home(value)["system"]["stages"].pop("installer-offer"),
                   "System install command stage missing": lambda value: home(value)["system"]["stages"].pop("installer-required"),
                   "System install command evidence missing": lambda value: home(value)["system"].pop("installer_required"),
@@ -7112,6 +7177,28 @@ class OldestStartTests(unittest.TestCase):
             self.check(("prebuilt", "future-kind"))
         with self.assertRaisesRegex(ValueError, r"components schema 'elastos\.components/v2' is unreadable"):
             self.check(schema="elastos.components/v2")
+
+    def test_a_release_keeps_the_engine_packages_that_older_homes_cannot_replace(self):
+        checkout = observer.cli_json(Path(observer.__file__).with_name("release-upstream-recipes.json"))
+        def check(change, **oldest):
+            recipes = copy.deepcopy(checkout)
+            change([recipe for recipe in recipes["recipes"] if recipe["component"] == "llama-server"])
+            observer.write(self.root / "recipes.json", recipes)
+            self.previous["version"] = "3.0.0"
+            observer.write(self.root / "previous.json", self.previous)
+            self.oldest(head_cid=observer.cli_v0_cid(b"oldest head"), **oldest)
+            return observer.cli_check_oldest_start(oldest_path=self.root / "oldest.json", previous_path=self.root / "previous.json",
+                                                   recipes_path=self.root / "recipes.json")["status"]
+        changes = {"another package": lambda engines: engines[0]["published"].update(checksum="sha256:" + "0" * 64),
+                   "a new build": lambda engines: engines[1].pop("published"),
+                   "another platform's package": lambda engines: engines[2].update(platform="darwin-amd64")}
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                with self.assertRaisesRegex(ValueError, r"Homes before 3\.0\.0 cannot replace an installed AI engine: .* byte for byte"):
+                    check(change, version="2.0.2")
+                # A Home from a later release replaces its engine itself.
+                self.assertEqual(check(change, version="3.0.0"), "passed")
+        self.assertEqual(check(lambda engines: None, version="2.0.2"), "passed")
 
     def test_the_oldest_pin_is_well_formed_and_not_newer_than_the_previous_release(self):
         for changes, message in (({"version": "0.8.0-alpha.16"}, "newer than the release users run now"),

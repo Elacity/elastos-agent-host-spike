@@ -17,9 +17,27 @@ const update = {
   request_binding: { cid: "bafynotes", version: "0.2.0", asks: [] },
 };
 
+// The card about Browser keeps its id from the question to the last answer.
+const browserCard = (consent) => ({
+  id: "browser-internet:permission", source_app: "browser", created_at: 1,
+  kind: consent === "requested" ? "browser_internet_request" : "browser_internet_decision",
+  title: consent === "requested" ? "Allow Browser to use the internet?" : "Browser internet access",
+  body: { requested: "Browser asks.", granted: "Browser can open websites.", revoked: "Turned off." }[consent],
+  severity: consent === "requested" ? "attention" : "info", read: consent !== "requested",
+  action_ref: { app: "inbox", action_id: { requested: "browser-internet-allow:one", granted: "browser-internet-turn-off:one",
+    revoked: "browser-internet-request" }[consent] },
+});
+// Home's part of a passkey question: the person confirms or cancels.
+const passkey = `<script>window.confirms = false;
+  addEventListener("message", ({ data, source }) => {
+    if (data?.type !== "elastos.home.passkey-step-up.request/v1") return;
+    source.postMessage({ type: "elastos.home.passkey-step-up.result/v1", requestId: data.requestId,
+      ...(window.confirms ? { stepUpToken: "t" } : { error: "Passkey cancelled." }) }, "*");
+  });</script>`;
+
 let summaries = 0;
 
-async function serve() {
+async function serve(browser = null) {
   const server = http.createServer(async (request, response) => {
     const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token" };
     const { pathname, searchParams } = new URL(request.url, "http://localhost");
@@ -27,8 +45,23 @@ async function serve() {
     if (request.method === "OPTIONS") return response.writeHead(204, headers).end();
     if (pathname === "/") {
       const home = encodeURIComponent(`http://127.0.0.1:${server.address().port}`);
-      return send(200, "text/html", `<!doctype html><body style="margin:0"><iframe sandbox="allow-scripts allow-modals"
-        style="border:0;width:100%;height:100vh" src="/apps/inbox/?presentation=${searchParams.get("view")}&home_origin=${home}#home_token=t"></iframe>`);
+      return send(200, "text/html", `<!doctype html><body style="margin:0"><iframe sandbox="allow-forms allow-modals allow-scripts"
+        style="border:0;width:100%;height:100vh" src="/apps/inbox/?presentation=${searchParams.get("view")}&home_origin=${home}#home_token=t"></iframe>${passkey}`);
+    }
+    if (browser && pathname === "/api/apps/inbox/summary") {
+      return send(200, "application/json", JSON.stringify({ wallet_session: false,
+        notifications: { attention_count: 0, unread_count: 0, entries: [browserCard(browser.consent)] } }));
+    }
+    if (browser && pathname === "/api/apps/browser/internet") {
+      return send(200, "application/json", JSON.stringify({ status: browser.consent, request: { request_id: "one" } }));
+    }
+    if (browser && pathname === "/api/apps/inbox/actions") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const { action_id: action, step_up_token: token } = JSON.parse(body);
+      assert.equal(token, "t");
+      browser.consent = action === "browser-internet-allow:one" ? "granted" : "revoked";
+      return send(200, "application/json", "{}");
     }
     if (pathname === "/api/apps/inbox/summary") {
       summaries += 1;
@@ -86,7 +119,48 @@ test("a refused update says at its card how to get the app back", async () => {
       }));
       assert.ok(summaries > before, `${view}: nothing was read again`);
       assert.deepEqual(await inbox.locator(".entry-refusal").allInnerTexts(), [advice], `${view}: after a refresh`);
+      if (view === "rail") {
+        // It only unfolds the card and asks Home nothing.
+        await inbox.getByRole("button", { name: "Show all" }).click();
+        await inbox.locator('[data-action-id="app-update-approve:bafynotes"]').waitFor();
+        assert.deepEqual(await inbox.locator(".entry-refusal").allInnerTexts(), [advice], "after Show all");
+      }
       if (process.env.SMOKE_SCREENSHOTS) await page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/inbox-refusal-${view}.png` });
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+});
+
+test("an answered card does not keep what an earlier press was told", async () => {
+  const home = { consent: "requested" };
+  const server = await serve(home);
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true });
+  try {
+    for (const [view, width] of [["rail", 380], ["window", 1100]]) {
+      home.consent = "requested";
+      const page = await browser.newPage({ viewport: { width, height: 700 } });
+      page.setDefaultTimeout(10000);
+      await page.goto(`http://127.0.0.1:${server.address().port}/?view=${view}`);
+      const inbox = page.frameLocator("iframe");
+      const note = inbox.locator(".entry-refusal");
+      const allow = async () => inbox.locator(".entry-actions[data-entry-id]").getByRole("button", { name: "Allow", exact: true }).click();
+      const turnOff = async () => {
+        await inbox.locator(".entry-actions[data-entry-id] .danger").click();
+        await inbox.locator('#browser-internet-confirm [value="off"]').click();
+      };
+      for (const [press, says] of [[allow, /^Browser can open websites/], [turnOff, /^Turned off/]]) {
+        await page.evaluate(() => { window.confirms = false; });
+        await press();
+        await note.filter({ hasText: "Passkey cancelled." }).waitFor();
+        await page.evaluate(() => { window.confirms = true; });
+        await press();
+        await inbox.locator(view === "rail" ? "#entry-rows" : "#entry-detail").getByText(says).waitFor();
+        assert.deepEqual(await note.allInnerTexts(), [], `${view}: ${says} stands above an old error`);
+      }
       await page.close();
     }
   } finally {

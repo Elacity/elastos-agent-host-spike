@@ -32,6 +32,7 @@ import {
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
+import { metamaskPayment } from "./transaction-text.js?v=transaction-text-1";
 import { startHomeFrame } from "./home-frame.js?v=home-sixth-1";
 import { createHomeView, homeViewFacts } from "./home-view-frame.js?v=home-sixth-1";
 import {
@@ -40,7 +41,17 @@ import {
   addAccountPasskey,
   bindHomeUnlock,
   hideHomeUnlock,
+  newOwnerName,
+  clearUnlockStatus,
+  lockedHere,
+  rememberLockedHere,
+  rememberPerson,
+  signInOnFace,
+  unlockFaceVisible,
+  releaseHomeUnlock,
   homeLockSignal,
+  homeSignInIsIdle,
+  homeSignInRanOut,
   isHomeAuthError,
   refreshHomeSession,
   renewHomeLockAbort,
@@ -87,10 +98,13 @@ let browserInternetRequester = null;
 
 const SUMMARY_REFRESH_DEBOUNCE_MS = 150;
 const SUMMARY_REFRESH_RETRY_MS = 700;
+const DESKTOP_ASK_AGAIN_MS = 5_000;
 const HOME_EVENTS_WAIT_MS = 25_000;
 const HOME_EVENTS_RETRY_MS = 2_000;
 const HOME_EVENTS_MAX_RETRY_MS = 30_000;
 const HOME_EVENTS_RECONNECT_TIMEOUT_MS = 10_000;
+// A page that nobody sees needs no news. It asks for everything when it is shown again.
+const HOME_EVENTS_HIDDEN_MS = 60_000;
 const HOME_EVENTS_POLL_TIMEOUT_MS = HOME_EVENTS_WAIT_MS + HOME_EVENTS_RECONNECT_TIMEOUT_MS;
 const HOME_EVENTS_STREAM_URL = "/api/apps/home/events/stream";
 const SESSION_REFRESH_MS = 10 * 60 * 1000;
@@ -629,9 +643,15 @@ let homeHostLocked = false;
 // What this page showed before the lock, so the next sign-in retires the
 // windows of the person before it.
 let summaryBeforeLock = null;
+let ranOutNotice = "";
+// Whether an owner or a guest is signed in. A locked Home tells them different things.
+let signedInRole = "";
 
 function enterHostAuthGate() {
   homeHostLocked = true;
+  // A look at Home that was about to be taken belongs to the session that ends.
+  window.clearTimeout(shellState.summaryRefreshDebounceTimer);
+  globalThis.homeArrival?.end();
   abortHomeLock();
   abortHomeSessionRefresh();
   clearHomeAuthorityToken();
@@ -640,6 +660,7 @@ function enterHostAuthGate() {
   retireSignedInHostPrompts();
   summaryBeforeLock = shellState.currentSummary ?? summaryBeforeLock;
   shellState.currentSummary = null;
+  signedInRole = "";
   for (const prompt of document.querySelectorAll(".home-prompt")) {
     prompt.hidden = true;
     prompt.setAttribute("aria-hidden", "true");
@@ -848,39 +869,81 @@ function handleHomeUiPreferenceMessage(event, context, data) {
     .catch((error) => replyToShellRequest(event, requestId, null, error));
 }
 
+// The first Recovery Kit, with the session that Home renewed when it opened.
+async function saveFirstRecoveryKit(password) {
+  const { saveRecoveryKit } = await import(`./home-recovery-kit.js?try=${Date.now()}`);
+  await refreshHomeSession();
+  return saveRecoveryKit({ homeToken: getHomeAuthorityToken(), password, stepUp: requestPasskeyStepUp, fetchJson });
+}
+
 // The owner sets the Home passphrase as the last step of setup and types it
 // after each restart. Everyone else keeps the page as it is.
 async function offerHomeKeys() {
-  const headers = { "x-elastos-home-token": getHomeAuthorityToken() };
-  const { passkeys } = await fetchJson("/api/auth/passkeys", { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
-  if (!passkeys?.some(row => row.current === true && row.role === "admin")) return;
-  if (await homeKeysWanted()) await manageHomeKeys(reloadHomeShellHost);
+  try {
+    const headers = { "x-elastos-home-token": getHomeAuthorityToken() };
+    const { passkeys } = await fetchJson("/api/auth/passkeys", { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
+    if (!passkeys?.some(row => row.current === true && row.role === "admin")) return;
+    if (await homeKeysWanted()) await manageHomeKeys(arriveHome, undefined, { saveKit: saveFirstRecoveryKit });
+  } finally {
+    releaseHomeUnlock();
+  }
+}
+
+function appWindowOpen() {
+  return Boolean(shownV2App) || [...launchedAppContexts.values()].some((context) =>
+    context.targetId !== HOME_GUI_SHELL_ID && context.source?.closed !== true);
 }
 
 async function showHostAuthGate(options = {}) {
   const personName = options?.preserveSignedProfileLabel ? currentSignedProfileDisplayName() : "";
+  // The first of the checks that find the sign-in over closes the windows.
+  if (!homeHostLocked) {
+    ranOutNotice = !homeSignInRanOut() ? "" : appWindowOpen()
+      ? "Your sign-in ended after 12 hours, so Home closed your windows. Text you had not saved or sent is lost."
+      : "Your sign-in ended after 12 hours.";
+  }
   enterHostAuthGate();
-  const unlockReady = showHomeUnlock(async (response, flow) => {
-    const locked = await boot();
-    // Home reloads after the passphrase and opens then.
-    if (locked || flow?.enrollmentPurpose === "recover") return;
-    const profileActionTarget = profileReadinessActionTarget(response, flow);
-    if (profileActionTarget) {
-      await activateDesktopShell();
-      const query = { settings: "security" };
-      if (flow?.enrollmentPurpose !== "create" &&
-          response?.profile_readiness?.schema === "elastos.profile.readiness/v1" &&
-          response.profile_readiness.status === "setup_required") {
-        query.recovery = "import";
-      }
-      await openTargetFromHomeGui(profileActionTarget, { query });
-    }
-  }, {
+  startShellTimers();
+  const unlockReady = showHomeUnlock(homeUnlocked, {
     ...options,
+    notice: options.notice || ranOutNotice,
     personName,
+    onFace: askKeysOnFace,
   });
   hideHostBootMask();
   await unlockReady;
+}
+
+// A locked Home with a passphrase asks for it on the sign-in picture itself:
+// one field under the person's name. Whether somebody is signed in already
+// decides what the arrow does first. False when Home has something else to say.
+async function askKeysOnFace() {
+  const status = await fetchJson("/api/auth/home/lock-status", { cache: "no-store", signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  if (status?.locked !== true || status.kek_backend !== "passphrase-argon2id" || !unlockFaceVisible()) return false;
+  const signedIn = hasHomeAuthorityToken();
+  if (signedIn) clearUnlockStatus();
+  // The prompt says this one itself.
+  else if (status.lock_unfinished) clearUnlockStatus(status.lock_unfinished);
+  await manageHomeKeys(arriveHome, undefined, { role: signedInRole, face: { signedIn, signIn: signInOnFace, idle: homeSignInIsIdle,
+    why: lockedHere() ? "Home was locked, so it asks once." : "Home was restarted, so it asks once." } });
+  return true;
+}
+
+async function homeUnlocked(response, flow) {
+  const locked = await boot();
+  // Home reloads after the passphrase and opens then.
+  if (locked || flow?.enrollmentPurpose === "recover") return;
+  const profileActionTarget = profileReadinessActionTarget(response, flow);
+  if (profileActionTarget) {
+    await activateDesktopShell();
+    const query = { settings: "security" };
+    if (flow?.enrollmentPurpose !== "create" &&
+        response?.profile_readiness?.schema === "elastos.profile.readiness/v1" &&
+        response.profile_readiness.status === "setup_required") {
+      query.recovery = "import";
+    }
+    await openTargetFromHomeGui(profileActionTarget, { query });
+  }
 }
 
 // Lock Screen ends the session before the sign-in picture is shown, so a reload
@@ -888,16 +951,16 @@ async function showHostAuthGate(options = {}) {
 async function lockScreen() {
   const question = document.querySelector("#home-lock");
   if (question.open) return;
-  if (shownV2App || [...launchedAppContexts.values()].some((context) =>
-    context.targetId !== HOME_GUI_SHELL_ID && context.source?.closed !== true)) {
+  if (appWindowOpen()) {
     question.returnValue = "";
     const answered = new Promise((resolve) => question.addEventListener("close", resolve, { once: true }));
     question.showModal();
     await answered;
     if (question.returnValue !== "lock") return;
   }
+  let notice = "";
   try {
-    await signOutHome();
+    notice = await signOutHome();
   } catch (error) {
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
       title: "Home did not lock",
@@ -905,7 +968,14 @@ async function lockScreen() {
     });
     return;
   }
-  await showHostAuthGate({ presentation: "prompt", preserveSignedProfileLabel: true });
+  await showHostAuthGate({ presentation: "prompt", preserveSignedProfileLabel: true, notice });
+}
+
+// A reload clears the page of the person who left. What Home still has to say
+// about its lock would go with it, so then the sign-in picture shows that.
+async function leaveSignedOutHome(notice) {
+  if (!notice) return reloadHomeShellHost();
+  await showHostAuthGate({ presentation: "prompt", notice });
 }
 
 async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}) {
@@ -1663,7 +1733,7 @@ function shellHostRecoveryDetailText(error) {
     return "Your session needs to be unlocked again.";
   }
   if (/fetch|network|connect|refused|offline/i.test(message)) {
-    return "ElastOS is not responding on this device.";
+    return "ElastOS is not responding on the computer that runs Home.";
   }
   return "A Home service failed while loading.";
 }
@@ -1773,6 +1843,7 @@ function showShellHostRecovery(target, error, options = {}) {
   const tokenAvailable = hasHomeAuthorityToken();
   document.body.dataset.homeGui = "dormant";
   hideHostBootMask();
+  globalThis.homeArrival?.end();
   if (!homeHostLocked) {
     hideHomeUnlock();
   }
@@ -1818,6 +1889,22 @@ function reloadHomeShellHost() {
   window.location.href = "/home/";
 }
 
+// Home opens fresh after the passphrase. Until its desktop is there, this page
+// and the next one show the same picture with the person's name.
+async function arriveHome({ opened = false, kit = false, elsewhere = false } = {}) {
+  rememberLockedHere(!opened && !elsewhere);
+  if (opened && globalThis.homeArrival) {
+    const name = newOwnerName() || currentSignedProfileDisplayName();
+    homeArrival.begin({ name, kit });
+    if (!name) {
+      const summary = await fetchJson("/api/apps/home/summary", { cache: "no-store", signal: AbortSignal.timeout(5_000) }).catch(() => null);
+      homeArrival.begin({ name: summary?.identity?.profile?.display_name, kit });
+    }
+    await homeArrival.painted();
+  }
+  reloadHomeShellHost();
+}
+
 // Home may have just started again. If it has no page yet, or stops once more, a
 // reload ends on the browser's own error page, where nothing asks Home again. So
 // this page stays until Home has the new one, and asks Home again after a moment.
@@ -1829,7 +1916,9 @@ async function reloadOnceHomeHasItsPage() {
 
 // Home locked behind this page. A reload shows only the unlock prompt. While this
 // page changes the keys itself, the lock is a part of that, so it asks Home again.
+// A page that shows nothing of a person stays, with what somebody types in it.
 function showLockedHomeAgain(reload) {
+  if (!homeSummarySignedIn(shellState.currentSummary)) return;
   if (!homeKeysChanging()) return reload();
   requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
 }
@@ -1840,12 +1929,24 @@ function showLockedHomeAgain(reload) {
 // Home does not reload by itself: open windows would lose what is not saved.
 let homePageRuntimeVersion = "";
 
+// Before the restart the same bar says that it is coming: an update that one
+// person approved ends the open apps, websites and uploads of everybody.
 function syncHomeUpdateBar(summary) {
   const version = typeof summary?.runtime?.version === "string" ? summary.runtime.version.trim() : "";
   homePageRuntimeVersion ||= version;
-  if (homeUpdateBar) {
-    homeUpdateBar.hidden = !homeSummarySignedIn(summary) || !version || version === homePageRuntimeVersion;
+  if (!homeUpdateBar) return;
+  const updated = Boolean(version) && version !== homePageRuntimeVersion;
+  const restarting = summary?.runtime?.restart_is_coming === true;
+  if (updated || restarting) {
+    const line = homeUpdateBar.querySelector("p");
+    const text = updated
+      ? "Home was updated. Reload to finish."
+      : "Home restarts soon for an update. Save your work.";
+    // Written once, so a screen reader reads it once.
+    if (line.textContent !== text) line.textContent = text;
+    homeUpdateBar.querySelector("button").hidden = !updated;
   }
+  homeUpdateBar.hidden = !homeSummarySignedIn(summary) || !(updated || restarting);
 }
 
 async function recoverToHomeGui() {
@@ -1891,8 +1992,7 @@ async function signOutFromShellHostRecovery() {
   }
   try {
     clearLaunchedAppContexts();
-    await signOutHome();
-    reloadHomeShellHost();
+    await leaveSignedOutHome(await signOutHome());
   } catch (error) {
     console.error("shell host sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
@@ -1910,8 +2010,7 @@ async function signOutFromRootShell() {
   document.body.dataset.homeStatus = "booting";
   try {
     clearLaunchedAppContexts();
-    await signOutHome();
-    reloadHomeShellHost();
+    await leaveSignedOutHome(await signOutHome());
   } catch (error) {
     console.error("home shell sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
@@ -2244,6 +2343,7 @@ window.addEventListener("message", (event) => {
       // A reloaded Home CLI cannot inherit its earlier link request.
       homeExternalLinkPrompt.retire(context.homeToken);
       settleActiveShellReady(context);
+      globalThis.homeArrival?.end();
       if (context.targetId === HOME_GUI_SHELL_ID) {
         let browserContextId = "";
         try {
@@ -2361,7 +2461,7 @@ window.addEventListener("message", (event) => {
     return post("review").then(({review:{request_id, payload_hash, requesting_app, transaction:t},review_id}) => {
       if (!current() || request_id !== requestId || payload_hash !== payloadHash || !review_id) return failed();
       elastosSheet.fill(fields, ["App ", { name: requesting_app },
-        ` · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payload_hash}`]);
+        metamaskPayment(t, payload_hash)]);
       confirm.disabled = false;
       confirm.onclick = e => {
         if (!e.isTrusted || !current() || confirm.disabled) return;
@@ -2419,11 +2519,12 @@ window.addEventListener("message", (event) => {
   if (data.type === "home:launch-target") {
     const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
     const target = typeof data.target === "string" ? data.target.trim() : "";
-    if (context.kind === "app-frame" && ["chat-room", "assistant", "library",
+    if (context.kind === "app-frame" && ["system", "inbox", "chat-room", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(context.targetId)) {
       const query = data.query;
       const keys = query && typeof query === "object" && !Array.isArray(query) ? Object.keys(query) : null;
       const allowedKeys = {
+        system: [], inbox: [],
         "chat-room": ["conversation_id"], assistant: [],
         library: ["uri", "pickerRequestId"],
         creator: [], custody: [], marketplace: [],
@@ -2532,7 +2633,7 @@ window.addEventListener("message", (event) => {
     }
     replyToShellRequest(event, requestId, true);
     if (data.vault === true && context.targetId === HOME_GUI_SHELL_ID) {
-      void manageHomeKeys(reloadHomeShellHost);
+      void manageHomeKeys(arriveHome, undefined, { saveKit: saveFirstRecoveryKit });
       return;
     }
     if (data.lock === true) {
@@ -2799,6 +2900,13 @@ window.addEventListener("message", (event) => {
     }
     return;
   }
+  if (data.type === "home:ask-in-window") {
+    const question = windowQuestion(context, data);
+    if (question) {
+      postToActiveShell({ type: "home:gui-command", command: "ask-in-window", homeToken: context.homeToken, ...question });
+    }
+    return;
+  }
   if (data.type !== "home:open-target") {
     return;
   }
@@ -2943,6 +3051,30 @@ window.addEventListener("message", (event) => {
     console.error("home open-target failed", error);
   });
 });
+
+// An app says that its own question may stand in its own window now. It names no
+// words and no answer: the desktop puts Inbox's page there, and that page reads
+// the open request from Home.
+function windowQuestion(context, data) {
+  if (context.kind !== "app-frame") return null;
+  if (context.targetId === "browser" && data.question === "browser") {
+    if (!hasExactMessageKeys(data, ["type", "homeToken", "question", "browser_request_id", "site"])
+      || typeof data.browser_request_id !== "string" || !data.browser_request_id || data.browser_request_id.length > 256
+      || typeof data.site !== "string" || data.site.length > 253 || !/^[a-z0-9.:[\]-]*$/i.test(data.site)) return null;
+    if (context.browserInstance && browserInternetRequester?.requestId !== data.browser_request_id) {
+      browserInternetRequester = { requestId: data.browser_request_id, browserInstance: context.browserInstance };
+    }
+    return { question: "browser", site: data.site, place: null };
+  }
+  if (context.targetId === "chat-room" && data.question === "community") {
+    if (!hasExactMessageKeys(data, ["type", "homeToken", "question", "place"])) return null;
+    const place = data.place;
+    if (place !== null && (!place || typeof place !== "object" || !hasExactMessageKeys(place, ["left", "top", "width", "height"])
+      || Object.values(place).some((side) => !Number.isSafeInteger(side) || side < 0 || side > 20_000))) return null;
+    return { question: "community", site: "", place };
+  }
+  return null;
+}
 
 function relayHomeNavigation(context, data) {
   if (context.kind !== "app-frame" || !["library", "gba-emulator", "chat-room"].includes(context.targetId) ||
@@ -3237,13 +3369,27 @@ function isHomeLockedError(error) {
   return Number(error?.status) === 423;
 }
 
-// A locked Home answers sign-in, unlock and command approval only. Closing the
-// prompt offers sign-in, so the owner can take over from another account.
+// Home locked behind this page.
+function leaveLockedHome(error) {
+  if (!isHomeLockedError(error) || homeHostLocked) return false;
+  showLockedHomeAgain(reloadOnceHomeHasItsPage);
+  return true;
+}
+
+// A locked Home answers sign-in, unlock and command approval only. The picture
+// also signs in, so the owner can take over from another account.
 async function showLockedHome() {
+  globalThis.homeArrival?.end();
   document.body.dataset.homeAuthority = "signed";
   document.body.dataset.homeStatus = "ready";
   startHomeCliMintWatch();
-  await manageHomeKeys(reloadHomeShellHost, () => void showHostAuthGate({ presentation: "prompt" }));
+  if (!unlockFaceVisible()) {
+    await showHomeUnlock(homeUnlocked, { presentation: "prompt", onFace: askKeysOnFace });
+    document.body.dataset.homeAuthority = "signed";
+    hideHostBootMask();
+  }
+  if (await askKeysOnFace()) return true;
+  await manageHomeKeys(arriveHome, () => void showHostAuthGate({ presentation: "prompt" }), { role: signedInRole });
   return true;
 }
 
@@ -3255,15 +3401,41 @@ function homeShellRootMounted() {
   );
 }
 
+// The files of the shell come first. A browser asks Home for six things at a
+// time, so what the first picture does not need waits until all of them have
+// come: the start of the app Runtime, and the second look at Home that it and
+// the channel of events take. No shell on its way is nothing to wait for.
 async function boot() {
+  let there;
+  shellState.shellIsThere = new Promise((resolve) => { there = resolve; });
+  try {
+    return await bootShell();
+  } finally {
+    if (activeShellFrame?.dataset.route) activeShellFrame.addEventListener("load", there, { once: true });
+    else there();
+  }
+}
+
+async function bootShell() {
   homeHostLocked = false;
   renewHomeLockAbort();
   document.body.dataset.homeStatus = "booting";
   let summary = null;
   const deferHomeGuiForBootHint = Boolean(activeShellBootHintTarget());
   let sessionRefused = false;
+  // Both are asked at once. The summary counts only after the session, and only
+  // when it is that session's own.
+  const ask = async () => fetchJson("/api/apps/home/summary");
+  const renewing = refreshHomeSession({ signal: homeLockSignal() });
+  let asked = ask();
+  asked.catch(() => {});
   try {
-    await refreshHomeSession({ signal: homeLockSignal() });
+    const { principal_id, session_id, role } = await renewing;
+    signedInRole = role || "";
+    asked = asked.then((early) => early?.authority?.signed_in === true
+      && early.authority.principal_id === principal_id && early.authority.session_id === session_id
+      ? early : ask());
+    asked.catch(() => {});
   } catch (error) {
     if (!isHomeAuthError(error)) {
       throw error;
@@ -3276,7 +3448,7 @@ async function boot() {
     sessionRefused = true;
   }
   try {
-    summary = await refreshShellSummary({ deferHomeGuiForBootHint });
+    summary = await refreshShellSummary({ deferHomeGuiForBootHint, asked });
   } catch (error) {
     if (isHomeLockedError(error)) {
       return showLockedHome();
@@ -3299,7 +3471,8 @@ async function boot() {
     startShellTimers();
     return;
   }
-  const runtimeReady = fetchJson("/api/apps/home/runtime/ensure", { method: "POST" })
+  const runtimeReady = shellState.shellIsThere
+    .then(() => homeHostLocked ? null : fetchJson("/api/apps/home/runtime/ensure", { method: "POST" }))
     .catch((error) => {
       console.error("home runtime ensure failed", error);
       return null;
@@ -3342,7 +3515,9 @@ function startShellTimers() {
     shellState.frameRenewalTimer = window.setInterval(renewExpiringFrames, 30_000);
     window.addEventListener("online", () => refreshSignedHomeSession());
     window.addEventListener("home:session-check", () => checkSignedHomeSession());
-    window.setInterval(() => { if (!document.hidden) void checkSignedHomeSession(); }, SESSION_CHECK_MS);
+    window.setInterval(() => {
+      if (!document.hidden) void (homeHostLocked ? openWithOtherSignIn() : checkSignedHomeSession());
+    }, SESSION_CHECK_MS);
   }
   if (!shellState.sessionRefreshTimer) {
     shellState.sessionRefreshTimer = window.setInterval(() => {
@@ -3351,8 +3526,19 @@ function startShellTimers() {
   }
   if (!shellState.summaryVisibilityRefreshBound) {
     shellState.summaryVisibilityRefreshBound = true;
+    let hiddenTimer = 0;
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden || homeHostLocked) {
+      window.clearTimeout(hiddenTimer);
+      if (document.hidden) {
+        hiddenTimer = window.setTimeout(() => {
+          stopHomeEventChannel();
+          // Shown again, the page asks for all changes first, so that every open app hears what it missed.
+          shellState.homeEventsStreamFailed = true;
+        }, HOME_EVENTS_HIDDEN_MS);
+        return;
+      }
+      if (homeHostLocked) {
+        void openWithOtherSignIn();
         return;
       }
       refreshSignedHomeSession();
@@ -3369,8 +3555,8 @@ function requestShellSummaryRefresh({ reason = "request", delay = SUMMARY_REFRES
     if (homeHostLocked) {
       return;
     }
+    // The page asks when it is shown again; nobody reads an answer before that.
     if (document.hidden) {
-      requestShellSummaryRefresh({ reason, delay: SUMMARY_REFRESH_RETRY_MS });
       return;
     }
     if (shellState.summaryRefreshInFlight) {
@@ -3483,13 +3669,32 @@ function checkSignedHomeSession() {
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   }).catch(async error => {
-    if (!current()) return;
+    if (!current() || leaveLockedHome(error)) return;
     if (isHomeAuthError(error)) {
       clearHomeAuthorityToken();
       await showHostAuthGate({ presentation: "prompt" });
     } else console.error("home session check failed", error);
   }).finally(() => { sessionCheckInFlight = null; });
   return sessionCheckInFlight;
+}
+
+let otherSignInCheck = null;
+
+// One browser has one sign-in. A page at the sign-in picture opens with the one
+// made in another tab, so nobody has to sign in here again and close the
+// windows there. The sign-in that this lock closed does not open it.
+function openWithOtherSignIn() {
+  if (otherSignInCheck || !homeSignInIsIdle()) return otherSignInCheck;
+  otherSignInCheck = fetchJson("/api/apps/home/summary", { cache: "no-store", signal: AbortSignal.timeout(10_000) })
+    .then((summary) => {
+      const newer = homeSummarySignedIn(summaryBeforeLock)
+        ? signedHomePersonChanged(summaryBeforeLock, summary) : homeSummarySignedIn(summary);
+      if (newer && homeHostLocked && homeSignInIsIdle()) reloadHomeShellHost();
+    })
+    // Nobody is signed in, or Home is locked or away. The next look asks again.
+    .catch(() => {})
+    .finally(() => { otherSignInCheck = null; });
+  return otherSignInCheck;
 }
 
 function refreshSignedHomeSession() {
@@ -3503,6 +3708,7 @@ function refreshSignedHomeSession() {
     .then(() => refreshShellSummary())
     .then(() => renewExpiringFrames())
     .catch((error) => {
+      if (leaveLockedHome(error)) return null;
       if (isHomeAuthError(error)) {
         showHostAuthGate({ presentation: "prompt" }).catch((unlockError) => {
           console.error("home unlock failed", unlockError);
@@ -3533,6 +3739,7 @@ async function refreshShellSummary(options = {}) {
 async function refreshShellSummaryNow({
   deferHomeGuiForBootHint = false,
   deferHomeGuiForRuntimeSettle = false,
+  asked,
   signal,
 } = {}) {
   if (homeHostLocked && !homeSummarySignedIn(summaryBeforeLock)) {
@@ -3541,7 +3748,7 @@ async function refreshShellSummaryNow({
   const lockedBefore = homeHostLocked;
   const previousSummary = shellState.currentSummary ?? summaryBeforeLock;
   const previousAuthority = document.body.dataset.homeAuthority;
-  const summary = await fetchJson("/api/apps/home/summary", { signal });
+  const summary = await (asked || fetchJson("/api/apps/home/summary", { signal }));
   if (homeHostLocked) {
     // The lock holds against the sign-in that it closed. Only a newer one,
     // made in another tab, takes it away.
@@ -3552,6 +3759,16 @@ async function refreshShellSummaryNow({
     renewHomeLockAbort();
   }
   const personChanged = signedHomePersonChanged(previousSummary, summary);
+  // Home answers before it has read the Desktop folder when its files are busy.
+  // What was shown stays, and this page asks again.
+  if (homeSummarySignedIn(summary) && summary.desktop_objects?.stale === true) {
+    if (!summary.desktop_objects.error) {
+      requestShellSummaryRefresh({ reason: "desktop", delay: DESKTOP_ASK_AGAIN_MS });
+    }
+    if (!personChanged && homeSummarySignedIn(previousSummary) && previousSummary.desktop_objects) {
+      summary.desktop_objects = { ...previousSummary.desktop_objects, stale: true };
+    }
+  }
   const signedInAgain =
     previousSummary != null &&
     homeSummarySignedIn(summary) &&
@@ -3570,6 +3787,7 @@ async function refreshShellSummaryNow({
     retireSignedInHostPrompts();
   }
   shellState.currentSummary = summary;
+  rememberPerson(currentSignedProfileDisplayName());
   syncHomeUpdateBar(summary);
   shellState.requestSummaryRefresh = refreshShellSummary;
   document.body.dataset.homeAuthority = homeSummarySignedIn(summary) ? "signed" : "unsigned";
@@ -3673,6 +3891,7 @@ function stopHomeEventChannel() {
   homeEventsReconnectController = null;
   homeEventsReconnectInFlight = null;
   homeEventsReconnectAttempts = 0;
+  delete document.body?.dataset?.homeEvents;
   shellState.homeEventsCursor = "";
   shellState.homeEventsInFlight = false;
   shellState.homeEventsStreamFailed = false;
@@ -3695,6 +3914,7 @@ function refreshHomeAfterEventReconnect() {
       .then(() => current() && homeSummaryHasProofBoundSession(shellState.currentSummary)
         ? withHomeEventRequestDeadline(controller, HOME_EVENTS_RECONNECT_TIMEOUT_MS,
           signal => refreshHomeSession({ signal })) : null)
+      .then(() => shellState.shellIsThere)
       .then(() => current() ? withHomeEventRequestDeadline(controller, HOME_EVENTS_RECONNECT_TIMEOUT_MS,
         signal => refreshShellSummary({ signal })) : null)
       .then((summary) => {
@@ -3704,7 +3924,7 @@ function refreshHomeAfterEventReconnect() {
             kind: "home.summary.changed",
             scope: "home",
             at: Math.floor(Date.now() / 1000),
-          }]);
+          }], true);
         }
         return summary;
       })
@@ -3718,7 +3938,7 @@ function refreshHomeAfterEventReconnect() {
 }
 
 function retryHomeEventChannel(error) {
-  if (!homeEventsChannelActive) return;
+  if (!homeEventsChannelActive || leaveLockedHome(error)) return;
   if (isHomeAuthError(error)) {
     clearHomeAuthorityToken();
     stopHomeEventChannel();
@@ -3744,6 +3964,7 @@ function ensureHomeEventStream({ refreshOnOpen = true } = {}) {
     }
     source.close();
     shellState.homeEventsSource = null;
+    delete document.body?.dataset?.homeEvents;
     if (!homeSummarySignedIn(shellState.currentSummary)) {
       stopHomeEventChannel();
       return;
@@ -3752,6 +3973,8 @@ function ensureHomeEventStream({ refreshOnOpen = true } = {}) {
     retryHomeEventChannel(error);
   };
   source.addEventListener("open", () => {
+    // Read by the questions in shell-auth.js: Home tells about them now.
+    if (shellState.homeEventsSource === source) document.body.dataset.homeEvents = "live";
     if (!refreshOnOpen || shellState.homeEventsSource !== source) {
       return;
     }
@@ -3849,10 +4072,14 @@ function handleHomeEventsPayload(payload, { broadcastInitial = true } = {}) {
   }
   const hadCursor = Boolean(shellState.homeEventsCursor);
   shellState.homeEventsCursor = String(payload.cursor || "");
-  const events = Array.isArray(payload.events) ? payload.events : [];
+  const changes = Array.isArray(payload.events) ? payload.events : [];
+  // A question of a terminal or a publisher is for Home's own page, not for an app.
+  const events = changes.filter(event => event?.kind !== "home.prompts.changed");
+  if (events.length !== changes.length) window.dispatchEvent(new Event("home:prompts-changed"));
   if ((hadCursor || broadcastInitial || events.length > 0) && events.length > 0) {
-    broadcastHomeRuntimeEvents(events);
-    if (homeEventsRequireShellSummary(events)) {
+    const summaryComes = homeEventsRequireShellSummary(events);
+    broadcastHomeRuntimeEvents(events, summaryComes);
+    if (summaryComes) {
       requestShellSummaryRefresh({ reason: "runtime-events", delay: 0 });
     }
   }
@@ -3952,6 +4179,17 @@ function readHomeV2Frame(signal, after, app = shownHomeV2App()) {
   return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app) + newer, { signal, cache: "no-store" });
 }
 
+// An invite in People is drawn as a card with a picture to scan. What draws it
+// is loaded with the first one; without it the message and Copy stay.
+async function drawPeopleInvite(parts) {
+  if (!parts.text.includes("\n")) return;
+  try {
+    (await import("./home-invite.js?v=home-invite-1")).drawInvite(parts);
+  } catch (error) {
+    console.warn("The invite could not be drawn", error);
+  }
+}
+
 if (homeV2Frame) {
   const sendPanelInput = (kind, body) => sendFrameInput(kind, { ...body, app: shownHomeV2App() || body.app });
   startHomeFrame(homeV2Frame, readHomeV2Frame, 2000, {
@@ -3963,6 +4201,7 @@ if (homeV2Frame) {
     picker: (body) => sendPanelInput("picker", body),
     // The person's own ID in People, for somebody who wants to add them.
     copyFrom: (app) => (app === "people" ? copyShownText : undefined),
+    drawFrom: (app) => (app === "people" ? drawPeopleInvite : undefined),
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {
       refreshV2Frame = repoll;
@@ -3971,13 +4210,15 @@ if (homeV2Frame) {
   });
 }
 
-function broadcastHomeRuntimeEvents(events) {
+// The shell draws from the summary. Where that comes anyway, or came just now,
+// the shell need not ask for it a second time.
+function broadcastHomeRuntimeEvents(events, summaryComes = false) {
   const message = {
     type: "elastos:runtime-events",
     schema: "elastos.home.runtime-events/v1",
     events,
   };
-  postToActiveShell(message);
+  postToActiveShell(summaryComes ? { ...message, summary_comes: true } : message);
   for (const context of launchedAppContexts.values()) {
     if (context.source) {
       context.source.postMessage(message, OPAQUE_FRAME_TARGET);

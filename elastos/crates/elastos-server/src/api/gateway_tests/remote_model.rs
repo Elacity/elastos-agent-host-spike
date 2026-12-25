@@ -606,9 +606,12 @@ impl TwoRuntimes {
     }
 
     async fn call(&self, operation: &str, request: Value) -> Value {
-        let conn = self
-            .seed_node
-            .endpoint
+        self.call_from(&self.seed_node.endpoint, operation, request)
+            .await
+    }
+
+    async fn call_from(&self, from: &iroh::Endpoint, operation: &str, request: Value) -> Value {
+        let conn = from
             .connect(self.owner_addr.clone(), CARRIER_ALPN)
             .await
             .unwrap();
@@ -734,6 +737,46 @@ async fn offers_list_over_carrier_shares_only_local_offers() {
     assert_eq!(foreign["ok"], false);
     assert_eq!(foreign["code"], "denied");
     assert_eq!(fx.provider_ops().await, vec!["offers_list"]);
+    fx.shutdown().await;
+}
+
+/// A contact's prompt may be long. A request that long from anybody else is
+/// refused before Home has read all of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_contact_may_send_a_long_model_request() {
+    let fx = TwoRuntimes::start().await;
+    let stranger = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
+        .await
+        .unwrap();
+    let create = |id: &str, prompt: usize| {
+        json!({
+            "op": "runs_create", "offer_id": "qwen-local", "operation": "text.generate",
+            "input": { "prompt": "a".repeat(prompt) }, "request_id": id,
+            "remote_model": fx.remote(SEED_PRINCIPAL, "assistant"),
+            "_runtime_invocation": { "schema": "elastos.provider.invocation/v1" },
+        })
+    };
+    let long = 100 * 1024;
+    let created = fx.call("runs_create", create("long:1", long)).await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(fx.create_count().await, 1);
+    for (prompt, code) in [(8, "denied"), (long, "unauthorized_provider_peer")] {
+        let request = create("long:2", prompt);
+        let refused = fx.call_from(&stranger, "runs_create", request).await;
+        assert_eq!(refused["code"], code, "{refused}");
+    }
+    // A locked Home cannot say who its contacts are, and says that.
+    #[cfg(feature = "passphrase-unlock")]
+    {
+        crate::HomeKeyVault::unlock_for_test(fx.owner.path()).unwrap();
+        crate::HomeKeyVault::lock(fx.owner.path());
+        let refused = fx.call("runs_create", create("long:3", long)).await;
+        assert_eq!(refused["code"], "provider_failure", "{refused}");
+    }
+    assert_eq!(fx.create_count().await, 1);
+    stranger.close().await;
     fx.shutdown().await;
 }
 

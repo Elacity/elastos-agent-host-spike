@@ -10,10 +10,10 @@ use elastos_common::browser_protocol::{
     validate_browser_inspection_result, BrowserDisplayAttachment, BrowserDisplayError,
     BrowserDisplayMode, BrowserEngineAdapterCapabilities, BrowserEngineReadiness,
     BrowserEngineReadinessReason, BrowserGuaranteeLevel, BrowserInspectionError,
-    BrowserInspectionRequest, BrowserProfileDescriptor, BrowserViewport as ViewportRequest,
-    BROWSER_DISPLAY_ATTACH_REQUEST_SCHEMA, BROWSER_ENGINE_CLEANUP_BINDING_SCHEMA,
-    BROWSER_ENGINE_CLEANUP_RESULT_SCHEMA, BROWSER_ENGINE_PROTOCOL_VERSION,
-    BROWSER_ENGINE_PROVIDER_ID, BROWSER_ENGINE_READINESS_SCHEMA,
+    BrowserInspectionRequest, BrowserProfileDescriptor, BrowserViewer,
+    BrowserViewport as ViewportRequest, BROWSER_DISPLAY_ATTACH_REQUEST_SCHEMA,
+    BROWSER_ENGINE_CLEANUP_BINDING_SCHEMA, BROWSER_ENGINE_CLEANUP_RESULT_SCHEMA,
+    BROWSER_ENGINE_PROTOCOL_VERSION, BROWSER_ENGINE_PROVIDER_ID, BROWSER_ENGINE_READINESS_SCHEMA,
     BROWSER_INSPECTION_MAX_RESPONSE_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,8 @@ enum Request {
         wallet: Value,
         #[serde(default)]
         viewport: Option<ViewportRequest>,
+        #[serde(default)]
+        viewer: Option<BrowserViewer>,
         display_mode: BrowserDisplayMode,
         guarantee_level: BrowserGuaranteeLevel,
         #[serde(default)]
@@ -110,11 +112,18 @@ enum Request {
         runtime_cleanup: EngineCleanupBinding,
         #[serde(default)]
         principal_id: Option<String>,
+        /// Where the page's profile is. The control service needs it to end a
+        /// page that was open when the computer stopped.
+        #[serde(default)]
+        profile: Option<Value>,
     },
     PageStatus {
         page_id: String,
         #[serde(default)]
         principal_id: Option<String>,
+        /// The stored state, at once, without a question to the page.
+        #[serde(default)]
+        fast: bool,
     },
     Diagnostics {
         page_id: String,
@@ -709,6 +718,7 @@ struct LaunchContext<'a> {
     reason: Option<String>,
     wallet: Value,
     viewport: Option<ViewportRequest>,
+    viewer: Option<BrowserViewer>,
     display_mode: BrowserDisplayMode,
     guarantee_level: BrowserGuaranteeLevel,
 }
@@ -785,6 +795,7 @@ impl BrowserEngineAdapter {
                 reason,
                 wallet,
                 viewport,
+                viewer,
                 display_mode,
                 guarantee_level,
                 page_id,
@@ -843,6 +854,7 @@ impl BrowserEngineAdapter {
                         reason,
                         wallet,
                         viewport,
+                        viewer,
                         display_mode,
                         guarantee_level,
                     },
@@ -859,11 +871,13 @@ impl BrowserEngineAdapter {
                 page_id,
                 runtime_cleanup,
                 principal_id,
-            } => self.close_page(&page_id, principal_id, runtime_cleanup),
+                profile,
+            } => self.close_page(&page_id, principal_id, runtime_cleanup, profile),
             Request::PageStatus {
                 page_id,
                 principal_id,
-            } => self.page_status(&page_id, principal_id),
+                fast,
+            } => self.page_status(&page_id, principal_id, fast),
             Request::Diagnostics {
                 page_id,
                 principal_id,
@@ -1541,6 +1555,7 @@ impl BrowserEngineAdapter {
             reason,
             wallet,
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })
@@ -1898,6 +1913,7 @@ impl BrowserEngineAdapter {
         page_id: &str,
         principal_id: Option<String>,
         runtime_cleanup: EngineCleanupBinding,
+        profile: Option<Value>,
     ) -> Response {
         if !is_safe_id(page_id) {
             return Response::error("invalid_request", "page_id must be a safe identifier");
@@ -1929,17 +1945,17 @@ impl BrowserEngineAdapter {
                 .shutdown_socket_path
                 .clone()
                 .unwrap_or_else(|| session.socket_path.clone());
-            let shutdown_result = supervisor_control_json(
-                &shutdown_socket_path,
-                "POST",
-                "/shutdown",
-                Some(json!({
-                    "page_id": page_id,
-                    "principal_id": principal_id,
-                    "runtime_cleanup": runtime_cleanup,
-                    "force_retire_vm": true,
-                })),
-            );
+            let mut body = json!({
+                "page_id": page_id,
+                "principal_id": principal_id,
+                "runtime_cleanup": runtime_cleanup,
+                "force_retire_vm": true,
+            });
+            if let Some(profile) = profile {
+                body["profile"] = profile;
+            }
+            let shutdown_result =
+                supervisor_control_json(&shutdown_socket_path, "POST", "/shutdown", Some(body));
             return match shutdown_result {
                 Ok(data) => {
                     match engine_terminal_cleanup_result(&runtime_cleanup, data) {
@@ -2015,7 +2031,7 @@ impl BrowserEngineAdapter {
         Response::ok(terminal)
     }
 
-    fn page_status(&self, page_id: &str, principal_id: Option<String>) -> Response {
+    fn page_status(&self, page_id: &str, principal_id: Option<String>, fast: bool) -> Response {
         if !is_safe_id(page_id) {
             return Response::error("invalid_request", "page_id must be a safe identifier");
         }
@@ -2031,7 +2047,10 @@ impl BrowserEngineAdapter {
         match supervisor_control_json(
             &session.socket_path,
             "GET",
-            &format!("/pages/{page_id}/status"),
+            &format!(
+                "/pages/{page_id}/status{}",
+                if fast { "?fast=1" } else { "" }
+            ),
             None,
         ) {
             Ok(mut data) => {

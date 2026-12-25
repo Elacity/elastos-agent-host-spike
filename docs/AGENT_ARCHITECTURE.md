@@ -257,6 +257,37 @@ A conforming agent action follows this sequence:
 10. The result returns to the Agent Host and Home without exposing provider
     credentials or broader authority.
 
+### Plans of several steps
+
+An agent hands in its plan with `submit_agent_plan` as `{"steps": [...]}`, one to
+eight steps. Each step is a typed provider call, and Home keeps each as a record of
+its own: its own binding of at most 1,024 bytes, its own single claim, its own
+one-use grant and its own audit rows. The steps of a plan count one by one in the
+limits for open plans. The owner sees one card, and approves every step on it with
+one passkey, or only the next step. Home does the approved steps in their order. A
+step that does not work, a no, a Stop, or five minutes without an answer end the
+plan, and the steps after it are not done.
+
+A step can use what an earlier one found, by its number:
+
+- a write takes `"content": {"from_step": 2}`;
+- a question to the model is `{"scheme": "model", "operation": "ask", "request":
+  {"question": "...", "from_steps": [1]}}`.
+
+The question names no model. Home fills in the one that the owner chose in
+Assistant, or the first one on the owner's device when they never chose. The card
+shows it, and the yes allows one run of that model. The run counts in the agent's
+account as any other, and the app's signed manifest still has to ask for it.
+
+What a step finds stays in Home's memory until the plan ends. It is in no record,
+and the agent does not get it: the agent hears how each step ended. When the owner
+approves one step after another, the next card shows the found text, its hash is part
+of the binding, and the step uses exactly that text. After a restart of Home nothing
+of an unfinished plan runs.
+
+`capsules/helper` is the app for agents that comes with Home. The rules above are in
+`elastos/crates/elastos-server/src/api/gateway_inspect_actions/plan_steps.rs`.
+
 ## Session and interaction contract
 
 An agent task is durable Runtime-owned state, not a short-lived Runtime session

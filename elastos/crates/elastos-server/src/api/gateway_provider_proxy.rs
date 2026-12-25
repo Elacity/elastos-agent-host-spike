@@ -1332,6 +1332,16 @@ fn library_operation_emits_events(op: &str) -> bool {
     )
 }
 
+/// Folders, properties and previews in Library. They leave no entry in Home's record,
+/// so they take no room from the entries that stay, and need no room on the disk.
+fn library_operation_only_looks(op: &str) -> bool {
+    matches!(op, "roots" | "list" | "stat" | "read" | "status" | "events")
+}
+
+fn library_operation_frees_room(op: &str) -> bool {
+    matches!(op, "trash" | "delete_permanently" | "empty_trash")
+}
+
 fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
     matches!(
         op,
@@ -1432,6 +1442,14 @@ mod tests {
             (
                 StatusCode::BAD_REQUEST,
                 "upstream_unreachable: EVM RPC request failed".to_string(),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{}: {}",
+                    crate::named_addresses::MadeUpAddress::CODE,
+                    crate::named_addresses::MadeUpAddress::TEXT
+                ),
             ),
             (
                 StatusCode::BAD_REQUEST,

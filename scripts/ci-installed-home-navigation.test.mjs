@@ -230,6 +230,10 @@ test("installed contender opens the real Assistant through a signed, ready Home"
   }
 });
 
+const sendSummary = (page, summary) => page.evaluate(summary => {
+  document.querySelector("#active-shell-frame").contentWindow.postMessage({ type: "home:shell-summary", summary }, "*");
+}, summary);
+
 test("installed navigation waits for real Home GUI restoration and preserves app windows", async t => {
   // Runtime responses are controlled; Shell restoration and the Assistant handoff use their real modules.
   const capsuleRoots = Object.fromEntries(["home-gui", "assistant", "home"]
@@ -253,6 +257,14 @@ test("installed navigation waits for real Home GUI restoration and preserves app
       layout: { taskbar: ["marketplace", "wallet"], desktop: {}, desktopHidden: [], desktopLabels: {}, desktopIconsVisible: true } },
     desktop_objects: { objects: [] }, people: { contacts: [], discovery: { enabled: true, status: "visible", expires_at: 9999999999 } },
     notifications: { unread_count: 0, attention_count: 0, entries: [] }, room: {}, runtime: {}, services: {},
+  };
+  // The question of a first desktop, asked while apps are already open.
+  const askFirstQuestion = async (page, shellFrame) => {
+    await shellFrame.evaluate(async () => {
+      const { shellState } = await import("/apps/home-gui/shell-core.js?v=home-20261101d");
+      shellState.shellLayoutState.firstWishDue = true;
+    });
+    await sendSummary(page, { ...summary, targets: [...targets, { target: "library", title: "Library", role: "app", attach_kind: "iframe", launchable: true }] });
   };
   const schema = "elastos.assistant.workspace/v2";
   let workspace = { schema, revision: 0, document: {} };
@@ -382,10 +394,7 @@ test("installed navigation waits for real Home GUI restoration and preserves app
               const click = prototype.click;
               navigation.mock.method(prototype, "click", async function (options) {
                 assert.equal(await this.getAttribute("id"), "assistant-toggle");
-                await page.evaluate(summary => {
-                  summary.identity.recovery_readiness.status = "setup_required";
-                  document.querySelector("#active-shell-frame").contentWindow.postMessage({ type: "home:shell-summary", summary }, "*");
-                }, summary);
+                await askFirstQuestion(page, shellFrame);
                 // A locator wait would run the overlay handler before the actual click.
                 await shellFrame.waitForFunction(() => document.querySelector("#setup-sheet")?.hidden === false,
                   null, { timeout: 3000 });
@@ -447,12 +456,16 @@ test("installed navigation waits for real Home GUI restoration and preserves app
                 assert.equal(await marketplace.locator("p").textContent(), "Restored app");
                 assert.equal(await shell.locator("body").evaluate(() => window.marketplaceClicks), 0);
               });
-              await navigation.test("a later signed summary can cover a restored Marketplace with setup", async () => {
-                await page.evaluate(summary => {
-                  summary.identity.recovery_readiness.status = "setup_required";
-                  document.querySelector("#active-shell-frame").contentWindow.postMessage({ type: "home:shell-summary", summary }, "*");
-                }, summary);
+              await navigation.test("a later signed summary without a kit covers nothing, and the first question can still come late", async () => {
                 const sheet = shell.locator("#setup-sheet");
+                await sendSummary(page, { ...summary, identity: { ...summary.identity,
+                  recovery_readiness: { ...summary.identity.recovery_readiness, status: "setup_required", reason: "recovery_kit_missing" } } });
+                await shellFrame.waitForFunction(async () => {
+                  const { shellState } = await import("/apps/home-gui/shell-core.js?v=home-20261101d");
+                  return shellState.currentSummary?.identity?.recovery_readiness?.status === "setup_required";
+                }, null, { timeout: 3000 });
+                assert.equal(await sheet.isVisible(), false, "the kit is a reminder and lies over no app");
+                await askFirstQuestion(page, shellFrame);
                 await sheet.waitFor({ state: "visible", timeout: 3000 });
                 assert.equal(await marketplaceFrame.isVisible(), true, "the frame behind the sheet still has a layout box");
                 const marketplace = await openInstalledApp(page, "marketplace", 3000);

@@ -351,7 +351,7 @@ local file (such as `.DS_Store`) never reaches a pin. The pins are in
 
 | Fixture | Files | Where the bytes come from | Pinned lab CID |
 | --- | --- | --- | --- |
-| `content-sample` | `capsule.json`, `sample.example` | `templates/capsules/viewer-content/content.capsule.json` and `sample.example`, byte for byte | `bafybeieahlroxjdalpmglh227eikmodrjhrlelvzlhylvyt3s65ackiybi` |
+| `content-sample` | `capsule.json`, `sample.example` | `templates/capsules/viewer-content/content.capsule.json` (as it was before 24 Dec 2026, with `interfaces`) and `sample.example`, byte for byte | `bafybeieahlroxjdalpmglh227eikmodrjhrlelvzlhylvyt3s65ackiybi` |
 | `web-app` | `capsule.json`, `browser/app.js`, `browser/index.html` | `templates/capsules/web-app/`, byte for byte | `bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q` |
 | `wc001-core` | `capsule.json` | written for this lab | not pinned (below) |
 | `agent-host` | `capsule.json` | manifest `asks`: `write` then `read` on `localhost://Users/self/.AppData/Agents/agent-host/*`; the module stays out of the fixture | `bafybeigc7v64singgkd4kgnvd63kvqx6nqrpcce6ckoh4odm7mdqw6dnxq` |

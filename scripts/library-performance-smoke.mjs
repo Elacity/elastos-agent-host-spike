@@ -102,7 +102,7 @@ function createAppServer() {
       });
       return;
     }
-    const providerMatch = url.pathname.match(/^\/api\/provider\/object\/([^/]+)$/);
+    const providerMatch = url.pathname.match(/^\/api\/provider\/(?:object|documents)\/([^/]+)$/);
     if (providerMatch) {
       const op = decodeURIComponent(providerMatch[1]);
       let body = "";

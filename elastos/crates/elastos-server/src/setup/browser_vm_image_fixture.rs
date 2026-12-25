@@ -79,7 +79,7 @@ pub(crate) fn install_signed_browser_vm_image_files(data: &Path) -> (PlatformInf
         "vm_image".into(),
         json!({
             "path":"rootfs.ext4", "size":rootfs.len(), "sha256":sha(rootfs),
-            "cid":super::super::catalog_head_cid(rootfs).unwrap(),
+            "image_cid":super::super::catalog_head_cid(rootfs).unwrap(),
             "kernel":{"path":"vmlinux","size":6,"sha256":sha(b"kernel")},
             "initrd":{"path":"initrd","size":6,"sha256":sha(b"initrd")}
         }),

@@ -112,6 +112,10 @@ async fn show(
     if !no_open {
         crate::open_browser(&host.url);
     }
+    tokio::select! {
+        () = &mut stop => return Ok(()),
+        why = host.ended() => eprintln!("{why}\nThe page shows this too. Press Ctrl-C to stop."),
+    }
     stop.await;
     Ok(())
 }
@@ -126,11 +130,22 @@ fn require_built(folder: &Path) -> anyhow::Result<()> {
 }
 
 fn with_next_step(error: anyhow::Error) -> anyhow::Error {
-    if error
-        .downcast_ref::<elastos_server::bundle_admission::BundleRefusal>()
-        .is_none()
-    {
-        return error;
+    use elastos_server::bundle_admission::BundleRefusal;
+    match error.downcast_ref::<BundleRefusal>() {
+        None => return error,
+        // The capsules of a Home release have these two. Building again changes nothing.
+        Some(BundleRefusal::ManifestFieldRefused(field))
+            if matches!(field.as_str(), "capabilities" | "permissions") =>
+        {
+            return anyhow::anyhow!(
+                "{error}\nA signed app cannot have `{field}`. In capsule.json, name what your app may \
+                 ask for in `asks`, for example:\n  \
+                 \"asks\": [{{\"resource\": \"localhost://Users/self/.AppData/<name>/*\", \"actions\": [\"read\", \"write\"]}}]\n\
+                 docs/CAPSULE_AUTHORING.md says more. Then, in your app's folder, run:\n  \
+                 elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev"
+            );
+        }
+        Some(_) => {}
     }
     anyhow::anyhow!(
         "{error}\nThe preview shows only an app that you built and signed. In your app's folder, run:\n  \

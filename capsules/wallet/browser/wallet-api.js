@@ -1,4 +1,4 @@
-import { readText } from "./wallet-format.js?v=wallet-20260523a";
+import { readText } from "./wallet-format.js?v=wallet-20261225a";
 
 export function readQueryParam(name) {
   const value = new URLSearchParams(window.location.search).get(name);
@@ -20,13 +20,20 @@ export function readHomeOrigin() {
  * whether Home did what was asked.
  */
 export function homeAnswered(error) {
-  return /^request failed: (?!502\b|504\b)\d/.test(String(error?.message || ""));
+  return Number.isInteger(error?.status) && ![502, 504].includes(error.status);
 }
 
-/** Home's own words about a refusal, or "" when it sent none that a person can read. */
-export function homeSaid(error) {
-  const said = readText(error?.detail);
-  return /^[<{[]/.test(said) ? "" : said;
+// Words that a person never reads here, also when Home's answer holds them.
+const NOT_FOR_PEOPLE = /\b(?:[Ii]nternet|[Nn]etworks?|[Cc]arrier|DID|RPC)\b/;
+
+/**
+ * What Home says to the person, when its refusal is a whole sentence. A code,
+ * a page or the bare words of a helper are none: the caller then says it in
+ * its own words, as for every "request failed".
+ */
+function homeSentence(answer) {
+  const text = answer.trim();
+  return /^[A-Z][^{}<>]*[.!?]$/.test(text) && !NOT_FOR_PEOPLE.test(text) ? text : "request failed";
 }
 
 export function createWalletApi({ getHomeToken }) {
@@ -35,9 +42,8 @@ export function createWalletApi({ getHomeToken }) {
   async function fetchJson(url, init) {
     const response = await fetch(url, init);
     if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      const suffix = detail.trim() ? ` ${detail.trim()}` : ` ${response.statusText}`;
-      throw Object.assign(new Error(`request failed: ${response.status}${suffix}`), { detail: detail.trim() });
+      const detail = (await response.text().catch(() => "")).trim();
+      throw Object.assign(new Error(homeSentence(detail)), { status: response.status, detail });
     }
     return response.json();
   }

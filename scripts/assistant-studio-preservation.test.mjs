@@ -287,6 +287,8 @@ test("Studio accepts an exact expired fresh refusal and preserves deliberate ret
     assert.equal(f.app.snapshot().studioDraft, "Keep this deliberate draft");
     assert.equal(f.app.snapshot().activeRun.status, exact ? "not_sent" : "settlement_unknown");
     assert.equal(f.app.snapshot().activeRun.terminal, exact);
+    if (exact) assert.equal(f.app.snapshot().statusMessage,
+      "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.");
     assert.equal(await f.app.sendDraft(), exact);
     assert.equal(requests, exact ? 2 : 1);
     if (exact) assert.notEqual(f.operations()[1].body.request_id, first);

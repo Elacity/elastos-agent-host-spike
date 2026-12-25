@@ -965,8 +965,9 @@ fn an_empty_file_of_an_older_version_is_named_and_home_starts() {
 /// an owner's files, and again at every step while it finishes that.
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod stopped_with_a_passphrase {
+    use super::super::reads::begin_declarative_principal_root_protection_activation_migrating_plaintext;
     use super::super::*;
-    use crate::gateway_cmd::verify_ready_after_prepare;
+    use crate::gateway_cmd::{verify_ready_after_prepare, verify_ready_at_start};
     use crate::HomeKeyVault;
     use elastos_common::durable_file::stop_after;
     use zeroize::Zeroizing;
@@ -1222,7 +1223,165 @@ mod stopped_with_a_passphrase {
         assert!(reads::protection_was_stopped(&dir).unwrap());
     }
 
-    /// Without a passphrase the start still refuses, as before.
+    /// Finder leaves a file in Documents, or the owner puts a photo there. Home
+    /// starts locked, says so, and protects the file when it is unlocked.
+    #[test]
+    fn a_file_put_into_a_folder_by_hand_is_protected_at_the_next_unlock() {
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        protect(dir).unwrap();
+        let said = || {
+            crate::api::home_lock_gateway::home_lock_status(dir)
+                .unwrap()
+                .protection_stopped
+        };
+        let sealed = |name: &str, text: &[u8]| {
+            let root = principal_localhost_root(OWNER);
+            let path = file(dir, name);
+            assert_ne!(std::fs::read(&path).unwrap(), text, "{name}");
+            let read = read_principal_root_object(dir, OWNER, &root, &uri(name), &path).unwrap();
+            assert_eq!(read, text, "{name}");
+        };
+        HomeKeyVault::lock(dir);
+        assert_eq!(said(), None);
+        std::fs::write(file(dir, ".DS_Store"), b"from Finder").unwrap();
+        verify_ready_at_start(dir).unwrap();
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert_eq!(said().as_deref(), Some(reads::PROTECTS_ON_UNLOCK));
+        assert_eq!(
+            std::fs::read(file(dir, ".DS_Store")).unwrap(),
+            b"from Finder"
+        );
+        unlock(dir).unwrap();
+        sealed(".DS_Store", b"from Finder");
+        // The next start has nothing left to do.
+        HomeKeyVault::lock(dir);
+        verify_ready_after_prepare(dir).unwrap();
+        assert_eq!(said(), None);
+        // The file came after the start: the page's unlock protects it too.
+        std::fs::write(file(dir, "photo.jpg"), b"a picture").unwrap();
+        let phrase = Zeroizing::new("test Home passphrase".to_owned());
+        HomeKeyVault::wallet_candidate(dir, phrase, &|| Ok(())).unwrap();
+        HomeKeyVault::unlock_for_test(dir).unwrap();
+        sealed("photo.jpg", b"a picture");
+        for (name, text) in FILES {
+            sealed(name, text);
+        }
+    }
+
+    /// What one run cannot protect, and what Home keeps for itself, does not
+    /// wait for the unlock: the start names it and says what to do.
+    #[test]
+    fn a_file_that_cannot_wait_for_the_unlock_is_named_at_the_start() {
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        protect(dir).unwrap();
+        HomeKeyVault::lock(dir);
+        let refused = |path: &Path, bytes: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let error = verify_ready_at_start(dir).unwrap_err().to_string();
+            assert!(!reads::protection_was_stopped(dir).unwrap());
+            assert!(!error.contains("principal-root-upgrade"), "{error}");
+            std::fs::remove_file(path).unwrap();
+            verify_ready_at_start(dir).unwrap();
+            error
+        };
+        let film = refused(&file(dir, "film.mov"), &vec![0; 17 * 1024 * 1024]);
+        assert!(
+            film.starts_with("Documents/film.mov is not encrypted and is 17 MiB.")
+                && film.contains("Move it out of your Home's data folder"),
+            "{film}"
+        );
+        let root = principal_localhost_root(OWNER);
+        let saves = format!("{root}/.AppData/LocalHost/GBA/game.sav");
+        let saves = refused(
+            &rooted_localhost_fs_path(dir, &saves).unwrap(),
+            b"a saved game",
+        );
+        assert!(
+            saves.contains("including .AppData/LocalHost/GBA/game.sav. Home is closed")
+                && saves.contains("Move them out of your Home's data folder, keep them"),
+            "{saves}"
+        );
+    }
+
+    /// The command that a refused start prints names a program that is still
+    /// there when Home has ended.
+    #[test]
+    fn the_printed_command_names_the_installed_program() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        assert_eq!(
+            reads::lasting_program(dir),
+            std::env::current_exe().unwrap()
+        );
+        let installed = dir.join("elastos");
+        std::fs::write(&installed, b"the installed program").unwrap();
+        let sources = serde_json::json!({
+            "schema": "elastos.trusted-sources/v1",
+            "default_source": "publisher",
+            "sources": [{"name": "publisher", "install_path": installed}],
+        });
+        let sources = serde_json::from_value(sources).unwrap();
+        crate::sources::save_trusted_sources(dir, &sources).unwrap();
+        assert_eq!(reads::lasting_program(dir), installed);
+    }
+
+    /// The same Home with its plain key, as one that never set a passphrase.
+    fn without_a_passphrase(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let archive = HomeKeyVault::archive_key(dir).unwrap();
+        HomeKeyVault::lock(dir);
+        let plain = recovery_archive_key_path(dir).unwrap();
+        std::fs::remove_file(plain.with_extension("key.enc")).unwrap();
+        std::fs::write(&plain, archive.as_ref()).unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// A Home without a passphrase stops at every step of the first protection,
+    /// and again at every step of the start that finishes it.
+    #[test]
+    fn without_a_passphrase_the_next_start_finishes_a_stopped_run() {
+        for steps in 0.. {
+            assert!(steps < 200, "the run has no end");
+            let home = unprotected_home();
+            let dir = &home.path().canonicalize().unwrap();
+            let done = stop_after(steps, || protect(dir));
+            without_a_passphrase(dir);
+            if steps % 6 == 0 {
+                for again in 0.. {
+                    assert!(again < 200, "the start has no end");
+                    if let Some(started) = stop_after(again, || verify_ready_at_start(dir)) {
+                        started.unwrap_or_else(|error| panic!("{steps}/{again}: {error:#}"));
+                        break;
+                    }
+                }
+            } else {
+                verify_ready_at_start(dir).unwrap_or_else(|error| panic!("{steps}: {error:#}"));
+            }
+            assert!(!reads::protection_was_stopped(dir).unwrap(), "{steps}");
+            let root = principal_localhost_root(OWNER);
+            if load_principal_root_protection(dir, OWNER, &root)
+                .unwrap()
+                .is_none()
+            {
+                // It stopped before there was any protection to finish.
+                assert_eq!(names(dir), FILES.map(|(name, _)| name));
+                protect(dir).unwrap();
+            }
+            assert_protected(dir, &format!("step {steps}"));
+            verify_ready_after_prepare(dir).unwrap();
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 20, "{steps}");
+                break;
+            }
+        }
+    }
+
+    /// Without a passphrase the check itself still refuses. The step in front of it
+    /// is what finishes the run.
     #[test]
     fn without_a_passphrase_a_stopped_run_still_stops_the_start() {
         use std::os::unix::fs::PermissionsExt;

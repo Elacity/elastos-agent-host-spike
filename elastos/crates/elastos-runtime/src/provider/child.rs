@@ -643,6 +643,39 @@ int main(int argc, char **argv) {
         crash_row(true);
     }
 
+    /// A guard only waits for its child's end and for Home's. While the child
+    /// sleeps the guard sleeps too, and the child's end still wakes it.
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn the_guard_of_a_sleeping_child_sleeps() {
+        // How often the system has put this program on a processor.
+        fn wakes(pid: i32) -> i32 {
+            let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+            let info_at = (&raw mut info).cast();
+            let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info_at, size) };
+            assert_eq!(read, size, "{}", std::io::Error::last_os_error());
+            info.pti_csw
+        }
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.args.push(CString::new("stay").unwrap());
+        let mut child = start(spec).unwrap();
+        wait_ready(&child.from_child);
+        let guard = child.process.pid().get();
+        let before = wakes(guard);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let woke = wakes(guard) - before;
+        let payload = child.payload_generation.0 as i32;
+        assert_eq!(unsafe { libc::kill(payload, libc::SIGKILL) }, 0);
+        let limit = std::time::Duration::from_secs(60);
+        let status = tokio::time::timeout(limit, child.process.status_mut()).await;
+        let status = status.expect("the guard slept past its child's end");
+        child.process.mark_reaped();
+        assert_eq!(libc::WEXITSTATUS(status.unwrap()), 128 + libc::SIGKILL);
+        assert!(woke < 10, "the guard woke {woke} times in one second");
+    }
+
     #[test]
     fn unsupported_os_refuses_by_name_and_closes_every_pipe() {
         let fixture = Fixture::new();

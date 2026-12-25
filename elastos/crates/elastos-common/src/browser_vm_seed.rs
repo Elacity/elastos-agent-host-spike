@@ -1,6 +1,10 @@
 //! Process-verified seed identity carried in the Runtime launch request.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +28,24 @@ impl FileIdentity {
             mtime: (metadata.mtime(), metadata.mtime_nsec()),
             ctime: (metadata.ctime(), metadata.ctime_nsec()),
         }
+    }
+
+    /// How long from `now` until every later write shows in this file's change
+    /// time. Kernels stamp files from a clock that moves in steps (10 ms at
+    /// most on Linux), and a filesystem without fractions keeps whole seconds.
+    /// Bytes read after this time has passed belong to this identity alone.
+    pub fn settles_in(&self, now: SystemTime) -> Duration {
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let (seconds, nanos) = self.ctime;
+        let step = if nanos == 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(100)
+        };
+        let left =
+            i128::from(seconds) * 1_000_000_000 + i128::from(nanos) + step.as_nanos() as i128
+                - now.as_nanos() as i128;
+        Duration::from_nanos(u64::try_from(left.max(0)).unwrap_or(u64::MAX))
     }
 }
 
@@ -71,5 +93,36 @@ pub fn boot_path(data: &Path, platform: &str, file: &str) -> std::path::PathBuf 
         alias
     } else {
         data.join("bin").join(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_time_settles_after_one_step_of_the_file_clock() {
+        let left = |ctime, now: Duration| {
+            FileIdentity {
+                dev: 0,
+                ino: 0,
+                len: 1,
+                mode: 0,
+                // The writer can set this one, so it decides nothing.
+                mtime: (0, 1),
+                ctime,
+            }
+            .settles_in(UNIX_EPOCH + now)
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(left((100, 1), Duration::new(100, 1)), ms(100));
+        assert_eq!(left((100, 1), Duration::new(100, 60_000_001)), ms(40));
+        assert_eq!(left((100, 1), Duration::new(100, 100_000_001)), ms(0));
+        assert_eq!(left((100, 0), Duration::from_secs(101)), ms(1000));
+        assert_eq!(left((100, 0), Duration::from_secs(102)), ms(0));
+        // A clock that was set back does not make a later date old.
+        assert_eq!(left((100, 1), Duration::new(40, 1)), ms(60_100));
+        assert_eq!(left((i64::MAX, 1), ms(0)), Duration::from_nanos(u64::MAX));
+        assert_eq!(left((-5, 1), ms(0)), ms(0));
     }
 }

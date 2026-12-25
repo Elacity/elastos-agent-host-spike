@@ -5,6 +5,7 @@ use crate::auth::{
     encrypt_aes256_gcm_bytes_with_aad as encrypt,
 };
 use crate::auth_state_files::{home_key, home_mutex, HomeMutexes};
+use crate::letter_forms::keyboard_forms;
 #[cfg(unix)]
 use anyhow::{anyhow, Context};
 use anyhow::{ensure, Result};
@@ -108,9 +109,27 @@ pub(crate) type Key = SecretKey32;
 
 pub(crate) const OTHER_ARCHIVE_KEY: &str = "An older version left its own Home key. Move ElastOS/System/Auth/recovery-archive.key out of the Home folder, then unlock again.";
 
-/// One rule for the page and the terminal. It counts the exact text, spaces
-/// included.
+/// One rule for the page and the terminal: `passphrase_fits`. Spaces count.
 pub(crate) const PASSPHRASE_LENGTH: &str = "Use 12 to 128 characters";
+
+fn fits(text: &str) -> bool {
+    (12..=128).contains(&text.chars().count())
+}
+
+/// The same letters, each as one character. Keyboards differ: a Mac's
+/// Vietnamese one types the dot of "ạ" behind the "a".
+fn whole_letters(raw: &str) -> Zeroizing<String> {
+    Zeroizing::new(crate::letter_forms::composed(raw).into_owned())
+}
+
+/// A new passphrase counts with whole letters, so its length is the same on
+/// every keyboard. One that is there may be as long as any keyboard wrote it.
+pub(crate) fn passphrase_fits(raw: &str, new: bool) -> bool {
+    if new {
+        return fits(&whole_letters(raw));
+    }
+    keyboard_forms(raw).iter().any(|form| fits(form))
+}
 
 /// Passphrase bytes owned by Home custody. CLI strips one terminal line
 /// ending; the server accepts the exact remaining bytes.
@@ -129,7 +148,7 @@ impl HomePassphrase {
     }
 
     pub fn from_exact(raw: &str) -> Result<Self> {
-        ensure!((12..=128).contains(&raw.chars().count()), PASSPHRASE_LENGTH);
+        ensure!(passphrase_fits(raw, false), PASSPHRASE_LENGTH);
         Ok(Self(Zeroizing::new(raw.to_owned())))
     }
 
@@ -151,6 +170,10 @@ impl HomeKekBackend for SecretKey32 {
 impl HomeKekBackend for HomePassphrase {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
         self.0.derive_passphrase_kek(salt)
+    }
+
+    fn passphrase_keks(self, salt: &[u8; 16], new: bool) -> Result<Vec<Key>> {
+        self.0.passphrase_keks(salt, new)
     }
 }
 
@@ -204,8 +227,13 @@ impl std::fmt::Display for UnsupportedHomePassphraseSettings {
 }
 
 #[cfg(unix)]
-pub trait HomeKekBackend {
+pub trait HomeKekBackend: Sized {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
+
+    /// The one key of a new passphrase, or each key that may open a Home.
+    fn passphrase_keks(self, salt: &[u8; 16], _new: bool) -> Result<Vec<Key>> {
+        Ok(vec![self.derive_passphrase_kek(salt)?])
+    }
 }
 #[cfg(unix)]
 impl HomeKekBackend for Zeroizing<String> {
@@ -218,10 +246,7 @@ impl HomeKekBackend for Zeroizing<String> {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
         use argon2::{Algorithm, Argon2, Block, Params, Version};
 
-        ensure!(
-            (12..=128).contains(&self.chars().count()),
-            PASSPHRASE_LENGTH
-        );
+        ensure!(fits(&self), PASSPHRASE_LENGTH);
         let mut key_bytes = Key::default();
         let params = Params::new(19456, 2, 1, Some(32)).expect("fixed v1 parameters");
         // Block implements Zeroize only when Argon2 also clears its internal digest.
@@ -230,6 +255,20 @@ impl HomeKekBackend for Zeroizing<String> {
         kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key_bytes, &mut memory[..])
             .map_err(|_| anyhow!("Home key derivation failed"))?;
         Ok(key_bytes)
+    }
+
+    /// A new passphrase is kept with whole letters. One from before that rule is
+    /// kept as its keyboard wrote it, so it opens with each way of writing it.
+    fn passphrase_keks(self, salt: &[u8; 16], new: bool) -> Result<Vec<Key>> {
+        if new {
+            return Ok(vec![whole_letters(&self).derive_passphrase_kek(salt)?]);
+        }
+        ensure!(passphrase_fits(&self, false), PASSPHRASE_LENGTH);
+        keyboard_forms(&self)
+            .into_iter()
+            .filter(|text| fits(text))
+            .map(|text| text.derive_passphrase_kek(salt))
+            .collect()
     }
 }
 
@@ -434,6 +473,7 @@ fn closing_transition(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(crate) enum StartupTask {
     PublishedCids,
+    LeftoverCopies,
     CommunityProfiles,
 }
 
@@ -473,7 +513,7 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
         #[cfg(all(test, unix, feature = "passphrase-unlock"))]
-        note_unlock_handler_drop();
+        note_unlock_handler_drop(&self.0);
     }
 }
 
@@ -561,8 +601,18 @@ impl HomeKeyVault {
         drop(directory);
         vault
             .with_candidate(&dir, || {
-                crate::api::auth_gateway::finish_stopped_protection(&dir, go_on)?;
-                crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir)
+                use crate::api::auth_gateway as roots;
+                roots::finish_stopped_protection(&dir, go_on)?;
+                match roots::verify_configured_principal_roots_ready(&dir) {
+                    // Somebody put a file into a folder after the start.
+                    Err(error) if error.is::<crate::auth::PrincipalRootMigrationRequiredV1>() => {
+                        go_on()?;
+                        roots::plain_files_wait_for_unlock(&dir)?;
+                        roots::finish_stopped_protection(&dir, go_on)?;
+                        roots::verify_configured_principal_roots_ready(&dir)
+                    }
+                    checked => checked,
+                }
             })
             .context("Home could not finish the key check")?;
         Ok(vault)
@@ -651,23 +701,23 @@ impl HomeKeyVault {
         unlocked_by: Option<UnlockOwner>,
         cancel: Option<&CancellationFlag>,
     ) -> Result<()> {
+        let dir = dir.canonicalize()?;
         #[cfg(all(test, unix, feature = "passphrase-unlock"))]
-        struct NoteUnlockCommitDone;
+        struct NoteUnlockCommitDone(PathBuf);
         #[cfg(all(test, unix, feature = "passphrase-unlock"))]
         impl Drop for NoteUnlockCommitDone {
             fn drop(&mut self) {
-                note_unlock_commit_done();
+                note_unlock_commit_done(&self.0);
             }
         }
         #[cfg(all(test, unix, feature = "passphrase-unlock"))]
-        let _note_done = NoteUnlockCommitDone;
-        let dir = dir.canonicalize()?;
+        let _note_done = NoteUnlockCommitDone(dir.clone());
         let _guard = transition(&dir)?;
         let (mut vault, directory) =
             crate::auth::archive_custody::unlock(&dir, backend, wrap, cancel)?;
         vault.unlocked_by = unlocked_by;
         #[cfg(all(test, feature = "passphrase-unlock"))]
-        wait_unlock_publish_hold(&dir);
+        wait_unlock_publish_hold(&dir, cancel);
         {
             let mut vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
             ensure!(
@@ -892,6 +942,36 @@ pub(crate) fn record_lock(
     confirmed: bool,
 ) -> Result<()> {
     let _guard = closing_transition(dir);
+    close_and_record(dir, auth, principal, reason, confirmed)
+}
+
+/// Closes the keys for a sign-out whose own lock still goes on. Home stays open
+/// when that lock has ended, because whoever opened Home since then has a
+/// sign-in of their own, and while an owner is active. The look and the closing
+/// are one step, so an unlock is before both or after both.
+#[cfg(unix)]
+pub(crate) fn record_lock_while(
+    dir: &Path,
+    auth: &Path,
+    principal: Option<&str>,
+    reason: &str,
+    goes_on: impl FnOnce() -> bool,
+) -> Result<()> {
+    let _guard = closing_transition(dir);
+    if !goes_on() || owner_has_home_open(dir, auth) {
+        return Ok(());
+    }
+    close_and_record(dir, auth, principal, reason, true)
+}
+
+#[cfg(unix)]
+fn close_and_record(
+    dir: &Path,
+    auth: &Path,
+    principal: Option<&str>,
+    reason: &str,
+    confirmed: bool,
+) -> Result<()> {
     if HomeKeyVault::remove(&home_key(dir)) || !confirmed {
         record_home_audit(
             auth,
@@ -939,6 +1019,11 @@ pub(crate) async fn watch_sessions(
 #[cfg(unix)]
 pub(crate) fn active_session(dir: &Path, auth: &Path) -> bool {
     let _guard = closing_transition(dir);
+    owner_has_home_open(dir, auth)
+}
+
+#[cfg(unix)]
+fn owner_has_home_open(dir: &Path, auth: &Path) -> bool {
     let unlocked_by = VAULTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1067,27 +1152,30 @@ mod test_hooks {
         (entered_rx, release_tx)
     }
 
-    static UNLOCK_COMMIT_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+    // Other tests unlock their own Homes meanwhile. Only the armed one counts.
+    static UNLOCK_COMMIT_DONE: Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>> =
+        Mutex::new(None);
 
-    pub(crate) fn arm_unlock_commit_done() -> std::sync::mpsc::Receiver<()> {
+    pub(crate) fn arm_unlock_commit_done(dir: &Path) -> std::sync::mpsc::Receiver<()> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dir = dir.canonicalize().unwrap_or_else(|_| home_key(dir));
         *UNLOCK_COMMIT_DONE
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(done_tx);
+            .unwrap_or_else(|error| error.into_inner()) = Some((dir, done_tx));
         done_rx
     }
 
-    pub(super) fn note_unlock_commit_done() {
-        if let Some(done) = UNLOCK_COMMIT_DONE
+    pub(super) fn note_unlock_commit_done(dir: &Path) {
+        let armed = UNLOCK_COMMIT_DONE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
+            .take_if(|(armed, _)| armed == dir);
+        if let Some((_, done)) = armed {
             let _ = done.send(());
         }
     }
 
-    pub(super) fn wait_unlock_publish_hold(dir: &Path) {
+    pub(super) fn wait_unlock_publish_hold(dir: &Path, cancel: Option<&CancellationFlag>) {
         let mut slot = HOLD_UNLOCK_PUBLISH
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1095,27 +1183,40 @@ mod test_hooks {
         let hold = if matched { slot.take() } else { None };
         drop(slot);
         if let Some((_, entered, release)) = hold {
+            // The handler that is waited for is the one of this unlock.
+            if let Some((held, _)) = UNLOCK_HANDLER_DROP
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_mut()
+            {
+                *held = cancel.cloned();
+            }
             let _ = entered.send(());
             let _ = release.recv_timeout(std::time::Duration::from_secs(30));
         }
     }
 
-    static UNLOCK_HANDLER_DROP: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+    type UnlockHandlerDrop = (Option<CancellationFlag>, std::sync::mpsc::Sender<()>);
+    static UNLOCK_HANDLER_DROP: Mutex<Option<UnlockHandlerDrop>> = Mutex::new(None);
 
     pub(crate) fn arm_unlock_handler_drop() -> std::sync::mpsc::Receiver<()> {
         let (drop_tx, drop_rx) = std::sync::mpsc::channel();
         *UNLOCK_HANDLER_DROP
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(drop_tx);
+            .unwrap_or_else(|error| error.into_inner()) = Some((None, drop_tx));
         drop_rx
     }
 
-    pub(super) fn note_unlock_handler_drop() {
-        if let Some(dropped) = UNLOCK_HANDLER_DROP
+    pub(super) fn note_unlock_handler_drop(flag: &CancellationFlag) {
+        let of_the_held = |held: &Option<CancellationFlag>| {
+            held.as_ref()
+                .is_some_and(|held| Arc::ptr_eq(&held.0, &flag.0))
+        };
+        let armed = UNLOCK_HANDLER_DROP
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
+            .take_if(|(held, _)| of_the_held(held));
+        if let Some((_, dropped)) = armed {
             let _ = dropped.send(());
         }
     }
@@ -1135,6 +1236,38 @@ mod tests {
         pub(crate) fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
             Self::commit(dir, backend, true, None, None)
         }
+    }
+
+    /// Somebody unlocks Home while a sign-out looks whether its own lock still
+    /// goes on. The unlock comes after the closing, so Home stays open for them.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlock_is_never_between_the_look_and_the_closing_of_a_sign_out() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        crate::auth::archive_custody::unlock_fixture(dir);
+        let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
+        let (opened, opens) = std::sync::mpsc::channel();
+        let mut unlock = None;
+        record_lock_while(dir, &auth, None, "nobody is signed in", || {
+            let dir = dir.to_owned();
+            unlock = Some(std::thread::spawn(move || {
+                opened.send(HomeKeyVault::unlock_for_test(&dir)).unwrap();
+            }));
+            let while_it_looks = opens.recv_timeout(std::time::Duration::from_secs(1));
+            assert!(while_it_looks.is_err(), "Home was unlocked in between");
+            true
+        })?;
+        opens.recv()??;
+        unlock.expect("the look ran").join().unwrap();
+        assert!(HomeKeyVault::is_unlocked(dir));
+
+        // The lock has ended meanwhile, so Home belongs to who opened it.
+        record_lock_while(dir, &auth, None, "nobody is signed in", || false)?;
+        assert!(HomeKeyVault::is_unlocked(dir));
+        record_lock_while(dir, &auth, None, "nobody is signed in", || true)?;
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1360,6 +1493,9 @@ mod tests {
             };
             *start = Instant::now() - Duration::from_secs(crate::auth::AUTH_SESSION_TTL_SECS);
         };
+        // The watcher looks every second of Tokio time. From here on that time
+        // stands still while a look goes on, so the look ends inside the wait.
+        tokio::time::pause();
         expire();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(
@@ -1519,5 +1655,63 @@ mod tests {
             let derived = Zeroizing::new(text).derive_passphrase_kek(&[1; 16]);
             assert_eq!(derived.is_ok(), accepted);
         }
+    }
+
+    /// "ạ" is one character, an "a" and a dot, or, on a Mac's Vietnamese
+    /// keyboard with a hat, the hat first. All open the same Home.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn a_passphrase_opens_however_the_keyboard_writes_its_letters() -> Result<()> {
+        const WHOLE: &str = "mật khẩu của Lan";
+        const APART: &str = "ma\u{323}\u{302}t kha\u{302}\u{309}u cu\u{309}a Lan";
+        const KEYBOARD: &str = "m\u{e2}\u{323}t kh\u{e2}\u{309}u cu\u{309}a Lan";
+        /// What a Home before the rule kept: the text as it was typed.
+        struct AsTyped(&'static str);
+        impl HomeKekBackend for AsTyped {
+            fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
+                Zeroizing::new(self.0.to_owned()).derive_passphrase_kek(salt)
+            }
+        }
+        let typed = |text: &str| HomePassphrase::from_exact(text).unwrap();
+        for set in [WHOLE, APART, KEYBOARD] {
+            let home = tempfile::tempdir()?;
+            elastos_identity::load_or_create_did(home.path())?;
+            HomeKeyVault::wrap_keys(home.path(), typed(set), None)?;
+            for open in [WHOLE, APART, KEYBOARD] {
+                HomeKeyVault::lock(home.path());
+                HomeKeyVault::unlock_existing(home.path(), typed(open), None)?;
+            }
+            HomeKeyVault::lock(home.path());
+            let other = HomeKeyVault::unlock_existing(home.path(), typed("mat khau cua Lan"), None);
+            assert!(other.unwrap_err().is::<HomePassphraseMismatch>());
+        }
+        // The last one had twelve characters on the Mac and has eight letters.
+        let short = ("ạạạạabcd", "a\u{323}a\u{323}a\u{323}a\u{323}abcd");
+        for (set, open) in [WHOLE, APART, KEYBOARD]
+            .into_iter()
+            .flat_map(|set| [WHOLE, APART, KEYBOARD].map(|open| (set, open)))
+            .chain([(short.1, short.0)])
+        {
+            let home = tempfile::tempdir()?;
+            elastos_identity::load_or_create_did(home.path())?;
+            HomeKeyVault::wrap_keys(home.path(), AsTyped(set), None)?;
+            HomeKeyVault::lock(home.path());
+            HomeKeyVault::unlock_existing(home.path(), typed(open), None)?;
+            HomeKeyVault::lock(home.path());
+            let other = HomeKeyVault::unlock_existing(home.path(), typed("mat khau cua Lan"), None);
+            assert!(other.unwrap_err().is::<HomePassphraseMismatch>());
+        }
+
+        // Twelve characters typed, eight letters: too short for a new one.
+        let short = short.1;
+        assert!(passphrase_fits(short, false) && !passphrase_fits(short, true));
+        let home = tempfile::tempdir()?;
+        elastos_identity::load_or_create_did(home.path())?;
+        let refused = HomeKeyVault::wrap_keys(home.path(), typed(short), None).unwrap_err();
+        assert_eq!(refused.to_string(), PASSPHRASE_LENGTH);
+        // 128 letters are 256 characters on such a keyboard.
+        assert!(passphrase_fits(&"a\u{323}".repeat(128), true));
+        assert!(!passphrase_fits(&"a\u{323}".repeat(129), false));
+        Ok(())
     }
 }

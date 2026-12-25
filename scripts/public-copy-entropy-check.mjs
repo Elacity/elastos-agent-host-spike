@@ -159,7 +159,7 @@ assert(
     && homeRuntime.includes('"Find apps, viewers, content and models you can open or get."')
     && !homeRuntime.includes("Browse installed apps, services, viewers, and content")
     && homeRuntime.includes('INBOX_CAPSULE_ID => "Review messages, requests, and approvals."')
-    && homeRuntime.includes('BROWSER_CAPSULE_ID => "Browse websites from this device."')
+    && homeRuntime.includes('BROWSER_CAPSULE_ID => "Browse websites from this Home."')
     && !homeRuntime.includes("Open web sites through the ElastOS Browser boundary")
     && !homeRuntime.includes("Browse installed capsules, providers, viewers, and content"),
   "Runtime restored internal app descriptions used by public catalogs",
@@ -222,6 +222,7 @@ assert(
     && !libraryApp.includes("Choose an object")
     && libraryRender.includes('title: "No matching items"')
     && libraryRender.includes('title: "This space is empty"')
+    && libraryRender.includes('body: "Everybody on this Home sees what is in a Space. It is not encrypted."')
     && libraryRender.includes('${visible} item${visible === 1 ? "" : "s"}')
     && libraryRender.includes('const currentCrumb = elements.breadcrumbs.querySelector(".crumb-current");')
     && libraryRender.includes('elements.footerRight.textContent = currentCrumb?.textContent || "Library";')
@@ -310,7 +311,8 @@ assert(!/<script\b|\bon[a-z]+\s*=|\b(?:src|href)\s*=/i.test(documents)
 assert(!walletCreate.includes("Chains are provider routes") && !walletCreate.includes('placeholder=\'{"schema"'), "Wallet must not expose route or schema instructions");
 assert(!walletSend.includes("chain-provider") && !walletSend.includes("from this Runtime"), "Wallet send must use device-level copy");
 assert(walletRender.includes("export function publicWalletText(") && walletFlows.includes("publicWalletText(message)"), "Wallet must sanitize status and modal errors");
-assert(read("capsules/library/browser/src/app.js").includes("function publicLibraryText("), "Library must sanitize ordinary action errors");
+assert(read("capsules/library/browser/src/model.js").includes("TECHNICAL_TEXT.test(judged) ? \"Library action could not be completed.\"")
+  && read("capsules/library/browser/src/app.js").includes("setStatus(homeErrorText(error))"), "Library must sanitize ordinary action errors");
 
 const browserStatus = read("capsules/browser/browser/browser-status.js");
 const browserJs = read("capsules/browser/browser/browser.js");

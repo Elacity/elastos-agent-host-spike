@@ -6,9 +6,9 @@ import { formatBytes } from "./byte-format.js?v=download-progress-20261112";
 
 import { registerEscapeHandler } from "./shell-popovers.js";
 import { sendToAgentHarness, stopAgentHarnessStream, abortAgentStreamNow } from "./agent-send.js";
-import { DICTATION_HYPOTHESIS_CAP } from "./agent-context.js";
+import { DICTATION_HYPOTHESIS_CAP, cutText } from "./agent-context.js";
 import { copyFromButton, desktopStageId, setActiveStage } from "./harness-host.js";
-import { selectedLiveOffer } from "./agent-live.js";
+import { getLiveInferenceState, selectedLiveOffer } from "./agent-live.js";
 
 let bound = false;
 let persistComposerDraft = null;
@@ -20,6 +20,8 @@ const MAX_ATTACH_READ_BYTES = 200_000;
 const LARGE_PASTE_CHARS = 10_000;
 const MAX_PASTE_CHARS = 200_000;
 const MAX_COMPOSER_OBJECTS = 8;
+/** On a file of which the model gets only the name. */
+export const UNREADABLE_FILE = "Assistant cannot read this file";
 const TEXT_ATTACH_RE =
   /^(text\/|application\/(json|xml|javascript|x-yaml|yaml|toml|csv|sql))/i;
 
@@ -80,7 +82,8 @@ export function syncAgentSendButton(input = composerInput()) {
   const hasModel = Boolean(selectedLiveOffer());
   btn.disabled = !hasText || !hasModel;
   btn.setAttribute("aria-label", "Send");
-  btn.title = !hasModel ? "Get a model to start" : hasText ? "Send" : "Enter a message to send";
+  const without = getLiveInferenceState().models.length ? "Choose a model" : "Get a model to start";
+  btn.title = !hasModel ? without : hasText ? "Send" : "Enter a message to send";
 }
 
 export function setAgentComposerProcessing(isProcessing) {
@@ -119,7 +122,7 @@ function firstMeaningfulLine(text) {
   for (const line of String(text || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed) {
-      return trimmed.slice(0, 48);
+      return cutText(trimmed, 48);
     }
   }
   return "Pasted text";
@@ -137,7 +140,7 @@ function pasteSubtitle(text) {
 }
 
 function makePastePart(text) {
-  const raw = String(text || "").slice(0, MAX_PASTE_CHARS);
+  const raw = cutText(text, MAX_PASTE_CHARS);
   return {
     id: nextPartId(),
     kind: "pasted_text",
@@ -146,6 +149,7 @@ function makePastePart(text) {
     subtitle: pasteSubtitle(raw),
     text: raw,
     size: raw.length,
+    chars: String(text || "").length,
     semanticRole: "user_input",
     authority: "user",
     version: 1,
@@ -225,7 +229,9 @@ function displayTextForParts(parts, trailingText) {
   return typed.join("\n\n");
 }
 
-export async function sendAgentComposerMessage() {
+/** The button also stops an answer. Enter only sends: during an answer the
+    message waits for its end. */
+export async function sendAgentComposerMessage({ byEnter = false } = {}) {
   stopVoiceDictation({ keepText: true });
   const input = composerInput();
   const taskbar = taskbarEl();
@@ -234,7 +240,7 @@ export async function sendAgentComposerMessage() {
     return;
   }
 
-  if (btn?.dataset.mode === "stop") {
+  if (!byEnter && btn?.dataset.mode === "stop") {
     stopAgentHarnessStream();
     return;
   }
@@ -249,6 +255,8 @@ export async function sendAgentComposerMessage() {
   const submittedParts = new Map(parts.map((part) => [part, JSON.stringify(part)]));
   const modelText = compilePartsForModel(parts, prompt);
   const displayText = displayTextForParts(parts, prompt);
+  // A model gets the parts, so what the person typed last is the last of them.
+  if (parts.length && prompt) parts.push(makeTypedPart(prompt));
 
   const accepted = await sendToAgentHarness(modelText, {
     displayText,
@@ -330,10 +338,12 @@ function renderComposerAttachments() {
           : file.kind === "text"
             ? "Text"
             : file.text
-              ? `Text · ${formatBytes(new TextEncoder().encode(String(file.text)).length)}`
+              ? file.chars > file.text.length
+                ? `Text · first ${file.text.length.toLocaleString()} of ${file.chars.toLocaleString()} characters`
+                : `Text · ${formatBytes(new TextEncoder().encode(String(file.text)).length)}`
               : file.uri
                 ? "desktop · reference"
-                : `${formatBytes(file.size)}`;
+                : `${formatBytes(file.size)}${file.size ? ` · ${UNREADABLE_FILE}` : ""}`;
     main.querySelector(".agent-attach-chip-meta").textContent = meta;
     const remove = document.createElement("button");
     remove.type = "button";
@@ -387,11 +397,12 @@ export function addComposerAttachment(entry) {
   composerParts.push({
     id: nextPartId(),
     kind,
-    name: String(entry.name).slice(0, 180),
-    title: String(entry.name).slice(0, 48),
+    name: cutText(entry.name, 180),
+    title: cutText(entry.name, 48),
     size: Number(entry.size) || 0,
-    uri: entry.uri ? String(entry.uri).slice(0, 1024) : "",
-    text: entry.text ? String(entry.text).slice(0, MAX_ATTACH_TEXT_CHARS) : "",
+    uri: cutText(entry.uri, 1024),
+    text: cutText(entry.text, MAX_ATTACH_TEXT_CHARS),
+    chars: String(entry.text || "").length,
     semanticRole: "reference_material",
     authority: "untrusted_content",
     version: 1,
@@ -487,7 +498,7 @@ async function readTextAttachment(file) {
   }
   try {
     const raw = await file.text();
-    return String(raw || "").slice(0, MAX_ATTACH_TEXT_CHARS);
+    return String(raw || "");
   } catch {
     return "";
   }
@@ -540,7 +551,9 @@ function savePasteEditor() {
   const part = composerParts.find((p) => p.id === pasteEditorPartId);
   const ta = el?.querySelector("[data-paste-body]");
   if (part && ta) {
-    part.text = String(ta.value || "").slice(0, MAX_PASTE_CHARS);
+    // What the part never held stays counted.
+    part.chars = Math.max(Number(part.chars) || 0, part.text.length) - part.text.length + ta.value.length;
+    part.text = cutText(ta.value, MAX_PASTE_CHARS);
     part.size = part.text.length;
     part.version = Number(part.version || 1) + 1;
     part.title = firstMeaningfulLine(part.text);
@@ -947,9 +960,13 @@ export function bindAgentShelf() {
     if (event.target?.id !== "agent-composer-input") {
       return;
     }
+    // An Enter that only chooses a word. 229: Safari reports it without isComposing.
+    if (event.isComposing || event.keyCode === 229) {
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void sendAgentComposerMessage();
+      void sendAgentComposerMessage({ byEnter: true });
     }
   });
 

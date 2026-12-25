@@ -40,10 +40,24 @@ pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
 
     println!("\nCapsule published successfully!");
     println!("CID: {}", cid);
-    println!("\nRun with:");
-    println!("  elastos run --cid {}", cid);
+    println!("\n{}", next_step(&manifest, &path, &cid));
 
     Ok(())
+}
+
+/// An app that `elastos capsule init` made starts in Home and never from an ID
+/// on the command line. People find it in Marketplace once Home offers it.
+fn next_step(
+    manifest: &elastos_common::CapsuleManifest,
+    path: &std::path::Path,
+    cid: &str,
+) -> String {
+    if manifest.uses_bounded_bus() {
+        let path = path.display();
+        format!("Marketplace does not show this app yet. To offer it there:\n  elastos publish {path} --bundle")
+    } else {
+        format!("Run with, on a Home without a passphrase:\n  elastos run --cid {cid}")
+    }
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -83,15 +97,23 @@ pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
+pub fn signed(app: PathBuf, key: Option<PathBuf>) -> anyhow::Result<()> {
     use anyhow::Context;
     use elastos_server::{
         marketplace_capsule_publish::publish_signed_third_party_bundle, publisher_key,
     };
     let home = publisher_key::publisher_key_data_dir()?;
+    let own = publisher_key::publisher_key_path(&home);
     anyhow::ensure!(
-        key == publisher_key::publisher_key_path(&home) && key.is_file(),
-        "Choose this Home's publisher key."
+        key.is_none_or(|key| key == own),
+        "Choose this Home's publisher key, {}, or leave --key out.",
+        own.display()
+    );
+    anyhow::ensure!(
+        own.is_file(),
+        "This Home has no publisher key yet. `elastos capsule sign` makes it. If you published \
+         apps before, put your copy of the folder {} back first.",
+        own.parent().unwrap_or(&own).display()
     );
     let (_, did) = elastos_identity::load_existing_did(&home)
         .context("Start Home once before you publish an app")?;
@@ -101,6 +123,43 @@ pub fn signed(app: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     eprintln!("  bundle_cid:     {}", notice.bundle_cid());
     eprintln!("  signer_did:     {}", notice.publisher_did());
     eprintln!("Published. Other people see it while this Home is running.");
-    eprintln!("{}", publisher_key::keep_publisher_folder(&key));
+    eprintln!("{}", publisher_key::keep_publisher_folder(&own));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `elastos run` refuses an app of the present interface, so publishing one
+    /// names the step that brings it to people.
+    #[test]
+    fn a_published_app_is_sent_to_marketplace_and_not_to_a_command_that_refuses_it() {
+        let core = "elastos:core@0.1";
+        let app = |keys: serde_json::Value| -> elastos_common::CapsuleManifest {
+            let mut manifest = serde_json::json!({
+                "schema": elastos_common::SCHEMA_V1, "name": "notes", "version": "0.1.0",
+                "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+                "execution": "component", "entrypoint": "notes.component.wasm",
+            });
+            let all = manifest.as_object_mut().unwrap();
+            all.extend(keys.as_object().unwrap().clone());
+            serde_json::from_value(manifest).unwrap()
+        };
+        let digest = elastos_common::wit_interface_sha256(core).unwrap();
+        let next = |keys| next_step(&app(keys), std::path::Path::new("dist/bundle"), "CID");
+        for keys in [
+            serde_json::json!({"wit_interfaces": {core: digest}}),
+            serde_json::json!({"bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT}),
+        ] {
+            let told = next(keys);
+            assert!(
+                told.ends_with("\n  elastos publish dist/bundle --bundle"),
+                "{told}"
+            );
+            assert!(!told.contains("elastos run"), "{told}");
+        }
+        let earlier = serde_json::json!({"bus_contract": elastos_common::ELASTOS_BUS_V1_CONTRACT});
+        assert!(next(earlier).ends_with("\n  elastos run --cid CID"));
+    }
 }

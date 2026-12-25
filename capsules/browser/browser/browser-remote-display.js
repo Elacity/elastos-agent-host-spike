@@ -1,4 +1,4 @@
-import { collectWebrtcStats } from "./browser-status.js?v=download-progress-20261112";
+import { collectWebrtcStats } from "./browser-status.js?v=browser-20261222a";
 import {
   iceCandidateType,
   normalizeDisplayIceServers,
@@ -16,6 +16,13 @@ const WEBRTC_ENGINE_CANDIDATE_POLL_ATTEMPTS = 40;
 const WEBRTC_FRAME_WATCH_MS = 3000;
 // Each signaling request has its own deadline; connect() also aborts on its caller's signal.
 const WEBRTC_SIGNAL_TIMEOUT_MS = 15000;
+
+// Home sends the picture to the computer it runs on. Such an address leads a
+// viewer on another computer back to that other computer.
+function isLoopbackCandidate(candidate) {
+  const line = String(candidate?.candidate || candidate || "").trim();
+  return /^(127\.|::1$)/.test(line.split(/\s+/)[4] || "");
+}
 
 export function createBrowserRemoteDisplay({
   debugMetrics,
@@ -76,6 +83,9 @@ export function createBrowserRemoteDisplay({
   let audioOfferSummary = null;
   let audioAnswerSummary = null;
   let engineRelayOnly = false;
+  // Null until the Engine named an address for the picture.
+  let pictureStaysOnHomeComputer = null;
+  let viewerReachedPicture = false;
   let mediaDiagnosticBinding = null;
   let mediaDiagnosticOrdinal = 0;
   const remoteAudio = new Audio();
@@ -260,6 +270,8 @@ export function createBrowserRemoteDisplay({
     remoteAudioExpected = false;
     remoteAudioUnlocked = false;
     engineRelayOnly = false;
+    pictureStaysOnHomeComputer = null;
+    viewerReachedPicture = false;
     window.clearTimeout(connectTimer);
     window.clearTimeout(candidatePollTimer);
     window.clearTimeout(audioCandidatePollTimer);
@@ -466,7 +478,9 @@ export function createBrowserRemoteDisplay({
     Promise.resolve(
       onRecoveryRequired(message, {
         failureKind:
-          reason === "no_first_frame" ? "no_first_frame" : "signaling",
+          pictureStaysOnHomeComputer === true && !viewerReachedPicture
+            ? "viewer_elsewhere"
+            : reason === "no_first_frame" ? "no_first_frame" : "signaling",
         retry: reason !== "no_first_frame",
       }),
     ).catch(() => {});
@@ -622,6 +636,11 @@ export function createBrowserRemoteDisplay({
     }).catch(() => {});
   }
 
+  function noteEngineAddress(candidate) {
+    pictureStaysOnHomeComputer =
+      pictureStaysOnHomeComputer !== false && isLoopbackCandidate(candidate);
+  }
+
   async function applyEngineRemoteSignalsTo(nextPeerConnection, payload) {
     if (!isCurrentDisplayPeer(nextPeerConnection) || !payload || typeof payload !== "object") {
       return;
@@ -652,6 +671,7 @@ export function createBrowserRemoteDisplay({
       }
       if (nextPeerConnection === peerConnection) {
         engineCandidateCount += 1;
+        noteEngineAddress(normalized);
       }
       if (nextPeerConnection === audioPeerConnection) {
         audioEngineCandidateCount += 1;
@@ -1212,6 +1232,7 @@ export function createBrowserRemoteDisplay({
         nextPeerConnection.iceConnectionState === "connected" ||
         nextPeerConnection.iceConnectionState === "completed"
       ) {
+        viewerReachedPicture = true;
         window.clearTimeout(disconnectTimer);
         disconnectTimer = 0;
         markVideoProgress();
@@ -1340,6 +1361,9 @@ export function createBrowserRemoteDisplay({
           sdp: initialOffer.sdp,
         });
         if (!isCurrentDisplayPeer(nextPeerConnection)) return;
+        for (const line of initialOffer.sdp.match(/^a=candidate:.*$/gim) || []) {
+          noteEngineAddress(line);
+        }
         await applyEngineRemoteSignalsTo(nextPeerConnection, initialOffer);
         if (!isCurrentDisplayPeer(nextPeerConnection)) return;
         const answer = await nextPeerConnection.createAnswer();

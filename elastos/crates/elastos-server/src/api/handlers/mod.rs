@@ -6,20 +6,18 @@ pub mod attach;
 pub mod capability;
 pub mod docs;
 pub mod identity;
+// No address leads here. Until the namespace crate goes, only tests compile it.
+#[cfg(test)]
 pub mod namespace;
 pub mod provider;
 pub mod settle;
 pub mod storage;
 
 pub use capability::{
-    deny_request, get_audit_event_types, get_audit_log, grant_request, list_capabilities,
-    list_pending, request_capability, request_status, revoke_all_capabilities, revoke_capability,
-    session_info, session_requests, take_back_requests, CapabilityState, GrantRequestInput,
-};
-
-pub use namespace::{
-    cache_status, delete_path, list_path, namespace_status, prefetch_content, read_content,
-    resolve_path, write_content, NamespaceState,
+    cancel_request, deny_request, get_audit_event_types, get_audit_log, grant_request,
+    list_capabilities, list_pending, request_capability, request_status, revoke_all_capabilities,
+    revoke_capability, session_info, session_requests, take_back_requests, CapabilityState,
+    GrantRequestInput,
 };
 
 pub use storage::{

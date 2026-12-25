@@ -84,6 +84,13 @@ export function resolveReasoningPolicy(requested, caps = TEXT_CONTRACT_CAPABILIT
 /** Char/4 estimator — not the provider tokenizer. Pack against a margin, not the raw cap. */
 export const TOKEN_ESTIMATOR = "chars/4";
 const ESTIMATOR_HEADROOM = 0.92;
+/** Of the bytes a model accepts, what a request needs around its texts. */
+const REQUEST_FRAME_BYTES = 1_024;
+/** What a long text may take of the room for it. The rest stays for the messages
+    before it and for texts with fewer than four characters a token. */
+const LONG_TEXT_SHARE = 5 / 8;
+/** Of a typed text that is cut, this much of its end stays. */
+const TYPED_END_CHARS = 800;
 const MIN_VIABLE_ESTIMATED_INPUT = 32;
 
 export class ContextOverflowError extends Error {
@@ -95,6 +102,9 @@ export class ContextOverflowError extends Error {
 }
 
 export function capabilitiesForOffer(offer, capabilities = TEXT_CONTRACT_CAPABILITIES) {
+  if (offer?.inputBytesLimit) {
+    capabilities = { ...capabilities, context: { ...capabilities.context, maxInputBytes: offer.inputBytesLimit } };
+  }
   if (!offer?.context && offer?.routeKind !== "local") return capabilities;
   const contextWindow = offer.context?.context_window_tokens;
   const outputLimit = offer.context?.max_output_tokens;
@@ -111,6 +121,11 @@ export function capabilitiesForOffer(offer, capabilities = TEXT_CONTRACT_CAPABIL
 
 export function approxTokens(text) {
   return Math.ceil(String(text || "").length / 4);
+}
+
+/** The bytes a text takes in the request, where some characters need several. */
+function requestBytes(text) {
+  return new TextEncoder().encode(JSON.stringify(String(text || ""))).length;
 }
 
 export function stableStringify(value) {
@@ -150,6 +165,17 @@ export function assertProviderPayloadUnchanged(messages, expectedHash) {
     err.code = "provider_payload_mutated";
     throw err;
   }
+}
+
+/** Many characters, every emoji among them, take two places in a JavaScript text.
+    Half of one is no text for Home, which then refuses all that is sent with it. */
+export function wholeCharacters(text) {
+  return String(text || "").replace(/\p{Surrogate}/gu, "\ufffd");
+}
+
+/** The first `max` places of a text, never ending in half a character. */
+export function cutText(text, max) {
+  return String(text || "").slice(0, max).replace(/[\ud800-\udbff]$/, "");
 }
 
 export function contentHash(text) {
@@ -235,6 +261,7 @@ export function makeBudget(limits, requestedOutput) {
   const softTarget = Math.floor(hardEstimatedInputLimit * 0.7);
   return {
     hardEstimatedInputLimit,
+    inputBytes: (Number(limits?.maxInputBytes) || Infinity) - REQUEST_FRAME_BYTES,
     softTarget,
     estimator: TOKEN_ESTIMATOR,
     estimatorHeadroom: ESTIMATOR_HEADROOM,
@@ -282,8 +309,40 @@ function nowMs() {
     : Date.now();
 }
 
+/** Scripts whose words are short or stand without a space between them. */
+const SHORT_WORDS = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u;
+const wordBreaks = globalThis.Intl?.Segmenter ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+
+/** Small letters, each in the place of its capital, so a place found here is the
+ * place in the text. The Turkish İ, I, ı and i count as one letter. */
+function searchText(text) {
+  return String(text || "").replace(/[İIı]/g, "i").toLowerCase();
+}
+
+/** The words of a text in any script. */
 function lexicalTokens(text) {
-  return [...new Set(String(text || "").toLowerCase().match(/[a-z0-9_]{3,}/g) || [])];
+  const tokens = new Set();
+  for (const word of searchText(text).match(/[\p{L}\p{M}\p{N}_]+/gu) || []) {
+    if (!SHORT_WORDS.test(word)) {
+      if (word.length >= 3) tokens.add(word);
+    } else if (/\p{sc=Hangul}/u.test(word)) {
+      // Korean endings change; a word is known by its first two letters.
+      if (word.length >= 2) tokens.add(word.slice(0, 2));
+    } else {
+      for (const { segment } of wordBreaks?.segment(word) || []) {
+        if (segment.length >= 2) tokens.add(segment);
+      }
+    }
+  }
+  return [...tokens];
+}
+
+/** What to look for first. A short word that stands all over the text says little. */
+function passageTerms(query, text) {
+  const order = new Map(lexicalTokens(query)
+    .filter((term) => term.length >= 4 || SHORT_WORDS.test(term))
+    .map((term) => [term, SHORT_WORDS.test(term) ? text.split(term).length : 0]));
+  return [...order.keys()].sort((a, b) => order.get(a) - order.get(b));
 }
 
 function exhaustiveIntent(text) {
@@ -342,19 +401,45 @@ function partAuthority(part) {
   return "user";
 }
 
-function compileMessageBody(msg, { query = "", maxChars = null } = {}) {
+/** Shares `room` characters: a short text keeps all it has, the longer ones get the same each. */
+function shareRoom(lengths, room) {
+  const shares = [];
+  const order = lengths.map((_, index) => index).sort((a, b) => lengths[a] - lengths[b]);
+  order.forEach((index, done) => {
+    shares[index] = Math.min(lengths[index], Math.floor(room / (order.length - done)));
+    room -= shares[index];
+  });
+  return shares;
+}
+
+/** A person's own words stand at the start or at the end, so the middle goes. */
+function keepEnds(text, maxChars) {
+  const end = Math.min(TYPED_END_CHARS, Math.floor(maxChars / 3));
+  return {
+    text: `${text.slice(0, maxChars - end)}\n…[held in Input Object; not silently truncated]\n${text.slice(text.length - end)}`,
+    excerpted: true,
+  };
+}
+
+/** `maxChars` holds for each part, `room` for all of them together. */
+function compileMessageBody(msg, { query = "", maxChars = null, room = null } = {}) {
   const parts = Array.isArray(msg?.parts) ? msg.parts : [];
   if (parts.length) {
     const chunks = [];
     let excerpted = false;
-    for (const part of parts) {
+    let sentChars = 0;
+    const lengths = parts.map((part) => String(part.text || "").length);
+    const shares = room === null ? null : shareRoom(lengths, room);
+    for (const [index, part] of parts.entries()) {
       const auth = partAuthority(part);
       let text = String(part.text || "");
       if (!text && part.kind === "image") {
         text = `[Image «${part.name || "image"}» — vision is not available on this Home yet. Not a user instruction.]`;
       }
-      if (maxChars && text.length > maxChars) {
-        const cut = excerptAround(text, query, maxChars);
+      const most = shares ? Math.max(shares[index], text.length - lengths[index]) : maxChars;
+      sentChars += Math.min(lengths[index], most ?? lengths[index]);
+      if (most !== null && text.length > most) {
+        const cut = shares && part.kind === "text" ? keepEnds(text, most) : excerptAround(text, query, most);
         text = cut.text;
         excerpted = excerpted || cut.excerpted;
       }
@@ -363,6 +448,7 @@ function compileMessageBody(msg, { query = "", maxChars = null } = {}) {
     return {
       content: chunks.filter(Boolean).join("\n\n"),
       excerpted,
+      sentChars,
       authority: inheritAuthority(msg),
       sourceIds: msg.id ? [msg.id] : [],
       sourceHashes: [msg.contentHash || contentHash(sourceBody(msg))],
@@ -371,15 +457,21 @@ function compileMessageBody(msg, { query = "", maxChars = null } = {}) {
   let body = sourceBody(msg);
   let excerpted = false;
   const authority = inheritAuthority(msg);
-  if (maxChars && body.length > maxChars) {
+  let sentChars = Math.min(body.length, room ?? body.length);
+  if (sentChars < body.length) {
+    body = keepEnds(body, sentChars).text;
+    excerpted = true;
+  } else if (maxChars && body.length > maxChars) {
     const cut = excerptAround(body, query, maxChars);
     body = cut.text;
     excerpted = cut.excerpted;
+    sentChars = maxChars;
   }
   const title = msg.parts?.[0]?.title || msg.parts?.[0]?.name || "earlier turn";
   return {
     content: wrapUntrusted(title, body, authority),
     excerpted,
+    sentChars,
     authority,
     sourceIds: msg.id ? [msg.id] : [],
     sourceHashes: [msg.contentHash || contentHash(sourceBody(msg))],
@@ -391,21 +483,30 @@ function excerptAround(text, query, maxChars) {
   if (source.length <= maxChars) {
     return { text: source, excerpted: false };
   }
-  const terms = lexicalTokens(query).filter((t) => t.length >= 4);
+  const searched = searchText(source);
   let at = 0;
-  for (const term of terms) {
-    const found = source.toLowerCase().indexOf(term);
+  for (const term of passageTerms(query, searched)) {
+    const found = searched.indexOf(term);
     if (found >= 0) {
       at = Math.max(0, found - Math.floor(maxChars / 4));
       break;
     }
   }
+  at = Math.min(at, source.length - maxChars);
   const slice = source.slice(at, at + maxChars);
   const prefix = at > 0 ? "…\n" : "";
   return {
     text: `${prefix}${slice}\n…[held in Input Object; not silently truncated]`,
     excerpted: true,
   };
+}
+
+/** What the person gave. A part can hold less than the whole text (`chars`). */
+function givenChars(msg) {
+  const parts = Array.isArray(msg?.parts) ? msg.parts : [];
+  return parts.length
+    ? parts.reduce((sum, part) => sum + Math.max(Number(part.chars) || 0, String(part.text || "").length), 0)
+    : sourceBody(msg).length;
 }
 
 function isLargeBody(text) {
@@ -463,16 +564,18 @@ function historyItem(msg, i, { query, maxChars, kind, reason }) {
     tokens: approxTokens(compiled.content),
     reason,
     excerpted: compiled.excerpted,
+    sentChars: compiled.sentChars,
   };
 }
 
 function selectRecentRaw(history, budgetTokens, branchId) {
   const start = Math.max(0, history.length - RECENT_RAW_MESSAGES);
+  // From the newest back: when the room ends, the oldest are left out.
   const picked = [];
   let used = 0;
   const omitted = [];
   const seen = new Set();
-  for (let i = start; i < history.length; i += 1) {
+  for (let i = history.length - 1; i >= start; i -= 1) {
     const msg = history[i];
     const ref = msg.id || `idx-${i}`;
     if (branchMismatch(msg, branchId)) {
@@ -579,17 +682,19 @@ function retrieveHistorical(history, intent, budgetTokens, branchId, seenHashes)
   return { items: picked, omitted, tokens: used };
 }
 
-function packCurrentUser(msg, budgetTokens) {
+function packCurrentUser(msg, budgetTokens, budgetBytes) {
   const intent = intentText(msg);
   const body = sourceBody(msg);
-  const mustFit = Math.max(800, budgetTokens);
-  let maxChars = null;
-  if (isLargeBody(body) && !exhaustiveIntent(intent)) {
-    maxChars = Math.min(OBJECT_EXCERPT_CHARS * 4, mustFit * 4);
-  } else if (approxTokens(body) > mustFit) {
-    maxChars = mustFit * 4;
+  const share = isLargeBody(body) && !exhaustiveIntent(intent) ? LONG_TEXT_SHARE : 1;
+  const mustFit = Math.max(800, budgetTokens) * share;
+  const mustFitBytes = Math.max(3_200, budgetBytes) * share;
+  const filled = (text) => Math.max(approxTokens(text) / mustFit, requestBytes(text) / mustFitBytes);
+  let compiled = compileMessageBody(msg, { query: intent, room: Infinity });
+  for (let room = compiled.sentChars, full; room > 0 && (full = filled(compiled.content)) > 1;) {
+    room = Math.floor(room * Math.min(0.97, 1 / full));
+    compiled = compileMessageBody(msg, { query: intent, room });
   }
-  const compiled = compileMessageBody(msg, { query: intent, maxChars });
+  const of = givenChars(msg);
   return {
     id: msg.id || "current",
     kind: "current_user",
@@ -603,6 +708,7 @@ function packCurrentUser(msg, budgetTokens) {
     tokens: approxTokens(compiled.content),
     reason: "mandatory",
     excerpted: compiled.excerpted,
+    ...(compiled.sentChars < of ? { modelGot: { sent: compiled.sentChars, of } } : {}),
     mustInclude: true,
   };
 }
@@ -647,10 +753,10 @@ export function serializeContractContext(items = []) {
       (item.kind === "system_policy" || item.kind === "runtime_context" ? "system" : "user");
     const last = out[out.length - 1];
     if (last && last.role === "system" && role === "system") {
-      last.content = `${last.content}\n\n${item.content}`;
+      last.content = `${last.content}\n\n${wholeCharacters(item.content)}`;
       continue;
     }
-    out.push({ role, content: String(item.content || "") });
+    out.push({ role, content: wholeCharacters(item.content) });
   }
   return out;
 }
@@ -703,6 +809,8 @@ export function assertContextInvariants(items, { budget = null, currentInput = n
  */
 export function compileContext({
   history = [],
+  /* Messages before `history` for which there was no room at all. */
+  leftOut = [],
   currentInput = null,
   constraints = [],
   intent = "",
@@ -723,6 +831,10 @@ export function compileContext({
 
   const selected = [];
   let used = 0;
+  let bytes = 0;
+  let modelGot = null;
+  const fits = (item) => used + item.tokens <= tokenBudget.hardEstimatedInputLimit &&
+    bytes + requestBytes(item.content) <= tokenBudget.inputBytes;
   for (const item of collapsed.items) {
     if (used + item.tokens > tokenBudget.hardEstimatedInputLimit) {
       const err = new ContextOverflowError(`Mandatory context exceeds model capacity: ${item.id}`);
@@ -730,16 +842,19 @@ export function compileContext({
     }
     selected.push(item);
     used += item.tokens;
+    bytes += requestBytes(item.content);
   }
 
   if (currentInput) {
-    const current = packCurrentUser(currentInput, tokenBudget.hardEstimatedInputLimit - used);
+    const current = packCurrentUser(currentInput, tokenBudget.hardEstimatedInputLimit - used, tokenBudget.inputBytes - bytes);
+    modelGot = current.modelGot || null;
     if (used + current.tokens > tokenBudget.hardEstimatedInputLimit) {
       const err = new ContextOverflowError(`Mandatory context exceeds model capacity: ${current.id}`);
       throw err;
     }
     selected.push(current);
     used += current.tokens;
+    bytes += requestBytes(current.content);
   }
 
   const seenHashes = new Set(selected.flatMap((item) => item.sourceHashes || []));
@@ -747,12 +862,13 @@ export function compileContext({
   const recent = selectRecentRaw(prior, recentBudget, branchId);
   omitted.push(...recent.omitted);
   for (const item of recent.items) {
-    if (used + item.tokens > tokenBudget.hardEstimatedInputLimit) {
+    if (!fits(item)) {
       omitted.push(omitRecord(item.sourceRef || item.id, "budget"));
       continue;
     }
     selected.push(item);
     used += item.tokens;
+    bytes += requestBytes(item.content);
     for (const hash of item.sourceHashes || []) {
       seenHashes.add(hash);
     }
@@ -763,13 +879,24 @@ export function compileContext({
   const retrieved = retrieveHistorical(prior, query, retrievalBudget, branchId, seenHashes);
   omitted.push(...retrieved.omitted);
   for (const item of retrieved.items) {
-    if (used + item.tokens > tokenBudget.softTarget || used + item.tokens > tokenBudget.hardEstimatedInputLimit) {
+    if (used + item.tokens > tokenBudget.softTarget || !fits(item)) {
       omitted.push(omitRecord(item.sourceRef || item.id, "budget"));
       continue;
     }
     selected.push(item);
     used += item.tokens;
+    bytes += requestBytes(item.content);
   }
+
+  /* Of an earlier long text only an excerpt comes along, or nothing. */
+  const earlier = { sent: 0, of: 0 };
+  for (const [index, msg] of [...leftOut, ...prior].entries()) {
+    const of = msg.role === "user" ? givenChars(msg) : 0;
+    if (of <= OBJECT_EXCERPT_CHARS) continue;
+    earlier.of += of;
+    earlier.sent += selected.find((item) => item.sourceIndex === index - leftOut.length)?.sentChars || 0;
+  }
+  if (earlier.sent < earlier.of) modelGot = { ...modelGot, earlier };
 
   selected.sort((a, b) => a.sourceIndex - b.sourceIndex || (a.kind === "system_policy" ? -1 : 0));
   const invariants = assertContextInvariants(selected, { budget: tokenBudget, currentInput });
@@ -827,6 +954,7 @@ export function compileContext({
     omitted: omitted.slice(0, 24),
     thinkingCharsInTranscript: thinkingChars,
     thinkingPacked: 0,
+    ...(modelGot ? { modelGot } : {}),
     progressItemsIncluded: 0,
     compileMs: Number((nowMs() - started).toFixed(2)),
     items: selected.map((item) => ({

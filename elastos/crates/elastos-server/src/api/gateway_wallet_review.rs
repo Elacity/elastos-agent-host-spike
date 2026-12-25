@@ -61,6 +61,60 @@ pub(in crate::api::gateway) fn managed_signing_review(record: &Value) -> Option<
     }
 }
 
+/// `buyAccess` with the chain's own money and with a token, and a token's
+/// `approve`, as the chain provider writes them.
+const BUY_WITH_COIN: &str = "0xf7580ad9";
+const BUY_WITH_TOKEN: &str = "0x0ede2294";
+const ALLOW_TOKEN: &str = "0x095ea7b3";
+
+/// What a purchase of Marketplace pays, and to whom. The instruction that is
+/// signed must say the same as what Runtime wrote beside it, or there is
+/// nothing to show. The caller checks that Runtime wrote it.
+pub(in crate::api::gateway) fn purchase_review(payload: &Value) -> Option<Value> {
+    let text = |field: &str| payload.get(field)?.as_str();
+    let data = text("data")?;
+    let (selector, words) = data.split_at_checked(10)?;
+    let words: Vec<&str> = (0..words.len())
+        .step_by(64)
+        .map(|at| words.get(at..at + 64))
+        .collect::<Option<_>>()?;
+    let word = |at: usize| words.get(at).copied();
+    let is_number = |at: usize, value: &str| {
+        let digits = word(at).map(|word| word.trim_start_matches('0'));
+        value.strip_prefix("0x").map(|v| v.trim_start_matches('0')) == digits
+    };
+    let (seller, price, currency) = (text("seller")?, text("price")?, text("pay_token")?);
+    let coin = currency == RUNTIME_CUSTODY_NATIVE_PAY_TOKEN;
+    let value = text("value")?;
+    let step = match text("product_operation")? {
+        "protected_content_purchase_buy" => {
+            let agrees = selector == if coin { BUY_WITH_COIN } else { BUY_WITH_TOKEN }
+                && words.len() == if coin { 5 } else { 6 }
+                && is_number(0, seller)
+                && is_number(1, text("ledger")?)
+                && is_number(2, text("token_id")?)
+                && is_number(3, "0x1")
+                && is_number(4, price)
+                && (coin || is_number(5, currency))
+                && value == if coin { price } else { "0x0" };
+            agrees.then_some("buy")?
+        }
+        "protected_content_purchase_approval" => {
+            let agrees = selector == ALLOW_TOKEN
+                && words.len() == 2
+                && is_number(1, price)
+                && text("to")?.eq_ignore_ascii_case(currency)
+                && value == "0x0";
+            agrees.then_some("allow")?
+        }
+        _ => return None,
+    };
+    Some(
+        json!({"step": step, "seller": seller, "price": price, "pay_token": currency,
+        "app": payload.get("app_name")}),
+    )
+}
+
 /// Wallet signs the bytes of a hex message, not its letters. They are shown as
 /// text only when all of them are text.
 fn message_review(message: &str) -> Value {
@@ -218,6 +272,76 @@ mod tests {
         changed["payload"]["value"] = json!("0x1");
         assert!(managed_signing_review(&changed).is_none());
         assert!(managed_signing_review(&record("publish_envelope", json!({}))).is_none());
+    }
+
+    #[test]
+    fn a_purchase_is_explained_only_when_the_instruction_says_the_same() {
+        let word = |hex: &str| format!("{:0>64}", hex.trim_start_matches("0x"));
+        let (seller, ledger, token) = (
+            "0x4444444444444444444444444444444444444444",
+            "0x5555555555555555555555555555555555555555",
+            "0x6666666666666666666666666666666666666666",
+        );
+        let price = "0x2386f26fc10000";
+        let terms = |stage: &str, pay_token: &str, to: &str, value: &str, data: String| {
+            let mut payload = payment();
+            for (field, text) in [
+                ("seller", seller),
+                ("ledger", ledger),
+                ("token_id", "0x7"),
+                ("price", price),
+                ("pay_token", pay_token),
+                ("to", to),
+                ("value", value),
+                ("data", &data),
+                ("app_name", "pro-notes"),
+                (
+                    "product_operation",
+                    &format!("protected_content_purchase_{stage}"),
+                ),
+            ] {
+                payload[field] = json!(text);
+            }
+            payload
+        };
+        let copy = [seller, ledger, "0x7", "0x1", price].map(word).concat();
+        let coin = RUNTIME_CUSTODY_NATIVE_PAY_TOKEN;
+        let buy = terms(
+            "buy",
+            coin,
+            ADDRESS,
+            price,
+            format!("{BUY_WITH_COIN}{copy}"),
+        );
+        let shown = json!({"step": "buy", "seller": seller, "price": price, "pay_token": coin, "app": "pro-notes"});
+        assert_eq!(purchase_review(&buy), Some(shown));
+        let data = format!("{BUY_WITH_TOKEN}{copy}{}", word(token));
+        let with_token = terms("buy", token, ADDRESS, "0x0", data);
+        assert_eq!(purchase_review(&with_token).unwrap()["step"], "buy");
+        let data = format!("{ALLOW_TOKEN}{}{}", word(ADDRESS), word(price));
+        let allow = terms("approval", token, token, "0x0", data);
+        assert_eq!(purchase_review(&allow).unwrap()["step"], "allow");
+        for (field, other) in [
+            ("seller", ADDRESS),
+            ("ledger", ADDRESS),
+            ("token_id", "0x8"),
+            ("price", "0x1"),
+            ("value", "0x1"),
+            ("pay_token", token),
+            ("product_operation", "protected_content_purchase_approval"),
+            ("data", BUY_WITH_COIN),
+            ("data", "0x"),
+        ] {
+            let mut changed = buy.clone();
+            changed[field] = json!(other);
+            assert_eq!(purchase_review(&changed), None, "{field}");
+        }
+        for (field, other) in [("to", ADDRESS), ("value", "0x1"), ("price", "0x1")] {
+            let mut changed = allow.clone();
+            changed[field] = json!(other);
+            assert_eq!(purchase_review(&changed), None, "{field}");
+        }
+        assert_eq!(purchase_review(&payment()), None);
     }
 
     #[test]

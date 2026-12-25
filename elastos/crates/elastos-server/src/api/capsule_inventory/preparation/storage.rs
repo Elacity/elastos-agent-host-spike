@@ -457,9 +457,23 @@ impl Inventory {
     // This same-inventory lock outlives short snapshot transactions. Status
     // and cancellation remain available while a worker awaits provider drain.
     pub(super) fn worker_lock(&self) -> anyhow::Result<FileLock> {
+        FileLock::try_exclusive(self.worker_file()?).context("preparation worker busy")
+    }
+
+    /// The file of the worker lock, for a preparation that waits for its turn.
+    pub(super) fn worker_file(&self) -> anyhow::Result<File> {
         let file = open_at(&self.dir, c"worker", libc::O_RDWR | libc::O_CREAT)?;
         check_file(&file.metadata()?, 0)?;
-        FileLock::try_exclusive(file).context("preparation worker busy")
+        Ok(file)
+    }
+
+    /// One preparation at a time owns the stage, from its start to its end. It
+    /// holds the worker lock as well, except while the bytes of a model arrive.
+    /// This locks the folder itself: an earlier release refuses a file here that
+    /// it does not know, and the owner can go back to it.
+    pub(super) fn transfer_lock(&self) -> anyhow::Result<FileLock> {
+        let folder = open_at(&self.dir, c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        FileLock::try_exclusive(folder).context("preparation worker busy")
     }
 
     pub(super) fn stage(&self, create: bool) -> anyhow::Result<Stage> {

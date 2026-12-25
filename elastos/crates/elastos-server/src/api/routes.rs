@@ -240,7 +240,21 @@ pub(crate) async fn resident_frame(
             Err(response) => return response,
         }
     }
+    if app.is_none() {
+        // The person whose app ended with an error reads why, for as long as
+        // the ended app is listed. Nobody else hears of it.
+        let info = runtime.get_capsule(&query.app).await;
+        let mine = info.filter(|info| info.principal.as_deref() == Some(principal.as_str()));
+        if let Some(why) = mine.and_then(|info| info.error_for_its_person()) {
+            return Json(ended_frame(&why)).into_response();
+        }
+    }
     resident_frame_body(&runtime, app.as_deref(), &principal).await
+}
+
+/// The answer for an app that ended with an error: no screen, and the reason.
+pub(crate) fn ended_frame(why: &str) -> serde_json::Value {
+    serde_json::json!({ "revision": 0, "nodes": [], "ended": why })
 }
 
 /// The page asks for a frame the moment an app opens, before the app painted.
@@ -268,14 +282,14 @@ async fn wait_for_first_frame(
     let mut waited = false;
     loop {
         let live = resident_app_id(runtime, app, principal).await;
-        let ready = live
-            .as_ref()
-            .is_none_or(|id| runtime.host_state().has_v2_frame(id));
-        if ready || tokio::time::Instant::now() >= limit {
+        let host = runtime.host_state();
+        let unpainted = live.as_ref().filter(|id| !host.has_v2_frame(id));
+        let Some(id) = unpainted.filter(|_| tokio::time::Instant::now() < limit) else {
             return (live, waited);
-        }
+        };
         waited = true;
-        tokio::time::sleep(FIRST_FRAME_STEP).await;
+        // The paint itself ends this. The step is for an app that ends unpainted.
+        let _ = tokio::time::timeout(FIRST_FRAME_STEP, host.painted_v2_frame(id)).await;
     }
 }
 
@@ -924,10 +938,11 @@ pub async fn launch_capsule(
                 "Select an active app in Home.".into(),
             ));
         }
-        let (handle, signer) = runtime
-            .start_resident_by_bundle(dir, &cid, principal)
-            .await
-            .map_err(|error| {
+        let _worker = runtime.expect_app(None).await;
+        let start = runtime.start_resident_by_bundle(dir, &cid, principal);
+        let (started, launch) = crate::runtime::Launch::of(&runtime, Box::pin(start)).await;
+        let (handle, signer) =
+            started.map_err(|error| {
                 use crate::bundle_admission::BundleRefusal;
                 let mut cause = &error;
                 while let BundleRefusal::Requirement { refusal, .. } = cause {
@@ -941,20 +956,27 @@ pub async fn launch_capsule(
                 BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
                     access_http_refusal(&crate::access_gate::AccessDenial::from_text(why))
                 }
+                BundleRefusal::StartFailed(_) => (StatusCode::BAD_REQUEST, error.to_string()),
                 _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
             }
             })?;
-        audit_log.capsule_launch(
-            &handle.id.0,
-            &handle.manifest.name,
-            Some(&cid),
-            TrustLevel::Untrusted,
-            Some(&signer.signer_did),
-        );
+        // Nothing is told or recorded as started before it is ready.
+        let joined = launch.joined();
+        let opened = launch.opened().await;
+        let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+        if !joined {
+            audit_log.capsule_launch(
+                &handle.id.0,
+                &handle.manifest.name,
+                Some(&cid),
+                TrustLevel::Untrusted,
+                Some(&signer.signer_did),
+            );
+        }
         return Ok(Json(LaunchResponse {
             id: handle.id.0.clone(),
             name: handle.manifest.name,
-            status: crate::runtime::CAPSULE_STARTING.into(),
+            status: opened.into(),
             session_id: handle.id.0,
         }));
     }
@@ -1060,34 +1082,30 @@ pub async fn launch_capsule(
                 .map_err(denied)?;
         }
     }
-    if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
-        let guest = crate::enclave::bridge::current();
-        let Some(launcher) = launcher.as_ref().filter(|_| guest.is_none()) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
-            ));
-        };
+    // Without a file, Documents shows what is open. When nothing is open, it
+    // starts below and says how to open a file. A visitor's start is always new.
+    let visitor = crate::enclave::bridge::current().is_some();
+    let own = launcher.as_ref().filter(|_| {
+        !visitor && document_uri.is_none() && grant_name.as_deref() == Some("documents")
+    });
+    if let Some(launcher) = own {
         let live = runtime.reuse_documents_resident(launcher);
         let (live, launch) = crate::runtime::Launch::of(&runtime, Box::pin(live)).await;
-        return match live {
-            Ok(Some(info)) => {
-                let opened = launch.opened().await;
-                let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
-                Ok(Json(LaunchResponse {
-                    id: info.id.clone(),
-                    name: info.name,
-                    status: joined_status(opened, info.status),
-                    session_id: info.session_id,
-                }))
-            }
-            Ok(None) => Err((
-                StatusCode::BAD_REQUEST,
-                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
-            )),
-            Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
-        };
+        if let Some(info) = live.map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))? {
+            let opened = launch.opened().await;
+            let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            return Ok(Json(LaunchResponse {
+                id: info.id.clone(),
+                name: info.name,
+                status: joined_status(opened, info.status),
+                session_id: info.session_id,
+            }));
+        }
     }
+    let _worker = match (&launcher, &admission) {
+        (Some(_), None) => runtime.expect_app(grant_name.as_deref()).await,
+        _ => None,
+    };
     // An admitted agent launch starts through the one entry that may hand the
     // bridge an agent's own id, and from the bytes admission walked. Every
     // other launch is exactly as it was.
@@ -2030,20 +2048,23 @@ pub async fn resident_launch(
     let start = runtime.start_resident_by_bundle(&data_dir, &req.cid, Some(principal));
     let (started, launch) = crate::runtime::Launch::of(&runtime, Box::pin(start)).await;
     let (handle, accepted) = started.map_err(resident_launch_refusal)?;
+    let joined = launch.joined();
     let opened = launch.opened().await;
     let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
-    audit_log.emit(AuditEvent::CapsuleLaunch {
-        timestamp: SecureTimestamp::now(),
-        capsule_id: handle.id.0.clone(),
-        capsule_name: handle.manifest.name.clone(),
-        cid: Some(req.cid),
-        trust_level: TrustLevel::Untrusted,
-        signer_did: Some(accepted.signer_did),
-        agent_id: None,
-        owner: Some(owner),
-        launch_id: None,
-        session_id: Some(handle.id.0.clone()),
-    });
+    if !joined {
+        audit_log.emit(AuditEvent::CapsuleLaunch {
+            timestamp: SecureTimestamp::now(),
+            capsule_id: handle.id.0.clone(),
+            capsule_name: handle.manifest.name.clone(),
+            cid: Some(req.cid),
+            trust_level: TrustLevel::Untrusted,
+            signer_did: Some(accepted.signer_did),
+            agent_id: None,
+            owner: Some(owner),
+            launch_id: None,
+            session_id: Some(handle.id.0.clone()),
+        });
+    }
     Ok(Json(LaunchResponse {
         id: handle.id.0.clone(),
         name: handle.manifest.name,

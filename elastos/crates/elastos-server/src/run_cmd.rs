@@ -255,7 +255,7 @@ pub async fn run_capsule(
                 );
                 let addr = crate::find_free_local_addr()?;
                 host_lock.set_host_process_addr(&addr)?;
-                return crate::serve_web_capsule(runtime, folders, &addr, true, Some(20)).await;
+                return crate::serve_web_capsule(runtime, folders, &addr, true).await;
             }
             _ => {}
         }
@@ -439,7 +439,6 @@ async fn run_staged_component(
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
     let calls = configure_component_bridge(&runtime, &data_dir);
-    let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let app = async {
         elastos_server::stage_cmd::run_staged_folder_expected(
@@ -488,7 +487,6 @@ async fn run_unsigned_development_component(
     let data_dir = crate::default_data_dir();
     let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
     let calls = configure_component_bridge(&runtime, &data_dir);
-    let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let app = async {
         runtime
@@ -508,9 +506,10 @@ async fn run_unsigned_development_component(
 async fn operator_runtime_coords() -> anyhow::Result<crate::runtime_control::RuntimeCoords> {
     let data_dir = crate::default_data_dir();
     let coords_path = crate::runtime_control::runtime_coord_path(&data_dir);
-    crate::runtime_control::read_operator_runtime_coords(&coords_path)
-        .await
-        .ok_or_else(|| anyhow::anyhow!(crate::runtime_control::OPERATOR_RUNTIME_REQUIRED_MESSAGE))
+    match crate::runtime_control::read_operator_runtime_coords(&coords_path).await {
+        Some(coords) => Ok(coords),
+        None => Err(crate::runtime_control::operator_runtime_required(&data_dir).await),
+    }
 }
 
 #[cfg(unix)]
@@ -523,7 +522,7 @@ async fn run_microvm_via_operator_runtime(
     eprintln!("[run] Attaching to runtime at {}", coords.api_url);
 
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
-    let client = elastos_server::tls_provider::reqwest_client();
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder().build()?;
     let _ = client
         .post(format!("{}/api/supervisor/ensure-capsule", coords.api_url))
         .header("Authorization", format!("Bearer {}", tokens.shell_token))

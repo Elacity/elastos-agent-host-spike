@@ -566,13 +566,18 @@ fn supported_service(service: &str, binding: &ExitBinding) -> Result<bool, Strin
 }
 
 #[cfg(test)]
-use tests::FAILED_WRITES;
+use tests::{now, FAILED_WRITES};
 #[cfg(not(test))]
 static FAILED_WRITES: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
 fn report_refusals(ids: &[String]) {
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = now() + Duration::from_millis(50);
     let pending = PENDING.load(Relaxed);
     let notice = "Exit warning logging failed during an earlier config load.\n";
     if pending != 0 && attempt(false, notice, deadline) {
@@ -580,7 +585,7 @@ fn report_refusals(ids: &[String]) {
         let _ = PENDING.compare_exchange(pending, 0, Relaxed, Relaxed);
     }
     for (i, id) in ids.iter().enumerate() {
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             FAILED_WRITES.fetch_add(2 * (ids.len() - i), Relaxed);
             PENDING.fetch_add(1, Relaxed);
             break;
@@ -594,7 +599,7 @@ fn report_refusals(ids: &[String]) {
 }
 
 fn attempt(log: bool, line: &str, deadline: Instant) -> bool {
-    if Instant::now() < deadline && write_warning(log, line, deadline).ok() == Some(line.len()) {
+    if now() < deadline && write_warning(log, line, deadline).ok() == Some(line.len()) {
         return true;
     }
     FAILED_WRITES.fetch_add(1, Relaxed);
@@ -617,11 +622,7 @@ fn write_warning(log: bool, line: &str, deadline: Instant) -> std::io::Result<us
     if let Some(result) = tests::intercept(log, line) {
         return result;
     }
-    let remaining = || {
-        (Instant::now() < deadline)
-            .then_some(())
-            .ok_or(ErrorKind::TimedOut)
-    };
+    let remaining = || (now() < deadline).then_some(()).ok_or(ErrorKind::TimedOut);
     if log {
         #[cfg(all(not(test), target_os = "macos"))]
         let path = "/var/run/syslog";
@@ -791,6 +792,16 @@ mod tests {
 
     pub(super) static FAILED_WRITES: AtomicUsize = AtomicUsize::new(0);
 
+    thread_local! {
+        static CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+
+    /// The clock of the warnings. It moves only when a stand-in writer takes
+    /// time, so a machine that stands still does not use up their 50 ms.
+    pub(super) fn now() -> Instant {
+        CLOCK.get()
+    }
+
     const ALIAS: &str = "elastos://exit/open_stream";
     const REFUSED: [(&str, &str); 3] = [
         ("approval-key", "elastos://peer/browser-exit"),
@@ -892,7 +903,7 @@ mod tests {
 
     #[cfg(unix)]
     use std::{
-        io::{self, Read, Write},
+        io::{self, BufRead, Read, Write},
         os::{fd::AsRawFd, unix::net::UnixDatagram},
         path::PathBuf,
         sync::atomic::Ordering::Relaxed,
@@ -933,7 +944,6 @@ mod tests {
         let (mut reader, writer) = capture_pipe(full);
         let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
         let before = flags();
-        let start = Instant::now();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg(test)
             .args(["--exact", "--nocapture"])
@@ -942,6 +952,11 @@ mod tests {
             .stderr(writer.try_clone().unwrap())
             .spawn()
             .unwrap();
+        // The second is for the config load. It begins when the child has begun.
+        let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+        let mut out = String::new();
+        while !out.contains("running 1 test") && stdout.read_line(&mut out).unwrap() > 0 {}
+        let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
             if start.elapsed() >= Duration::from_secs(1) {
                 child.kill().unwrap();
@@ -952,9 +967,8 @@ mod tests {
         }
         assert_eq!(flags() & libc::O_NONBLOCK, before & libc::O_NONBLOCK);
         drop(writer);
-        let output = child.wait_with_output().unwrap();
-        let out = String::from_utf8(output.stdout).unwrap();
-        let passed = output.status.success() && out.contains("1 passed");
+        stdout.read_to_string(&mut out).unwrap();
+        let passed = child.wait().unwrap().success() && out.contains("1 passed");
         assert!(passed, "{case} {out}");
         assert!(!out.contains("Warning") && !out.contains("Exit warning"));
         for token in ["carrier-ticket", "did:elastos:", "person:local:", "grant-"]
@@ -1142,7 +1156,7 @@ mod tests {
             if !log && w.broken {
                 w.stderr.push_str(line);
                 if w.slow {
-                    std::thread::sleep(Duration::from_millis(55));
+                    CLOCK.set(now() + Duration::from_millis(55));
                     return Some(Ok(1));
                 }
                 return Some(Err(io::ErrorKind::BrokenPipe.into()));
@@ -1171,10 +1185,11 @@ mod tests {
         let notice = "Exit warning logging failed during an earlier config load.\n";
         let fallback = warnings("Exit warning write failed on standard error. ");
         for pass in 0..=usize::from(blocked) {
+            let owed = PENDING.load(Relaxed);
             let before = FAILED_WRITES.load(Relaxed);
             let start = Instant::now();
             check_loaded(wrap(mixed()), &["approved"]);
-            assert!(start.elapsed() < Duration::from_millis(50));
+            let mut took = start.elapsed();
             let failed = FAILED_WRITES.load(Relaxed) - before;
             assert_eq!(failed, if full { 6 + pass } else { 3 });
             WRITERS.with_borrow_mut(|w| {
@@ -1183,6 +1198,21 @@ mod tests {
                     assert_eq!(std::mem::take(&mut w.stderr), warnings(""));
                 }
             });
+            // A load that waits takes long every time. One load alone can also take
+            // long because the machine stood still: then the same load is timed again.
+            let left = PENDING.load(Relaxed);
+            for _ in 0..20 {
+                if took < Duration::from_millis(50) {
+                    break;
+                }
+                PENDING.store(owed, Relaxed);
+                let start = Instant::now();
+                check_loaded(wrap(mixed()), &["approved"]);
+                took = took.min(start.elapsed());
+                WRITERS.with_borrow_mut(|w| (w.log.clear(), w.stderr.clear()));
+            }
+            PENDING.store(left, Relaxed);
+            assert!(took < Duration::from_millis(50), "{took:?}");
         }
         if !blocked && full {
             check_loaded(wrap(corrected()), &ALL_IDS);

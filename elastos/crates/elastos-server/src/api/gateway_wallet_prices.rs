@@ -1,16 +1,7 @@
 use super::*;
 
-#[derive(Debug, Default, Deserialize)]
-pub(in crate::api::gateway) struct WalletPricesQuery {
-    /// Set by Wallet only while the user is looking at prices. Background
-    /// reads (for example the idle rail preload) never raise an Inbox request.
-    #[serde(default)]
-    request_access: bool,
-}
-
 pub(in crate::api::gateway) async fn wallet_prices(
     State(state): State<GatewayState>,
-    Query(query): Query<WalletPricesQuery>,
     headers: HeaderMap,
 ) -> Response {
     let context = match require_home_launch_token_for_any_context(
@@ -22,18 +13,7 @@ pub(in crate::api::gateway) async fn wallet_prices(
         Err(err) => return system_error_response(err),
     };
     match wallet_prices_response(&state.data_dir, Some(&context)).await {
-        Ok(response) => {
-            if query.request_access
-                && response.unavailable
-                && response
-                    .note
-                    .as_deref()
-                    .is_some_and(wallet_price_note_should_request_approval)
-            {
-                let _ = upsert_wallet_price_http_request(&state.data_dir, &context, now_ts());
-            }
-            Json(response).into_response()
-        }
+        Ok(response) => Json(response).into_response(),
         Err(err) => system_error_response(err),
     }
 }
@@ -161,7 +141,7 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices_at(
     now: u64,
     endpoint: &str,
 ) -> anyhow::Result<BTreeMap<String, WalletPriceQuote>> {
-    validate_wallet_price_source(data_dir)?;
+    validate_wallet_price_source()?;
     let ids = WALLET_PRICE_IDS
         .iter()
         .map(|(_, id)| *id)
@@ -211,130 +191,24 @@ pub(in crate::api::gateway) async fn owner_web_access<T>(
     }
 }
 
-pub(in crate::api::gateway) fn validate_wallet_price_source(
-    data_dir: &FsPath,
-) -> anyhow::Result<()> {
-    wallet_price_source_decision(
-        |name| std::env::var(name).ok(),
-        || load_wallet_price_policy(data_dir).ok(),
-    )
+/// CoinGecko is the one source of prices that Home knows. A Home that is set to
+/// another one asks nobody. The owner's web access list decides the rest.
+pub(in crate::api::gateway) fn validate_wallet_price_source() -> anyhow::Result<()> {
+    wallet_price_source_decision(|name| std::env::var(name).ok())
 }
 
-pub(in crate::api::gateway) fn wallet_price_source_decision<F, P>(
-    get_env: F,
-    get_policy: P,
-) -> anyhow::Result<()>
+pub(in crate::api::gateway) fn wallet_price_source_decision<F>(get_env: F) -> anyhow::Result<()>
 where
     F: Fn(&str) -> Option<String>,
-    P: Fn() -> Option<WalletPricePolicy>,
 {
-    let policy = get_policy();
     let source = get_env(WALLET_PRICE_SOURCE_ENV)
-        .or_else(|| policy.as_ref().map(|policy| policy.source.clone()))
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if source.is_empty() {
-        anyhow::bail!(
-            "wallet price source is not configured; use a typed oracle/provider source or explicitly approve an external HTTP source"
-        );
-    }
-    if source != "coingecko" {
+    if !matches!(source.as_str(), "" | "coingecko") {
         anyhow::bail!("unsupported wallet price source: {source}");
     }
-    let approved = get_env(WALLET_PRICE_HTTP_APPROVED_ENV)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let policy_approved = policy
-        .as_ref()
-        .is_some_and(|policy| policy.external_http_approved && policy.source == "coingecko");
-    if !matches!(approved.as_str(), "1" | "true" | "yes" | "approved") && !policy_approved {
-        anyhow::bail!("external wallet price HTTP source is not approved");
-    }
     Ok(())
-}
-
-pub(in crate::api::gateway) fn wallet_price_note_should_request_approval(note: &str) -> bool {
-    note.contains("wallet price source is not configured")
-        || note.contains("external wallet price HTTP source is not approved")
-}
-
-pub(in crate::api::gateway) fn wallet_price_policy_path(
-    data_dir: &FsPath,
-) -> anyhow::Result<PathBuf> {
-    rooted_localhost_fs_path(data_dir, WALLET_PRICE_POLICY_ROOT)
-        .ok_or_else(|| anyhow::anyhow!("invalid wallet price policy root"))
-        .map(|root| root.join(WALLET_PRICE_POLICY_FILE))
-}
-
-pub(in crate::api::gateway) fn load_wallet_price_policy(
-    data_dir: &FsPath,
-) -> anyhow::Result<WalletPricePolicy> {
-    let path = wallet_price_policy_path(data_dir)?;
-    let bytes = std::fs::read(&path)?;
-    let policy = serde_json::from_slice::<WalletPricePolicy>(&bytes)?;
-    if policy.schema != WALLET_PRICE_POLICY_SCHEMA {
-        anyhow::bail!("unsupported wallet price policy schema");
-    }
-    Ok(policy)
-}
-
-pub(in crate::api::gateway) fn store_wallet_price_http_policy(
-    data_dir: &FsPath,
-    principal_id: &str,
-    approved_at: u64,
-) -> anyhow::Result<()> {
-    let policy = WalletPricePolicy {
-        schema: WALLET_PRICE_POLICY_SCHEMA.to_string(),
-        source: "coingecko".to_string(),
-        external_http_approved: true,
-        approved_by_principal_id: principal_id.to_string(),
-        approved_at,
-    };
-    let path = wallet_price_policy_path(data_dir)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec_pretty(&policy)?)?;
-    std::fs::rename(temp, path)?;
-    Ok(())
-}
-
-/// A dismissed or rejected price request stays quiet this long before Wallet
-/// may ask again.
-const WALLET_PRICE_REQUEST_QUIET_SECS: u64 = 24 * 60 * 60;
-
-pub(in crate::api::gateway) fn upsert_wallet_price_http_request(
-    data_dir: &FsPath,
-    context: &HomeLaunchTokenContext,
-    created_at: u64,
-) -> anyhow::Result<()> {
-    if crate::notifications::external_http_request_recently_dismissed(
-        data_dir,
-        WALLET_PRICE_HTTP_REQUEST_ID,
-        created_at,
-        WALLET_PRICE_REQUEST_QUIET_SECS,
-    )? {
-        return Ok(());
-    }
-    crate::notifications::upsert_external_http_request(
-        data_dir,
-        WALLET_PRICE_HTTP_REQUEST_ID,
-        WALLET_CAPSULE_ID,
-        "Wallet requests market prices",
-        "Wallet asks to fetch prices for BTC, ELA, ETH, USDC and USDT from api.coingecko.com.",
-        WALLET_PRICE_HTTP_APPROVE_ACTION_ID,
-        created_at,
-    )?;
-    append_wallet_price_policy_audit(
-        data_dir,
-        context.principal_id(),
-        context.session_id(),
-        "requested",
-        "Wallet price HTTP access requested",
-    )
 }
 
 pub(in crate::api::gateway) fn ensure_admin_context(

@@ -29,6 +29,8 @@ import { runBrowserOperatorJourney } from "./lib/browser-journey-operator.mjs";
 import { qualificationOptions, createQualificationHarness, createQualificationCancellation, qualificationInteraction } from "./lib/browser-qualification-observer.mjs";
 import { readSystemUpdateState } from "./lib/system-update-observer.mjs";
 import { keptByUpdates, NOT_OFFERED } from "./lib/update-hop-kept.mjs";
+import { madeBeforeUpdates } from "./lib/update-hop-made.mjs";
+import { AVAILABLE, seenByPerson } from "./lib/update-hop-seen.mjs";
 import { launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 import { cleanupVirtualPasskey, shouldRetainVirtualAuthProfile, retainedFirstOwnerProfileMessage,
@@ -4405,7 +4407,8 @@ async function launchSystem(page, homeToken, passkey) {
   assert(
     system.tabs.includes("About") &&
       system.sections.includes("Appearance") &&
-      system.sections.includes("This Device"),
+      // The update journey signs up on a published release, which calls it by its older name.
+      ["This Home", "This Device"].some((name) => system.sections.includes(name)),
     "System sections did not render",
     system,
   );
@@ -4553,6 +4556,9 @@ async function checkSystemUpdate(page, passkey) {
   const offered = (publication, current, next) => (state) => state.shown && state.offer && state.can_apply
     && state.current_version === current && state.new_version === next
     && state.changes === `Fixture ${publication}`;
+  // This source's System says that the update is there, and not why an earlier one of the same version did not work.
+  const offeredNext = (publication) => (state) => offered(publication, SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT)(state)
+    && state.status === AVAILABLE;
   const upToDate = (version) => (state) => state.shown && !state.offer
     && state.status === "Home is up to date." && state.installed_version === version;
   // System reloaded by its own update says the Home page above it still runs the old code.
@@ -4699,11 +4705,13 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
-  // The account made on the published release is the only one, at every stage.
+  // The account made on the published release is the only one of Home's own, at every stage. Beside it is only the wallet
+  // of another program that the person linked; `made` compares that one.
   const checkWallet = async (name, frame) => {
     const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
     const { status, body } = await systemWallet(token);
-    const [account, ...others] = body?.accounts || [];
+    const linked = (row) => row.connector_id === "wallet-metamask" && row.address?.toLowerCase() === made.walletAddress;
+    const [account, ...others] = (body?.accounts || []).filter((row) => !linked(row));
     assert(status === 200 && body.available === true && account?.address && !others.length,
       `Home did not show its one wallet account at ${name}`, { status });
     const found = createHash("sha256").update(JSON.stringify(
@@ -4755,8 +4763,32 @@ async function checkSystemUpdate(page, passkey) {
     messages_sha256 ??= found;
     assert(found === messages_sha256, `Chat changed the person's messages at ${name}`);
   };
-  // The person's contact, and what the person allowed and refused the apps.
+  // The person's contact, and what the person allowed and refused the apps. Then what the person made, and how all of
+  // it and the update itself look on their screen.
   const kept = keptByUpdates({ page, folder: process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT || "", request: appRequest });
+  const made = madeBeforeUpdates({ page });
+  const seen = seenByPerson({ page, folder: SYSTEM_UPDATE_DIR });
+  // A look can put System away; the journey goes on in it.
+  const backToSystem = async () => {
+    await seen.hold("desk");
+    await openDesktopAppWindow(page, "system");
+    shownFrame = null;
+  };
+  // The person reads the offer at a desk and with a phone before the runner takes its next step.
+  const reachAndRead = async (name, publication, current, next, message, how) => {
+    const there = how?.own ? offeredNext(publication) : offered(publication, current, next);
+    await observe(name, there, message);
+    await seen.offer(name, next, `Fixture ${publication}`, how);
+    await backToSystem();
+    return reach(name, there, message);
+  };
+  const lookAround = async (name, last) => {
+    await seen.photo(name, ["desk"], false);
+    await seen.photo(name, ["phone"], last);
+    await seen.screens(name, ["phone", "desk"], { contact: kept.contact, wallet: made.walletAddress }, last);
+    await backToSystem();
+    record("looked-" + name, { version: last ? SYSTEM_UPDATE_NEXT : SYSTEM_UPDATE_NEW });
+  };
   const launcher = (name, token) => Object.assign(async (target) => {
     const launched = await launchApp(token, target);
     const { attach_kind, opening, route } = launched.body || {};
@@ -4831,10 +4863,11 @@ async function checkSystemUpdate(page, passkey) {
     // Home opens an app only from its own release's page, so after the update the person loads that one first.
     await checkMessages(name, token, initial);
     const others = await kept.check(name, launcher(name, token));
+    const things = await made.check(name, launcher(name, token), { root, account: passkey.principal_id, homeToken: token });
     await checkWallet(name, await openDesktopAppWindow(page, "system"));
     shownFrame = null;
     record("data-" + name, { ...preference, localhost_file_sha256: sha, wallet_account_sha256, same_passkey,
-      same_principal, recovery_binding_matches, root_encrypted, guests_allowed, messages_sha256, ...others });
+      same_principal, recovery_binding_matches, root_encrypted, guests_allowed, messages_sha256, ...others, ...things });
     return summary;
   };
   // A signed release whose Home never becomes ready. The owner approves it and then does nothing:
@@ -4873,7 +4906,7 @@ async function checkSystemUpdate(page, passkey) {
   }
   // The published release's System installs this release although its support changed: it
   // prepares the update while Home runs, restarts Home once and reconnects the same account.
-  await reach("new-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
+  await reachAndRead("new-offer", "new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW,
     "System did not offer the new release");
   await approve();
   if (process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK === "1") {
@@ -4901,12 +4934,14 @@ async function checkSystemUpdate(page, passkey) {
   }
   const { state: updated, token: cutover } = await reconnected("updated", SYSTEM_UPDATE_NEW, 300,
     "Home lost the account after cutover");
+  await seen.done("cutover", SYSTEM_UPDATE_NEW, "desk");
   await checkData("cutover", cutover);
+  await lookAround("cutover", false);
   if (passphraseSet) {
     // The published release's updater still runs beside this Home and knows no passphrase.
     // Home keeps the update from it and says what to do. The person does that.
-    await reach("updater-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
-      "System did not offer an update after the owner set a passphrase");
+    await reachAndRead("updater-offer", "tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT,
+      "System did not offer an update after the owner set a passphrase", { own: true, last: "desk" });
     await approve();
     await reach("updater-from-before", (state) => state.shown && state.same_window && state.can_apply
       && state.current_version === SYSTEM_UPDATE_NEW && state.installed_version === SYSTEM_UPDATE_NEW
@@ -4917,7 +4952,7 @@ async function checkSystemUpdate(page, passkey) {
     await openDesktopAppWindow(page, "system");
     shownFrame = null;
   }
-  const tampered = await reach("tampered-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+  const tampered = await reach("tampered-offer", offeredNext("tampered-binary"),
     "System did not offer the tampered fixture");
   await approve();
   // What the person sees after a refusal: the same System window, the current version, a
@@ -4930,18 +4965,25 @@ async function checkSystemUpdate(page, passkey) {
   // A signed release with a component kind this Runtime does not know (#89): the same window
   // shows the publisher's install command on the current version, never "not valid", and
   // Update stays usable. update-hop-compare.py checks the controller and the installed files.
-  await reach("installer-offer", offered("unknown-kind", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+  await reach("installer-offer", offeredNext("unknown-kind"),
     "System did not offer the release with an unknown component kind");
   await approve();
   const installerRequired = await reach("installer-required", (state) => state.shown && state.same_window
     && state.current_version === SYSTEM_UPDATE_NEW && state.installed_version === SYSTEM_UPDATE_NEW && state.can_apply
     && state.status.includes(SYSTEM_UPDATE_INSTALL_COMMAND) && !state.status.includes("not valid"),
   "System did not show the install command on the current version in the same window", 300);
-  const nextOffer = await reach("next-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+  const nextOffer = await reach("next-offer", offeredNext("next"),
     "System did not offer the next signed version");
+  // This time the person updates with a phone. They read the offer there first.
+  await seen.offer("next", SYSTEM_UPDATE_NEXT, "Fixture next", { own: true, sizes: ["phone"], last: "phone" });
+  await openDesktopAppWindow(page, "system");
+  shownFrame = null;
+  await observe("next-offer-phone", offeredNext("next"), "System did not offer the next version on a phone");
   await approve();
   const { state: nextUpdated, token } = await reconnected("next-updated", SYSTEM_UPDATE_NEXT, 150,
     "Home session did not survive the System update");
+  await seen.done("next", SYSTEM_UPDATE_NEXT, "phone");
+  await backToSystem();
   await checkData("next", token);
   const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
     { method: "POST", body: { theme: "light" } });
@@ -4949,6 +4991,7 @@ async function checkSystemUpdate(page, passkey) {
   assert(Number.isSafeInteger(stored.body.revision) && stored.body.revision > preference.revision, "Preference revision did not advance");
   preference = { theme: "light", revision: stored.body.revision };
   record("post-update-item", { theme: stored.body.theme, revision: stored.body.revision });
+  await lookAround("next", true);
   if (passphraseSet) {
     // The runner asks for a publisher's approval, as an install does. The owner compares the
     // key on Home's card and approves it with the passkey.
@@ -4967,6 +5010,7 @@ async function checkSystemUpdate(page, passkey) {
   // first release with signed records. The account and the new preference remain.
   const after = await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
+  await seen.photo("undo", ["desk"], true);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
   await neverReady("never-ready", SYSTEM_UPDATE_NEW);
@@ -4975,7 +5019,7 @@ async function checkSystemUpdate(page, passkey) {
       "System did not offer the next release after Undo", 420);
     await approve();
     const token = await reopen("crash", "Home did not recover after the update stopped");
-    record("contact-message", await checkData("crash", token).then(() => kept.message(launcher("crash", token))));
+    record("contact-message", await checkData("crash", token).then(() => kept.message(launcher("crash", token), made.shared())));
   }
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };

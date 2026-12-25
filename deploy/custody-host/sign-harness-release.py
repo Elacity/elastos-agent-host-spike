@@ -167,7 +167,9 @@ def main():
             if not isinstance(component, dict):
                 continue
             if name not in installed and isinstance(component.get("platforms"), dict):
+                # It is not in this release, so the release calls it no app for agents.
                 component["platforms"] = {}
+                component.pop("agent_app", None)
             metadata = component.get("capsule_metadata")
             if isinstance(metadata, dict) and isinstance(metadata.get("platforms"), dict):
                 metadata["platforms"] = {}

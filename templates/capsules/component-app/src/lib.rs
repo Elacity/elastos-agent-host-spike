@@ -1,5 +1,6 @@
 wit_bindgen::generate!({
-    path: "../../../elastos/wit",
+    // From capsules/<name>, where a copy of this template belongs.
+    path: "../../elastos/wit",
     world: "product-capsule-v1",
 });
 

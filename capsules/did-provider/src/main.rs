@@ -459,7 +459,9 @@ impl DidProvider {
             let vk = sk.verifying_key();
             match encrypt_data(&storage_key, sk.as_bytes()) {
                 Ok(encrypted) => {
-                    if let Err(e) = std::fs::write(&key_path, encrypted) {
+                    // Something this provider may not read can have the name. It stays.
+                    if let Err(e) = elastos_common::durable_file::create_new(&key_path, &encrypted)
+                    {
                         return Response::error(
                             "key_error",
                             &format!("Failed to persist persona key: {}", e),
@@ -2183,6 +2185,28 @@ mod tests {
         }
     }
 
+    /// A stop while a persona is made leaves its whole key or none, so the next
+    /// start can always use the name.
+    #[test]
+    fn a_persona_whose_first_write_stopped_can_still_be_used() {
+        use elastos_common::durable_file::stop_after;
+        let did = |provider: &mut DidProvider| match provider.get_persona_did("bot") {
+            Response::Ok { data: Some(d) } => Ok(d["did"].as_str().unwrap().to_string()),
+            other => Err(format!("{other:?}")),
+        };
+        for steps in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let bp = dir.path().to_str().unwrap();
+            let first = stop_after(steps, || did(&mut init_provider(Some(bp))));
+            let next = did(&mut init_provider(Some(bp))).unwrap();
+            if let Some(first) = first {
+                assert_eq!(first.unwrap(), next);
+                assert!(steps > 0, "the key was written without a step");
+                break;
+            }
+        }
+    }
+
     #[test]
     fn test_persona_did_differs_from_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -2483,6 +2507,24 @@ mod tests {
                 "message": "Read failed: Is a directory (os error 21)",
             })
         );
+    }
+
+    /// A link to a place that is not there has the name. The look before the
+    /// write finds nothing, so only the write itself can keep it.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_persona_key_never_replaces_what_has_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(Some(dir.path().to_str().unwrap()));
+        let personas = dir.path().join("did").join("personas");
+        fs::create_dir_all(&personas).unwrap();
+        let key_path = personas.join("bot.enc");
+        let nowhere = dir.path().join("nowhere");
+        std::os::unix::fs::symlink(&nowhere, &key_path).unwrap();
+        let answer = refusal_wire(&provider.get_persona_did("bot"));
+        assert_eq!(answer["code"], "key_error", "{answer}");
+        assert_eq!(fs::read_link(&key_path).unwrap(), nowhere);
+        assert!(!nowhere.exists());
     }
 
     /// Pins `Decrypt failed: {e}` (:451). The stored payload is long enough

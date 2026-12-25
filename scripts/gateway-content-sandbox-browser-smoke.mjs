@@ -328,7 +328,7 @@ async function checkFrontdoor(browser, context, page) {
       });
     });
     assert.equal(await home.locator('#home-shell-boot-mask').evaluate(element => element.hidden), true);
-    assert.match(await home.locator('#home-unlock-title').textContent(), /Sign in|Set up Home|Resume setup/);
+    assert.match(await home.locator('#home-unlock-title').textContent(), /Sign in|Welcome to your Home|Resume setup/);
     assert.equal(await home.locator('#shell-host-recovery').evaluate(element => element.hidden), true,
       'anonymous API refusal opens the Home sign-in controls');
   } finally {

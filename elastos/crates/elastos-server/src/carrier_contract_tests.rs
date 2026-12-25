@@ -1140,7 +1140,7 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         "return stream_content::<B>(client, &request).await;",
         "super::acquire_staging_slots(B::client_key(client)).await?",
         "B::open(client).await.context(CarrierTransportFailure)?",
-        "send.write_all(&bytes).await.context(CarrierTransportFailure)?",
+        "super::write_in_time(&mut send, &bytes).await.context(CarrierTransportFailure)?",
         "B::finish(&mut send).await.context(CarrierTransportFailure)?",
         "read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?",
     ] {
@@ -1262,4 +1262,34 @@ fn carrier_contract_receiver_is_backend_neutral() {
     }
     assert!(receiver.contains("CARRIER_PEER_REQUEST_MAX_BYTES"));
     assert!(receiver.contains("CARRIER_PEER_LINE_WAIT"));
+}
+
+/// A peer decides when it takes an answer and when it confirms one. Shipped
+/// code waits for either through a helper that ends after 30 seconds.
+#[test]
+fn carrier_contract_no_answer_waits_for_a_peer_without_a_limit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![root.join("api/gateway_browser_stream.rs")];
+    files.extend(std::fs::read_dir(&root).unwrap().filter_map(|entry| {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let serves_peers = name.starts_with("carrier") || name == "operator_control.rs";
+        (serves_peers && name.ends_with(".rs") && !name.ends_with("_tests.rs")).then_some(path)
+    }));
+    let mut helpers = 0;
+    for file in files {
+        let source: String = production_source(&file).split_whitespace().collect();
+        helpers += source.matches("confirmed_in_time(send.stopped())").count();
+        assert!(
+            !source.contains(".stopped().await"),
+            "{} waits for a confirmation without a limit",
+            file.display()
+        );
+    }
+    assert_eq!(helpers, 2, "the peer replies wait through the helper");
+    // An admitted stream has a limit of its own and gives its place back.
+    for name in ["carrier", "carrier_engine_binding", "carrier_engine_media"] {
+        let source = production_source(&root.join(format!("{name}.rs")));
+        assert_eq!(source.matches("drop(place);").count(), 1, "{name}");
+    }
 }

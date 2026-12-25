@@ -184,6 +184,13 @@ assert(
   guiCore.loadShellSessionState() === null,
   "another top-level host correlation restored this GUI session",
 );
+guiCore.shellState.homeBrowserState.otherSessions = [
+  { browser_context_id: expectedContext, root_shell: "home-gui", windows: [{ target: "people" }] },
+];
+assert(
+  guiCore.loadShellSessionState()?.windows?.[0]?.target === "people",
+  "Home GUI did not find its own windows after another browser saved last",
+);
 guiCore.setHomeGuiLaunchToken("context-smoke-token");
 assert(
   guiCore.saveShellSessionState({

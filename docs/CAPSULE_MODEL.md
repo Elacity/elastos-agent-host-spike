@@ -50,8 +50,12 @@ asks for no right (`capsules/home-cli/src/view/lib.rs`). No page starts a progra
 on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys control sign-in; stored data and keys remain accessible to the Runtime
-account and root while Home is locked. Protection against hosted operators and
+Passkeys control sign-in. The Runtime account and root can read the files on the
+disk also while Home is locked. Once the owner has set a Home passphrase, the keys
+to private files and to the Wallet accounts that Home made are encrypted with it;
+until then, an updated Home keeps them readable beside the data.
+[Stored keys and recovery](../SECURITY.md#stored-keys-and-recovery) says which
+data stays plain. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).
@@ -153,10 +157,10 @@ the named interfaces and no other
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime
 admits existing Bus v1 capsules and prints a deprecation notice, and
-`elastos init` can still scaffold Bus v1. On or after that day, `elastos init`
-refuses a Bus v1 scaffold and writes no project. Runtime refuses
+`elastos init --type wasm` can still scaffold Bus v1. On or after that day,
+`elastos init` refuses a Bus v1 scaffold and writes no project. Runtime refuses
 `elastos:bus@v1` and requires `elastos:bus@2.0.0`. See
-`elastos/crates/elastos-server/src/init.rs:164,175` and
+`elastos/crates/elastos-server/src/init.rs:167,178` and
 `elastos/crates/elastos-common/src/manifest.rs:581-589,1316`.
 
 Bus v1 imports the following interfaces and data

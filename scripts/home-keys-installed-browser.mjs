@@ -8,7 +8,13 @@ import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./prod
 const [base, phrase] = process.argv.slice(2);
 assert(base && phrase, "usage: home-keys-installed-browser.mjs <Home URL> <passphrase>");
 const { chromium } = requireProductSmokePlaywright();
-const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+let browser;
+try {
+  browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+} catch (error) {
+  console.error("BROWSER DID NOT START", error);
+  process.exit(1);
+}
 const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
 let step = "start";
 const told = [];
@@ -110,7 +116,10 @@ try {
 
   step = "set the passphrase";
   await keys.waitFor({ state: "visible", ...wait });
-  await main.filter({ hasText: "Set passphrase" }).waitFor(wait);
+  await main.filter({ hasText: "Save the kit and open Home" }).waitFor(wait);
+  await keys.getByRole("button", { name: "Write my own" }).click();
+  // Hidden text is typed twice.
+  await keys.getByRole("button", { name: "Show the passphrase", pressed: true }).click();
   await fields.nth(0).fill(phrase);
   await fields.nth(1).fill(`${phrase}!`);
   await main.click();
@@ -118,7 +127,10 @@ try {
   assert.equal((await state()).kek_backend, "none", "a mistyped passphrase was taken");
   await fields.nth(0).fill(phrase);
   await fields.nth(1).fill(phrase);
+  const kit = page.waitForEvent("download", wait);
   await main.click();
+  assert.match((await kit).suggestedFilename(), /^Home Recovery Kit \d{1,2} [A-Z][a-z]+ \d{4}\.json$/);
+  await keys.getByRole("button", { name: "I have the file", exact: true }).click(wait);
   await becomes(false, "after the passphrase was set");
   await keys.waitFor({ state: "hidden", ...wait });
 
@@ -130,8 +142,7 @@ try {
 
   step = "unlock Home";
   const refusal = await mistype();
-  assert.equal(refusal, "Home unlock failed. If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, "
-    + "start a new Home and choose Recover account with your Recovery Kit.", `a wrong passphrase is answered with: ${refusal}`);
+  assert.equal(refusal, "That is not your passphrase. Look at what you typed and correct it.");
   await unlock();
 
   step = "sign out";

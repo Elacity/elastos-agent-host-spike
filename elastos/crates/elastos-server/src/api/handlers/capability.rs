@@ -11,11 +11,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use elastos_common::localhost::{is_supported_resource_scheme, is_system_only_backend_resource};
+use elastos_common::localhost::{
+    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
+};
 use elastos_runtime::capability::{
     pending::{PendingCapabilityRequest, PendingRequestStore, MAX_PENDING_REQUESTS},
     Action, CapabilityManager, CapabilityStore, GrantDuration, PolicyEvaluator, PolicyOutcome,
-    RequestStatus, ResourceId, Settler, TokenConstraints,
+    RequestStatus, ResourceId, Settler, TokenConstraints, MAX_CAPABILITY_REASON_BYTES,
+    MAX_CAPABILITY_RESOURCE_BYTES,
 };
 use elastos_runtime::session::{Session, SessionId};
 
@@ -122,6 +125,13 @@ pub async fn request_capability(
         }
     };
 
+    if exceeds_field_size(&input.resource, &input.reason) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Capability request exceeds maximum field size".to_string(),
+        ));
+    }
+
     if !is_supported_resource_scheme(&input.resource) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -133,7 +143,7 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    let resource = elastos_common::localhost::canonicalize_resource_uri(&input.resource);
+    let resource = canonicalize_resource_uri(&input.resource);
     let target = request_target(&resource);
     if target == RequestTarget::Launch {
         return Err((
@@ -210,13 +220,13 @@ pub async fn request_capability(
     )
     .await;
 
-    // If pre-denied (e.g. rate limit), surface the denial immediately
-    if request.is_denied() {
+    // A request that the store has no room for is refused with the store's reason.
+    if let RequestStatus::Denied { reason, .. } = request.status {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: Some(request.id.to_string()),
             token: None,
-            reason: Some("Too many pending requests".to_string()),
+            reason: Some(reason),
         }));
     }
 
@@ -228,23 +238,127 @@ pub async fn request_capability(
     }))
 }
 
+/// Whether a request names more than the store keeps for one. The store keeps
+/// Home's own spelling of the name, which can be the longer one.
+pub(crate) fn exceeds_field_size(resource: &str, reason: &str) -> bool {
+    canonicalize_resource_uri(resource).len() > MAX_CAPABILITY_RESOURCE_BYTES
+        || reason.len() > MAX_CAPABILITY_REASON_BYTES
+}
+
+/// The recorded reason of a request that is taken back while its app goes on.
+pub(crate) const NO_LONGER_WAITING: &str = "the app no longer waits for an answer";
+
+/// What became of a request that its asker takes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelPendingOutcome {
+    Cancelled,
+    /// The owner said yes at that moment. The right is revoked.
+    RevokedGrant,
+    AlreadyTerminal,
+    NotFound,
+}
+
+/// Takes one request back for `reason`. Nobody receives an answer to it any
+/// more, so a right that was given meanwhile is revoked. When that cannot be
+/// saved, this process still refuses the right, and its record stays, so the
+/// owner sees it and can take it back again.
+pub(crate) async fn cancel_pending_request(
+    store: &PendingRequestStore,
+    manager: &CapabilityManager,
+    request_id: &str,
+    reason: &str,
+) -> std::io::Result<CancelPendingOutcome> {
+    let denied = store.deny_request_by(request_id, reason, Settler::Runtime);
+    if denied.await.is_ok() {
+        return Ok(CancelPendingOutcome::Cancelled);
+    }
+    let Some(request) = store.get_request(request_id).await else {
+        return Ok(CancelPendingOutcome::NotFound);
+    };
+    let Some(token) = request.granted_token() else {
+        return Ok(CancelPendingOutcome::AlreadyTerminal);
+    };
+    manager.revoke(*token.id(), reason).await?;
+    let revoked = store.revoke_request_by(request_id, reason, Settler::Runtime);
+    revoked.await;
+    Ok(CancelPendingOutcome::RevokedGrant)
+}
+
+/// DELETE /api/capability/request/:id
+///
+/// The program behind this session no longer waits for this request. A locked
+/// Home does this too: it gives nothing away.
+pub async fn cancel_request(
+    State(state): State<CapabilityState>,
+    Extension(session): Extension<Session>,
+    Path(request_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (store, manager) = (&state.pending_store, &state.capability_manager);
+    if let Some(request) = store.get_request(&request_id).await {
+        if request.session_id != session.id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Cannot cancel another session's request".to_string(),
+            ));
+        }
+    }
+    match cancel_pending_request(store, manager, &request_id, NO_LONGER_WAITING).await {
+        Ok(CancelPendingOutcome::Cancelled | CancelPendingOutcome::RevokedGrant) => {
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(CancelPendingOutcome::AlreadyTerminal) => Err((
+            StatusCode::CONFLICT,
+            "Capability request is no longer pending".to_string(),
+        )),
+        Ok(CancelPendingOutcome::NotFound) => Err((
+            StatusCode::NOT_FOUND,
+            "Capability request not found".to_string(),
+        )),
+        Err(error) => Err(not_saved(error)),
+    }
+}
+
+/// The answer to a program whose request was taken back when a yes to it is
+/// revoked, but not saved. The record of it stays, so another try saves it.
+fn not_saved(error: std::io::Error) -> (StatusCode, String) {
+    tracing::error!(%error, "a permission that was taken back is revoked, but not saved");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Revocation could not be saved".to_string(),
+    )
+}
+
 /// DELETE /api/capability/request
 ///
 /// The program behind this session ends, so nobody waits for its open
-/// questions any more. They leave the owner's Inbox as refused. Answered ones
-/// stay as they are. A locked Home does this too: it gives nothing away.
+/// questions any more. They leave the owner's Inbox as refused. One that the
+/// owner answers at this moment gives nothing. Those answered before stay as
+/// they are. A locked Home does this too: it gives nothing away.
+///
+/// The answer is a failure for as long as one revocation is not saved.
 pub async fn take_back_requests(
     State(state): State<CapabilityState>,
     Extension(session): Extension<Session>,
-) -> StatusCode {
-    let store = &state.pending_store;
-    for request in store.list_session_pending(session.id.as_str()).await {
-        // One that the owner answers at this moment is settled already.
-        let _ = store
-            .deny_request_by(request.id.as_str(), "the app has ended", Settler::Runtime)
-            .await;
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (store, manager) = (&state.pending_store, &state.capability_manager);
+    let mut answer = Ok(StatusCode::NO_CONTENT);
+    for request in store.list_requests().await {
+        // A right that is revoked while its record says granted is one that an
+        // earlier try could not save.
+        let open = match request.granted_token() {
+            Some(token) => state.capability_store.is_token_revoked(token.id()).await,
+            None => request.is_pending(),
+        };
+        if request.session_id != session.id || !open {
+            continue;
+        }
+        let id = request.id.as_str();
+        let ended = cancel_pending_request(store, manager, id, "the app has ended");
+        if let Err(error) = ended.await {
+            answer = Err(not_saved(error));
+        }
     }
-    StatusCode::NO_CONTENT
+    answer
 }
 
 // === Request Status ===
@@ -693,7 +807,7 @@ pub(crate) async fn create_request_retiring_as(
 
 /// One plan submit keeps one live card. A denied or expired row is not
 /// pending, so the next submit is new. Any other ask is a new request.
-fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
+pub(crate) fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
     crate::agents::build_allows()
         && elastos_common::localhost::canonicalize_resource_uri(resource.as_str())
             == "localhost://inspect/submit_agent_plan"
@@ -707,6 +821,10 @@ fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
 /// cleanup drops only records older than one second, so a grant spent in the
 /// same second as the next request is retired but still holds its slot until
 /// the second turns.
+///
+/// A withdrawal that could not be saved is dead in this process only, and its
+/// record is where the person tries again. One save writes every withdrawal of
+/// this process, so it comes first, and without it every record stays.
 pub(crate) async fn retire_dead_grants(
     store: &PendingRequestStore,
     manager: &CapabilityManager,
@@ -716,18 +834,27 @@ pub(crate) async fn retire_dead_grants(
     if held.len() < MAX_PENDING_REQUESTS {
         return;
     }
-    for r in held {
+    let reason = "grant can no longer validate";
+    let mut dead = Vec::new();
+    for r in &held {
         let Some(token) = r.granted_token() else {
             continue;
         };
         if !manager.can_still_validate(token).await
             && !guest_still_holds(guests, r.session_id.as_str(), token).await
         {
-            let reason = "grant can no longer validate";
-            store
-                .revoke_request_by(r.id.as_str(), reason, Settler::Runtime)
-                .await;
+            dead.push((r.id.as_str(), *token.id()));
         }
+    }
+    let Some((_, first)) = dead.first() else {
+        return;
+    };
+    if let Err(error) = manager.revoke(*first, reason).await {
+        tracing::warn!(%error, "grants that ended stay on record until they are saved");
+        return;
+    }
+    for (id, _) in dead {
+        store.revoke_request_by(id, reason, Settler::Runtime).await;
     }
 }
 
@@ -911,20 +1038,22 @@ pub async fn revoke_capability(
                 token,
             )
             .await;
-            let saved = state
+            // The token is dead in this process from here on. The request is
+            // marked only once that is saved, so another try saves it again.
+            state
                 .capability_manager
                 .revoke(*token.id(), "Revoked by user via API")
-                .await;
+                .await
+                .map_err(|error| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Revocation could not be saved: {error}"),
+                    )
+                })?;
             state
                 .pending_store
                 .revoke_request_by(&request_id, "Revoked by user", Settler::Shell)
                 .await;
-            saved.map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Revocation could not be saved: {error}"),
-                )
-            })?;
 
             Ok(Json(RevokeCapabilityOutput {
                 success: true,
@@ -1502,8 +1631,12 @@ mod tests {
     }
 
     fn test_state() -> CapabilityState {
+        test_state_on(elastos_runtime::capability::CapabilityStore::new())
+    }
+
+    fn test_state_on(store: elastos_runtime::capability::CapabilityStore) -> CapabilityState {
         let audit_log = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
-        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let store = std::sync::Arc::new(store);
         let metrics =
             std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
         let capability_manager = std::sync::Arc::new(CapabilityManager::new(
@@ -2440,6 +2573,136 @@ mod tests {
             status, "pending",
             "the new request is admitted after cleanup"
         );
+    }
+
+    /// The save of a withdrawal fails, and then the list of requests is full.
+    /// The withdrawal stays open for another try until one save has written
+    /// it, also when that save was made for another grant.
+    #[tokio::test]
+    async fn a_full_list_settles_a_withdrawal_only_when_it_is_saved() {
+        use elastos_runtime::capability::{pending::MAX_PENDING_REQUESTS, CapabilityStore};
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_on(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let (store, manager) = (&state.pending_store, &state.capability_manager);
+        let (spent, once) = grant_in(&state, "session-a", Some(1), None).await;
+        let resource = ResourceId::new("elastos://content/publish");
+        let used = manager.validate(&once, "session-a", Action::Write, &resource, None);
+        used.await.expect("the once grant is used");
+        let (withdrawn, token) = grant_in(&state, "session-b", None, None).await;
+        let list = dir.path().join("revoked_tokens");
+        // The list cannot be replaced while a folder has the place of its new copy.
+        let blocked = dir.path().join("revoked_tokens.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let withdraw = || {
+            let shell = Extension(Session::new_shell("shell".into()));
+            revoke_capability(State(state.clone()), shell, Path(withdrawn.clone()))
+        };
+        let record = |id: String| async move { store.get_request(&id).await.unwrap() };
+        assert!(withdraw().await.is_err(), "the save fails");
+        let mut held = vec![record(spent.clone()).await; MAX_PENDING_REQUESTS - 1];
+        held.push(record(withdrawn.clone()).await);
+        retire_dead_grants(store, manager, None, held.clone()).await;
+        let refused = withdraw().await.expect_err("it is still not saved");
+        assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        std::fs::remove_dir(&blocked).unwrap();
+        retire_dead_grants(store, manager, None, held).await;
+        for id in [spent, withdrawn.clone()] {
+            assert!(record(id).await.is_denied(), "the full list has room again");
+        }
+        let saved = std::fs::read_to_string(&list).unwrap();
+        assert!(saved.contains(&token.id().to_string()), "{saved}");
+    }
+
+    /// The owner says yes while the app ends, and the revocation cannot be
+    /// saved. The program hears that until it is saved, also when it asks
+    /// again. What the owner allowed before stays.
+    #[tokio::test]
+    async fn the_end_of_an_app_is_answered_only_when_its_revocation_is_saved() {
+        use elastos_runtime::capability::CapabilityStore;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_on(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let (store, manager) = (&state.pending_store, &state.capability_manager);
+        let session = Session::new_capsule("guest".into());
+        let (earlier, allowed) = grant_in(&state, session.id.as_str(), None, None).await;
+        let resource = ResourceId::new("elastos://content/publish");
+        let request = store.create_request(session.id.clone(), resource.clone(), Action::Write);
+        let id = request.await.id.to_string();
+        let constraints = TokenConstraints::default();
+        let app = session.id.as_str();
+        let token = manager.grant(app, resource, Action::Write, constraints, None);
+        let blocked = dir.path().join("revoked_tokens.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let end = || take_back_requests(State(state.clone()), Extension(session.clone()));
+
+        // The lock of the store answers in the order of asking: the end reads
+        // the open request, then the yes is stored, then the end takes it back.
+        let (entered, release) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let order = async {
+            entered.notified().await;
+            let yes = store.grant_request(&id, token.clone(), GrantDuration::Session);
+            let (ended, yes, ()) = tokio::join!(biased; end(), yes, async {
+                release.notify_one();
+            });
+            yes.expect("the yes comes first");
+            ended
+        };
+        let hold = store.hold_requests_write_for_test(&entered, &release);
+        let ((), ended) = tokio::join!(hold, order);
+        for ended in [ended, end().await] {
+            let refused = ended.expect_err("the revocation is not saved");
+            assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!manager.can_still_validate(&token).await);
+            assert!(store.get_request(&id).await.unwrap().is_granted());
+        }
+
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(end().await, Ok(StatusCode::NO_CONTENT));
+        assert_eq!(settler(&state, &id).await, Settler::Runtime);
+        let next_start = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert!(next_start.is_token_revoked(token.id()).await);
+        assert!(!next_start.is_token_revoked(allowed.id()).await);
+        assert!(manager.can_still_validate(&allowed).await);
+        assert!(store.get_request(&earlier).await.unwrap().is_granted());
+    }
+
+    /// Home keeps its own spelling of a name, two bytes longer than the one
+    /// asked here. Each refusal says its own cause.
+    #[tokio::test]
+    async fn a_refused_request_says_whether_it_is_too_long_or_one_too_many() {
+        use elastos_runtime::capability::pending::MAX_PENDING_PER_SESSION;
+        let state = test_state();
+        let session = Session::new_capsule("guest".into());
+        let ask = |bytes: usize| {
+            let start = "elastos://namespace/";
+            let input = RequestCapabilityInput {
+                resource: format!("{start}{}", "a".repeat(bytes - start.len())),
+                action: "read".into(),
+                reason: String::new(),
+            };
+            request_capability(
+                State(state.clone()),
+                Extension(session.clone()),
+                Json(input),
+            )
+        };
+        let long = "Capability request exceeds maximum field size".to_string();
+        for bytes in [
+            MAX_CAPABILITY_RESOURCE_BYTES - 1,
+            MAX_CAPABILITY_RESOURCE_BYTES + 1,
+        ] {
+            let refused = ask(bytes).await.err();
+            assert_eq!(refused, Some((StatusCode::BAD_REQUEST, long.clone())));
+        }
+        assert!(state.pending_store.list_requests().await.is_empty());
+        for _ in 0..MAX_PENDING_PER_SESSION {
+            let asked = ask(MAX_CAPABILITY_RESOURCE_BYTES - 2).await.unwrap().0;
+            assert_eq!(asked.status, "pending");
+        }
+        let refused = ask(40).await.unwrap().0;
+        assert_eq!(refused.status, "denied");
+        let many = "Too many pending requests for this session";
+        assert_eq!(refused.reason.as_deref(), Some(many));
     }
 
     #[tokio::test]
@@ -3587,15 +3850,25 @@ mod tests {
             .expect("open read");
         assert_eq!(open.pull(1).unwrap(), b"i");
         std::fs::create_dir(dir.path().join("revoked_tokens")).unwrap();
-        let refused = revoke_capability(
-            State(state),
-            Extension(Session::new_shell("shell".into())),
-            Path(id),
-        )
-        .await
-        .expect_err("the save fails");
-        assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(refused.1.contains("could not be saved"), "{}", refused.1);
+        let revoke = || {
+            revoke_capability(
+                State(state.clone()),
+                Extension(Session::new_shell("shell".into())),
+                Path(id.clone()),
+            )
+        };
+        // It is not done until it is saved, however often it is asked.
+        for _ in 0..2 {
+            let refused = revoke().await.expect_err("the save fails");
+            assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(refused.1.contains("could not be saved"), "{}", refused.1);
+        }
+        std::fs::remove_dir(dir.path().join("revoked_tokens")).unwrap();
+        assert!(revoke().await.expect("the next try saves it").success);
+        let saved = std::fs::read_to_string(dir.path().join("revoked_tokens")).unwrap();
+        assert_eq!(saved.trim(), token.id().to_string());
+        let gone = revoke().await.expect_err("nothing is left to revoke");
+        assert_eq!(gone.0, StatusCode::BAD_REQUEST);
         assert!(
             open.pull(1).is_none(),
             "the open read still delivered bytes"

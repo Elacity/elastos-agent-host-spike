@@ -21,7 +21,8 @@ else globalThis.document = previousDocument;
 if (previousWindow === undefined) delete globalThis.window;
 else globalThis.window = previousWindow;
 
-const source = readFileSync(new URL("../capsules/home/browser/shell-auth.js", import.meta.url), "utf8")
+const authFile = new URL("../capsules/home/browser/shell-auth.js", import.meta.url).href;
+const source = readFileSync(new URL(authFile), "utf8")
   .replace(/^import "\.\/yes-no-sheet\.js[^"]*";\n/m, "")
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"[^"]+";\n/gm, "")
   .replace(/export /g, "");
@@ -31,6 +32,19 @@ const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner",
 const recoveryBundle = { schema: "elastos.full-recovery-bundle/v1", principal_id: "original", localhost_root: "root",
   people_identity: { profile_authority_bundle: { signed_profile: "fixture-profile-material" } } };
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+// The check of a kit's bytes ends on another thread, so this waits for the button.
+const settle = async (home) => {
+  const late = Date.now() + 5000;
+  do {
+    await tick();
+    assert.ok(Date.now() < late, "the page is still busy");
+  } while (home.element("#home-unlock-primary").disabled);
+};
+
+// The approval of a Recovery Kit has a begin and a complete of its own.
+const setupStep = step => r => r.path.endsWith(step) && !r.path.includes("/passkey-step-up/");
+const beganSetup = setupStep("/begin"), endedSetup = setupStep("/complete");
 
 function fixture({ guest = false, purpose = "create", terminalLoss = false, ownerRecovery = false } = {}) {
   const values = new Map();
@@ -111,9 +125,25 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           if (responseMode === "rejected") { const error = Error("not accepted"); error.status = 403; throw error; }
           return grant;
         }
+        if (path === "/api/auth/passkey-step-up/begin") {
+          assert.equal(options.method, "POST");
+          return {
+            schema: "elastos.auth.passkey-step-up.begin.result/v1",
+            ceremony_id: "approve-import",
+            options: { publicKey: { challenge: "AQ" } },
+          };
+        }
+        if (path === "/api/auth/passkey-step-up/complete") {
+          assert.equal(options.method, "POST");
+          return {
+            schema: "elastos.auth.passkey-step-up.complete.result/v1",
+            step_up_token: "approved-import",
+          };
+        }
         if (path === "/api/auth/recovery/status") return { principal_id: "owner", localhost_root: "temporary-root" };
         if (path === "/api/auth/recovery/full-import") {
           assert.equal(options.headers["x-elastos-home-token"], grant.home_token);
+          assert.equal(options.headers["x-elastos-step-up-token"], "approved-import");
           const request = JSON.parse(options.body);
           assert.equal(request.reassign_to_current_principal, true);
           if (request.bundle) assert.equal(request.bundle.people_identity.profile_authority_bundle.signed_profile, "fixture-profile-material");
@@ -126,7 +156,8 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
         if (path === "/api/apps/home/summary") return { authority: { signed_in: true },
           identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Original Person" } } };
         if (path.endsWith("/status")) return { registered: guest || verified || ownerRecovery,
-          owner_setup_pending: !guest && verified && !terminalLoss && !acknowledged, guest_registration_enabled: guest };
+          owner_setup_pending: !guest && verified && !terminalLoss && !acknowledged, guest_registration_enabled: guest,
+          setup_completed: guest || ownerRecovery || verified && (terminalLoss || acknowledged) };
         if (path.includes("/authenticate/")) {
           assert.equal(options.method, "POST");
           if (path.endsWith("/begin")) {
@@ -145,7 +176,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           ownerClaimed = true;
           afterBegin();
           return { schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "ceremony",
-            options: verified ? null : { publicKey: { challenge: "AQ", user: { id: "AQ", name: passkeyName, displayName: passkeyName }, excludeCredentials: [] } } };
+            options: verified && !guest ? null : { publicKey: { challenge: "AQ", user: { id: "AQ", name: passkeyName, displayName: passkeyName }, excludeCredentials: [] } } };
         }
         assert.ok(path.endsWith("/complete"));
         const request = JSON.parse(options.body);
@@ -155,7 +186,10 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
         if (!Object.hasOwn(request, "response")) assert.equal(verified && !guest, true);
         assert.equal(request.ceremony_id, "ceremony");
         assert.equal(options.headers["content-type"], "application/json");
+        // Home ends setup with the first owner and refuses the same completion again.
+        const refused = responseMode === "refused" || verified && terminalLoss && !guest;
         verified = true;
+        if (refused) { const error = Error("request failed: 403 Forbidden owner enrollment unavailable"); error.status = 403; throw error; }
         if (responseMode === "lost") throw Error("response lost after verification");
         if (responseMode === "rejected") { const error = Error("completion rejected"); error.status = 422; throw error; }
         if (responseMode === "malformed") return {};
@@ -163,7 +197,8 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
         return grant;
       },
     });
-    vm.runInContext(source + "\nglobalThis.fixture = { showHomeUnlock, bindHomeUnlock, runPasskeyCreate, runOwnerRecovery, selectRecoveryKit };", context);
+    vm.runInContext(source + "\nglobalThis.fixture = { showHomeUnlock, bindHomeUnlock, runPasskeyCreate, runOwnerRecovery, selectRecoveryKit };", context,
+      { filename: authFile, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
     const api = context.fixture;
     api.bindHomeUnlock();
     const onOpen = (response, flow) => { opened = JSON.parse(JSON.stringify({ response, flow })); };
@@ -176,10 +211,8 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
         if (guest && !values.has(key)) element("#home-unlock-secondary").emit("click");
         element("#home-unlock-name").value = "Owner";
         element("#home-owner-token").value = "operator-secret";
-        const radio = element("#home-enrollment-" + purpose);
-        radio.checked = true;
-        radio.emit("change");
         if (purpose === "recover") {
+          element("#home-enrollment-switch").emit("click");
           element("#home-recovery-file").files = [{ size: 100, text: async () => JSON.stringify(recoveryBundle) }];
           await api.selectRecoveryKit();
         }
@@ -200,14 +233,15 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(home.element("#home-unlock-name").hidden, purpose === "recover");
   f.afterBegin(() => { home.element("#home-unlock-name").value = "Changed after begin"; });
   home.element("#home-unlock-primary").emit("click");
-  await tick();
+  await settle(home);
   assert.match(home.element("#home-unlock-status").textContent, /response lost/);
   assert.equal(f.creates(), 1);
   const saved = f.values.get(key);
-  const completion = f.requests.find(r => r.path.endsWith("/complete")).options.body;
+  const completion = f.requests.find(endedSetup).options.body;
   assert.ok(!/operator-secret|one-grant|home_token|session_id/.test(saved));
   assert.deepEqual(JSON.parse(saved).intent, f.intent);
   f.advance(600000);
+  if (guest && purpose === "recover") { await guestBeginsAnew(f); continue; }
   f.response("ok");
   home = f.reload();
   await home.show();
@@ -217,22 +251,60 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(home.element("#home-unlock-secondary").hidden, false);
   assert.equal(home.element("#home-unlock-secondary").textContent, "Back to sign in");
   home.element("#home-unlock-primary").emit("click");
-  await tick();
+  await settle(home);
   assert.equal(f.creates(), 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete"))[1].options.body, completion);
-  assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
+  assert.equal(f.requests.filter(beganSetup).length, 1);
+  assert.equal(f.requests.filter(endedSetup)[1].options.body, completion);
   assert.equal(f.values.size, 0);
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1, "retry extended retention");
+  if (terminalLoss && !guest) {
+    // Only the answer was lost: the owner exists and the passkey works.
+    assert.equal(home.opened(), null);
+    assert.equal(home.element("#home-unlock-title").textContent, "Sign in");
+    assert.equal(home.element("#home-unlock-primary").textContent, "Sign in");
+    assert.equal(home.element("#home-unlock-primary").disabled, false);
+    assert.equal(home.element("#home-enrollment-switch").hidden, true);
+    for (const id of ["#home-unlock-status", "#home-unlock-face-status"]) assert.equal(home.element(id).textContent, purpose === "recover"
+      ? "Home is set up. Sign in with the passkey you made for it, then choose your Recovery Kit again."
+      : "Home is set up. Sign in with the passkey you made for it.");
+    home.element("#home-unlock-primary").emit("click"); await tick();
+    assert.equal(f.gets(), 1);
+    assert.equal(f.creates(), 1);
+    assert.deepEqual(home.opened(), { response: grant, flow: null });
+    continue;
+  }
+  assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
+}
+
+// Home takes a kit only from an admin: a guest's saved recovery gives way to a new guest account.
+async function guestBeginsAnew(f) {
+  const home = f.reload(), before = f.requests.filter(beganSetup).length;
+  await home.show();
+  assert.equal(home.element("#home-unlock-title").textContent, "Create guest account");
+  assert.match(home.element("#home-unlock-status").textContent, /create a new guest account\. Ask an admin .* import your Recovery Kit in System\.$/);
+  assert.equal(home.element("#home-unlock-primary").textContent, "Continue");
+  assert.equal(home.element("#home-unlock-secondary").textContent, "Back to sign in");
+  assert.equal(home.element("#home-recovery-kit").hidden, true);
+  assert.equal(home.element("#home-unlock-name").hidden, false);
+  assert.equal(f.requests.filter(beganSetup).length, before, "reload must wait for the person");
+  assert.equal(JSON.parse(f.values.get(key)).intent.purpose, "recover", "a second reload names the way too");
+  f.intent.purpose = "create"; f.intent.public_name = "Owner";
+  f.afterBegin(() => {}); f.afterCreate(() => {}); f.response("ok");
+  home.element("#home-unlock-name").value = "Owner";
+  await home.api.runPasskeyCreate();
+  assert.equal(f.requests.filter(beganSetup).length, before + 1);
+  assert.equal(f.creates(), 2, "the new account has a passkey of its own");
+  assert.equal(f.values.size, 0);
+  assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: "create" } });
 }
 
 for (const invalid of ["", "bad/name", "bad\\name", "bad\u0000name", "bad\u0085name", "bad\u009fname", "x".repeat(65), "é".repeat(33)]) {
   const f = fixture(), home = f.reload();
   await home.show(); await home.choose();
   home.element("#home-unlock-name").value = invalid;
-  await assert.rejects(home.api.runPasskeyCreate(), /display name/);
+  await assert.rejects(home.api.runPasskeyCreate(), { message: invalid ? "Use a shorter name, without slashes." : "Type your name first." });
   assert.equal(f.creates(), 0);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 0);
+  assert.equal(f.requests.filter(beganSetup).length, 0);
 }
 
 for (const guest of [false, true]) for (const purpose of ["create", "recover"]) {
@@ -244,13 +316,15 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   const pending = JSON.parse(f.values.get(key));
   assert.equal(pending.ceremony_id, "ceremony");
   assert.equal(pending.response, null);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 0);
-  f.advance(600000); f.afterCreate(() => {}); f.response("ok");
+  assert.equal(f.requests.filter(endedSetup).length, 0);
+  f.advance(600000);
+  if (guest && purpose === "recover") { await guestBeginsAnew(f); continue; }
+  f.afterCreate(() => {}); f.response("ok");
   const resumed = f.reload(); await resumed.show();
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 1, "reload must wait for explicit Resume");
+  assert.equal(f.requests.filter(beganSetup).length, 1, "reload must wait for explicit Resume");
   if (purpose === "recover") await resumed.selectKit();
   await resumed.api.runPasskeyCreate();
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 2);
+  assert.equal(f.requests.filter(beganSetup).length, 2);
   assert.equal(f.creates(), 2, "only explicit Resume may start the second prompt");
   assert.deepEqual(resumed.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
@@ -264,11 +338,11 @@ for (const guest of [false, true]) {
     assert.equal(JSON.parse(options.body).intent.public_name, "Person");
     const error = Error("Choose a public display name"); error.status = 422; throw error;
   });
-  await assert.rejects(home.api.runPasskeyCreate(), { message: "Choose a different display name." });
+  await assert.rejects(home.api.runPasskeyCreate(), { message: "Choose a different name." });
   assert.equal(f.creates(), 0);
   assert.equal(f.values.size, 0, "definitive pre-begin input rejection releases only local unverified setup");
   assert.equal(home.element("#home-unlock-name").disabled, false);
-  assert.equal(home.element("#home-enrollment-recover").disabled, false);
+  assert.equal(home.element("#home-enrollment-switch").disabled, false);
   home.element("#home-unlock-name").value = "Owner";
   // A rejected begin did not establish a claim; the operator can re-enter it.
   if (!guest) {
@@ -291,9 +365,45 @@ for (const guest of [false, true]) for (const status of [undefined, 403, 500]) {
   const resumed = f.reload(); await resumed.show();
   await resumed.api.runPasskeyCreate();
   assert.equal(f.creates(), 1);
-  assert.deepEqual(f.requests.filter(r => r.path.endsWith("/begin")).map(r => JSON.parse(r.options.body)),
+  assert.deepEqual(f.requests.filter(beganSetup).map(r => JSON.parse(r.options.body)),
     [{ intent: pending.intent }, { intent: pending.intent }]);
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
+}
+
+// The computer's clock is put back while Home answers, while the passkey is made, or before a reload: by a few seconds,
+// as a virtual machine does, or by a day. The person's attempt goes on and never lasts longer than 12 hours from then.
+for (const guest of [false, true]) for (const purpose of ["create", "recover"]) for (const back of [2480, 24 * 60 * 60 * 1000]) {
+  for (const moment of ["afterBegin", "afterCreate"]) {
+    const f = fixture({ guest, purpose }), home = f.reload();
+    f.advance(2 * back);
+    await home.show(); await home.choose();
+    f[moment](() => { f.advance(-back); });
+    f.response("ok");
+    home.element("#home-unlock-primary").emit("click");
+    await settle(home);
+    assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: purpose } },
+      `the clock went back at ${moment}: ${home.element("#home-unlock-status").textContent}`);
+    assert.equal(f.creates(), 1);
+  }
+  const f = fixture({ guest, purpose });
+  f.advance(2 * back);
+  let home = f.reload();
+  await home.show(); await home.choose();
+  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  const until = JSON.parse(f.values.get(key)).expires_at;
+  f.advance(-back);
+  if (guest && purpose === "recover") { await guestBeginsAnew(f); continue; }
+  home = f.reload(); await home.show();
+  assert.equal(home.element("#home-unlock-title").textContent, "Resume setup",
+    `the clock went back before a reload: ${home.element("#home-unlock-status").textContent}`);
+  if (purpose === "recover") await home.selectKit();
+  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  assert(JSON.parse(f.values.get(key)).expires_at < until, "the clock made the saved attempt last longer");
+  f.response("ok");
+  if (purpose === "recover") await home.selectKit();
+  await home.api.runPasskeyCreate();
+  assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
+  assert.equal(f.creates(), 1, "the clock cost the person a second passkey");
 }
 
 for (const raw of ["{", "x".repeat(65537), JSON.stringify({ schema: key, home_token: "forbidden" })]) {
@@ -340,7 +450,7 @@ for (const guest of [false, true]) for (const [name, reason] of [["NotAllowedErr
   const pending = JSON.parse(f.values.get(key));
   assert.equal(pending.ceremony_id, null);
   assert.equal(pending.response, null);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 0);
+  assert.equal(f.requests.filter(endedSetup).length, 0);
   f.afterCreate(() => {});
   await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
   assert.equal(f.creates(), 2);
@@ -362,11 +472,13 @@ for (const guest of [false, true]) for (const [name, reason] of [["NotAllowedErr
   const f = fixture({ purpose: "recover" }), home = f.reload();
   await home.show(); await home.choose();
   assert.match(home.element("#home-unlock-copy").textContent, /Recovery Kit/);
-  const create = home.element("#home-enrollment-create");
-  create.checked = true; create.emit("change");
+  const back = home.element("#home-enrollment-switch");
+  assert.equal(back.textContent, "Back");
+  back.emit("click");
   assert.equal(home.element("#home-unlock-name").hidden, false);
   assert.doesNotMatch(home.element("#home-unlock-copy").textContent, /Recovery Kit/);
-  assert.match(home.element("#home-unlock-copy").textContent, /saved on this computer, a phone or a security key/);
+  assert.equal(home.element("#home-unlock-copy").textContent, "What should your friends call you?");
+  assert.equal(back.textContent, "I already have a Home");
 }
 for (const field of ["ceremony", "id", "rawId", "clientDataJson", "attestationObject", "name", "c1-start", "c1-end", "extra", "transports", "attachment"]) {
   const f = fixture(), home = f.reload();
@@ -386,7 +498,7 @@ for (const field of ["ceremony", "id", "rawId", "clientDataJson", "attestationOb
   const next = f.reload(); await next.show();
   await assert.rejects(next.api.runPasskeyCreate(), /invalid/);
   assert.equal(f.creates(), 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 1);
+  assert.equal(f.requests.filter(endedSetup).length, 1);
 }
 for (const guest of [false, true]) {
   const f = fixture({ guest }), home = f.reload();
@@ -396,13 +508,24 @@ for (const guest of [false, true]) {
   assert.ok(JSON.parse(saved).response, "completion rejection discarded the credential response");
   assert.deepEqual(JSON.parse(saved).response.response.transports, ["hybrid"]);
   assert.equal(JSON.parse(saved).response.authenticatorAttachment, "cross-platform");
-  const completion = f.requests.find(r => r.path.endsWith("/complete")).options.body;
+  const completion = f.requests.find(endedSetup).options.body;
   f.advance(600000); f.response("ok");
   const resumed = f.reload(); await resumed.show(); await resumed.api.runPasskeyCreate();
   assert.equal(f.creates(), 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete"))[1].options.body, completion);
+  assert.equal(f.requests.filter(beganSetup).length, 1);
+  assert.equal(f.requests.filter(endedSetup)[1].options.body, completion);
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
+}
+// Any other refusal leaves the attempt as it was: a guest is not told that the
+// passkey works, and a Home that still finishes its setup is not called set up.
+for (const guest of [false, true]) {
+  const f = fixture({ guest }), home = f.reload();
+  await home.show(); await home.choose(); f.response("refused");
+  await assert.rejects(home.api.runPasskeyCreate(), guest ? /^Error: Home does not take this setup any more\. .* If that does not work, /
+    : /^Error: Only the browser that began this setup can finish it, /);
+  assert.ok(JSON.parse(f.values.get(key)).response, "refusal discarded the credential response");
+  assert.equal(JSON.parse(f.values.get(key)).owner, guest ? undefined : true);
+  assert.equal(home.opened(), null);
 }
 for (const stage of ["before-begin", "after-create"]) {
   const f = fixture(), home = f.reload();
@@ -411,7 +534,7 @@ for (const stage of ["before-begin", "after-create"]) {
   else f.afterCreate(() => f.setWriteFailure(true));
   await assert.rejects(home.api.runPasskeyCreate(), /cannot save/);
   assert.equal(f.creates(), stage === "before-begin" ? 0 : 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 0);
+  assert.equal(f.requests.filter(endedSetup).length, 0);
   f.setWriteFailure(false); f.afterCreate(() => {});
   await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
   assert.equal(f.creates(), 1);
@@ -438,9 +561,11 @@ for (const stage of ["before-begin", "after-create"]) {
   const f = fixture({ guest: true }), home = f.reload();
   await home.show();
   home.element("#home-unlock-secondary").emit("click");
-  assert.equal(home.element("#home-enrollment-choice").hidden, false);
+  assert.equal(home.element("#home-unlock-title").textContent, "Create guest account");
+  assert.equal(home.element("#home-unlock-name").hidden, false);
+  assert.equal(home.element("#home-enrollment-switch").hidden, true, "a guest cannot bring another account here");
   home.element("#home-unlock-secondary").emit("click");
-  assert.equal(home.element("#home-enrollment-choice").hidden, true);
+  assert.equal(home.element("#home-enrollment-switch").hidden, true);
   assert.equal(home.element("#home-unlock-primary").textContent, "Sign in");
   home.element("#home-unlock-primary").emit("click"); await tick();
   assert.equal(f.gets(), 1);
@@ -453,8 +578,7 @@ for (const stage of ["before-begin", "after-create"]) {
 {
   const f = fixture({ purpose: "recover" }), home = f.reload();
   await home.show();
-  home.element("#home-enrollment-recover").checked = true;
-  home.element("#home-enrollment-recover").emit("change");
+  home.element("#home-enrollment-switch").emit("click");
   assert.equal(home.element("#home-recovery-file").clicked, 1);
   await home.api.runPasskeyCreate();
   assert.equal(f.creates(), 0, "file cancellation started a passkey");
@@ -483,7 +607,7 @@ for (const stage of ["before-begin", "after-create"]) {
   assert.equal(f.creates(), 1);
   assert.equal(home.opened(), null);
   assert.equal(home.element("#home-recovery-password").value, "");
-  assert.equal(home.element("#home-enrollment-create").disabled, true, "recovery session allowed replacement Create");
+  assert.equal(home.element("#home-enrollment-switch").disabled, true, "recovery session allowed replacement Create");
   assert.ok(f.writes.every(value => !/ciphertext|secret-password|fixture-profile-material/.test(value)));
   await home.api.runPasskeyCreate();
   assert.equal(f.creates(), 1, "retry without a kit started another passkey");
@@ -604,10 +728,14 @@ const section = (text, start, end) => {
   let unlock, currentAccount = "different-signed-in-account";
   const context = vm.createContext({
     document: { body: { dataset: {} } }, console,
-    activeShellBootHintTarget: () => "", isHomeAuthError: () => false,
+    activeShellBootHintTarget: () => "", isHomeAuthError: () => false, homeSignInRanOut: () => false,
     async refreshHomeSession() { calls.push("refresh:" + currentAccount); return { principal_id: currentAccount }; },
     async refreshShellSummary() { return { signed_in: true }; }, homeSummarySignedIn: () => true,
-    async fetchJson(path) { assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure"); },
+    shellState: {}, activeShellFrame: null,
+    async fetchJson(path) {
+      if (path === "/api/apps/home/summary") return {}; // boot hands it to refreshShellSummary
+      assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure");
+    },
     hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {}, startHomeCliMintWatch() {},
     async offerHomeKeys() {},
     homeHostLocked: false, homeShellRootMounted: () => true, showShellHostRecovery() {},
@@ -622,16 +750,17 @@ const section = (text, start, end) => {
     + section(hostSource, "async function showHostAuthGate", "async function launchHomeTarget"), context);
   await context.boot();
   assert.equal(currentAccount, "different-signed-in-account");
-  assert.deepEqual(calls, ["refresh:different-signed-in-account", "ensure", "hide"]);
+  // The desktop first; the Runtime of the apps starts when its files have come.
+  assert.deepEqual(calls, ["refresh:different-signed-in-account", "hide", "ensure"]);
   assert.equal(f.values.get(key), pending, "ordinary signed-in boot changed pending registration");
   assert.equal(f.creates(), 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 1);
+  assert.equal(f.requests.filter(endedSetup).length, 1);
   await context.showHostAuthGate();
-  // Home takes its lock screen away beside this, whenever the desktop is there.
-  const lastOpened = () => JSON.parse(JSON.stringify(calls.filter(call => call !== "hide").at(-1)));
+  // Home takes its lock screen away beside this, whenever the desktop is there, and then starts the Runtime of the apps.
+  const lastOpened = () => JSON.parse(JSON.stringify(calls.filter(call => !["hide", "ensure"].includes(call)).at(-1)));
   calls.length = 0;
   await unlock(grant, { enrollmentPurpose: "recover" });
-  assert.equal(calls.at(-1), "hide");
+  assert.deepEqual(calls.slice(-2), ["hide", "ensure"]);
   assert.ok(!calls.includes("desktop"));
   assert.ok(!calls.includes("readiness"));
   calls.length = 0;
@@ -727,42 +856,48 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
     for (const [width, height] of [[1280, 900], [390, 844], [320, 568]]) {
       await page.setViewportSize({ width, height });
       await page.goto("https://home-enrollment.test/apps/home/index.html");
-      const dialog = page.getByRole("dialog", { name: "Set up Home", exact: true });
+      const dialog = page.getByRole("dialog", { name: "Welcome to your Home", exact: true });
       await dialog.waitFor({ state: "visible" });
       assert.equal(await dialog.getAttribute("aria-describedby"), "home-unlock-copy");
-      const create = page.getByRole("radio", { name: "Create account", exact: true });
-      const recover = page.getByRole("radio", { name: "Recover account", exact: true });
-      await create.focus();
+      const other = dialog.locator("#home-enrollment-switch");
+      const name = page.getByRole("textbox", { name: "What should your friends call you?", exact: true });
+      await name.and(page.locator(":focus")).waitFor();
       for (const purpose of ["create", "recover"]) {
-        if (purpose === "recover") await create.press("ArrowDown");
-        const radio = purpose === "create" ? create : recover;
-        assert(await radio.isChecked(), purpose + " native radio selection");
-        assert(await radio.evaluate(el => el === document.activeElement));
-        assert.equal(await page.getByLabel("Your display name", { exact: true }).isVisible(), purpose === "create");
+        assert.equal(await other.innerText(), "I already have a Home");
+        if (purpose === "recover") {
+          const picker = page.waitForEvent("filechooser");
+          await other.press("Enter");
+          await picker;
+        }
+        assert.equal(await other.innerText(), purpose === "create" ? "I already have a Home" : "Back");
+        assert.equal(await name.isVisible(), purpose === "create");
         await dialog.evaluate(el => { el.scrollTop = 0; });
-        const bounds = await dialog.evaluate(el => ({
+        const bounds = await dialog.evaluate((el, small) => ({
           width: innerWidth, height: innerHeight,
-          boxes: [el, ...el.querySelectorAll("#home-enrollment-choice label")].map(node => {
+          boxes: [el, ...el.querySelectorAll(small ? "#home-unlock-title" : "#home-unlock-primary, #home-enrollment-switch")].map(node => {
             const { x, y, width, height } = node.getBoundingClientRect();
             return { x, y, width, height };
           }),
-        }));
+        }), width <= 320);
         for (const box of bounds.boxes) {
           assert(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height,
             JSON.stringify({ purpose, width, height, box }));
         }
-        for (const box of bounds.boxes.slice(1)) assert(box.height >= 44 && box.width >= 44);
+        for (const id of ["home-unlock-primary", "home-enrollment-switch"]) {
+          const box = await page.locator("#" + id).boundingBox();
+          assert(box.height >= 44 && box.width >= 44, id);
+        }
         if (width === 390 && process.env.ELASTOS_OWNER_ENROLLMENT_SCREENSHOT_DIR) {
           const directory = resolve(process.env.ELASTOS_OWNER_ENROLLMENT_SCREENSHOT_DIR);
           mkdirSync(directory, { recursive: true });
           await page.screenshot({ path: resolve(directory, `home-enrollment-${purpose}-390.png`) });
         }
         const controls = await dialog.locator("input, button").evaluateAll(elements => elements
-          .filter(el => el.getClientRects().length && !el.disabled && (el.type !== "radio" || el.checked))
+          .filter(el => el.getClientRects().length && !el.disabled)
           .map(el => el.id));
         assert(controls.includes("home-owner-token"), "HTTPS fixture covers the operator field");
-        assert(controls.includes("home-unlock-primary"));
-        await radio.focus();
+        assert(controls.includes("home-unlock-primary") && controls.includes("home-enrollment-switch"));
+        await page.locator("#" + controls[0]).focus();
         for (const [index, id] of controls.entries()) {
           if (index) await page.keyboard.press(tabKey);
           const control = page.locator("#" + id);
@@ -777,9 +912,8 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
           assert(visible, id + " must be reachable inside card and viewport");
         }
       }
-      await recover.press("ArrowUp");
-      assert(await create.isChecked());
-      assert(await page.getByLabel("Your display name", { exact: true }).isVisible());
+      await other.press("Enter");
+      assert(await name.evaluate(el => el === document.activeElement), "Back returns to the name");
     }
     assert.equal(statusRequests.length, 3);
     registered = true;
@@ -793,7 +927,7 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
     }
     assert.equal(statusRequests.length, 6);
     assert.deepEqual(errors, []);
-    console.log("PASS " + engine + " isolated browser: six Create/Recover views, accessible dialog, native radios, 44px targets, scrollable keyboard controls, viewport bounds, zero page errors");
+    console.log("PASS " + engine + " isolated browser: six Create/Recover views, accessible dialog, one question, 44px targets, scrollable keyboard controls, viewport bounds, zero page errors");
   } finally {
     await browser.close();
   }

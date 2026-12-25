@@ -166,9 +166,9 @@ test("fresh Runtime picker launch binds only the live opener request", async () 
       createHomeAuthorityCheck: () => () => true,
       HOME_GUI_SHELL_ID: "home-gui",
       HOME_CLI_SHELL_ID: "home-cli",
+      // The desktop's summary says that Library opens in a window of its own.
       UNLISTED_WINDOW_TARGETS: new Set(),
-      shellState: { currentSummary: null },
-      targetById: () => ({ attach_kind: "iframe" }),
+      shellState: { currentSummary: {} }, targetById: () => ({ attach_kind: "iframe" }),
       v2Openings: 0, v2Newest: 0, v2Closings: 0,
       SYSTEM_APP_ID: "system",
       createHomeBackgroundImageReader: () => null,

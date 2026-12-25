@@ -5,7 +5,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { createBrowserFrameFence } from "../capsules/browser/browser/browser-resize.js";
-import { normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
+import { browserViewerSettings, normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
 import { friendlyOpenError, isAuthoritySessionError } from "../capsules/browser/browser/browser-status.js";
 import { sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 
@@ -382,6 +382,7 @@ function createHarness({
       renewalRequests.push(reason);
       return true;
     },
+    browserViewerSettings,
     normalizeUrl(value) {
       if (value === "invalid-initial-url") {
         throw new Error("invalid initial URL");
@@ -1015,7 +1016,7 @@ function homeLaunchHarness() {
       homeShellWindowsSource.indexOf("function launchDidFail(")),
     ...["requestHome", "settleRequest"].map(name => extractFunction(homeGuiShellSource, name)),
     ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
-      "createBrowserTargetWindow", "launchDidFail", "launchFailureError",
+      "createBrowserTargetWindow", "showWindowOpening", "launchDidFail", "launchFailureError",
       "renderTargetLaunchError"].map(name => extractFunction(homeShellWindowsSource, name)),
     'function requireWindowHooks() { return { launchTarget: (target, query, options) => requestHome("home:launch-target", { target, query }, options) }; }',
   ].join("\n"), context);
@@ -1637,6 +1638,7 @@ function openHarness(overrides = {}) {
     selectedBrowserEngineId: "",
     browserInstanceId: "browser:0123456789abcdef0123456789abcdef",
     lastRequestedUrl: "",
+    browserViewerSettings,
     normalizeRuntimeOpenUrl: (value) => value,
     visibleAddressForUrl: (value) => value,
     browserEngineLabel: (value) => value,
@@ -2174,6 +2176,7 @@ test("Browser menus offer Show or Open Browser, never New Window", () => {
       taskbarPinMenuItem: () => ({ action: "pin-taskbar" }),
       appendTargetGroupManagementItems: () => {},
       isPhone: () => false,
+      opensOnlyWithFile: () => false,
     },
   )({ targetId: "browser", source });
   for (const source of ["taskbar", "desktop", "launcher"]) {

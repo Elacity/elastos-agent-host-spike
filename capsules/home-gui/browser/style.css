@@ -51,10 +51,14 @@
      the host's visualViewport so the stage ends above the keyboard. 0 on
      tablet and desktop. */
   --keyboard-inset: 0px;
-  /* Shelf scale: slightly larger than the original 60/50/40 for XDR density. */
-  --taskbar-h: 72px;
+  /* Shelf scale: slightly larger than the original 60/50/40 for XDR density.
+     An item is its icon with its name under it. */
+  --taskbar-h: 88px;
   --taskbar-offset: 12px;
   --dock-icon-slot: 58px;
+  --dock-name-h: 16px;
+  --dock-item-w: 72px;
+  --dock-item-h: calc(var(--dock-icon-slot) + var(--dock-name-h));
   --dock-icon-pad: 5px;
   /* Dock motion: the pill glides (ease-in-out, long) rather than pops. The
      Apps face grows up out of the dock at the dock's own width. */
@@ -80,9 +84,13 @@ body {
   margin: 0;
   min-height: 100%;
   overflow: hidden;
-  background: var(--bg);
   color: var(--text);
   font-family: var(--el-font);
+}
+
+/* The landscape is there before the desktop is. The colours stand in for it. */
+html {
+  background: var(--desktop-wallpaper) center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
 }
 
 body {
@@ -1436,181 +1444,118 @@ img {
   z-index: 100140;
   display: grid;
   place-items: center;
-  padding: 24px;
-  background: color-mix(in srgb, #000 28%, transparent);
-  transition-property: background-color, padding;
-  transition-duration: var(--shell-motion-enter);
-  transition-timing-function: var(--shell-motion-enter-ease);
+  padding: 24px 16px;
+  background: color-mix(in srgb, #000 12%, transparent);
 }
 
 .setup-sheet[hidden] {
   display: none;
 }
 
-.setup-sheet.is-yielded {
-  place-items: start end;
-  padding: calc(var(--stage-top) + 16px) 20px var(--stage-bottom);
-  background: transparent;
-  pointer-events: none;
-}
-
 .setup-sheet-card {
-  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  width: min(92vw, 420px);
+  gap: 10px;
+  width: min(100%, 460px);
   /* A short screen scrolls the card: the page itself does not scroll. */
   max-height: calc(100vh - 48px);
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  padding: 28px 24px 22px;
+  padding: 26px 22px 14px;
   border-radius: 20px;
   background: var(--menu-fill, var(--panel-strong));
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28), 0 2px 10px rgba(0, 0, 0, 0.16);
   animation: setup-sheet-enter var(--shell-motion-enter) var(--shell-motion-enter-ease) both;
 }
 
-.setup-sheet.is-yielded .setup-sheet-card {
-  pointer-events: auto;
-  width: min(92vw, 360px);
-  cursor: grab;
-  user-select: none;
-}
-
-.setup-sheet.is-yielded .setup-sheet-card.is-dragging {
-  cursor: grabbing;
-}
-
-.setup-sheet.is-yielded .setup-sheet-card button {
-  cursor: pointer;
-}
-
-.setup-sheet-card > .wallet-rail-close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-}
-
 .setup-sheet-title {
-  margin: 0 36px 0 0;
+  margin: 0 0 8px;
   color: var(--text);
-  font-size: 1.25rem;
+  font-size: 1.4rem;
   font-weight: 700;
   letter-spacing: 0;
+  text-align: center;
   text-wrap: balance;
 }
 
-.setup-sheet-lead {
+#setup-sheet-start {
   margin: 0;
   color: var(--muted);
-  font-size: 0.92rem;
+  font-size: 0.8rem;
   line-height: 1.45;
+  text-align: center;
   text-wrap: pretty;
 }
 
-.setup-sheet-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin: 4px 0 0;
-  padding: 0;
-  list-style: none;
+#setup-sheet-start code {
+  white-space: nowrap;
 }
 
-.setup-sheet-step {
+.setup-wish {
   display: grid;
-  grid-template-columns: 28px 1fr;
-  grid-template-rows: auto auto;
-  column-gap: 12px;
-  row-gap: 10px;
-  padding: 14px;
-  border-radius: 12px;
+  grid-template-columns: 48px 1fr auto;
+  gap: 14px;
+  align-items: center;
+  min-height: 76px;
+  padding: 12px 16px;
+  border-radius: 14px;
   background: var(--panel-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, #fff 8%, transparent);
-}
-
-.setup-sheet-step-index {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--el-accent, var(--brand)) 18%, transparent);
   color: var(--text);
-  font-size: 0.78rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
 }
 
-.setup-sheet-step.is-current {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--el-accent, var(--brand)) 42%, transparent);
+.setup-wish[hidden] {
+  display: none;
 }
 
-.setup-sheet-step.is-complete .setup-sheet-step-index {
-  position: relative;
-  background: color-mix(in srgb, var(--el-accent, var(--brand)) 28%, transparent);
-  font-size: 0;
+.setup-wish:hover {
+  background: color-mix(in srgb, var(--el-accent) 16%, var(--panel-soft));
 }
 
-.setup-sheet-step.is-complete .setup-sheet-step-index::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 5px;
-  height: 9px;
-  border-right: 2px solid var(--text);
-  border-bottom: 2px solid var(--text);
-  transform: translate(-50%, -58%) rotate(45deg);
+.setup-wish:focus-visible,
+.setup-sheet-around:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 2px;
 }
 
-.setup-sheet-step-copy {
-  min-width: 0;
+.setup-wish-icon {
+  width: 48px;
+  height: 48px;
 }
 
-.setup-sheet-step-title {
-  margin: 0;
-  color: var(--text);
-  font-size: 0.95rem;
+.setup-wish strong {
+  display: block;
+  font-size: 1rem;
   font-weight: 650;
 }
 
-.setup-sheet-step-body {
-  margin: 4px 0 0;
+.setup-wish small {
+  display: block;
+  margin-top: 3px;
   color: var(--muted);
-  font-size: 0.84rem;
-  line-height: 1.4;
-  text-wrap: pretty;
+  font-size: 0.86rem;
+  line-height: 1.35;
 }
 
-.setup-sheet-step .el-button {
-  grid-column: 1 / -1;
-  min-height: 40px;
+.setup-wish > svg {
+  color: var(--muted);
 }
 
-.setup-sheet-step .el-button:active {
-  transform: scale(0.96);
+.setup-sheet-around {
+  align-self: center;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 10px;
+  color: var(--text);
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 
-/* After setup: one row per 0.8.0 goal, in the website's order. */
-.setup-sheet-goal {
-  grid-template-columns: 28px 1fr auto;
-  grid-template-rows: auto;
-  align-items: center;
-  padding: 10px 14px;
-}
-
-.setup-sheet-goal .el-button {
-  grid-column: auto;
-  min-height: 34px;
-}
-
-.setup-sheet-goal[hidden],
-.setup-sheet.is-yielded .setup-sheet-goal {
-  display: none;
+.setup-sheet-around:hover {
+  text-decoration: underline;
 }
 
 @keyframes setup-sheet-enter {
@@ -1625,16 +1570,8 @@ img {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .setup-sheet {
-    transition: none;
-  }
-
   .setup-sheet-card {
     animation: none;
-  }
-
-  .setup-sheet-step .el-button:active {
-    transform: none;
   }
 }
 
@@ -1784,13 +1721,34 @@ img {
   }
 }
 
-body[data-home-link="reconnecting"] .toolbar-link-status {
+body[data-home-link] .toolbar-link-status {
   margin-right: 8px;
 }
 
-body[data-home-link="reconnecting"] .toolbar-link-status-dot,
-body[data-home-link="reconnecting"] .notification-center-link {
+body[data-home-link] .toolbar-link-status-dot,
+body[data-home-link] .notification-center-link {
   display: block;
+}
+
+/* How to start Home again hangs under the bar, whole, on every screen. The
+   body element makes this stronger than the phone rule that hides the words. */
+body[data-home-link="stopped"] .toolbar-link-status-text {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: max(12px, env(safe-area-inset-right, 0px));
+  width: min(360px, calc(100vw - 24px));
+  height: auto;
+  clip: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--menu-fill);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: normal;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .notification-center-link {
@@ -1974,6 +1932,36 @@ body[data-home-link="reconnecting"] .notification-center-link {
   display: none;
 }
 
+/* The notice brings its answer: Inbox's page fills it, and the fixed words stay
+   for a screen reader, which hears them when the notice comes. */
+.home-notification-toast[data-answers="here"] {
+  padding: 0;
+  overflow: hidden;
+}
+
+.home-notification-toast[data-answers="here"] .home-notification-copy {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.home-notification-toast[data-answers="here"] .home-notification-action {
+  display: none;
+}
+
+.home-notification-toast[data-answers="here"] .home-notification-actions {
+  display: contents;
+}
+
+.home-notification-toast[data-answers="here"] .home-notification-dismiss {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 5;
+}
+
 .home-notification-copy {
   min-width: 0;
   display: grid;
@@ -2046,6 +2034,22 @@ body[data-home-link="reconnecting"] .notification-center-link {
 
 .desktop-shortcuts:empty {
   display: none;
+}
+
+.desktop-being-read {
+  position: absolute;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--menu-fill);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+  pointer-events: none;
 }
 
 /* The phone Home screen; the phone layer below shows it. */
@@ -2257,8 +2261,7 @@ body:not(.expose-active) .window[data-space-visible="false"] {
   pointer-events: none !important;
 }
 
-body.expose-active .window.expose-card,
-body.expose-active .window.mission-thumb-card {
+body.expose-active .window.expose-card {
   visibility: visible !important;
   opacity: 1 !important;
 }
@@ -2715,14 +2718,6 @@ body.expose-active .mission-spaces-shelf {
   visibility: hidden;
 }
 
-.mission-space-reorder-ghost {
-  z-index: 190140;
-  margin: 0;
-  opacity: 0.96;
-  cursor: grabbing;
-  filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.35));
-}
-
 body.mission-reorder-space .mission-space-thumb:not(.mission-space-reordering) .mission-space-preview {
   transform: none !important;
 }
@@ -3013,7 +3008,7 @@ body.expose-active .window.expose-card:hover {
 }
 
 /* Never leave ghosted fullscreen windows behind Mission Control. */
-body.expose-active .window:not(.expose-card):not(.mission-thumb-card) {
+body.expose-active .window:not(.expose-card) {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
@@ -3022,49 +3017,6 @@ body.expose-active .window:not(.expose-card):not(.mission-thumb-card) {
 body.expose-active .window.expose-card {
   pointer-events: auto;
   cursor: pointer;
-}
-
-/* Fullscreen Space miniatures: desktop-sized window scaled into the thumb.
-   !important beats .window[data-fullscreen-stage][data-stage-active] inset:0,
-   which otherwise reflows the app into the tiny thumb (cropped/zoomed look). */
-.mission-space-live-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  overflow: hidden;
-  border-radius: inherit;
-  pointer-events: none;
-}
-
-body.expose-active .window.mission-thumb-card {
-  position: absolute !important;
-  inset: auto !important;
-  left: 0 !important;
-  top: 0 !important;
-  width: var(--mission-thumb-src-w) !important;
-  height: var(--mission-thumb-src-h) !important;
-  max-width: none !important;
-  max-height: none !important;
-  min-width: 0 !important;
-  min-height: 0 !important;
-  z-index: 2 !important;
-  pointer-events: none !important;
-  cursor: default;
-  overflow: hidden !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  opacity: 1 !important;
-  visibility: visible !important;
-  transform: var(--mission-thumb-scale) !important;
-  transform-origin: top left !important;
-  contain: paint;
-}
-
-body.expose-active .window.mission-thumb-card .window-frame,
-body.expose-active .window.mission-thumb-card iframe {
-  opacity: 1 !important;
-  visibility: visible !important;
-  pointer-events: none !important;
 }
 
 /* Fullscreen Space on the MC floor: keep viewport geometry so the same
@@ -3500,7 +3452,7 @@ body.expose-active .expose-empty {
      the launcher is still collapsing (which pushed the row off the floor). */
   height: auto;
   min-height: var(--taskbar-h);
-  padding: calc((var(--taskbar-h) - var(--dock-icon-slot)) / 2) 14px;
+  padding: calc((var(--taskbar-h) - var(--dock-item-h)) / 2) 14px;
   border-radius: 22px;
   background-color: var(--dock-fill);
   box-shadow:
@@ -3747,7 +3699,7 @@ body.dock-autohide::after {
   justify-content: flex-start;
   min-width: 12px;
   max-width: 100%;
-  min-height: var(--dock-icon-slot);
+  min-height: var(--dock-item-h);
   padding: 0 2px;
   gap: 3px;
   /* Magnified icons and tooltips must escape the pill: no clipping here. */
@@ -3767,12 +3719,14 @@ body.dock-autohide::after {
 
 .taskbar-item {
   position: relative;
-  width: var(--dock-icon-slot);
-  height: var(--dock-icon-slot);
-  /* Icons stay optically centered in the Dock; the running dot is absolute
+  width: var(--dock-item-w);
+  height: var(--dock-item-h);
+  /* Icon and name stay centered in the Dock; the running dot is absolute
      and must not participate in that alignment (macOS). */
-  padding: var(--dock-icon-pad);
+  padding: var(--dock-icon-pad) 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: calc(var(--dock-icon-slot) - 2 * var(--dock-icon-pad)) var(--dock-name-h);
   place-items: center;
   border-radius: 12px;
   /* Running capsules sit slightly below the tile — don't clip them. */
@@ -3838,7 +3792,7 @@ body.dock-autohide::after {
 
 .taskbar-icon {
   position: relative;
-  width: 100%;
+  width: calc(var(--dock-icon-slot) - 2 * var(--dock-icon-pad));
   height: 100%;
   display: grid;
   place-items: center;
@@ -3891,11 +3845,26 @@ body.dock-autohide::after {
   border-radius: 10px;
 }
 
+/* The name stands still while its icon grows under the pointer. */
+.taskbar-item-name {
+  align-self: end;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 14px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .taskbar-entry {
   position: relative;
-  flex: 0 0 var(--dock-icon-slot);
-  width: var(--dock-icon-slot);
-  height: var(--dock-icon-slot);
+  flex: 0 0 var(--dock-item-w);
+  width: var(--dock-item-w);
+  height: var(--dock-item-h);
 }
 
 /* Dock motion: pixel-FLIP width easing (idle width is max-content, which
@@ -3972,7 +3941,7 @@ body.dock-reordering .desktop-shortcut-ghost {
 .taskbar-window-count {
   position: absolute;
   top: -3px;
-  right: -4px;
+  right: calc((var(--dock-item-w) - var(--dock-icon-slot)) / 2 - 4px);
   z-index: 2;
   min-width: 0;
   padding: 0;
@@ -4102,7 +4071,7 @@ body.dock-reordering .desktop-shortcut-ghost {
   flex: 0 0 1px;
   width: 1px;
   height: 38px;
-  margin: 0 6px;
+  margin: 0 6px var(--dock-name-h);
   border-radius: 1px;
   background: var(--hairline);
 }
@@ -4829,6 +4798,54 @@ body.assistant-space-leaving .assistant-space {
   font-size: 13px;
 }
 
+.assistant-space-button {
+  justify-self: center;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: var(--lift-strong);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.assistant-space-button:focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 2px;
+}
+
+/* The way back while the Assistant opens: the bar and the Dock are away for as
+   long as the room is up. It comes in late, so an ordinary open never shows it,
+   and goes once the Assistant's own page, or the refusal, is on screen. */
+.assistant-space-opening-home {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  visibility: hidden;
+}
+
+body.assistant-space-active .assistant-space-opening-home {
+  animation: assistant-space-home-arrive 200ms ease 1500ms both;
+}
+
+.assistant-space-frame.is-ready ~ .assistant-space-opening-home,
+.assistant-space-error:not([hidden]) ~ .assistant-space-opening-home {
+  display: none;
+}
+
+@keyframes assistant-space-home-arrive {
+  from {
+    opacity: 0;
+    visibility: hidden;
+  }
+  to {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+
 /* The transition rides on both classes so the breathe back in is eased too;
    shell-assistant-face holds `assistant-space-leaving` for the room's exit. */
 body.assistant-space-active .desktop-backdrop,
@@ -5388,6 +5405,41 @@ body[data-form-factor="phone"] .window.window-active {
   border-radius: 0;
 }
 
+/* The picture of a window that is on its way (showWindowOpening). Presses go
+   through it, and it stays with the Desktop the window will open on. */
+.window.window-opening {
+  pointer-events: none;
+}
+
+.window.window-opening[data-maximized="true"] {
+  z-index: 100006 !important;
+}
+
+.window-opening .window-body-frame::before {
+  display: none;
+}
+
+.window-opening-mark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+  animation: launch-skeleton-pulse 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .window-opening-mark {
+    animation: none;
+  }
+}
+
+body.stage-active .window.window-opening,
+body.stage-agent .window.window-opening {
+  visibility: hidden;
+}
+
 .window-head {
   display: flex;
   align-items: center;
@@ -5412,7 +5464,8 @@ body[data-form-factor="phone"] .window.window-active {
   filter: none;
 }
 
-/* ElastOS window tools: left circular trio — coral / silver / system accent.
+/* ElastOS window tools: left circular trio — coral / silver / system accent,
+   each with its sign: colour alone tells nobody which one closes.
    Circles are fine as geometry; colors are not Apple RYG candy. */
 .window-traffic-lights {
   flex: 0 0 auto;
@@ -5501,15 +5554,6 @@ body[data-form-factor="phone"] .window.window-active {
 .window-action-btn img {
   width: 7px;
   height: 7px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-/* Glyphs appear on group hover / focus — premium, not always-on glyphs. */
-.window-traffic-lights:hover .window-action-btn img,
-.window-traffic-lights:focus-within .window-action-btn img,
-.window-action-btn:hover img,
-.window-action-btn:focus-visible img {
   opacity: 0.88;
 }
 
@@ -5550,6 +5594,10 @@ body[data-form-factor="phone"] .window.window-active {
     var(--panel-strong) 0 var(--window-chrome-sidebar-width, 220px),
     var(--frame-fill) var(--window-chrome-sidebar-width, 220px) 100%
   );
+}
+
+.window.window-chrome-unified-sidebar[data-target="chat-room"] {
+  --window-chrome-sidebar-width: 280px;
 }
 
 .window.window-chrome-unified-sidebar .window-head {
@@ -5602,6 +5650,57 @@ body[data-form-factor="phone"] .window.window-active {
 
 .window.window-chrome-continuous.window-active .window-head {
   filter: none;
+}
+
+/* A question of Home in the window of the app that needs the answer
+   (shell-window-question.js). Inbox's own page is inside. */
+.window-question {
+  position: absolute;
+  z-index: 4;
+  display: grid;
+  visibility: hidden;
+}
+
+.window-question.is-shown {
+  visibility: visible;
+}
+
+.window-question-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--panel-strong);
+}
+
+.window-question[data-layout="sheet"] {
+  inset: 0;
+  place-items: center;
+  padding: 16px;
+  background: rgba(5, 6, 8, 0.45);
+}
+
+.window-question[data-layout="sheet"] .window-question-frame {
+  width: min(100%, 470px);
+  height: 330px;
+  max-height: 100%;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--shadow-soft);
+}
+
+.window-question[data-layout="notice"] {
+  position: relative;
+  width: 100%;
+}
+
+.window-question[data-layout="notice"] .window-question-frame {
+  height: 140px;
+}
+
+body[data-form-factor="phone"] .window-question[data-layout="sheet"] {
+  align-items: end;
+  padding: 10px 10px 28px;
 }
 
 /* Launch skeleton: one calm pulsing shape on the dark frame while the capsule
@@ -5920,10 +6019,13 @@ body[data-form-factor="phone"] .window.window-active {
     width: 104px;
   }
 
+  /* 6 px beside the words leave the buttons their full 44 px on a 360 px bar
+     when the time ends in AM or PM. */
   .toolbar-clock {
+    min-width: var(--toolbar-h);
     min-height: var(--toolbar-h);
     margin-left: 0;
-    padding: 0 10px;
+    padding: 0 6px;
     line-height: var(--toolbar-h);
   }
 
@@ -6791,6 +6893,8 @@ body[data-form-factor="phone"] .window.window-active {
      untouched. */
   :root {
     --phone-dock-glyph-scale: 1.15;
+    /* The Assistant and the Dock's four places fit side by side. */
+    --dock-item-w: min(66px, calc((100vw - 48px) / 5));
   }
 
   /* The Assistant morph reads slightly rushed at desktop's 950 ms when the
@@ -6848,6 +6952,47 @@ body[data-form-factor="phone"] .window.window-active {
   .dock-tooltip {
     display: none;
   }
+}
+
+/* The one part of the desktop that follows the pointer: a finger needs 44 px for
+   each window button, or it meets Close instead of Minimize. The title bar is as
+   high, and the buttons lie above the window's resize edge. */
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-head .window-traffic-lights {
+  position: relative;
+  z-index: 4;
+  gap: 24px;
+  padding: 0 12px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-action-btn {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  flex-basis: 20px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-action-btn::after {
+  content: "";
+  position: absolute;
+  inset: -12.5px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-action-btn img {
+  width: 11px;
+  height: 11px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window:not(.window-chrome-unified-sidebar) .window-head {
+  height: 44px;
+  min-height: 44px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-body {
+  height: calc(100% - 44px);
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .window-head-balance {
+  flex: 0 1 132px;
 }
 
 /* ---- Host/GUI split guards ----
@@ -6960,26 +7105,10 @@ body[data-home-gui="dormant"] #shortcuts-overlay {
   -webkit-font-smoothing: antialiased;
 }
 
-.version-list-stage,
-.version-list-sheet {
+.version-list-stage {
   display: flex;
   justify-content: center;
   padding: 48px 24px;
-}
-
-.version-list-sheet {
-  position: fixed;
-  inset: 48px 0 80px;
-  z-index: 100120;
-}
-
-.version-list-sheet[hidden] {
-  display: none;
-}
-
-.version-list-sheet-card {
-  position: relative;
-  width: min(560px, 100%);
 }
 
 .version-list-panel {
@@ -6993,7 +7122,6 @@ body[data-home-gui="dormant"] #shortcuts-overlay {
 
 .version-list-title {
   margin: 0 0 4px;
-  padding-right: 72px;
   font-size: 1.25rem;
   text-wrap: balance;
 }
@@ -7053,45 +7181,13 @@ body[data-home-gui="dormant"] #shortcuts-overlay {
 }
 
 .version-list-restore,
-.version-list-send,
-.version-list-close {
+.version-list-send {
   transition-property: transform;
   transition-duration: 120ms;
   transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
 
 .version-list-restore:active,
-.version-list-send:active,
-.version-list-close:active {
+.version-list-send:active {
   transform: scale(0.96);
-}
-
-.version-list-close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 1;
-}
-
-.demo-app-page {
-  box-sizing: border-box;
-  min-height: 100%;
-  margin: 0;
-  padding: 48px;
-  background: #fff;
-  color: #111;
-  font-family: system-ui, sans-serif;
-}
-
-.demo-app-page h1 {
-  margin: 0;
-  font-size: 2rem;
-  text-wrap: balance;
-}
-
-.approval-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0 0 12px;
 }

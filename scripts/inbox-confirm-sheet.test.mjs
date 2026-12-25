@@ -47,6 +47,7 @@ function inboxContext(dialogs) {
       "entry-rows",
       "entry-detail",
       "entry-split",
+      "question",
       "empty-state",
       "empty-title",
       "list-title",

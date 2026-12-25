@@ -18,11 +18,28 @@ pub(crate) fn sign_evm_prehash(
     signing_key: &SigningKey,
     hash: &[u8; 32],
 ) -> Result<String, String> {
+    sign_prehash_from(signing_key, hash, 0)
+}
+
+/// The signature that a site gets. A contract accepts only 27 or 28 as its
+/// last byte; Home itself reads both forms.
+pub(crate) fn sign_evm_prehash_for_site(
+    signing_key: &SigningKey,
+    hash: &[u8; 32],
+) -> Result<String, String> {
+    sign_prehash_from(signing_key, hash, 27)
+}
+
+fn sign_prehash_from(
+    signing_key: &SigningKey,
+    hash: &[u8; 32],
+    first_id: u8,
+) -> Result<String, String> {
     let (signature, recovery_id) = signing_key
         .sign_prehash_recoverable(hash)
         .map_err(|err| err.to_string())?;
     let mut bytes = signature.to_bytes().to_vec();
-    bytes.push(recovery_id.to_byte());
+    bytes.push(first_id + recovery_id.to_byte());
     Ok(format!("0x{}", hex::encode(bytes)))
 }
 

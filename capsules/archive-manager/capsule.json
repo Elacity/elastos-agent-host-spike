@@ -13,9 +13,9 @@
   "entrypoint": "archive-manager.component.wasm",
   "icon": "icons",
   "asks": [
-    { "resource": "elastos://object/archive_entries", "actions": ["read"] },
-    { "resource": "elastos://object/archive_preview_entry", "actions": ["read"] },
-    { "resource": "elastos://object/archive_extract_entries", "actions": ["write"] }
+    { "resource": "localhost://object/archive_entries", "actions": ["read"] },
+    { "resource": "localhost://object/archive_preview_entry", "actions": ["read"] },
+    { "resource": "localhost://object/archive_extract_entries", "actions": ["write"] }
   ],
   "interfaces": [
     {

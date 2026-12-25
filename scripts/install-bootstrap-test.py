@@ -642,7 +642,7 @@ class InstallerSandbox:
         self.respond("release-head.json", head)
         self.respond("release.json", release)
         mocks = self.root / "mocks"
-        (mocks / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo "$MOCK_SYSTEM";; -m) echo "$MOCK_MACHINE";; esac\n')
+        (mocks / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo "$MOCK_SYSTEM";; -m) echo "$MOCK_MACHINE";; -r) echo "${MOCK_LINUX-6.8.0-45-generic}";; esac\n')
         # Fixture URLs are https://test.invalid, so every request must carry the
         # HTTPS-only flags; a responses/<name>.redirect file names a redirect target.
         (mocks / "curl").write_text('''#!/bin/sh
@@ -928,7 +928,7 @@ validate_release_identity "$1" "$2"
         backend.sign.return_value = bytes(64)
         backend.verify.return_value = True
         prepared = SimpleNamespace(publisher_did=FIXTURE_DID, files=(), release=signer.json_bytes(payload),
-                                   updated_at=1, prev_head_cid=None, capsule_records=())
+                                   updated_at=1, prev_head_cid=None, capsule_records=(), agent_apps=())
         publication = dict(signer.sign_publication(prepared, backend))
         release = publication["release.json"]
         head = json.loads(publication["release-head.json"])["payload"]
@@ -1385,6 +1385,29 @@ class InstallationTests(unittest.TestCase):
                               result.stderr)
                 self.assert_no_installation_effects(sandbox, before, result)
 
+    def test_a_linux_older_than_the_helpers_need_is_refused_before_any_download_or_change(self):
+        did, head, release = installable_fixture()
+        cases = [("6.1.0-13-amd64", "this computer has Linux 6.1."), ("5.15.148-tegra", "this computer has Linux 5.15."),
+                 ("5.4.0", "this computer has Linux 5.4."), ("", "Cannot read the Linux version of this computer")]
+        for version, said in cases:
+            with self.subTest(version=version), InstallerSandbox(head, release, did) as sandbox:
+                # An owner of an earlier release keeps it exactly as it is.
+                self.existing_installation(sandbox)
+                before = sandbox.home_state()
+                result, requests = sandbox.run("--install-only", env=(f"MOCK_LINUX={version}",))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(said, result.stderr)
+                self.assertEqual(requests, [])
+                self.assertEqual(sandbox.home_state(), before)
+        for version in ("6.2.0-1-generic", "6.12.3", "10.0.1"):
+            with self.subTest(version=version), InstallerSandbox(head, release, did) as sandbox:
+                _, requests = sandbox.run("--install-only", env=(f"MOCK_LINUX={version}",))
+                self.assertTrue(requests[0].endswith("/release-head.json"), requests)
+        # A Mac names its own kernel, which is another number.
+        with InstallerSandbox(head, release, did, "Darwin", "arm64") as sandbox:
+            _, requests = sandbox.run("--install-only", env=("MOCK_LINUX=5.4.0",))
+            self.assertTrue(requests[0].endswith("/release-head.json"), requests)
+
     def test_python3_that_cannot_run_stops_before_any_download_with_one_next_step(self):
         did, head, release = installable_fixture()
         rerun = ("curl -fsSL https://test.invalid/install.sh | bash -s -- --maintainer-did "
@@ -1620,6 +1643,51 @@ echo /Library/Developer/CommandLineTools
             self.assertLess(result.stdout.index("[OK] Existing installation found"),
                             result.stdout.index("[3/4] Download ElastOS Runtime"))
             self.assertIn("Open Home again after installation to reconnect.", result.stdout)
+
+    def test_managed_option_is_refused_before_anything_changes(self):
+        # No version has the service that opens a managed Home, so this option
+        # may not close a Home that opens today.
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.existing_installation(sandbox)
+            sandbox.respond("binary", RUNTIME_STUB)
+            before = sandbox.home_state()
+            for options in (["--managed"], ["--install-only", "--managed"], ["--managed", "--uninstall"]):
+                with self.subTest(options=options):
+                    result, requests = sandbox.run(*options)
+                    self.assertEqual(requests, [])
+                    self.assertIn("Nothing was changed. Run the installer again without --managed.", result.stderr)
+                    self.assert_no_installation_effects(sandbox, before, result)
+            result, _ = sandbox.run("--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--install-only", result.stdout)
+            self.assertNotIn("--managed", result.stdout)
+            # The same Home still takes a normal install, with its setup.
+            result, _ = sandbox.run()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Home is installed. Open it from a terminal:", result.stdout)
+            self.assertEqual(sandbox.runtime_calls()[-1], "setup")
+
+    def test_marked_installation_prints_the_command_that_opens_home_again(self):
+        did, head, release = installable_fixture()
+        for options, setup in ([], "setup"), (["--isolated"], "setup --isolated"):
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.existing_installation(sandbox)
+                sandbox.respond("binary", RUNTIME_STUB)
+                mark = sandbox.data / "managed-install"
+                mark.mkdir()
+                result, _ = sandbox.run(*options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # The installer keeps the mark and says how its owner removes it.
+                self.assertTrue(mark.is_dir())
+                self.assertNotIn(setup, sandbox.runtime_calls())
+                command = result.stdout.split("To open Home without it, run:\n", 1)[1].splitlines()[0]
+                before = sandbox.home_state()
+                opened = shell('export FIXTURES="$1" ELASTOS_TEST_CALLS="$1/calls" ELASTOS_TEST_SETUP_MARKER="$1/setup-marker"\n'
+                               + command + "\n", sandbox.root)
+                self.assertEqual(opened.returncode, 0, opened.stdout + opened.stderr)
+                self.assertEqual(sandbox.runtime_calls()[-2:], [setup, "home --browser"])
+                self.assertEqual(changed_paths(before, sandbox.home_state()), {"xdg-data/elastos/managed-install"})
 
     def test_corrupt_artifacts_fail_before_changes_then_clean_rerun_installs(self):
         did, head, release = installable_fixture()
@@ -1955,11 +2023,15 @@ class UninstallTests(unittest.TestCase):
                "model-catalog.json": b"{}\n", "components.json": b"{}\n", "sources.json": b"{}\n",
                "installation/release-head.json": b"head\n", "installation/release.json": b"release\n",
                "update-controller/runtime": b"controller\n",
+               "release-archives/abc": b"archive that arrived for an update\n",
                "scripts/browser-vm-linux-network.py": b"helper\n",
                "browser-vm/image-set/rootfs.ext4": b"image\n"}
     DATA = {"identity/device.key": b"device identity\n", "Users/alice/notes.txt": b"user data\n",
             "Users/alice/BrowserProfiles/default/profile.ext4": b"browser profile\n",
-            "managed-runtimes/home/state.json": b"managed Home state\n"}
+            "managed-runtimes/home/state.json": b"managed Home state\n",
+            "ElastOS/System/Auth/installed-apps.json": b"list that names the app\n",
+            "capsules/by-cid/bafyapp/index.html": b"app of another publisher\n",
+            "capsules/by-cid/bafyapp.sig.json": b"signature\n"}
 
     def installed(self, sandbox):
         # The files an install plus setup leave; one test also installs for real.
@@ -2445,7 +2517,7 @@ class NativeProcessTests(unittest.TestCase):
         self.child.terminate()
         timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
         self.binary.unlink()
-        self.binary.symlink_to("/bin/sh")
+        self.binary.symlink_to(self.native_program("sh"))
         (self.root / "serve").unlink()
         (self.root / "serve").write_text(
             'trap \'sleep 3; : > closed; exit 0\' TERM\n'
@@ -2557,6 +2629,27 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
         self.assertIsNone(self.child.poll())
         self.assertEqual(self.coords.read_bytes(), original)
         self.assertEqual(self.coords.stat().st_mtime, 0)
+
+    def test_a_number_that_another_program_has_now_asks_for_a_restart(self):
+        # The power failed while Home ran. Its record is left, and there is
+        # nothing to close, so neither command may ask for that.
+        os.utime(self.coords, (0, 0))
+        start = SOURCE.index('info "Stopping verified Runtime processes')
+        block = SOURCE[start:SOURCE.index('# One journaled transaction', start)]
+        installed = shell('HOME="$1"\nDATA_DIR="$2"\nINSTALL_DIR="$3"\n' + block,
+                          self.home, self.data, self.binary.parent)
+        for result, kept in ((installed, "its existing files were preserved"),
+                             (self.uninstall("true"), "nothing was removed")):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Another program now has the number of the Home that ran here. "
+                          "Restart the computer, then run this again.", result.stderr)
+            self.assertIn(kept, result.stderr)
+            self.assertNotIn("Close this installation's Runtime", result.stderr)
+        self.assertIsNone(self.child.poll())
+        self.assertTrue(self.coords.exists())
+        # Every other reason still asks to close the Runtime.
+        other = shell('die_runtime_not_stopped 1 "nothing was removed"')
+        self.assertIn("Close this installation's Runtime and retry; nothing was removed", other.stderr)
 
     def test_cleanup_accepts_german_and_spanish_ps_dates(self):
         mocks = self.root / "mocks"

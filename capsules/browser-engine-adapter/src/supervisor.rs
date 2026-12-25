@@ -118,6 +118,9 @@ pub(super) fn run_supervisor_launch(
     if let Some(viewport) = context.viewport {
         request["viewport"] = json!(viewport);
     }
+    if let Some(viewer) = &context.viewer {
+        request["viewer"] = json!(viewer.clone().checked());
+    }
     if let Some(transport) = transport {
         request["page_id"] = json!(transport.page_id);
         request["vm_id"] = json!(transport.vm_id);
@@ -444,7 +447,7 @@ fn cleanup_selkies_session(
         }));
     }
 
-    let term_status = Command::new("pkill")
+    let term_status = Command::new("/usr/bin/pkill")
         .args(["-TERM", "-f", session_dir])
         .status();
     actions.push(json!({
@@ -453,7 +456,7 @@ fn cleanup_selkies_session(
         "ok": term_status.as_ref().map(|status| status.success()).unwrap_or(false),
     }));
     std::thread::sleep(Duration::from_millis(250));
-    let kill_status = Command::new("pkill")
+    let kill_status = Command::new("/usr/bin/pkill")
         .args(["-KILL", "-f", session_dir])
         .status();
     actions.push(json!({
@@ -514,7 +517,7 @@ fn cleanup_processes_are_absent(process: Option<&Value>) -> bool {
         .collect::<Vec<_>>();
     !pids.is_empty()
         && pids.into_iter().all(|pid| {
-            !Command::new("kill")
+            !Command::new("/bin/kill")
                 .args(["-0", &pid.to_string()])
                 .status()
                 .is_ok_and(|status| status.success())

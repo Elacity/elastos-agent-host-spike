@@ -39,7 +39,7 @@ use crate::auth_state_files::{
 };
 use crate::home_key_custody::SecretKey32;
 use crate::host_lock::FileLock;
-use reads::RootDataKey;
+use reads::{RootDataKey, PUT_BACK_BOTH};
 
 pub(crate) mod envelope_bound;
 mod object_adapter;
@@ -604,7 +604,7 @@ fn read_auth_state_bytes(
     {
         return Err(AuthStateReadRace.into());
     }
-    let content_hash = Sha256::digest(&bytes).into();
+    let content_hash = crate::auth_state_files::records_digest(&bytes);
     Ok(Some((
         bytes,
         AuthStateFileIdentity {
@@ -1745,12 +1745,6 @@ fn require_unowned(
 ) -> anyhow::Result<()> {
     // Retained raw sessions count even when the normal read projection prunes them.
     let raw = load_auth_state_unverified(data_dir)?.unwrap_or_default();
-    let users = rooted_localhost_fs_path(data_dir, "Users").ok_or(OwnerEnrollmentDenied)?;
-    let roots_present = match std::fs::read_dir(users) {
-        Ok(mut entries) => entries.next().transpose()?.is_some(),
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
     if !state.principals.is_empty()
         || !raw.sessions.is_empty()
         || !state.principal_root_protections.is_empty()
@@ -1759,12 +1753,11 @@ fn require_unowned(
                 || event.proof_binding_id.is_some()
                 || event.session_id.is_some()
         })
-        || roots_present
         || (!recovering && identity.has_credential_history())
     {
         return enrollment_denied();
     }
-    Ok(())
+    reads::require_empty_users_folder(data_dir)
 }
 
 fn require_secure_owner_persistence(data_dir: &Path) -> anyhow::Result<()> {
@@ -5083,12 +5076,14 @@ fn validate_checkpoint_progress(
     next: &AuditChainCheckpointV1,
 ) -> anyhow::Result<bool> {
     if next.head_sequence < current.head_sequence {
-        anyhow::bail!("audit chain rollback detected by the activation checkpoint");
+        anyhow::bail!(
+            "audit chain rollback detected by the activation checkpoint. {PUT_BACK_BOTH}"
+        );
     }
     if next.head_sequence == current.head_sequence {
         if next != current {
             anyhow::bail!(
-                "audit chain truncation or substitution detected by the activation checkpoint"
+                "audit chain truncation or substitution detected by the activation checkpoint. {PUT_BACK_BOTH}"
             );
         }
         return Ok(false);
@@ -5259,19 +5254,19 @@ fn load_auth_state_unverified(data_dir: &Path) -> anyhow::Result<Option<AuthStat
 fn parse_auth_state(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<AuthState> {
     let path = auth_state_path(data_dir)?;
     let value: Value = serde_json::from_slice(bytes)
-        .with_context(|| format!("failed to parse auth state {path:?}"))?;
+        .with_context(|| format!("failed to parse auth state {path:?}. {PUT_BACK_BOTH}"))?;
     let raw_principals = value
         .get("principals")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     let mut state: AuthState = serde_json::from_value(value)
-        .with_context(|| format!("failed to parse auth state {path:?}"))?;
+        .with_context(|| format!("failed to parse auth state {path:?}. {PUT_BACK_BOTH}"))?;
     if state.schema != AUTH_STATE_SCHEMA {
         anyhow::bail!("unsupported auth state schema");
     }
     if raw_principals.len() != state.principals.len() {
-        anyhow::bail!("failed to parse auth state {path:?}");
+        anyhow::bail!("failed to parse auth state {path:?}. {PUT_BACK_BOTH}");
     }
     state.quarantined_raw = raw_principals;
     quarantine_malformed_agents(&mut state);
@@ -6788,15 +6783,15 @@ pub(crate) struct PrincipalRootProtectionActivationWithPlaintext {
     pub(crate) plaintext_objects: Vec<PrincipalRootMigrationSelectionV1>,
 }
 
-/// First-time activation cannot demand an already-clean root: the shell
-/// writes declared objects (Home browser state, for one) before a person can
-/// reach Recovery, so the export flow captures the surviving plaintext here
-/// and migrates it under this same guard once the root's protection exists.
-/// The plan applies the migration limits before protection exists, naming
-/// a file over a limit. A damaged file is refused by name only while the
-/// root has no protection, when this commits the first key binding; with
-/// protection in place a damaged file is left as it is and never selected.
-pub(crate) fn begin_declarative_principal_root_protection_activation_migrating_plaintext(
+/// First-time activation cannot demand an already-clean root: the shell writes
+/// declared objects (Home browser state, for one) before a person can reach
+/// Recovery, so the export flow captures the surviving plaintext here and
+/// migrates it under this same guard once the root's protection exists. A file
+/// over a migration limit is refused by name before that. A damaged file is
+/// refused by name only while the root has no protection, when this commits the
+/// first key binding; later it stays as it is and is never selected.
+pub(crate) fn begin_principal_root_protection_activation_alone(
+    lifecycle: FileLock,
     data_dir: &Path,
     principal_id: &str,
     localhost_root: &str,
@@ -6811,7 +6806,6 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_migrating_p
     let guard = principal_root_object_mutation_lock(data_dir)
         .lock()
         .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
-    let lifecycle = lock_principal_root_lifecycle(data_dir)?;
     recover_principal_root_migration_journal(data_dir)?;
     let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
     let scan = scan_principal_root_with_protection(
@@ -9327,10 +9321,8 @@ fn principal_root_migration_required(
 }
 
 fn principal_root_upgrade_command(data_dir: &Path) -> String {
-    let exe = std::env::current_exe()
-        .map(|exe| exe.display().to_string())
-        .unwrap_or_else(|_| "elastos".to_string());
-    let data_dir = data_dir.display();
+    let exe = reads::lasting_program(data_dir);
+    let (exe, data_dir) = (exe.display(), data_dir.display());
     format!(
         "\"{exe}\" principal-root-upgrade --data-dir \"{data_dir}\" --backup-dir \
          \"{data_dir}/backups/principal-root-upgrade-{}\"",
@@ -9963,7 +9955,7 @@ fn bind_canonical_envelope_head(
     {
         return Err(PrincipalRootObjectDamage::OtherHome);
     }
-    if head.object_uri != expected.object_uri {
+    if !crate::letter_forms::same_letters(&head.object_uri, expected.object_uri) {
         return Err(PrincipalRootObjectDamage::WrongPlace {
             label_uri: head.object_uri.clone(),
         });
@@ -10222,7 +10214,7 @@ fn validate_principal_root_object_envelope(
     if envelope.principal_id != principal_id
         || envelope.localhost_root != localhost_root
         || envelope.data_key_id != data_key_id
-        || envelope.object_uri != object_uri
+        || !crate::letter_forms::same_letters(&envelope.object_uri, object_uri)
     {
         anyhow::bail!("principal-root object binding mismatch");
     }
@@ -10827,7 +10819,7 @@ fn validate_principal_root_migration_plan(
     if plan.schema != PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA {
         anyhow::bail!("unsupported principal-root migration plan schema");
     }
-    validate_principal_root_object_binding_in_state(
+    reads::validate_migration_object_binding_in_state(
         data_dir,
         &plan.principal_id,
         &plan.localhost_root,
@@ -10838,7 +10830,7 @@ fn validate_principal_root_migration_plan(
     }
     let mut uris = std::collections::BTreeSet::new();
     for selection in &plan.objects {
-        validate_principal_root_object_binding_in_state(
+        reads::validate_migration_object_binding_in_state(
             data_dir,
             &plan.principal_id,
             &plan.localhost_root,
@@ -11010,7 +11002,7 @@ fn validate_principal_root_migration_journal(
     {
         anyhow::bail!("principal-root migration journal plan hash is invalid");
     }
-    validate_principal_root_object_binding_in_state(
+    reads::validate_migration_object_binding_in_state(
         data_dir,
         &journal.principal_id,
         &journal.localhost_root,
@@ -11030,7 +11022,7 @@ fn validate_principal_root_migration_journal(
             "{index:03}-{}.{suffix}.backup",
             &hex::encode(Sha256::digest(object.object_uri.as_bytes()))[..24]
         );
-        validate_principal_root_object_binding_in_state(
+        reads::validate_migration_object_binding_in_state(
             data_dir,
             &journal.principal_id,
             &journal.localhost_root,
@@ -11220,7 +11212,7 @@ fn verify_journal_plaintext_object(
     let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
         .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
     ensure_no_symlink_components(data_dir, &path)?;
-    validate_principal_root_object_binding_in_state(
+    reads::validate_migration_object_binding_in_state(
         data_dir,
         &journal.principal_id,
         &journal.localhost_root,
@@ -11304,7 +11296,7 @@ fn restore_journal_plaintext_object(
     let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
         .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
     ensure_no_symlink_components(data_dir, &path)?;
-    validate_principal_root_object_binding_in_state(
+    reads::validate_migration_object_binding_in_state(
         data_dir,
         &journal.principal_id,
         &journal.localhost_root,
@@ -12865,6 +12857,7 @@ mod scan_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     mod removed_admin;
+    use super::reads::begin_declarative_principal_root_protection_activation_migrating_plaintext;
     use super::*;
 
     #[cfg(unix)]

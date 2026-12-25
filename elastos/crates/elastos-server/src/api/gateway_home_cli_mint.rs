@@ -135,6 +135,8 @@ pub enum AppChange {
         /// The one installation this is approved for.
         install_number: u64,
     },
+    /// A service that the owner approved in Inbox, by its content ID.
+    RemoveService { cid: String },
 }
 
 impl AppChange {
@@ -163,6 +165,13 @@ impl AppChange {
                     name.push_str(&format!(" from the publisher with the key {key}"));
                 }
                 format!("Remove {name} and keep its saved data.")
+            }
+            Self::RemoveService { cid } => {
+                let name = crate::provider_install::service_name(data_dir, cid)?;
+                format!(
+                    "Remove the service {} and keep its saved data.",
+                    name.escape_debug()
+                )
             }
         })
     }
@@ -272,6 +281,8 @@ struct WaitingRequest {
 struct WaitingResult {
     schema: String,
     requests: Vec<WaitingRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,8 +386,18 @@ pub(super) fn home_admin_context(
     if context.root().kind() != Some(crate::auth::PrincipalKind::Human) {
         anyhow::bail!(HUMAN_REQUIRED);
     }
-    require_admin_principal(&home_launch_auth_data_dir(data_dir), &context)?;
+    require_owner_passkey(data_dir, &context)?;
     Ok(context)
+}
+
+/// Whether this owner reads the questions that wait. An owner whose session
+/// came from a wallet learns only that one waits, and signs in with a passkey.
+pub(super) fn owner_reads_questions(data_dir: &Path, headers: &HeaderMap) -> anyhow::Result<bool> {
+    match home_admin_context(data_dir, headers) {
+        Ok(_) => Ok(true),
+        Err(refusal) if refusal.to_string() == SIGN_IN_WITH_PASSKEY => Ok(false),
+        Err(refusal) => Err(refusal),
+    }
 }
 
 fn create_request(data_dir: &Path, input: RequestBody) -> anyhow::Result<RequestResult> {
@@ -672,6 +693,20 @@ fn cancel_request(
     })
 }
 
+/// The ids that `list_waiting` shows now, for the event stream of an admin.
+pub(super) fn waiting_ids() -> anyhow::Result<Vec<String>> {
+    let (table, now) = (mint_table()?, now_ts());
+    let waiting = table
+        .records
+        .values()
+        .filter(|record| is_waiting(record, now));
+    Ok(waiting.map(|record| record.request_id.clone()).collect())
+}
+
+fn is_waiting(record: &MintRecord, now: u64) -> bool {
+    record.state == STATE_PENDING && now < record.expires_at
+}
+
 fn list_waiting(
     data_dir: &Path,
     headers: &HeaderMap,
@@ -680,13 +715,13 @@ fn list_waiting(
     if input.schema != WAITING_SCHEMA {
         anyhow::bail!("unsupported cli mint waiting schema");
     }
-    let _admin = home_admin_context(data_dir, headers)?;
+    let reads = owner_reads_questions(data_dir, headers)?;
     let table = mint_table()?;
     let now = now_ts();
     let mut requests: Vec<WaitingRequest> = table
         .records
         .values()
-        .filter(|record| record.state == STATE_PENDING && now < record.expires_at)
+        .filter(|record| is_waiting(record, now))
         .map(|record| WaitingRequest {
             request_id: record.request_id.clone(),
             operation: record.operation.clone(),
@@ -696,9 +731,12 @@ fn list_waiting(
         })
         .collect();
     requests.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+    let sign_in = (!reads && !requests.is_empty()).then_some(SIGN_IN_WITH_PASSKEY);
+    requests.retain(|_| reads);
     Ok(WaitingResult {
         schema: WAITING_RESULT_SCHEMA.to_string(),
         requests,
+        sign_in,
     })
 }
 
@@ -1216,6 +1254,7 @@ fn mint_error(err: anyhow::Error) -> Response {
     let status = if text == HUMAN_REQUIRED
         || text == SESSION_MISMATCH
         || text == REQUEST_ORIGIN_REFUSED
+        || text == SIGN_IN_WITH_PASSKEY
         || text.contains("admin passkey required")
         || text.contains("missing home launch token")
     {
@@ -1429,9 +1468,7 @@ where
     crate::local_http::LoopbackHttpBaseUrl::parse(api_url)
         .map_err(|_| CliMintWaitError::mismatch())?;
     let secret = fresh_requester_secret()?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(http_timeout)
         .build()
         .map_err(|_| CliMintWaitError::unavailable())?;

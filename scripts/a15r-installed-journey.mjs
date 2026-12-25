@@ -2721,7 +2721,7 @@ async function openOwnerSystem(failName = "u3_home_asks", fresh = false) {
   } catch {
     halt(failName, productFault("ElastOS menu #toolbar-home"));
   }
-  const later = shell.locator("#setup-sheet-later");
+  const later = shell.locator("#setup-sheet-close");
   if (await later.isVisible().catch(() => false)) await later.click();
   await menu.click();
   const systemItem = shell.locator("#identity-menu-system");

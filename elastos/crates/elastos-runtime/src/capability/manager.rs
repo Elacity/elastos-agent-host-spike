@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
 
-use super::store::{directory, next_epoch, stage, CapabilityStore};
+use super::store::{directory, next_epoch, stage, CapabilityStore, TryUseFailure};
 use super::token::{
     Action, CapabilityToken, CapabilityTokenParts, ResourceId, TokenConstraints, TokenId,
 };
@@ -57,6 +57,7 @@ pub enum ValidationError {
     },
     DelegationNotAllowed,
     DelegationScopeWidened,
+    PersistenceFailed(String),
 }
 
 impl std::fmt::Display for ValidationError {
@@ -112,6 +113,7 @@ impl std::fmt::Display for ValidationError {
             Self::DelegationScopeWidened => {
                 write!(f, "delegated token cannot widen scope of parent")
             }
+            Self::PersistenceFailed(msg) => write!(f, "capability state persistence failed: {msg}"),
         }
     }
 }
@@ -514,13 +516,23 @@ impl CapabilityManager {
         }
 
         // 12. Use count verification (if limited) — atomic check-and-increment
-        if let Some(max_uses) = token.constraints.max_uses {
-            if let Err(current) = self.store.try_use_token(&token.id, max_uses).await {
-                self.audit_validation_failure(token, caller_capsule_id, "use_limit_exceeded");
-                return Err(ValidationError::UseLimitExceeded {
-                    current,
-                    max: max_uses,
-                });
+        if let Some(max) = token.constraints.max_uses {
+            if let Err(failure) = self.store.try_use_token_durable(&token.id, max).await {
+                let (reason, error) = match failure {
+                    TryUseFailure::Revoked => {
+                        ("individually_revoked", ValidationError::TokenRevoked)
+                    }
+                    TryUseFailure::LimitExceeded(current) => (
+                        "use_limit_exceeded",
+                        ValidationError::UseLimitExceeded { current, max },
+                    ),
+                    TryUseFailure::PersistenceFailed(msg) => (
+                        "use_count_persistence_failed",
+                        ValidationError::PersistenceFailed(msg),
+                    ),
+                };
+                self.audit_validation_failure(token, caller_capsule_id, reason);
+                return Err(error);
             }
         }
 
@@ -2478,5 +2490,88 @@ mod tests {
             .await
             .unwrap();
         assert!(manager.store.is_token_revoked(token.id()).await);
+    }
+
+    /// A Home that starts again reads its key and its saved permission state. A
+    /// permission for one use that was used before the stop is used up after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_permission_for_one_use_stays_used_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || async {
+            let store = CapabilityStore::with_persistence(dir.path().join("capability_store"));
+            CapabilityManager::load_or_generate(
+                dir.path(),
+                Arc::new(store.await.unwrap()),
+                Arc::new(AuditLog::new()),
+                Arc::new(MetricsManager::new()),
+            )
+            .unwrap()
+        };
+        let file = ResourceId::new("localhost://Local/a.md");
+        let limited = |uses| TokenConstraints::new(0, false, None, Some(uses));
+        let before = start().await;
+        let once = before.grant("app", file.clone(), Action::Read, limited(1), None);
+        let twice = before.grant("app", file.clone(), Action::Read, limited(2), None);
+        for token in [&once, &twice] {
+            before
+                .validate(token, "app", Action::Read, &file, None)
+                .await
+                .unwrap();
+        }
+        let after = start().await;
+        assert!(!after.can_still_validate(&once).await);
+        let refused = after.validate(&once, "app", Action::Read, &file, None);
+        assert_eq!(
+            refused.await,
+            Err(ValidationError::UseLimitExceeded { current: 1, max: 1 })
+        );
+        assert!(after.can_still_validate(&twice).await);
+        after
+            .validate(&twice, "app", Action::Read, &file, None)
+            .await
+            .unwrap();
+        assert!(!after.can_still_validate(&twice).await);
+
+        // Another process with the same store takes a right back. The next use
+        // here is refused as that.
+        let ended = after.grant("app", file.clone(), Action::Read, limited(2), None);
+        let another = start().await;
+        another.revoke(*ended.id(), "taken back").await.unwrap();
+        let refused = after.validate(&ended, "app", Action::Read, &file, None);
+        assert_eq!(refused.await, Err(ValidationError::TokenRevoked));
+        assert!(!after.can_still_validate(&ended).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_use_count_persistence_failure_reports_persistence_failed_not_use_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+        let audit = Arc::new(AuditLog::new());
+        let manager =
+            CapabilityManager::new(store, Arc::clone(&audit), Arc::new(MetricsManager::new()));
+        let resource = ResourceId::new("elastos://did/1");
+        let token = manager.grant(
+            "cap-persist",
+            resource.clone(),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        fs::create_dir(dir.path().join("use_counts")).unwrap();
+        let err = manager
+            .validate(&token, "cap-persist", Action::Read, &resource, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ValidationError::PersistenceFailed(_)),
+            "expected PersistenceFailed, got {err:?}"
+        );
+        assert!(audit.recent_events(8).iter().any(|event| matches!(
+            event,
+            crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                if details.contains("use_count_persistence_failed")
+        )));
     }
 }

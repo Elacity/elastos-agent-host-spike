@@ -38,7 +38,7 @@ const HOME_KEYS_KIND: &str = "home_keys";
 const CUSTODY_POOL_ACTIVE_ID_PREFIX: &str = "custody-pool-active:";
 const DIRECT_MESSAGE_KIND: &str = "direct_message";
 const DIRECT_MESSAGE_ID_PREFIX: &str = "direct-message:";
-const COMMUNITY_MESSAGE_KIND: &str = "community_message";
+pub(crate) const COMMUNITY_MESSAGE_KIND: &str = "community_message";
 const COMMUNITY_MESSAGE_ID_PREFIX: &str = "community-message:";
 const NOTIFICATION_EVENTS_SCHEMA: &str = "elastos.notification-events/v1";
 
@@ -210,8 +210,12 @@ enum NotificationEventDisposition {
 }
 
 pub fn sync_room_notifications(data_dir: &Path, summary: &RoomSummary) -> anyhow::Result<()> {
-    let _store = lock_store(data_dir)?;
     let path = notifications_path(data_dir)?;
+    // Nobody asks to join, and nothing was kept before: no folder is made for that.
+    if summary.pending_requests.is_empty() && !path.try_exists()? {
+        return Ok(());
+    }
+    let _store = lock_store(data_dir)?;
     let mut store = read_json_or_default::<NotificationStore>(&path)?;
     let existing_ids = store
         .entries
@@ -362,7 +366,8 @@ pub fn project_contact_request_notifications(
         let id = contact_request_notification_id(&request.request_hash);
         let title =
             contact_request_notification_title(&request.display_name, request.handle.as_deref());
-        let body = "Accepting adds them to People.".to_string();
+        // Decline answers with the signed Profile too, so the card says so.
+        let body = "Then you can write to each other. They chose this name themselves. Either answer shows them your name. Without an answer, the request ends by itself.".to_string();
         summary.entries.push(NotificationEntryView {
             id,
             source_app: "people".to_string(),
@@ -1283,25 +1288,6 @@ pub fn upsert_external_http_request(
     write_json_atomic(&path, &store)
 }
 
-/// Whether the user dismissed or rejected this external HTTP request less than
-/// `quiet_secs` before `now`, so asking again would only nag.
-pub fn external_http_request_recently_dismissed(
-    data_dir: &Path,
-    request_id: &str,
-    now: u64,
-    quiet_secs: u64,
-) -> anyhow::Result<bool> {
-    let id = external_http_request_notification_id(request_id);
-    let store = read_json_or_default::<NotificationStore>(&notifications_path(data_dir)?)?;
-    Ok(store.entries.iter().any(|entry| {
-        entry.id == id
-            && entry.dismissed
-            && entry
-                .dismissed_at
-                .is_some_and(|at| now < at.saturating_add(quiet_secs))
-    }))
-}
-
 pub fn dismiss_external_http_request(data_dir: &Path, request_id: &str) -> anyhow::Result<bool> {
     dismiss(
         data_dir,
@@ -1504,14 +1490,7 @@ where
         .parent()
         .ok_or_else(|| anyhow::anyhow!("path missing parent"))?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("notifications")
-    ));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&tmp, path)?;
+    elastos_common::durable_file::replace(path, &serde_json::to_vec_pretty(value)?, None)?;
     Ok(())
 }
 
@@ -1649,6 +1628,28 @@ mod tests {
             .is_none());
         let legacy: NotificationStore = serde_json::from_value(before).unwrap();
         assert!(legacy.entries[0].message_seq.is_none());
+    }
+
+    #[test]
+    fn a_stop_while_saving_leaves_the_old_or_the_new_notifications() {
+        use elastos_common::durable_file::stop_after;
+        for steps in 0.. {
+            let tmp = tempfile::tempdir().unwrap();
+            let arrive = |from: &str| {
+                upsert_direct_message_notification(tmp.path(), ALICE, from, from, now_ts())
+            };
+            arrive("Bob").unwrap();
+            let done = stop_after(steps, || arrive("Carol"));
+            // Reading them again never fails, whatever the stop left.
+            let kept = owned_summary(tmp.path(), ALICE).entries.len();
+            assert!((1..=2).contains(&kept), "step {steps}: {kept}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert_eq!(kept, 2);
+                assert!(steps > 0, "the file reaches the disk before its name");
+                break;
+            }
+        }
     }
 
     #[test]
@@ -1865,7 +1866,10 @@ mod tests {
         assert_eq!(entry.id, "contact-request:sha256:req");
         assert_eq!(entry.source_app, "people");
         assert_eq!(entry.title, "Morgan (@morgan) wants to add you");
-        assert_eq!(entry.body, "Accepting adds them to People.");
+        assert_eq!(
+            entry.body,
+            "Then you can write to each other. They chose this name themselves. Either answer shows them your name. Without an answer, the request ends by itself."
+        );
         // The notification points at Inbox and never carries the decision:
         // its action is the Inbox review reference, resolved by Inbox alone.
         assert_eq!(

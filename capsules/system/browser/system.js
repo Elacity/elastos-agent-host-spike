@@ -62,12 +62,19 @@ let recoveryProfileDraftInitialized = false;
 let recoveryExportBusy = false;
 const recoveryImportInput = document.querySelector("#recovery-import");
 const recoveryPasswordInput = document.querySelector("#recovery-password");
+const recoveryPasswordRepeat = document.querySelector("#recovery-password-repeat");
 const recoveryStatusNode = document.querySelector('[data-field="recovery-status"]');
 const recoveryNoteNode = document.querySelector('[data-field="recovery-note"]');
 const recoveryPendingNode = document.querySelector("#recovery-pending");
 const recoveryPendingTextNode = document.querySelector('[data-field="recovery-pending-text"]');
 const recoveryAttachButton = document.querySelector("#recovery-attach");
 const recoveryCancelButton = document.querySelector("#recovery-cancel");
+const recoverySavingNode = document.querySelector("#recovery-saving");
+const recoverySavingTextNode = document.querySelector('[data-field="recovery-saving-text"]');
+const recoveryHaveFileButton = document.querySelector("#recovery-have-file");
+const recoverySaveAgainButton = document.querySelector("#recovery-save-again");
+// The kit this page gave to the browser, until the person has its file.
+let recoveryKitGiven = null;
 const chainTableNode = document.querySelector("#chain-table");
 const activeShellOptions = document.querySelector("#active-shell-options");
 const activeShellStatusNode = document.querySelector('[data-field="active-shell-status"]');
@@ -88,7 +95,7 @@ const runtimeUpdateProgressNode = document.querySelector("#runtime-update-progre
 const runtimeUpdateStatusNode = document.querySelector("#runtime-update-status");
 const sourceChannelChoice = document.querySelector("#source-channel-choice");
 const sourceChannelStatus = document.querySelector("#source-channel-status");
-const frameHomeToken = readLaunchToken();
+let frameHomeToken = readLaunchToken();
 const models = window.ElastosModelManagement.create({
   root: document.querySelector("[data-model-management]"), capsule: "system", token: frameHomeToken,
   onReadyOpen: ({ cid, offer_id }) => openCapsuleTarget("assistant", { model_cid: cid, offer_id }),
@@ -131,6 +138,7 @@ let apiHomeToken = frameHomeToken;
 let initialRecoveryState = null;
 const recoveryDocumentNonce = window.crypto.randomUUID();
 let chainNetworks = [];
+let chainNetworksWaiting = false;
 let chainStatusById = new Map();
 let chainLifecycleById = new Map();
 let technicalInspectEntries = [];
@@ -219,8 +227,56 @@ const backgroundImage = createHomeBackgroundImage({
   onError: () => showBackgroundStatus("Home could not load the image. Close System and open it to retry.", "error"),
 });
 
+// A browser can keep a failed look at a module, so each next one has an address
+// of its own. While the window is open, the next look is a minute away at most.
+async function homeNavigationClient() {
+  for (let tries = 0; ; tries += 1) {
+    try { return await import(`/apps/home/home-navigation-client.js${tries ? `?try=${tries}` : ""}`); }
+    catch (error) {
+      console.warn("Home cannot renew this window's access yet", error);
+      await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
+    }
+  }
+}
+
+// Home renews this window's access before it ends. Whoever removed the passkey
+// they are signed in with has none any more, also not after that.
+homeNavigationClient().then(({ createHomeNavigationClient }) => createHomeNavigationClient({
+  homeToken: frameHomeToken, homeOrigin: homeParentOrigin, target: "system", enabled: false,
+  onHomeToken(token) {
+    if (apiHomeToken) apiHomeToken = token;
+    frameHomeToken = token;
+    models.setToken(token);
+    homeClipboard.setHomeToken(token);
+    backgroundImage.setHomeToken(token);
+  },
+})).catch((error) => console.warn("Home cannot renew System's access", error));
+
 const loadWebAccess = bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyStepUp);
 const loadConnection = bindConnection(document, fetchJson, shellHeaders, requestPasskeyStepUp);
+// The list comes when somebody opens Security. A browser can keep a failed look at
+// a module until the page loads again, so the next one has an address of its own.
+let appRights = null, appRightsTry = 0;
+const loadAppRights = async (opened) => {
+  try {
+    appRights ||= import(`./app-rights-section.js${appRightsTry ? `?try=${appRightsTry}` : ""}`).then(({ bindAppRights }) => bindAppRights(document, fetchJson, shellHeaders));
+    await (await appRights)(opened);
+  } catch (_) {
+    appRights = null;
+    appRightsTry += 1;
+    document.querySelector("#app-rights").hidden = false;
+    document.querySelector("#app-rights-status").textContent = "Home could not say what your apps may do. Open Security again to see it.";
+  }
+};
+// An answer in Inbox changes the list while the person looks at it.
+const refreshAppRights = () => {
+  const shown = document.querySelector('.settings-content[data-settings="security"]').classList.contains("active");
+  if (shown && !document.hidden) loadAppRights();
+};
+document.addEventListener("visibilitychange", refreshAppRights);
+window.addEventListener("message", (event) => {
+  if (homeRuntimeEventsFrom(event)) refreshAppRights();
+});
 let loadAgents = () => {};
 configureUpdateNotice();
 // Sharing is a sealed app of its own. Home shows it over this page. The two
@@ -278,7 +334,8 @@ async function boot() {
       documentNonce: recoveryDocumentNonce }, "*");
   }
   await initialRecoveryState;
-  await refreshChainNetworks();
+  chainNetworksWaiting = true;
+  await showChainNetworks();
 }
 
 function configureHomeRecoverySave() {
@@ -402,6 +459,8 @@ function activateSettingsTab(settings, focus) {
   else document.querySelector("#www").hidden = true;
   if (tab === "agents") loadAgents();
   if (tab === "about") loadConnection();
+  showChainNetworks();
+  if (tab === "security") loadAppRights(true);
   syncSearchHit(tab);
 }
 
@@ -857,7 +916,7 @@ async function updateCommunityMembership() {
       body: JSON.stringify({ joined: !communityMembership.joined }),
     }, "/api/apps/system/community");
     renderCommunityMembership(membership);
-    setTextFields("community-status", membership.joined ? "Community rejoined. Public keeps its saved setting." : "Community and Public stopped on this Home.");
+    setTextFields("community-status", membership.joined ? "Community rejoined. Public keeps its saved setting." : "Community and Public stopped on this Home. Home still exchanges news of published apps with other Homes, and they can see its address.");
     setHiddenFields("community-status", false);
   } catch (error) {
     setTextFields("community-status", publicSystemError(error, "Community setting could not be changed."));
@@ -1162,13 +1221,13 @@ function configureAiProvider() {
         setBusy(true);
         showState("", "");
         try {
-          latestStatus = await hostedFetch("/api/apps/system/ai-provider", {
+          applyReply(await hostedFetch("/api/apps/system/ai-provider", {
             method: "DELETE",
             headers: shellHeaders({ "content-type": "application/json" }),
             body: JSON.stringify({ id: connection.id }),
-          });
+          }), connection.id);
           hideForm();
-          await refreshStatus();
+          await refreshStatus().catch(() => {});
           showState(`${readText(connection.name)} is disconnected.`, "");
         } catch (error) {
           showState(publicSystemError(error, "This Home could not disconnect that hosted model."), "error");
@@ -1180,7 +1239,7 @@ function configureAiProvider() {
       state.className = "ai-provider-state";
       state.textContent = connection.egress_approval_state === "ended" ? "Hosted approval ended"
         : connection.egress_state === "consent_required" || connection.egress_approval_state === "pending" ? "Needs Inbox review"
-        : connection.egress_state === "paused" ? "External HTTPS paused"
+        : connection.egress_state === "paused" ? "Does not work here yet"
         : connection.egress_state === "web_access_required" ? "Needs web access"
         : "";
       if (state.textContent) title.append(state);
@@ -1333,6 +1392,7 @@ function configureAiProvider() {
     canChangeHosted = status?.can_change === true;
     addButton.hidden = !canChangeHosted;
     webAccessButton.hidden = !canChangeHosted;
+    document.querySelector("#www-sign-in").hidden = canChangeHosted;
     if (!canChangeHosted) {
       document.querySelector("#www").hidden = true;
       hideForm();
@@ -1342,7 +1402,7 @@ function configureAiProvider() {
     }
     const egressNote = document.querySelector("#ai-provider-egress-note");
     egressNote.hidden = latestStatus.hosted_external_https !== "paused";
-    egressNote.textContent = egressNote.hidden ? "" : "External HTTPS is paused on this Home.";
+    egressNote.textContent = egressNote.hidden ? "" : "Online AI models do not work on this Home yet.";
     renderInstances(latestStatus);
     renderSharedModels(latestStatus);
     updateValidationEnd();
@@ -1355,6 +1415,18 @@ function configureAiProvider() {
     applyStatus(await readStatus());
     return latestStatus;
   };
+  // Home's reply to a change lists every connection as it is now, so the cards are right
+  // without another read; so is the changed connection's line under Shared. What only a read
+  // adds, as the access, stays as last read.
+  const applyReply = (reply, id) => applyStatus({
+    ...latestStatus,
+    connections: reply.connections.map((entry) => ({
+      ...latestStatus.connections?.find((known) => known.id === entry.id), ...entry,
+    })),
+    staged_connections: latestStatus.staged_connections?.filter((entry) => entry.id !== id),
+    shared_models: latestStatus.shared_models?.flatMap((line) => line.id !== id ? [line]
+      : reply.connections.filter((entry) => entry.id === id).map(({ name }) => ({ ...line, name }))),
+  });
   const liveRefreshBlocked = () => document.hidden || hostedRequests > 0 || !formNode.hidden;
   const runLiveRefresh = async () => {
     liveRefreshTimer = 0;
@@ -1470,19 +1542,26 @@ function configureAiProvider() {
         api_key: keyInput.value,
         model: modelSelect.value,
       };
-      latestStatus = await hostedFetch("/api/apps/system/ai-provider", {
+      applyReply(await hostedFetch("/api/apps/system/ai-provider", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify(body),
-      });
+      }), body.id);
       hideForm();
-      await refreshStatus();
+      await refreshStatus().catch(() => {});
       showState("This hosted model is saved on this Home.", "success");
     } catch (error) {
-      await refreshStatus().catch(() => {});
+      const read = await refreshStatus().then(() => true, () => false);
+      if (!read) liveRefreshWanted = true; // Closing the form reads the list again.
+      // Home takes the checked key out of its place apart only when the change stays.
+      const putBack = latestStatus?.staged_connections?.some((entry) => entry.id === editingId);
       const activationPending = /selection_unavailable|model activation pending|model retirement pending/.test(String(error.message || error));
       const consentPending = String(error.message || error).includes("Approve this hosted connection in Inbox");
-      showState(activationPending
+      showState(activationPending && !read
+        ? "This Home could not confirm whether the change was saved. It may already be in use. Select Save again."
+        : activationPending && putBack
+        ? "Not saved yet. This Home is still at work with a reply or a model download. Select Save again when that has ended."
+        : activationPending
         ? "This model is saved. Activation is waiting for current model work to finish. Select Save to try again."
         : consentPending ? "Approve this connection in Inbox, then select Save again."
         : publicSystemError(error, "This Home could not save that hosted model."), consentPending ? "" : "error");
@@ -1643,6 +1722,8 @@ function configureRecoveryAccess() {
     if (recoveryCancelButton) {
       recoveryCancelButton.addEventListener("click", clearRecoveryPending);
     }
+    recoveryHaveFileButton?.addEventListener("click", onRecoveryKitSaved);
+    recoverySaveAgainButton?.addEventListener("click", onRecoveryDownload);
   }
 }
 
@@ -3401,7 +3482,7 @@ const RECOVERY_ROOT_CHECKED_SENTENCE = "No unencrypted file was found in your pr
 function recoveryAttentionNote(status) {
   const notes = [];
   if (status?.required_actions?.includes("finish_interrupted_principal_root_migration")) {
-    notes.push('An earlier encryption step did not finish. Home will not start again until it is finished or undone. Reinstalling ElastOS does that and keeps your files. If the installer stops with "recovered an incomplete principal-root migration", run it once more.');
+    notes.push('An earlier encryption step did not finish. Restart Home. It finishes that when it starts, or when you unlock it, and keeps your files.');
   }
   if (status?.required_actions?.includes("migrate_declared_plaintext_objects")) {
     const notStarting = status.protection_configured === true ? "; until they are, Home will not start again" : "";
@@ -3434,10 +3515,19 @@ function setRecoveryStatus(status) {
     return;
   }
   const attention = recoveryAttentionNote(status);
+  if (status?.required_actions?.includes("finish_recovery_import")) {
+    showRecoveryStatus("Not finished", "muted");
+    const note = "Recovery is not finished. Import the same Recovery Kit again, and keep that file: it has Wallet accounts that this Home does not have yet.";
+    showRecoveryNote(attention ? `${note} ${attention}` : note, "muted");
+    setRecoveryButton("Download Recovery Kit", false);
+    return;
+  }
   const profileNeedsKit = status?.required_actions?.includes("download_recovery_kit_with_profile");
-  if (profileNeedsKit || status?.required_actions?.includes("download_recovery_kit_with_wallet_keys")) {
-    showRecoveryStatus(profileNeedsKit ? "Profile needs backup" : "Kit is out of date", "muted");
-    const note = profileNeedsKit ? "Save a new kit that includes your Profile."
+  const partLeftOut = status?.required_actions?.includes("download_complete_recovery_kit");
+  if (profileNeedsKit || partLeftOut || status?.required_actions?.includes("download_recovery_kit_with_wallet_keys")) {
+    showRecoveryStatus(profileNeedsKit && !partLeftOut ? "Profile needs backup" : "Kit is out of date", "muted");
+    const note = partLeftOut ? "Your last Recovery Kit was saved without a part that Home could not read. Keep the kits you saved before, and save a new one when Home can read it again."
+      : profileNeedsKit ? "Save a new kit that includes your Profile."
       : "Save a new kit. A Wallet address was made or imported here after the last one was saved.";
     showRecoveryNote(attention ? `${note} ${attention}` : note, "muted");
     setRecoveryButton("Save complete Recovery Kit", false);
@@ -3456,7 +3546,7 @@ function setRecoveryStatus(status) {
   if (configured && downloadAvailable) {
     showRecoveryStatus("", "success");
     const checked = status.root_encrypted === true ? `${RECOVERY_ROOT_CHECKED_SENTENCE} ` : "";
-    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, and included Wallet keys after passkey verification. Keep your files backed up separately.`, "muted");
+    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, and included Wallet keys after passkey verification. Your files are not in it. Back them up in Library, with Download.`, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
   }
@@ -3471,7 +3561,7 @@ function setRecoveryStatus(status) {
     showRecoveryNote("Create or import a verified Recovery Kit before allowing public guests.", "muted");
   } else {
     showRecoveryStatus("Not set", "muted");
-    showRecoveryNote("Create a Recovery Kit before you keep funds here. Keep copies of important files elsewhere.", "muted");
+    showRecoveryNote("Create a Recovery Kit before you keep funds here. Keep copies of important files elsewhere: in Library, select your folders and choose Download.", "muted");
   }
   setRecoveryButton("Create Recovery Kit", false);
 }
@@ -3481,8 +3571,18 @@ async function onRecoveryDownload(options = {}) {
   if (!hasShellAccess() || recoveryProfileStatus === "unavailable" || !recoveryDownloadButton || recoveryDownloadButton.disabled || recoveryExportBusy) {
     return false;
   }
+  const passwordProblem = recoveryPasswordProblem();
+  if (passwordProblem) {
+    showRecoveryNote(passwordProblem, "error");
+    recoveryPasswordRepeat?.focus();
+    return false;
+  }
   clearRecoveryPending();
   recoveryExportBusy = true;
+  // The button says what the person agrees to when they press it. Home's own setup
+  // starts a save too, and it always asks for the whole kit.
+  const agreed = /^Save kit without (.+)$/.exec(recoveryDownloadButton.textContent);
+  const leaveOut = agreed && typeof options?.isActive !== "function" ? recoveryPartsNamed(agreed[1]) : [];
   setRecoveryButton(recoveryDownloadButton.textContent, true);
   if (recoveryProfileName) recoveryProfileName.readOnly = true;
   showRecoveryStatus("Preparing", "muted");
@@ -3492,31 +3592,37 @@ async function onRecoveryDownload(options = {}) {
       headers: shellHeaders(),
     });
     if (!isActive()) return false;
-    const bundle = await exportFullRecoveryBundle(status, isActive);
+    const bundle = await exportFullRecoveryBundle(status, isActive, leaveOut);
     if (!isActive()) return false;
     const fileName = downloadRecoveryKit(bundle);
-    if (recoveryPasswordInput) {
-      recoveryPasswordInput.value = "";
-    }
-    showRecoveryStatus("", "success");
     const peopleIdentity = bundle?.included?.people_identity === true;
+    // A page never learns if the browser kept the file, so it asks. The
+    // password stays in its fields until then: "Save again" needs it.
+    const without = bundle?.included?.left_out ? recoveryPartsInWords(bundle.included.left_out) : "";
+    const keep = without ? ` It does not have your ${without}. Keep the kits you saved before.`
+      : status?.required_actions?.includes("finish_recovery_import")
+        ? " Recovery is not finished: keep the kit you recovered with, and import it again." : "";
+    askForRecoveryKitFile({ id: readText(bundle?.bundle_id), fileName, peopleIdentity, without, keep });
+    showRecoveryStatus("Not saved yet", "muted");
     await refreshSystemSummary().catch(() => {});
     if (peopleIdentity) {
       renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
     }
-    showRecoveryNote(
-      peopleIdentity
-        ? `Recovery Kit downloaded as ${fileName}. Store it offline. It includes your Profile.`
-        : `Recovery Kit downloaded as ${fileName}. Store it offline.`,
-      "success"
-    );
     setRecoveryButton("Download Recovery Kit", false);
     notifyHomeSummaryChanged();
     return true;
   } catch (error) {
-    showRecoveryStatus("Not set", "error");
+    const unread = /Home cannot read your (.+) now, so this Recovery Kit would not have them\./.exec(String(error?.message || ""));
+    if (unread) {
+      const words = recoveryPartsInWords(recoveryPartsNamed(unread[1]));
+      showRecoveryStatus("Not saved yet", "muted");
+      showRecoveryNote(`Home cannot read your ${words} now, so a Recovery Kit would not have them. Save it without them? It still has the key to your private files. Keep every kit you saved before.`, "muted");
+      setRecoveryButton(`Save kit without ${words}`, false);
+      return false;
+    }
+    // The kit of before is still what Home says about it. The note is this try's.
+    await refreshRecoveryStatus();
     showRecoveryNote(recoveryRefusal(error), "error");
-    setRecoveryButton("Download Recovery Kit", false);
     return false;
   } finally {
     recoveryExportBusy = false;
@@ -3525,8 +3631,67 @@ async function onRecoveryDownload(options = {}) {
   }
 }
 
+function askForRecoveryKitFile(kit) {
+  recoveryKitGiven = kit;
+  if (recoverySavingNode) recoverySavingNode.hidden = !kit;
+  if (recoverySavingTextNode) {
+    recoverySavingTextNode.textContent = kit
+      ? `Your browser is saving ${kit.fileName}. Do you have the file? Until you say so, Home keeps asking for a kit.`
+      : "";
+  }
+}
+
+async function onRecoveryKitSaved() {
+  const kit = recoveryKitGiven;
+  if (!kit || recoveryExportBusy || !hasShellAccess()) {
+    return;
+  }
+  recoveryHaveFileButton.disabled = true;
+  try {
+    await fetchJson("/api/auth/recovery/kit-saved", {
+      method: "POST",
+      headers: shellHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ schema: "elastos.full-recovery-bundle.saved.request/v1", bundle_id: kit.id }),
+    });
+    if (recoveryKitGiven !== kit) return;
+    askForRecoveryKitFile(null);
+    clearRecoveryPassword();
+    await refreshSystemSummary().catch(() => {});
+    showRecoveryStatus(kit.without ? "Kit is out of date" : "", kit.without ? "muted" : "success");
+    showRecoveryNote(
+      `Recovery Kit saved as ${kit.fileName}. Store it offline.${kit.peopleIdentity ? " It includes your Profile." : ""}${kit.keep}`,
+      kit.keep ? "muted" : "success"
+    );
+    notifyHomeSummaryChanged();
+  } catch (error) {
+    showRecoveryNote(error?.status === 409
+      ? "Home does not know this Recovery Kit file any more. Save the kit again."
+      : "Home could not note that you have the file. Try again.", "error");
+  } finally {
+    recoveryHaveFileButton.disabled = false;
+  }
+}
+
+// Parts of a kit that Home may not be able to read, and their names for a person.
+const RECOVERY_PARTS = [["wallet_keys", "Wallet keys"], ["contacts", "contacts"]];
+
+function recoveryPartsInWords(parts) {
+  return RECOVERY_PARTS.filter(([part]) => parts.includes(part)).map(([, words]) => words).join(" and ");
+}
+
+function recoveryPartsNamed(words) {
+  const named = words.split(" and ");
+  return RECOVERY_PARTS.filter(([, name]) => named.includes(name)).map(([part]) => part);
+}
+
 async function onRecoveryImport(event) {
   if (!hasShellAccess()) {
+    return;
+  }
+  if (recoveryImportBusy) {
+    // The passkey answers for the kit that was chosen first.
+    if (recoveryImportInput) recoveryImportInput.value = "";
+    showRecoveryNote("Home is still busy with the first kit. Confirm or cancel the passkey question, then choose this one again.", "muted");
     return;
   }
   clearRecoveryPending();
@@ -3536,6 +3701,7 @@ async function onRecoveryImport(event) {
   }
   showRecoveryStatus("Importing", "muted");
   showRecoveryNote("", "muted");
+  recoveryImportBusy = true;
   try {
     const imported = JSON.parse(await file.text());
     const status = await fetchJson("/api/auth/recovery/status", {
@@ -3543,6 +3709,9 @@ async function onRecoveryImport(event) {
     });
     const plan = recoveryImportPlan(status, imported, { allowReassign: false });
     if (plan.reassign) {
+      // An admin can change this account's role while System is open.
+      setAccessPolicy((await fetchJson("/api/apps/system/summary", { headers: shellHeaders() })).access);
+      if (currentAccess.role === "guest") throw new Error(RECOVERY_NEEDS_ADMIN);
       pendingRecoveryImport = { imported };
       showRecoveryStatus("Review", "muted");
       showRecoveryPending(plan, status.agents_built === true);
@@ -3559,14 +3728,17 @@ async function onRecoveryImport(event) {
     showRecoveryStatus("Import failed", "error");
     showRecoveryNote(recoveryRefusal(error), "error");
   } finally {
+    recoveryImportBusy = false;
     if (recoveryImportInput) {
       recoveryImportInput.value = "";
     }
   }
 }
 
+let recoveryImportBusy = false;
+
 async function onRecoveryAttach() {
-  if (!hasShellAccess() || !pendingRecoveryImport) {
+  if (!hasShellAccess() || !pendingRecoveryImport || recoveryImportBusy) {
     return;
   }
   if (recoveryAttachButton) {
@@ -3574,6 +3746,7 @@ async function onRecoveryAttach() {
   }
   showRecoveryStatus("Attaching", "muted");
   showRecoveryNote("", "muted");
+  recoveryImportBusy = true;
   try {
     const status = await fetchJson("/api/auth/recovery/status", {
       headers: shellHeaders(),
@@ -3594,6 +3767,8 @@ async function onRecoveryAttach() {
     if (recoveryAttachButton) {
       recoveryAttachButton.disabled = false;
     }
+  } finally {
+    recoveryImportBusy = false;
   }
 }
 
@@ -3602,10 +3777,25 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
   if (readText(terminalRetryToken)) {
     headers["x-elastos-recovery-terminal"] = readText(terminalRetryToken);
   }
+  const approvalRequest = {
+    schema: body.schema,
+    principal_id: body.principal_id,
+    localhost_root: body.localhost_root,
+    bundle: body.bundle ?? null,
+    package: body.package ?? null,
+    password: body.password ?? null,
+    reassign_to_current_principal: body.reassign_to_current_principal === true,
+    did_recovery_proof: body.did_recovery_proof ?? null,
+  };
+  const importBody = JSON.stringify(approvalRequest);
+  const stepUpToken = await requestFullRecoveryImportApproval(
+    await fullRecoveryImportApprovalIntent(importBody),
+  );
+  headers["x-elastos-step-up-token"] = stepUpToken;
   const response = await fetchJson("/api/auth/recovery/full-import", {
     method: "POST",
     headers,
-    body: JSON.stringify(body),
+    body: importBody,
   });
   if (readText(response.system_token)) {
     apiHomeToken = readText(response.system_token);
@@ -3617,9 +3807,7 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
   await refreshAccountList();
   notifyHomeSummaryChanged();
   if (recoveryImportIsComplete(response)) {
-    if (recoveryPasswordInput) {
-      recoveryPasswordInput.value = "";
-    }
+    clearRecoveryPassword();
     const agentsBuilt = Boolean(status && status.agents_built === true);
     showRecoveryStatus("", "success");
     showRecoveryNote(
@@ -3629,10 +3817,28 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
       "success",
     );
   } else {
-    showRecoveryStatus("Root recovered", "muted");
+    showRecoveryStatus("Account recovered", "muted");
     showRecoveryNote(recoveryImportIncompleteMessage(response), "muted");
   }
   return response;
+}
+
+async function fullRecoveryImportApprovalIntent(body) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("This browser cannot verify the Recovery Kit import.");
+  const bytes = new TextEncoder().encode(body);
+  const digest = await subtle.digest("SHA-256", bytes);
+  const requestSha256 = [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return {
+    schema: "elastos.full-recovery-bundle.import.step-up-intent/v1",
+    request_sha256: `sha256:${requestSha256}`,
+  };
+}
+
+function requestFullRecoveryImportApproval(request) {
+  return requestPasskeyStepUp("auth.full-recovery-bundle.import", request);
 }
 
 function recoveryImportPlan(status, imported, options = {}) {
@@ -3662,7 +3868,7 @@ function recoveryImportPlan(status, imported, options = {}) {
   throw new Error("Unsupported Recovery Kit file.");
 }
 
-async function exportFullRecoveryBundle(status, isActive = () => true) {
+async function exportFullRecoveryBundle(status, isActive = () => true, leaveOut = []) {
   if (recoveryProfileStatus === "unavailable") {
     throw new Error("Profile setup could not be checked. Refresh System and try again.");
   }
@@ -3681,6 +3887,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true) {
     }
     intent.profile_display_name = name;
   }
+  if (leaveOut.length > 0) intent.leave_out = leaveOut;
   const stepUpToken = await requestPasskeyStepUp(
     "auth.full-recovery-bundle.export",
     intent,
@@ -3697,6 +3904,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true) {
       step_up_token: stepUpToken,
       ...(intent.profile_display_name ? { profile_display_name: intent.profile_display_name } : {}),
       ...(downloadPassword ? { download_password: downloadPassword } : {}),
+      ...(leaveOut.length > 0 ? { leave_out: leaveOut } : {}),
     }),
   });
 }
@@ -3723,9 +3931,18 @@ function fullRecoveryImportRequest(principalId, localhostRoot, bundle, recoveryP
 
 const AGENTS_STAY_ON_THIS_HOME = "Agents and their data stay on the Home where you created them; this bundle does not carry them.";
 
+const RECOVERY_NEEDS_ADMIN = "Only an admin of this Home can bring another account here. Ask an admin to make this account an admin too, then import your kit again.";
+
 function recoveryRefusal(error) {
+  // Home makes its key with the passphrase. Before that it has none to give.
+  if (error?.detail === "home_locked") {
+    return "Set a Home passphrase first: choose Home keys in the account menu, then try again.";
+  }
   const message = String((error && error.message) || error || "");
+  if (/admin passkey required for full recovery bundle/.test(message)) return RECOVERY_NEEDS_ADMIN;
   const patterns = [
+    // Names a file, and a file can have any name.
+    /(Home could not prepare your Recovery Kit: [^]+ you will approve with your passkey again\.)$/,
     /(\d+ agent on this Home would stop opening, so nothing was changed\. Use this Recovery Kit on another Home instead\.|\d+ agents on this Home would stop opening, so nothing was changed\. Use this Recovery Kit on another Home instead\.)/,
     /(\d+ agent on this Home uses a key this Home can't put in a Recovery Kit yet, so nothing was changed\.|\d+ agents on this Home use a key this Home can't put in a Recovery Kit yet, so nothing was changed\.)/,
     /(\d+ agents? on this Home would belong to nobody\. This recovery changes the owner id (?:its record names|their records name)\.)/,
@@ -3768,7 +3985,7 @@ function recoveryImportSuccessMessage(response, agentsBuilt) {
       parts.push(`Restored your ${restored.join(" and ")}.`);
     }
     if (people.rebound_device === true) {
-      parts.push("This device is now authorized for your Profile; contacts learn it automatically.");
+      parts.push("This Home is now authorized for your Profile; contacts learn it automatically.");
     }
   }
   const base = parts.length > 0 ? `Recovery Kit imported. ${parts.join(" ")}` : "Recovery Kit imported.";
@@ -3793,28 +4010,45 @@ function recoveryImportIncompleteMessage(response) {
   const people = response && response.people_identity_restore;
   if (people && readText(people.status) === "incomplete") {
     const detail = readText(people.reason);
-    return `Root recovered, but your People identity did not restore${detail ? ` (${detail})` : ""}. Your Profile and contacts are not back yet — this is not a complete account restore.`;
+    return `Your account was recovered, but your Profile and contacts are not back yet${detail ? ` (${detail})` : ""}. This is not a complete account restore.`;
   }
   if (walletComplete && !auditComplete) {
-    return "Root recovered and Wallet restored, but required Runtime audit evidence is incomplete. Retry Recovery completion safely below.";
+    return "Your account and Wallet were recovered. Only this Home's recovery record did not save. Choose Retry Recovery completion below to finish it.";
   }
   const expected = Number(response && response.wallet_restore && response.wallet_restore.expected_count
     ? response.wallet_restore.expected_count
     : 0);
   const reason = readText(response && response.wallet_restore && response.wallet_restore.reason_code);
   const reasonText = reason === "wallet_provider_unavailable"
-    ? "Wallet Provider is unavailable."
+    ? "Wallet did not respond."
     : reason === "wallet_provider_invalid_response"
-      ? "Wallet Provider returned an invalid response."
+      ? "Wallet gave no usable answer."
       : reason === "wallet_authority_invalid"
-        ? "Replacement Wallet authority could not be validated."
-        : "Wallet Provider rejected the restore.";
-  const auditText = auditComplete ? "" : " Runtime audit evidence is also incomplete.";
-  return `Root recovered, Wallet restore incomplete (0 of ${expected}). ${reasonText}${auditText} Retry Recovery completion safely below.`;
+        ? "Wallet could not check that the new passkey is yours."
+        : "Wallet did not take the keys.";
+  const auditText = auditComplete ? "" : " This Home's recovery record did not save either.";
+  return `Your account was recovered, but none of its ${expected} Wallet keys. ${reasonText}${auditText} Choose Retry Recovery completion below.`;
 }
 
 function recoveryDownloadPassword() {
   return readText(recoveryPasswordInput && recoveryPasswordInput.value);
+}
+
+// Nobody can check this password later, so a kit is made only when it was
+// typed twice, and exactly as recovery will ask for it.
+function recoveryPasswordProblem() {
+  const typed = recoveryPasswordInput?.value || "";
+  // Home takes the same letters as one password, however a keyboard writes them.
+  if (typed.normalize("NFC") !== (recoveryPasswordRepeat?.value || "").normalize("NFC")) {
+    return "The two passwords are not the same, so no kit was made. Type the same password in both fields.";
+  }
+  return typed === recoveryDownloadPassword() ? "" : "No kit was made. The password cannot begin or end with a space.";
+}
+
+function clearRecoveryPassword() {
+  for (const field of [recoveryPasswordInput, recoveryPasswordRepeat]) {
+    if (field) field.value = "";
+  }
 }
 
 // The whole principal goes into the file name (no ellipsis), with characters
@@ -3917,6 +4151,16 @@ function showRecoveryNote(message, tone) {
   recoveryNoteNode.hidden = text.length === 0;
   recoveryNoteNode.textContent = text;
   recoveryNoteNode.dataset.tone = tone;
+}
+
+// The state of a network is asked outside this Home. So System asks for it when
+// the person looks at the section that shows it, and not whenever System opens.
+async function showChainNetworks() {
+  if (!chainNetworksWaiting || !chainTableNode?.closest(".settings-content.active")) {
+    return;
+  }
+  chainNetworksWaiting = false;
+  await refreshChainNetworks();
 }
 
 async function refreshChainNetworks() {
@@ -4028,7 +4272,7 @@ async function refreshChainLifecycle(chainId, renderWhenDone) {
     chainLifecycleById.set(chainId, {
       tone: "muted",
       text: "Controls unavailable",
-      detail: "This network cannot be controlled from here.",
+      detail: "This chain cannot be controlled from here.",
       control_available: false,
       busy: false,
     });
@@ -4074,7 +4318,7 @@ async function onChainLifecycleAction(button) {
     chainLifecycleById.set(chainId, {
       tone: "error",
       text: "Could not update",
-      detail: publicSystemError(error, "The network control could not be updated."),
+      detail: publicSystemError(error, "The chain control could not be updated."),
       control_available: current.control_available === true,
       busy: false,
     });
@@ -4101,7 +4345,7 @@ function chainLifecycleView(data) {
 function lifecycleLabel(state) {
   switch (readText(state)) {
     case "managed_local":
-      return "On this device";
+      return "On this Home";
     case "external_loopback":
       return "Local node";
     case "remote_backend":
@@ -4168,7 +4412,7 @@ function renderChainTable() {
   if (chainNetworks.length === 0) {
     const empty = document.createElement("div");
     empty.className = "network-row network-row-empty";
-    empty.textContent = "No networks available.";
+    empty.textContent = "No chains available.";
     chainTableNode.append(empty);
     return;
   }
@@ -4473,7 +4717,7 @@ async function onBackgroundChange() {
     backgroundChoice.checked = runtimeUpdate.background_checks.enabled === true;
     backgroundSaveState = stateAtSave;
     backgroundSaveError = error.status === 401 || error.status === 403
-      ? "Sign in as an admin of this Home, then open System again from Home."
+      ? publicSystemError(error, "Sign in as an admin of this Home, then open System again from Home.")
       : error.status === 409
         ? runtimeUpdate.background_checks.save_error
         : "Home could not confirm your change. Try again.";
@@ -4648,14 +4892,25 @@ function renderRuntimeUpdate(update) {
     showRuntimeUpdateStatus(runtimeUpdateFeedback);
   } else if (phase === "updated" && systemReloadedForUpdate() && readText(controller.new_version)) {
     showRuntimeUpdateStatus(`Updated to ${readText(controller.new_version)}. Reload Home to finish.`);
-  } else if (["updated", "restored", "failed"].includes(phase)) {
+  } else if (["restored", "failed"].includes(phase) && !runtimeUpdateOffersAnother()) {
     showRuntimeUpdateStatus(readText(controller.message) || "Check the update status again.");
   } else {
-    showRuntimeUpdateStatus(runtimeUpdate?.available === true
+    // After an update that worked, what Home finds when it looks again is news, and not how that update ended.
+    showRuntimeUpdateStatus(readText(runtimeUpdate?.message) || (runtimeUpdate?.available === true
       ? "An update is available. Home will restart after your approval."
-      : readText(runtimeUpdate?.message) || "Update checks are unavailable on this Home.");
+      : "Update checks are unavailable on this Home."));
   }
   scheduleRuntimeUpdateRefresh();
+}
+
+// Why an update did not work belongs to its own release: nothing has gone wrong with another one that is offered, also
+// one of the same version. It is over too when the owner has approved an update after that one.
+function runtimeUpdateOffersAnother() {
+  if (runtimeUpdate?.available !== true) return false;
+  const ended = runtimeUpdate.controller, approved = runtimeUpdate.last_approved, version = readText(ended?.new_version);
+  if (version && version !== readText(runtimeUpdate.new_version)) return true;
+  return Boolean(readText(ended?.id) && readText(approved?.id) && readText(approved.release_cid))
+    && (approved.id !== ended.id || approved.release_cid !== readText(runtimeUpdate.release_cid));
 }
 
 function runtimeUpdateProgressPhase() {
@@ -4848,10 +5103,10 @@ async function onRuntimeUpdateApply() {
     if (!pending.stepUpToken || (error.status >= 400 && error.status < 500)) {
       runtimeUpdatePending = null;
       feedback = !pending.stepUpToken && (error.name === "NotAllowedError"
-        || /cancelled|canceled|timed out or was not allowed/i.test(readText(error.message)))
+        || /cancelled|canceled|did not confirm|timed out or was not allowed/i.test(readText(error.message)))
         ? "You cancelled the update. Home is unchanged."
         : error.status === 424
-          ? "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again."
+          ? "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again."
         : error.status === 423
           ? "Another update was started on this Home. Wait for it to finish, then check the update again."
         : error.status === 412
@@ -4860,7 +5115,9 @@ async function onRuntimeUpdateApply() {
           ? "This approval is no longer valid. Check for the update again and approve it once more."
         : error.status === 401 || error.status === 403
           ? "Sign in as an admin of this Home to start the update."
-          : "The update could not start: the release was refused or verification failed. Select Update again.";
+        : error.status === 422
+          ? "The update could not start: the release was refused or verification failed. Select Update again."
+          : "Home could not start the update. Your current version is unchanged. Check that the computer that runs Home has free disk space, then select Update again. Home's log has the reason.";
       runtimeUpdateFeedback = feedback;
     } else {
       feedback = runtimeUpdateProgressPhase() === "restarting"
@@ -4965,8 +5222,22 @@ function readText(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+/**
+ * Home's own sentence without the number in front of it. A code, a page or a
+ * helper's bare words are no sentence for a person, so they stay as they are.
+ */
+function homeSentence(message) {
+  const answer = (message.match(/^request failed: \d{3} ([^]+)$/) || [])[1] || "";
+  const whole = /^[A-Z][^{}<>]*[.!?]$/.test(answer);
+  return whole && !/\b(?:internet|networks?|carrier|DID|RPC)\b/i.test(answer) ? answer : message;
+}
+
 function publicSystemError(value, fallback) {
-  const message = readText(value && value.message ? value.message : value);
+  const answer = readText(value && value.message ? value.message : value);
+  // Home says this to an owner who signed in with a wallet.
+  const signIn = "Sign in with your passkey to do this.";
+  if (answer.includes(signIn)) return signIn;
+  const message = homeSentence(answer);
   const named = recoveryRefusal(message);
   if (named && (named !== message || recoveryRefusal(`request failed: 409 ${message}`) === message)) {
     return named;
@@ -4989,8 +5260,8 @@ const HOSTED_KEY_CHECK_OUTCOMES = [
   [/Hosted access was denied or ended\./, "This connection was denied or ended. Review Inbox."],
   [/Hosted HTTPS was ended on this Home\./, "Hosted access was ended. Check the key again to ask in Inbox."],
   [/Runtime blocked this hosted route\./, "This Home blocked the route to the host."],
-  [/Hosted HTTPS could not reach the host\./, "Could not reach the host. Check the network and try again."],
-  [/Hosted external HTTPS is paused/, "External HTTPS is paused on this Home."],
+  [/Hosted HTTPS could not reach the host\./, "Could not reach the host. Check this computer's connection and try again."],
+  [/Hosted external HTTPS is paused/, "Online AI models do not work on this Home yet."],
   [/^request failed: 400 invalid (OpenRouter|Venice) key$/i, HOSTED_KEY_REJECTED],
   [/^request failed: 500 (OpenRouter|Venice) validation unavailable$/i, "The provider sent an unexpected response. Try again later."],
   [/^request failed: 403 (admin passkey required|proof-bound passkey session required|.*fresh passkey|.*passkey step-up)/i, "Sign in with an admin passkey to check keys."],

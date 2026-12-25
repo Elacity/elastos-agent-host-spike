@@ -123,6 +123,7 @@ try {
         else if (url.pathname === "/api/apps/system/ai-provider") body = {can_change:true,connections:[]};
         else if (url.pathname === "/api/apps/system/agents") body = {agents:[]};
         else if (url.pathname === "/api/apps/system/agents/apps") body = {apps:[]};
+        else if (url.pathname === "/api/apps/system/app-rights") body = {apps:[]};
         else if (url.pathname === "/api/apps/system/connection") body = {supported:true, in_use:null, chosen:null, restart_needed:false, problem:null, modules:[]};
         else if (url.pathname === "/api/apps/browser/internet") body = {status:'off'};
         // An unconfigured Home: gateway_home_system.rs system_community_membership_summary
@@ -172,7 +173,9 @@ try {
         if (error) return { ok:false };
         const status = document.querySelector('[data-field="recovery-status"]');
         const button = document.querySelector('#recovery-download');
-        return status?.dataset.tone === 'success' && button && !button.disabled ? {ok:true} : false;
+        // Verified, or a kit went to the browser and System asks if the file is there.
+        const asks = document.querySelector('#recovery-saving')?.hidden === false;
+        return (status?.dataset.tone === 'success' || asks) && button && !button.disabled ? {ok:true} : false;
       });
       assert.equal((await bootstrap.jsonValue()).ok, true, 'System bootstrap must render verified recovery state without a handled error');
       assert.deepEqual(errors, [], "real Home/System bootstrap has no script error");
@@ -246,6 +249,7 @@ try {
     const system = await f.currentSystem();
     await system.evaluate(() => { window.fixtureDocumentMarker = 'original-document'; });
     assert.equal(f.exports(), 1);
+    assert.equal(await system.locator('#recovery-saving').isVisible(), true, 'a file that the browser got is not saved yet');
     await f.page.evaluate(() => cancelFixturePasskey());
     assert.equal(await save(), false);
     assert.equal(f.exports(), 1);

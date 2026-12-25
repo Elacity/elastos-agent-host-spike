@@ -191,10 +191,7 @@ async fn browser_wallet_read_inner(
                         "eth_call requires a to address".to_string(),
                     )
                 })?;
-            let data = call
-                .get("data")
-                .and_then(|value| value.as_str())
-                .unwrap_or("0x");
+            let (_, data) = site_transaction_fields(call, &input.chain_namespace)?;
             if data.len() > 256 * 1024 {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -267,14 +264,7 @@ async fn browser_wallet_read_inner(
                         "eth_estimateGas requires a to address".to_string(),
                     )
                 })?;
-            let value = tx
-                .get("value")
-                .and_then(|value| value.as_str())
-                .unwrap_or("0x0");
-            let data = tx
-                .get("data")
-                .and_then(|value| value.as_str())
-                .unwrap_or("0x");
+            let (value, data) = site_transaction_fields(tx, &input.chain_namespace)?;
             if data.len() > 256 * 1024 {
                 return Err((
                     StatusCode::BAD_REQUEST,

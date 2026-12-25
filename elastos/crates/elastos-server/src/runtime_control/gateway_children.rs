@@ -2,6 +2,7 @@
 use super::*;
 use crate::update_controller::child as process_ownership;
 use anyhow::Context;
+use elastos_common::process_identity::same_kernel_birth_format;
 use std::process::{Child, Command};
 
 const OWNER_ENV: &str = "ELASTOS_MANAGED_GATEWAY_OWNER";
@@ -45,7 +46,7 @@ impl Owner {
         anyhow::ensure!(
             coords.is_gateway_runtime()
                 && !update_generation.is_empty()
-                && (expected || process_ended(&coords)?),
+                && (expected || process_ended(coords.pid, &coords.process_start)?),
             "gateway owner generation mismatch"
         );
         Ok(Some(Self {
@@ -64,6 +65,13 @@ impl Owner {
                     ) == self.generation
             },
         ) && pid_is_alive(self.pid)
+    }
+
+    fn end(&self) -> Option<elastos_runtime::provider::ProcessEnd> {
+        let pid = libc::pid_t::try_from(self.pid).ok()?;
+        elastos_runtime::provider::ProcessEnd::of(pid)
+            .ok()
+            .flatten()
     }
 
     /// Another process, named by update generation and kernel start together.
@@ -131,12 +139,12 @@ fn in_real_folder(file: &Path) -> PathBuf {
     }
 }
 
-/// Whether the process that wrote `coords` is gone. A process with that number
-/// and no recorded start may still be it.
-fn process_ended(coords: &RuntimeCoords) -> anyhow::Result<bool> {
-    Ok(match process_ownership::process_identity(coords.pid)? {
+/// Whether the process that wrote its number and start into a file is gone. A
+/// process with that number and no recorded start may still be it.
+pub(super) fn process_ended(pid: u32, recorded: &str) -> anyhow::Result<bool> {
+    Ok(match process_ownership::process_identity(pid)? {
         None => true,
-        Some(start) => !coords.process_start.is_empty() && start != coords.process_start,
+        Some(start) => !recorded.is_empty() && start != recorded,
     })
 }
 
@@ -247,24 +255,72 @@ impl Drop for StartingChild {
     }
 }
 
+/// Ends the Runtime `pid` with its group if this very process started it, and
+/// waits until it is gone. It may close in order first: `serve` ends itself by
+/// force after 15 seconds.
+pub(super) async fn end_own_child(pid: u32) -> anyhow::Result<()> {
+    let Some(process_start) = process_start(pid) else {
+        return Ok(());
+    };
+    let record = Record {
+        pid,
+        process_start,
+        coords_path: PathBuf::new(),
+    };
+    if !direct_child_anchor(&record)? {
+        return Ok(());
+    }
+    eprintln!("Closing Home...");
+    checked_signal(&record, libc::SIGTERM)?;
+    let mut entry = Pending {
+        path: PathBuf::new(),
+        record,
+        anchored: true,
+        killed: false,
+    };
+    let force = tokio::time::Instant::now() + Duration::from_secs(17);
+    loop {
+        let now = tokio::time::Instant::now();
+        if settle_record(&mut entry, now >= force)?.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            now < force + Duration::from_secs(2),
+            "Home's program for this terminal did not stop (process {pid})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Covers abrupt gateway loss and children started by a gateway-owned Terminal.
 pub fn watch_gateway_owner() -> anyhow::Result<()> {
     let Ok(value) = std::env::var(OWNER_ENV) else {
         return Ok(());
     };
     let owner: Owner = serde_json::from_str(&value)?;
-    std::thread::spawn(move || loop {
-        if !owner.active() {
-            // Reuse main's bounded process-group shutdown, including providers.
-            unsafe {
-                libc::kill(std::process::id() as i32, libc::SIGTERM);
+    std::thread::spawn(move || {
+        // Taken before the first check, which proves that the number is the owner's.
+        let mut end = owner.end();
+        while owner.active() {
+            match end.as_ref().map(|end| end.wait(OWNER_CHECK)) {
+                Some(Ok(true)) => break,
+                Some(Ok(false)) => {}
+                // Without the event, look as often as it takes to miss nothing.
+                Some(Err(_)) => end = None,
+                None => std::thread::sleep(OWNER_LOOK),
             }
-            break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // Reuse main's bounded process-group shutdown, including providers.
+        unsafe {
+            libc::kill(std::process::id() as i32, libc::SIGTERM);
+        }
     });
     Ok(())
 }
+
+/// The owner's end is an event. Its record is read again this often as well.
+const OWNER_CHECK: Duration = Duration::from_secs(1);
+const OWNER_LOOK: Duration = Duration::from_millis(100);
 
 pub(crate) async fn shutdown(owner: Option<Owner>) -> anyhow::Result<()> {
     shutdown_with_limits(owner, Duration::from_secs(3), Duration::from_secs(10)).await
@@ -733,24 +789,6 @@ enum StaleReason {
     PidReused,
 }
 
-fn same_kernel_birth_format(current: &str, recorded: &str) -> bool {
-    fn format(birth: &str) -> Option<u8> {
-        let fields: Vec<_> = birth.split(':').collect();
-        let numeric = |value: &str| {
-            !value.is_empty()
-                && value.bytes().all(|byte| byte.is_ascii_digit())
-                && value.parse::<u64>().is_ok()
-        };
-        match fields.as_slice() {
-            ["linux", ticks] if numeric(ticks) => Some(1),
-            ["linux", boot, ticks] if !boot.is_empty() && numeric(ticks) => Some(2),
-            ["macos", seconds, micros] if numeric(seconds) && numeric(micros) => Some(3),
-            _ => None,
-        }
-    }
-    format(current).is_some_and(|current| Some(current) == format(recorded))
-}
-
 fn classify_stale_record(
     record: &Record,
     identity: &impl Fn(u32) -> std::io::Result<Option<String>>,
@@ -821,6 +859,33 @@ fn retire_record(data_dir: &Path, entry: Pending, reason: StaleReason) -> anyhow
             &process_ownership::group_descendants,
         )? == Some(reason))
     })
+}
+
+/// Removes the records that a copied or moved Home brought along from its old
+/// place. The Home there may still run, so none of their processes is looked up
+/// or ended. A record that names this folder or cannot be read stays for the
+/// check below.
+pub(crate) fn drop_records_from_elsewhere(data_dir: &Path) -> anyhow::Result<()> {
+    let data_dir = real_folder(data_dir);
+    let is_folder = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let root = data_dir.join("gateway-owned-runtimes");
+    if !is_folder(&root) {
+        return Ok(());
+    }
+    for generation in std::fs::read_dir(root)?.take(4096) {
+        let generation = generation?.path();
+        if !is_folder(&generation) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&generation)?.take(4096) {
+            let path = entry?.path();
+            if read_record(&path).is_ok_and(|record| !record.coords_path.starts_with(&data_dir)) {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        std::fs::File::open(&generation)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn refuse_unreconciled_groups(data_dir: &Path) -> anyhow::Result<()> {
@@ -915,23 +980,16 @@ fn refuse_unreconciled_groups_with_probe(
 #[cfg(test)]
 pub(crate) async fn test_child(owner: &Owner, coords_path: &Path) -> (StartingChild, u32) {
     use std::os::unix::process::CommandExt;
-    let helper_file = coords_path.with_extension("helper");
-    let _ = std::fs::remove_file(&helper_file);
+    // It names its helper last, when it can also be ended by TERM.
     let child = Command::new("sh")
-        .args(["-c", "sleep 60 & helper=$!; echo $helper > \"$1\"; trap 'kill $helper 2>/dev/null; wait $helper 2>/dev/null; exit 0' TERM; wait $helper", "test"])
-        .arg(&helper_file).process_group(0).spawn().unwrap();
-    let guard = StartingChild::new(child, Some(owner), coords_path).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(pid) = std::fs::read_to_string(&helper_file)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
-            return (guard, pid);
-        }
-        assert!(std::time::Instant::now() < deadline, "helper did not start");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        .args(["-c", "sleep 60 >/dev/null & helper=$!; trap 'kill $helper 2>/dev/null; wait $helper 2>/dev/null; exit 0' TERM; echo $helper; wait $helper"])
+        .stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut guard = StartingChild::new(child, Some(owner), coords_path).unwrap();
+    let mut said = std::io::BufReader::new(guard.child.stdout.take().unwrap());
+    let mut helper = String::new();
+    std::io::BufRead::read_line(&mut said, &mut helper).unwrap();
+    let helper = helper.trim().parse().expect("the helper started");
+    (guard, helper)
 }
 
 #[cfg(test)]
@@ -976,6 +1034,30 @@ mod tests {
     }
 
     impl CleanupClock {
+        /// A drop gives a group that it has killed 200 ms to go. This clock
+        /// stands still until it has gone, however busy the machine is.
+        fn once_ended(leader: u32) -> Self {
+            let ended = move || {
+                // Its programs would end by themselves only after 60 seconds.
+                let began = std::time::Instant::now();
+                while !process_ownership::group_descendants(leader)
+                    .is_ok_and(|left| left.is_empty())
+                    || process_ownership::observe_exit(leader).unwrap().is_none()
+                {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(50),
+                        "the group was not killed"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            Self {
+                now: std::time::Instant::now(),
+                ticks: Arc::default(),
+                first_wait: Some(Box::new(ended)),
+            }
+        }
+
         pub(super) fn advance(&mut self, step: Duration) {
             assert_eq!(step, Duration::from_millis(5));
             assert!(self.ticks.fetch_add(1, Ordering::Relaxed) < 40);
@@ -1073,13 +1155,17 @@ mod tests {
             std::fs::write(&home, b"coordinates").unwrap();
             let stop = stop_if_recorded_earlier(data, &coords, &home);
             let reap = async {
-                // A test is the parent here, so it collects its child.
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+                // A test is the parent here, so it collects its child, for as
+                // long as the stop takes.
+                loop {
+                    child.try_wait().unwrap();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            tokio::join!(stop, reap);
+            tokio::select! {
+                () = stop => {}
+                () = reap => {}
+            }
             assert_eq!(child.try_wait().unwrap().is_some(), ends);
             assert_eq!(home.exists(), !ends);
         }
@@ -1427,12 +1513,19 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
             let child = Command::new("sleep").arg("60").process_group(0).spawn();
+            let child = child.unwrap();
+            let pid = child.id();
             let coords = temp.path().join("child-coords.json");
-            let done = stop_after(steps, || {
-                StartingChild::new(child.unwrap(), Some(&owner), &coords)
-            });
-            // Dropped without `ready`, the child ends and is waited for.
+            let mut done = stop_after(steps, || StartingChild::new(child, Some(&owner), &coords));
+            // Dropped without `ready`, the child ends and is waited for. On a
+            // busy machine that can take longer than the drop itself waits.
+            if let Some(Ok(started)) = &mut done {
+                started.cleanup_clock = Some(CleanupClock::once_ended(pid));
+            }
             drop(done);
+            // SAFETY: the child of this test; no status is asked for. An error
+            // says that the drop has collected it already.
+            unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), 0) };
             let left = std::fs::read_dir(owner.directory()).unwrap().count();
             refuse_unreconciled_groups(temp.path()).unwrap();
             if left == 0 {
@@ -2401,8 +2494,9 @@ mod tests {
         let _published = publish_gateway_runtime_coords(temp.path(), coords).unwrap();
         let owner = Owner::read(temp.path()).unwrap();
         let path = temp.path().join("child.json");
-        let (guard, helper) = test_child(&owner, &path).await;
+        let (mut guard, helper) = test_child(&owner, &path).await;
         let pid = guard.child.id();
+        guard.cleanup_clock = Some(CleanupClock::once_ended(pid));
         let mut other = owner.clone();
         other.generation = "another-generation".into();
         shutdown(Some(other)).await.unwrap();

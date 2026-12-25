@@ -1,7 +1,7 @@
 //! Share catalog types, provenance attestation, and channel head signing.
 
 use crate::crypto::{decode_did_key, encode_did_key};
-use crate::ipfs::collect_files_for_ipfs;
+use crate::ipfs::{collect_files_for_ipfs, read_collected_file, read_named_file};
 use crate::sources::default_data_dir;
 use anyhow::Context as _;
 use ed25519_dalek::Signer;
@@ -100,6 +100,12 @@ pub fn derive_share_id(path: &std::path::Path, explicit: Option<&str>) -> anyhow
         return Ok(trimmed.to_string());
     }
 
+    // `.` and `..` do not say the name of their folder.
+    let folder = match path.file_name() {
+        None => path.canonicalize().ok(),
+        Some(_) => None,
+    };
+    let path = folder.as_deref().unwrap_or(path);
     let name = if path.is_dir() {
         path.file_name()
     } else {
@@ -113,21 +119,17 @@ pub fn derive_share_id(path: &std::path::Path, explicit: Option<&str>) -> anyhow
     Ok(name.to_string())
 }
 
-fn copy_markdown_file(
-    src_root: &std::path::Path,
-    src_path: &std::path::Path,
+fn write_markdown_file(
+    rel: &std::path::Path,
+    bytes: &[u8],
     bundle_dir: &std::path::Path,
 ) -> anyhow::Result<String> {
-    let rel = src_path
-        .strip_prefix(src_root)
-        .unwrap_or(src_path)
-        .to_path_buf();
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let dest = bundle_dir.join(&rel);
+    let dest = bundle_dir.join(rel);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::copy(src_path, dest)?;
+    std::fs::write(dest, bytes)?;
     Ok(rel_str)
 }
 
@@ -480,20 +482,16 @@ fn copy_share_markdown(
                 input_path.display()
             );
         }
-        markdown_paths.push(copy_markdown_file(
-            input_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-            input_path,
-            bundle_dir,
-        )?);
+        let name = std::path::Path::new(input_path.file_name().context("no file name")?);
+        let bytes = read_named_file(input_path)?;
+        markdown_paths.push(write_markdown_file(name, &bytes, bundle_dir)?);
     } else {
         let mut files = Vec::new();
         collect_files_for_ipfs(input_path, input_path, &mut files)?;
         for rel in files {
             if markdown_extension(&rel) {
-                let src = input_path.join(&rel);
-                markdown_paths.push(copy_markdown_file(input_path, &src, bundle_dir)?);
+                let bytes = read_collected_file(input_path, &rel)?;
+                markdown_paths.push(write_markdown_file(&rel, &bytes, bundle_dir)?);
             }
         }
     }
@@ -631,6 +629,38 @@ pub fn load_share_catalog() -> anyhow::Result<ShareCatalog> {
         catalog.schema = "elastos.share.catalog/v1".to_string();
     }
     Ok(catalog)
+}
+
+/// Held from the moment a command reads the list of shares to change it until
+/// it has written it, so that every change is made to the newest list.
+pub struct ShareCatalogLock {
+    _file: std::fs::File,
+}
+
+/// Waits while another command changes the list of shares.
+pub async fn lock_share_catalog() -> anyhow::Result<ShareCatalogLock> {
+    let path = share_catalog_path().with_extension("lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ShareCatalogLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if !told {
+            eprintln!("Another command is changing your shares. This one goes on after it.");
+            told = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 pub fn save_share_catalog(catalog: &ShareCatalog) -> anyhow::Result<()> {
@@ -1203,6 +1233,64 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "{err}");
     }
 
+    /// A shared folder holding a link to an outside file or folder, or a
+    /// shared path that is itself a link, is refused; nothing from outside
+    /// is copied into the bundle.
+    #[cfg(unix)]
+    #[test]
+    fn share_bundle_refuses_links_in_the_shared_input() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other.md"), "outside").unwrap();
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        std::fs::write(outside.path().join("dir/inner.md"), "outside").unwrap();
+
+        for (target, link) in [("other.md", "linked.md"), ("dir", "linked")] {
+            let input = share_input();
+            std::os::unix::fs::symlink(outside.path().join(target), input.path().join(link))
+                .unwrap();
+            let err = build_share_bundle(input.path(), "n", 1, None, None).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+
+            // No link: the same folder shares its own note.
+            std::fs::remove_file(input.path().join(link)).unwrap();
+            let (bundle, _meta) = build_share_bundle(input.path(), "n", 1, None, None).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(bundle.path().join("note.md")).unwrap(),
+                "# Note\n"
+            );
+            assert!(!bundle.path().join("linked.md").exists());
+            assert!(!bundle.path().join("other.md").exists());
+        }
+
+        // A shared folder that is itself a link, spelled with and without
+        // a separator after its name.
+        let holder = tempfile::tempdir().unwrap();
+        let folder_link = holder.path().join("notes");
+        std::os::unix::fs::symlink(outside.path(), &folder_link).unwrap();
+        for spelled in [
+            folder_link.clone(),
+            std::path::PathBuf::from(format!("{}/", folder_link.display())),
+        ] {
+            let err = build_share_bundle(&spelled, "n", 1, None, None).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "{}: {err}",
+                spelled.display()
+            );
+        }
+        // No link: a real folder spelled with the separator still shares.
+        let real = share_input();
+        let spelled = std::path::PathBuf::from(format!("{}/", real.path().display()));
+        build_share_bundle(&spelled, "n", 1, None, None).unwrap();
+
+        // A single shared file that is a link.
+        let input = tempfile::tempdir().unwrap();
+        let single = input.path().join("single.md");
+        std::os::unix::fs::symlink(outside.path().join("other.md"), &single).unwrap();
+        let err = build_share_bundle(&single, "n", 1, None, None).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
     #[test]
     fn share_bundle_refuses_directory_swapped_for_symlink_after_listing() {
         let outside = tempfile::tempdir().unwrap();
@@ -1370,6 +1458,50 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_is_too_long_names_the_file_and_the_limit() {
+        use elastos_common::document_model::{MAX_BLOCKS, MAX_LIST_ITEMS};
+        let docs = tempfile::tempdir().unwrap();
+        let refusal = |path: &std::path::Path| {
+            build_share_bundle(path, "docs", 1, None, None)
+                .unwrap_err()
+                .to_string()
+        };
+
+        // Three ordinary files that are too long only together.
+        for name in ["a.md", "b.md", "c.md"] {
+            std::fs::write(docs.path().join(name), "x\n\n".repeat(200)).unwrap();
+        }
+        let err = refusal(docs.path());
+        for expected in [
+            "too long",
+            "\"c.md\"",
+            "one by one",
+            &MAX_BLOCKS.to_string(),
+        ] {
+            assert!(err.contains(expected), "missing {expected}: {err}");
+        }
+        assert!(!err.contains("a.md") && !err.contains("b.md"), "{err}");
+        // What the refusal advises works.
+        for name in ["a.md", "b.md", "c.md"] {
+            build_share_bundle(&docs.path().join(name), "docs", 1, None, None).unwrap();
+        }
+
+        // One file that is too long by itself, in the folder and alone.
+        let blocks = "x\n\n".repeat(MAX_BLOCKS + 1);
+        let entries = "- x\n".repeat(MAX_LIST_ITEMS + 1);
+        for (body, limit) in [(blocks, MAX_BLOCKS), (entries, MAX_LIST_ITEMS)] {
+            std::fs::write(docs.path().join("b.md"), body).unwrap();
+            for path in [docs.path().to_path_buf(), docs.path().join("b.md")] {
+                let err = refusal(&path);
+                for expected in ["\"b.md\" is too long", &limit.to_string()] {
+                    assert!(err.contains(expected), "missing {expected}: {err}");
+                }
+                assert!(!err.contains("one by one"), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn viewer_entrypoint_refuses_wasm_and_dotfile_html_by_name() {
         for entrypoint in [
             "documents.component.wasm",
@@ -1525,6 +1657,16 @@ mod tests {
             derive_share_id(std::path::Path::new("docs"), Some("manual-channel")).unwrap(),
             "manual-channel"
         );
+        // A person inside the folder shares it as `.`, which has no name itself.
+        let temp = tempfile::tempdir().unwrap();
+        let inside = temp.path().join("my-docs/pages");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(
+            derive_share_id(&inside.join(".."), None).unwrap(),
+            "my-docs"
+        );
+        assert!(derive_share_id(std::path::Path::new("."), None).is_ok());
+        assert!(derive_share_id(std::path::Path::new("/"), None).is_err());
     }
 
     #[test]

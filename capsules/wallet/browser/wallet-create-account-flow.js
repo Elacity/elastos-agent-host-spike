@@ -1,12 +1,14 @@
+import { BITCOIN_STAYS, EVM_COINS } from "./wallet-format.js?v=wallet-20261225a";
+
 export function createWalletCreateAccountFlow({
   MANAGED_CHAIN_NAMESPACES,
   buildViewAccounts,
   closeModal,
   currentSheet = () => ({ live: () => true }),
   fetchJson,
+  flowHost,
   flowRow,
   modalButton,
-  modalNode,
   nextAccountName,
   notifyHomeSummaryChanged,
   openFlowModal,
@@ -35,7 +37,7 @@ export function createWalletCreateAccountFlow({
       rows.push(
         flowRow(
           "EVM",
-          "One address for Elastos Smart Chain, Base and other EVM chains. Your passkey controls it.",
+          "One address for Elastos Smart Chain and Base. Your passkey controls it.",
           () => openCreateAccountTypeForm("evm"),
         ),
       );
@@ -44,7 +46,7 @@ export function createWalletCreateAccountFlow({
       rows.push(
         flowRow(
           "Bitcoin",
-          "Native Bitcoin address controlled by this passkey.",
+          `Native Bitcoin address controlled by this passkey. ${BITCOIN_STAYS}`,
           () => openCreateAccountTypeForm("bitcoin"),
         ),
       );
@@ -73,8 +75,8 @@ export function createWalletCreateAccountFlow({
     openFlowModal(
       "Create address",
       accountType === "bitcoin"
-        ? "Create a native Bitcoin address."
-        : "Create an address for Elastos Smart Chain, Base and other EVM chains.",
+        ? `Create a native Bitcoin address. ${BITCOIN_STAYS}`
+        : `Create an EVM address. ${EVM_COINS}`,
       [form],
       [
         modalButton("Back", openCreateAccountFlow, true),
@@ -87,7 +89,7 @@ export function createWalletCreateAccountFlow({
   function askForNewRecoveryKit(holds) {
     openFlowModal(
       "Save a new Recovery Kit",
-      `A Recovery Kit you saved before ${holds} this address. Without a new kit, you can lose the address and its money if this computer breaks. Open System and download the kit now.`,
+      `A Recovery Kit you saved before ${holds} this address. Without a new kit, you can lose the address and its money if the computer that runs Home breaks. Open System and download the kit now.`,
       [],
       [modalButton("Done", closeModal)],
     );
@@ -112,9 +114,10 @@ export function createWalletCreateAccountFlow({
       showStatus("This address type is not available yet.", "error");
       return;
     }
-    const submit = modalNode.querySelector(
+    const submit = flowHost().querySelector(
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
+    if (submit?.disabled) return; // Enter in the form while Home still answers.
     setBusy(submit, true);
     try {
       for (const [index, chainNamespace] of targetNamespaces.entries()) {
@@ -190,9 +193,10 @@ export function createWalletCreateAccountFlow({
       showStatus("This is not a valid Wallet recovery key.", "error");
       return;
     }
-    const submit = modalNode.querySelector(
+    const submit = flowHost().querySelector(
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
+    if (submit?.disabled) return; // Enter in the form while Home still answers.
     setBusy(submit, true);
     const sheet = currentSheet();
     try {

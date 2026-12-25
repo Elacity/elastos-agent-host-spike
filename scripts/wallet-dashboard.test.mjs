@@ -88,7 +88,7 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
-  test(`restored Wallet requests market prices only when shown in ${engine}`, windowTestOptions(engine,30000), async()=>{
+  test(`restored Wallet reads market prices and leaves Inbox alone in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390,{empty:true});
     try {
       const reads=f.requests;
@@ -97,7 +97,8 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-connect-cta').click();
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body).length,0);
-      assert(reads.some(url=>url.pathname==='/api/wallet/prices' && url.searchParams.get('request_access')==='true'),'visible Wallet requests market-price approval as in rc.1');
+      assert(reads.some(url=>url.pathname==='/api/wallet/prices'),'visible Wallet reads market prices');
+      assert(!reads.some(url=>url.searchParams.has('request_access')),'Wallet asks for prices on its own page, never through Inbox');
       f.fixture.state.internetStatus='required'; f.fixture.state.wcConnected=false;
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').click();
       const connector=f.page.frameLocator('iframe[data-target=wallet-walletconnect]');
@@ -110,17 +111,41 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
-  test(`preloaded Wallet waits for its visible rail before requesting prices in ${engine}`, windowTestOptions(engine,30000), async()=>{
+  test(`an empty Wallet asks its owner for nothing, hidden or shown, in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390,{empty:true,preload:true});
     try {
-      const hiddenRefresh=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices' && !new URL(response.url()).searchParams.has('request_access'));
+      const quiet=async when=>{
+        await f.wallet.locator('#wallet-web-access').waitFor({state:'hidden'});
+        assert.equal(f.requests.filter(url=>url.pathname==='/api/apps/wallet/web-access').length,0,when+' Wallet without an address has no question');
+      };
       await f.refresh();
-      await hiddenRefresh;
-      assert.equal(f.requests.filter(url=>url.searchParams.get('request_access')==='true').length,0,'preload and hidden refresh keep price approval quiet');
-      const shownRead=f.page.waitForResponse(response=>new URL(response.url()).searchParams.get('request_access')==='true');
+      await quiet('a hidden');
+      const shown=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices');
+      await f.wallet.locator('body').evaluate(()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'null',data:{type:'elastos:wallet-refresh'}})));
+      await shown;
+      await quiet('a shown');
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`preloaded Wallet checks no balance and no price before its rail is visible in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390,{preload:true});
+    try {
+      const checks=()=>f.requests.filter(url=>['/api/provider/chain/balance','/api/wallet/prices','/api/apps/wallet/web-access'].includes(url.pathname));
+      // The unseen Wallet reads its accounts again. In that read's own turn it
+      // would start the checks, so the next read comes after them.
+      for (const name of ['One more','And another']) {
+        f.fixture.state.connected.push({...f.fixture.state.connected[1],account_id:name,address:'0x'+String(f.fixture.state.connected.length).repeat(40)});
+        await f.refresh();
+        await f.wallet.locator('#wallet-account-state').filter({hasText:`${f.fixture.state.connected.length} addresses`}).waitFor({state:'attached'});
+      }
+      assert.deepEqual(checks().map(url=>url.pathname),[],'nothing about the addresses leaves before the person opens Wallet');
+      const shownPrices=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices');
+      const shownBalance=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/provider/chain/balance');
       // The real Home GUI is sandboxed. Its refresh arrives from a null origin.
       await f.wallet.locator('body').evaluate(()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'null',data:{type:'elastos:wallet-refresh'}})));
-      await shownRead;
+      await Promise.all([shownPrices,shownBalance]);
+      await f.wallet.locator('.wallet-chip').filter({hasText:/125 ELA$/}).first().waitFor({state:'attached'});
+      assert(checks().some(url=>url.pathname==='/api/wallet/prices'),'a Wallet that is seen reads prices');
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });

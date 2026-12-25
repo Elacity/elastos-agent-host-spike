@@ -21,10 +21,12 @@ import {
   ICON_DRAG_THRESHOLD,
   shellState,
   allVisibleTargets,
+  opensOnlyWithFile,
+  startableTargets,
   targetById,
   targetTitle,
   desktopLabelForTarget,
-  desktopPositionForTarget,
+  desktopIconPositions,
   setDesktopPosition,
   setDesktopIconsVisible,
   isTargetOnDesktop,
@@ -39,9 +41,11 @@ import {
   snapDesktopPosition,
   saveShellLayoutState,
   mountGlyph,
+  choosesWord,
   clamp,
   pointInRect,
   CONTEXT_MENU_IGNORE_OUTSIDE_MS,
+  desktopIsBeingRead,
   desktopObjects,
   desktopObjectEntryId,
   desktopObjectByEntryId,
@@ -60,6 +64,7 @@ import {
   browserWindowDisplayTitle,
   supportsMenuNewWindow,
   activeBrowserTargetId,
+  assistantLaunchErrorText,
   openTarget,
   launchHomeTarget,
   iframeSandboxForLaunch,
@@ -68,7 +73,7 @@ import {
   showAllTargetWindows,
   hideAllTargetWindows,
   closeAllTargetWindows,
-  focusWindow,
+  activateWindow,
 } from "./shell-windows.js?v=home-20261101d";
 import { playUiSound } from "./shell-sounds.js?v=home-20261101d";
 import {
@@ -86,6 +91,7 @@ import {
   prepareSurfaceOpen,
 } from "./shell-motion.js?v=home-20261101d";
 import { inboxRailAvailable, showInboxRail } from "./shell-inbox-rail.js?v=home-20261101d";
+import { askInNotice } from "./shell-window-question.js?v=home-20261101d";
 import { closeExpose, isExposeOpen } from "./shell-expose.js?v=home-20261101d";
 import { syncPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
@@ -121,12 +127,16 @@ let desktopHintDismissedThisSession = false;
 
 export function renderDesktop(summary) {
   desktopShortcuts.replaceChildren();
-  for (const [index, app] of allVisibleTargets(summary).entries()) {
-    if (!isTargetOnDesktop(app.target)) {
-      continue;
-    }
+  const apps = allVisibleTargets(summary).filter((app) => isTargetOnDesktop(app.target));
+  // Trash lives in the dock only (macOS position); one affordance.
+  const objects = desktopObjects(summary).filter((object) => !isTrashDesktopObject(object));
+  const positions = desktopIconPositions([
+    ...apps.map((app) => app.target),
+    ...objects.map(desktopObjectEntryId),
+  ]);
+  for (const app of apps) {
     const button = shortcutTemplate.content.firstElementChild.cloneNode(true);
-    const position = desktopPositionForTarget(app.target, index);
+    const position = positions.get(app.target);
     const label = desktopLabelForTarget(summary, app.target);
     button.dataset.target = app.target;
     button.dataset.desktopEntryId = app.target;
@@ -141,15 +151,10 @@ export function renderDesktop(summary) {
     attachTargetIconInteractions(button, app.target, "desktop");
     desktopShortcuts.appendChild(button);
   }
-  const desktopObjectOffset = allVisibleTargets(summary).length;
-  for (const [index, object] of desktopObjects(summary).entries()) {
-    if (isTrashDesktopObject(object)) {
-      // Trash lives in the dock only (macOS position); one affordance.
-      continue;
-    }
+  for (const object of objects) {
     const entryId = desktopObjectEntryId(object);
     const button = shortcutTemplate.content.firstElementChild.cloneNode(true);
-    const position = desktopPositionForTarget(entryId, desktopObjectOffset + index);
+    const position = positions.get(entryId);
     const label = object.name;
     button.dataset.desktopEntryId = entryId;
     button.dataset.objectUri = object.uri;
@@ -163,6 +168,12 @@ export function renderDesktop(summary) {
     button.querySelector(".desktop-shortcut-title").textContent = label;
     attachDesktopObjectInteractions(button, entryId);
     desktopShortcuts.appendChild(button);
+  }
+  if (desktopIsBeingRead(summary)) {
+    const note = document.createElement("p");
+    note.className = "desktop-being-read";
+    note.textContent = "Reading the files on your Desktop…";
+    desktopShortcuts.appendChild(note);
   }
   syncDesktopIconsVisibility();
   updateDesktopSelectionState();
@@ -185,7 +196,7 @@ function renderPhoneHome(summary) {
     return;
   }
   const pages = fitPhoneHomePages(
-    phoneHomePages(allVisibleTargets(summary), phoneDockIds(summary), shellState.shellLayoutState.homePages),
+    phoneHomePages(startableTargets(summary), phoneDockIds(summary), shellState.shellLayoutState.homePages),
     phoneHomePerPage(),
   );
   phoneHomePageIds = pages.map((page) => page.map((app) => app.target));
@@ -221,7 +232,7 @@ function openPhoneHomeAgent() {
 }
 
 function phoneDockIds(summary) {
-  return phoneDockTargetIds(allVisibleTargets(summary), shelfPins(summary), shellState.shellLayoutState.homeDock);
+  return phoneDockTargetIds(startableTargets(summary), shelfPins(summary), shellState.shellLayoutState.homeDock);
 }
 
 function phoneDockHasRoom() {
@@ -636,6 +647,22 @@ function glideDockSlots(slotsBefore) {
   }
 }
 
+/* Every render builds the items anew; the keyboard stays on the same one. */
+function keepDockFocus() {
+  const focused = document.activeElement;
+  const slot = focused?.closest?.("#taskbar-targets > .taskbar-entry");
+  if (!slot) {
+    return () => {};
+  }
+  const key = dockSlotKey(slot);
+  const part = focused.matches(".taskbar-window-count") ? ".taskbar-window-count:not([hidden])" : ".taskbar-item";
+  return () => {
+    const next = Array.from(taskbarTargets.querySelectorAll(".taskbar-entry"))
+      .find((element) => dockSlotKey(element) === key);
+    restoreDockFocus(next?.querySelector(part) || next?.querySelector(".taskbar-item"));
+  };
+}
+
 export function renderTaskbar(summary) {
   // Motion only between two populated docks (pin/unpin, running set). The
   // first population on load renders at its final width: easing from the
@@ -644,7 +671,9 @@ export function renderTaskbar(summary) {
   const slotsBefore = populated ? snapshotDockSlots() : null;
   const dockWidthBefore = populated ? measureDockPillWidth() : 0;
   syncAssistantFaceAvailability(summary);
+  const returnDockFocus = keepDockFocus();
   renderTaskbarEntries(summary);
+  returnDockFocus();
   easeDockPillWidth(dockWidthBefore);
   glideDockSlots(slotsBefore);
 }
@@ -679,6 +708,7 @@ function renderTaskbarEntries(summary) {
     entry.dataset.phoneDock = phone ? "slot" : "off";
     button.dataset.target = app.target;
     button.dataset.label = app.title;
+    button.querySelector(".taskbar-item-name").textContent = app.title;
     mountGlyph(button.querySelector(".taskbar-item-icon"), app.target);
     button.dataset.openWindows = String(openCount);
     const badge = button.querySelector(".taskbar-notification-badge");
@@ -715,8 +745,9 @@ function appendTaskbarTrash(summary) {
   // On the phone the Bin is a Library place, not a Dock tile.
   entry.dataset.phoneDock = "off";
   const empty = trashObject.metadata?.empty !== false;
-  button.dataset.label = "Bin";
-  button.setAttribute("aria-label", empty ? "Bin. Empty." : "Bin. Contains items.");
+  button.dataset.label = "Trash";
+  button.querySelector(".taskbar-item-name").textContent = "Trash";
+  button.setAttribute("aria-label", empty ? "Trash. Empty." : "Trash. Contains items.");
   mountGlyph(button.querySelector(".taskbar-item-icon"), empty ? "trash" : "trash-full");
   button.addEventListener("click", () => {
     openDesktopObject(entryId);
@@ -839,8 +870,6 @@ function syncTaskbarGroupButton(entry, targetId, title, openCount) {
   };
 }
 
-import { appendDemoCard } from "./shell-demo-app.js?v=home-20260813a";
-
 export function renderLauncher(summary) {
   const query = launcherSearch.value;
   launcherGrid.replaceChildren();
@@ -854,13 +883,12 @@ export function renderLauncher(summary) {
     }
   }
   launcherGrid.appendChild(grid);
-  appendDemoCard(grid, hideLauncher);
   filterLauncherItems(query);
 }
 
 function launcherSections(summary) {
   /* Shelf pins live in the dock row under the face — never duplicate them. */
-  const notOnShelf = (targetId) => !isTargetPinnedToTaskbar(targetId);
+  const notOnShelf = (targetId) => !isTargetPinnedToTaskbar(targetId) && !opensOnlyWithFile(targetId);
   const runningIds = runningLauncherTargetIds(summary).filter(notOnShelf);
   const runningSet = new Set(runningIds);
   const recentIds = shellState.recentTargetIds.filter(
@@ -868,7 +896,7 @@ function launcherSections(summary) {
       notOnShelf(targetId) && !runningSet.has(targetId) && targetById(summary, targetId),
   );
   const recentSet = new Set(recentIds);
-  const allIds = allVisibleTargets(summary)
+  const allIds = startableTargets(summary)
     .map((app) => app.target)
     .filter(
       (targetId) =>
@@ -2211,7 +2239,7 @@ function desktopObjectContextMenuItems(target) {
       items.push({ action: "open-desktop-object-new-window", label: "Open in New Window" });
     }
     if (object.metadata?.empty === false && hasObjectCapability(object, "empty_trash")) {
-      items.push({ action: "empty-trash", label: "Empty Bin" });
+      items.push({ action: "empty-trash", label: "Empty Trash" });
     }
     if (items.length > 0 && hasObjectCapability(object, "properties")) {
       items.push({ kind: "divider" });
@@ -2255,6 +2283,11 @@ function targetContextMenuItems(target) {
       items.push({ action: `focus-window:${entry.id}`, label: browserWindowDisplayTitle(entry) });
     }
     items.push({ kind: "divider" });
+  }
+  // An open document has its windows to choose from and nothing to start anew.
+  if (opensOnlyWithFile(target.targetId)) {
+    appendTargetGroupManagementItems(items, openWindows);
+    return items.filter((item, index) => item.kind !== "divider" || items[index - 1]?.kind !== "divider");
   }
   const title = targetTitle(shellState.currentSummary, target.targetId);
   items.push({
@@ -2349,7 +2382,7 @@ export function handleContextAction(action) {
     }
   }
   if (action.startsWith("focus-window:")) {
-    focusWindow(action.slice("focus-window:".length), { moveFocus: true });
+    activateWindow(action.slice("focus-window:".length));
     return;
   }
   if (action === "toggle-desktop-icons") {
@@ -2474,6 +2507,9 @@ export function startDesktopRename(targetId) {
   });
   titleNode.replaceChildren(input);
   input.addEventListener("keydown", (event) => {
+    if (choosesWord(event)) {
+      return;
+    }
     if (event.key === "Enter") {
       event.preventDefault();
       commitDesktopRename(targetId, input.value);
@@ -2593,8 +2629,10 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
   ["contact_request", "Contact request"],
   ["room_access_request", "Room access request"],
   ["service_access_request", "Service access request"],
-  ["community_presence_request", "Community presence request"],
 ]);
+/* These bring their answer along: Inbox's own page stands in the notice and
+   says who asks. Home's notice itself still shows no outside word. */
+const ANSWERED_IN_NOTICE = new Set(["contact_request"]);
 const INBOX_REQUEST_TOAST_BODY = "A request waits for your answer in Inbox.";
 /* An app this person opened asks for something of the Home: only the owner can
    answer, so this entry has no action. */
@@ -2603,6 +2641,16 @@ const WAITS_FOR_OWNER_TOAST_BODY = "An app asks for something that the owner of 
 
 function waitsForOwner(entry) {
   return entry?.kind === "capability_request" && !entry.action_ref;
+}
+
+// One of Home's own reminders, with its own button. A request takes its place.
+let homeReminderAct = null;
+
+export function showHomeReminderToast(title, body, action, act) {
+  if (!homeNotificationToast || focusModeEnabled()) return;
+  lastHomeNotificationToastId = "";
+  openHomeNotificationToast(title, body, action);
+  homeReminderAct = act;
 }
 
 export function maybeShowInboxRequestToast(previousSummary, summary) {
@@ -2631,7 +2679,8 @@ function inboxRequestEntries(summary) {
     ? summary.notifications.entries
     : [];
   return entries.filter((entry) => INBOX_REQUEST_TOAST_TITLES.has(entry?.kind)
-    && entry?.read !== true
+    // A question that stands in its app's window (`asked_in`) is no news.
+    && !entry?.asked_in && entry?.read !== true
     && (typeof entry?.action_ref?.action_id === "string" || waitsForOwner(entry)));
 }
 
@@ -2654,18 +2703,47 @@ function showHomeNotificationToast(entry) {
     lastHomeNotificationToastId = inboxRequestKey(entry);
     return;
   }
-  bindHomeNotificationToast();
   lastHomeNotificationToastId = inboxRequestKey(entry);
-  homeNotificationTitle.textContent = waitsForOwner(entry)
-    ? WAITS_FOR_OWNER_TOAST_TITLE : INBOX_REQUEST_TOAST_TITLES.get(entry.kind);
-  homeNotificationBody.textContent = waitsForOwner(entry)
-    ? WAITS_FOR_OWNER_TOAST_BODY : INBOX_REQUEST_TOAST_BODY;
+  openHomeNotificationToast(
+    waitsForOwner(entry) ? WAITS_FOR_OWNER_TOAST_TITLE : INBOX_REQUEST_TOAST_TITLES.get(entry.kind),
+    waitsForOwner(entry) ? WAITS_FOR_OWNER_TOAST_BODY : INBOX_REQUEST_TOAST_BODY, "Review", entry);
+}
+
+function openHomeNotificationToast(title, body, action, entry = null) {
+  bindHomeNotificationToast();
+  homeReminderAct = null;
+  homeNotificationTitle.textContent = title;
+  homeNotificationBody.textContent = body;
   homeNotificationAction.hidden = false;
-  homeNotificationAction.textContent = "Review";
+  homeNotificationAction.textContent = action;
+  answerHomeNotificationHere(entry);
   setOverlayOpen(homeNotificationToast, true);
   playUiSound("notification");
+  keepHomeNotificationToast();
+}
+
+let endNoticeQuestion = null;
+
+function answerHomeNotificationHere(entry) {
+  endNoticeQuestion?.();
+  endNoticeQuestion = null;
+  const here = ANSWERED_IN_NOTICE.has(entry?.kind) && !waitsForOwner(entry) && inboxRailAvailable();
+  homeNotificationToast.dataset.answers = here ? "here" : "inbox";
+  if (!here) return;
+  endNoticeQuestion = askInNotice(homeNotificationToast, String(entry.id || ""), {
+    over: hideHomeNotificationToast,
+    // Without the page the notice leads to Inbox, as every other one does.
+    failed: () => { homeNotificationToast.dataset.answers = "inbox"; },
+  });
+}
+
+/* The notice goes by itself, but not while somebody reads or answers it. */
+function keepHomeNotificationToast() {
   window.clearTimeout(homeNotificationToastTimer);
-  homeNotificationToastTimer = window.setTimeout(hideHomeNotificationToast, HOME_NOTIFICATION_TOAST_MS);
+  homeNotificationToastTimer = window.setTimeout(() => {
+    if (homeNotificationToast.matches(":hover, :focus-within")) keepHomeNotificationToast();
+    else hideHomeNotificationToast();
+  }, HOME_NOTIFICATION_TOAST_MS);
 }
 
 function bindHomeNotificationToast() {
@@ -2675,6 +2753,10 @@ function bindHomeNotificationToast() {
   homeNotificationToast.dataset.bound = "true";
   homeNotificationAction.addEventListener("click", () => {
     hideHomeNotificationToast();
+    if (homeReminderAct) {
+      homeReminderAct();
+      return;
+    }
     if (inboxRailAvailable()) {
       showInboxRail();
       return;
@@ -2693,6 +2775,8 @@ function hideHomeNotificationToast() {
     return;
   }
   window.clearTimeout(homeNotificationToastTimer);
+  endNoticeQuestion?.();
+  endNoticeQuestion = null;
   homeNotificationToast._overlayInvoker = null;
   setOverlayOpen(homeNotificationToast, false);
   if (homeNotificationAction) {
@@ -2878,6 +2962,13 @@ function scheduleDockTooltip(item, delay) {
   }
   window.clearTimeout(dockState.tooltipHideTimer);
   window.clearTimeout(dockState.tooltipShowTimer);
+  /* The name stands under the icon. Only one that is too long for its place
+     is shown once more, in full. */
+  const name = item.querySelector(".taskbar-item-name");
+  if (name && name.scrollWidth <= name.clientWidth) {
+    hideDockTooltip();
+    return;
+  }
   /* macOS timing: the first label waits, but while one is already up,
      sweeping across icons retargets it instantly — no stale label. */
   const tooltipUp = dockState.tooltipNode && !dockState.tooltipNode.hidden;
@@ -3066,6 +3157,7 @@ export function bindShellSurfaceDom(options = {}) {
     iframeAllowForLaunch,
     pushUiPreferencesToFrameWindow,
     escapeHtml,
+    assistantLaunchErrorText,
     openTarget,
     openHomeGuiTargetWithPayload: options.openHomeGuiTargetWithPayload,
   });

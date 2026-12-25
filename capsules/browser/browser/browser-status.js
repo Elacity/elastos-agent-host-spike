@@ -65,10 +65,21 @@ export function friendlyOpenError(error) {
     return "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off.";
   }
   if (error?.payload?.code === "browser_internet_grant_required") {
-    return "Internet access is off for Browser. Open Inbox to change it.";
+    return "Browser is not allowed to open websites. Open Inbox to change it.";
+  }
+  // Inbox shows a guest no request, so a guest reads whom to ask.
+  if (error?.payload?.code === "browser_internet_owner_required") {
+    return "Ask the owner of this Home to allow Browser.";
   }
   if (error?.payload?.code === "browser_update_finishing") {
     return "Browser opens websites again when the update finishes.";
+  }
+  if (error?.payload?.code === "real_address_unavailable") {
+    const why = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+    if (runtimeOpenOutcome(error)?.state !== "cleanup_pending") return why;
+    // What is still being closed stays visible.
+    const { code: _, ...payload } = error.payload;
+    return `${why} ${friendlyOpenError({ status: error.status, message: error.message, payload })}`;
   }
   const text = sanitizedErrorText(error);
   if (isAuthoritySessionError(error)) {
@@ -153,7 +164,7 @@ export function friendlyOpenError(error) {
     return "Browser Engine failed to start cleanly. No Browser page or VM was acquired.";
   }
   if (outcome?.state === "terminal_post_effect_cleanup") {
-    return "Browser Engine failed to start cleanly. Runtime confirmed the acquired Browser effects were closed.";
+    return "Browser could not open the page, and closed everything it had started. Try again.";
   }
   if (outcome?.state === "cleanup_pending") {
     if (outcome.ownership === "launch_reconciliation_pending") {

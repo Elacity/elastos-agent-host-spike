@@ -63,7 +63,7 @@ async function openHome(t, home = {}) {
       body: readFileSync(new URL(`../capsules/home/browser/${path}`, import.meta.url)) });
   });
   await page.goto(`${ORIGIN}/apps/home/index.html`);
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.querySelector("#active-shell-frame").hidden === false);
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.querySelector("#active-shell-frame").hidden === false);
   const desktop = async message => {
     const frame = await (await page.$("#active-shell-frame")).contentFrame();
     await frame.waitForFunction(token => location.hash.endsWith(token) && typeof tell === "function", `desktop-${launches}`);
@@ -71,7 +71,14 @@ async function openHome(t, home = {}) {
   };
   const letter = page.locator("#home-v2-frame"), terminal = page.locator("#home-cli-mint-prompt"),
     publisher = page.locator("#home-publisher-trust-prompt"), lock = page.locator("#home-lock"), keys = page.locator("#home-keys");
-  return { page, home, sent, errors, desktop, letter, terminal, publisher, lock, keys,
+  // A press goes to what the browser has drawn. A question that came just now is not drawn yet: the press would go to the
+  // desktop below it.
+  const press = async (button, limit) => {
+    await button.waitFor(limit);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    await button.click(limit);
+  };
+  return { page, home, sent, errors, desktop, press, letter, terminal, publisher, lock, keys,
     // The app that Home draws itself, with something a person writes in it.
     openLetter: async () => {
       await desktop({ type: "home:launch-target", requestId: "open", target: "documents", query: {} });
@@ -84,14 +91,19 @@ async function openHome(t, home = {}) {
       await page.waitForFunction(name => document.querySelector("#active-shell-frame").src.endsWith(name), `desktop-${launches + 1}`);
     },
     letterOpen: () => letter.getAttribute("data-app"),
-    paths: () => sent.map(([path]) => path) };
+    paths: () => sent.map(([path]) => path),
+    // A question can go from the screen a moment before Home hears the answer.
+    heard: async paths => {
+      while (sent.length < paths.length) await new Promise(done => setTimeout(done, 20));
+      assert.deepEqual(sent.map(([path]) => path), paths);
+    } };
 }
 
 test("Lock Screen asks first when only an app that Home draws is open", { timeout: 60_000 }, async t => {
   const view = await openHome(t);
   await view.openLetter();
   await view.desktop({ type: "home:request-unlock", requestId: "lock", lock: true });
-  await view.lock.getByRole("button", { name: "Cancel" }).click({ timeout: 5_000 });
+  await view.press(view.lock.getByRole("button", { name: "Cancel" }), { timeout: 5_000 });
   await view.lock.waitFor({ state: "hidden" });
   assert.equal(await view.letterOpen(), "documents-app");
   assert.deepEqual(view.sent, [], "nobody was signed out");
@@ -107,7 +119,7 @@ test("Escape answers the terminal's question and leaves the open app", { timeout
   await view.desktop({ type: "home:dismiss-v2-frame" });
   await view.page.keyboard.press("Escape");
   await view.terminal.waitFor({ state: "hidden" });
-  assert.deepEqual(view.paths(), ["/api/home/cli-mint/cancel"]);
+  await view.heard(["/api/home/cli-mint/cancel"]);
   assert.equal(await view.letterOpen(), "documents-app");
   await view.letter.getByRole("heading", { name: "My letter" }).waitFor();
   // The next press is for the app.
@@ -126,11 +138,11 @@ for (const [name, ask, no, path] of [
 ]) for (const by of ["Escape", "a press"]) test(`${by} answers the app's own open question first and then ${name}`, { timeout: 60_000 }, async t => {
   const view = await openHome(t, { confirm: DELETE });
   await view.openLetter();
-  await view.letter.getByRole("button", { name: "Delete letter" }).click();
+  await view.press(view.letter.getByRole("button", { name: "Delete letter" }));
   const own = view.letter.locator("dialog");
   await own.waitFor();
   const answer = (question, button) => by === "Escape" ? view.page.keyboard.press("Escape")
-    : question.getByRole("button", { name: button, exact: true }).last().click({ timeout: 5_000 });
+    : view.press(question.getByRole("button", { name: button, exact: true }).last(), { timeout: 5_000 });
   // The app's question lies on top, so it takes each press. It must not do that out of sight.
   const next = ask(view);
   await next.waitFor();
@@ -140,7 +152,7 @@ for (const [name, ask, no, path] of [
   assert.deepEqual(view.paths(), [], "that press answered one question only");
   await answer(next, no);
   await next.waitFor({ state: "hidden", timeout: 5_000 });
-  assert.deepEqual(view.paths(), [path]);
+  await view.heard([path]);
   assert.equal(await view.letterOpen(), "documents-app");
   assert.deepEqual(view.errors, []);
 });
@@ -167,11 +179,11 @@ test("Escape answers one of two questions, the one on top", { timeout: 60_000 },
   await view.terminal.waitFor();
   await view.page.keyboard.press("Escape");
   await view.terminal.waitFor({ state: "hidden" });
-  assert.deepEqual(view.paths(), ["/api/home/cli-mint/cancel"]);
+  await view.heard(["/api/home/cli-mint/cancel"]);
   assert.equal(await view.publisher.isVisible(), true);
   await view.page.keyboard.press("Escape");
   await view.publisher.waitFor({ state: "hidden" });
-  assert.deepEqual(view.paths(), ["/api/home/cli-mint/cancel", "/api/home/publisher-trust/cancel"]);
+  await view.heard(["/api/home/cli-mint/cancel", "/api/home/publisher-trust/cancel"]);
   assert.deepEqual(view.errors, []);
 });
 
@@ -181,6 +193,7 @@ test("Home keys close with what the person typed when another person signs in", 
   // Closing this sheet of an updated Home otherwise answers "Later".
   const view = await openHome(t, { kek: "legacy-plaintext" });
   await view.desktop({ type: "home:request-unlock", requestId: "keys", vault: true });
+  await view.press(view.keys.getByRole("button", { name: "Write my own" }));
   const field = view.keys.getByLabel("Home passphrase", { exact: true });
   await field.fill(PHRASE);
   await view.enter("bob");
@@ -193,15 +206,19 @@ test("Home keys close with what the person typed when another person signs in", 
 
 test("a late answer about Home keys writes nothing on the next person's sheet", { timeout: 60_000 }, async t => {
   const view = await openHome(t, { kek: "legacy-plaintext" });
-  let late;
-  view.home.answer = path => path === "/api/auth/home/wrap-keys" ? new Promise(resolve => { late = resolve; }) : null;
+  const asked = new Promise(got => {
+    view.home.answer = path => path === "/api/auth/home/wrap-keys" ? new Promise(got) : null;
+  });
   await view.desktop({ type: "home:request-unlock", requestId: "keys", vault: true });
-  for (const index of [0, 1]) await view.keys.locator("input").nth(index).fill(PHRASE);
-  await view.keys.getByRole("button", { name: "Set passphrase" }).click();
+  await view.press(view.keys.getByRole("button", { name: "Write my own" }));
+  await view.keys.getByLabel("Home passphrase", { exact: true }).fill(PHRASE);
+  await view.press(view.keys.getByRole("button", { name: "Set passphrase" }));
+  const late = await asked; // Home has the question before the next person comes
   await view.enter("bob");
   await view.keys.waitFor({ state: "hidden", timeout: 5_000 });
   await view.desktop({ type: "home:request-unlock", requestId: "keys", vault: true });
   await view.keys.getByRole("button", { name: "Set passphrase" }).waitFor();
+  await view.press(view.keys.getByRole("button", { name: "Write my own" }));
   const says = await view.keys.innerText();
   const answered = view.page.waitForResponse(response => response.url().endsWith("/wrap-keys"));
   late({ status: 428, body: "Check that these people have their Recovery Kit file: Carol." });
@@ -215,10 +232,12 @@ test("a late answer about Home keys writes nothing on the next person's sheet", 
 
 test("a late yes to the person before does not load the next person's Home again", { timeout: 60_000 }, async t => {
   const view = await openHome(t);
-  let late;
-  view.home.answer = path => path === "/api/auth/home/lock" ? new Promise(resolve => { late = resolve; }) : null;
+  const asked = new Promise(got => {
+    view.home.answer = path => path === "/api/auth/home/lock" ? new Promise(got) : null;
+  });
   await view.desktop({ type: "home:request-unlock", requestId: "keys", vault: true });
-  await view.keys.getByRole("button", { name: "Lock Home" }).click();
+  await view.press(view.keys.getByRole("button", { name: "Lock Home" }));
+  const late = await asked; // Home has the question before the next person comes
   await view.enter("bob");
   await view.keys.waitFor({ state: "hidden", timeout: 5_000 });
   await view.page.evaluate(() => { globalThis.unsaved = "Bob's work"; });

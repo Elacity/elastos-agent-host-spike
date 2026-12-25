@@ -7,6 +7,7 @@ export function bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyS
   const status = section.querySelector("[role=status]");
   const path = "/api/apps/system/www-policy";
   let dirty = false;
+  let shown; // what Home answered last: a save changes only this
   section.oninput = () => { dirty = true; status.textContent = "Unsaved changes."; };
   function show(policy) {
     dirty = false;
@@ -24,14 +25,16 @@ export function bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyS
     }
     enabled.disabled = mode.disabled = save.disabled = hosts.disabled = true;
     status.textContent = "Confirm the change with your passkey.";
+    let changed = false;
     try {
       const stepUpToken = await requestPasskeyStepUp("system.www.set", intent);
-      show(await fetchJson(path, {
+      show(shown = await fetchJson(path, {
         method: "POST", headers: shellHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ ...intent, step_up_token: stepUpToken }),
+        body: JSON.stringify({ ...intent, shown: shown && { enabled: shown.enabled, allowed_hosts: shown.allowed_hosts }, step_up_token: stepUpToken }),
       }));
       status.textContent = "Web access saved.";
     } catch (error) {
+      changed = error.status === 409;
       if (error.status === 503) {
         status.textContent = "Home could not save the www policy. Check Home storage and try again.";
       } else {
@@ -45,20 +48,26 @@ export function bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyS
       enabled.disabled = mode.disabled = save.disabled = false;
       mode.onchange();
     }
+    if (!changed) return;
+    dirty = false;
+    await load();
+    if (shown) status.textContent = "The list changed in the meantime. This is the list now. Make your change again.";
   };
   let loading;
-  return async (focus) => {
+  async function load(focus) {
     if (!dirty && !save.disabled) try {
       section.hidden = true;
       loading ??= fetchJson(path, { headers: shellHeaders() });
-      show(await loading);
+      show(shown = await loading);
       status.textContent = "";
     } catch (error) {
+      shown = undefined;
       if (error.status !== 503) return;
       show({ enabled: false, allowed_hosts: [] });
       status.textContent = "Home cannot read the www policy. Save new settings to replace it.";
     } finally { loading = null; }
     section.hidden = false;
     if (focus) { section.scrollIntoView({ block: "start" }); enabled.focus(); }
-  };
+  }
+  return load;
 }

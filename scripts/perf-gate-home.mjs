@@ -31,7 +31,7 @@ async function openHome(credentials) {
     await page.locator("#home-unlock-name").fill("Performance gate", { timeout: 60000 });
     await page.locator("#home-unlock-primary").click();
   }
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
@@ -55,10 +55,19 @@ try {
     new URLSearchParams(new URL(frame.dataset.route || frame.src, location.href).hash.slice(1)).get("home_token"));
   const launch = async (target, query = {}) => {
     const answer = page.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target);
-    const started = await shell.evaluate(message => {
+    // The click comes from Home's page, which reads its clock in the same step: this script's own way to the browser is
+    // not counted. It reaches the desktop as an event, as a person's does, and the desktop asks Home for the app. Both
+    // ends are read in Home's page: a frame's clock begins at the computer's time of day, which may be set back.
+    await shell.evaluate(message => addEventListener("message", function clicked(event) {
+      if (event.source !== parent || event.data !== message.requestId) return;
+      removeEventListener("message", clicked);
       parent.postMessage(message, "*");
-      return performance.timeOrigin + performance.now();
-    }, { type: "home:launch-target", requestId: `perf-${target}`, target, query, homeToken });
+    }), { type: "home:launch-target", requestId: `perf-${target}`, target, query, homeToken });
+    const started = await page.evaluate(click => {
+      const started = performance.now();
+      document.querySelector("#active-shell-frame").contentWindow.postMessage(click, "*");
+      return started;
+    }, `perf-${target}`);
     const response = await answer;
     const reply = await response.json();
     assert.equal(response.status(), 200, `${target} launch: ${reply.code || "unexpected answer"}`);
@@ -83,7 +92,7 @@ try {
       const look = () => {
         const button = [...document.querySelectorAll('#home-v2-frame[data-app="documents"] button')]
           .find(item => item.textContent.trim() === "Outline" && item.getClientRects().length);
-        if (button) resolve(performance.timeOrigin + performance.now());
+        if (button) resolve(performance.now());
         else requestAnimationFrame(look);
       };
       look();
@@ -97,7 +106,7 @@ try {
   ]);
   const answered = await page.evaluate(() => {
     const calls = performance.getEntriesByType("resource").filter(row => row.name.endsWith("/api/apps/home/launch"));
-    return performance.timeOrigin + calls.at(-1).responseEnd;
+    return calls.at(-1).responseEnd;
   });
   await context.close();
   say({ step: "opened", visible_ms: visible - started, launch_answer_ms: answered - started });

@@ -3,7 +3,13 @@ import test from "node:test";
 
 import {
   childUri,
+  dayWord,
+  homeErrorText,
   isRuntimeCustodyProtectable,
+  kindWord,
+  libraryErrorText,
+  markPublishedDocuments,
+  nameEnding,
   pathCrumbs,
   protectedContentKindFor,
   protectionLabel,
@@ -20,6 +26,26 @@ function protectableObject(overrides = {}) {
     ...overrides,
   };
 }
+
+test("Library marks the files that an earlier Documents published, until that ends", () => {
+  const file = (name) => ({ uri: `localhost://Users/test/Documents/${name}`, name });
+  const files = [file("notes.md"), file("plan.md")];
+  const document = (name, cid) => ({ doc_did: `did:key:${name}`, working_copy_uri: file(name).uri, latest_published_cid: cid });
+  const marks = () => files.map((object) => object.published_document || "");
+  assert.equal(markPublishedDocuments(files, undefined), false);
+  assert.equal(markPublishedDocuments(files, [document("notes.md", "bafy-old"), document("plan.md", null)]), true);
+  assert.deepEqual(marks(), ["did:key:notes.md", ""]);
+  assert.equal(markPublishedDocuments(files, [document("notes.md", "bafy-old")]), false);
+  assert.equal(markPublishedDocuments(files, []), true);
+  assert.deepEqual(marks(), ["", ""]);
+});
+
+test("Library says how a published document can be renamed, moved or deleted", () => {
+  assert.equal(
+    libraryErrorText({ code: "document_published", message: "refused" }),
+    "This document is still published. In the Documents folder, choose Unpublish in its menu. Then you can rename, move or delete it.",
+  );
+});
 
 test("Library classifies video and audio as the media kind and everything else as an object", () => {
   for (const mime of ["video/mp4", "video/quicktime", "video/x-matroska", "video/mp2t"]) {
@@ -203,4 +229,54 @@ test("A file goes to Home with the name the person sees", () => {
   for (const name of ["a/b.txt", "a\\b.txt"]) {
     assert.throws(() => childUri(folder, name), /A name cannot contain \/ or \\\./);
   }
+});
+
+test("Only a technical text from Home becomes a general sentence", () => {
+  const said = (message, extra) => homeErrorText({ message, ...extra });
+  const named = "Home cannot open Documents/object 404.pdf, so nothing in this folder was moved to Trash.";
+  assert.equal(said(named), named);
+  assert.equal(said("A name cannot contain / or \\."), "A name cannot contain / or \\.");
+  assert.equal(said("ignored", { code: "empty_file" }), "Empty files can't be shared.");
+  assert.equal(homeErrorText(null), "Library action failed.");
+  for (const technical of [
+    "Library request failed: 503",
+    "Failed to fetch",
+    "Runtime object provider failed.",
+    "Home cannot open a.pdf, so nothing in this folder was moved to Trash: provider failed",
+  ]) {
+    assert.equal(said(technical), "Library action could not be completed.", technical);
+  }
+});
+
+test("The ending of a name is its type, not any part after a dot", () => {
+  for (const [name, ending] of [
+    ["photo.jpg", ".jpg"], ["song.MP3", ".MP3"], ["backup.tar.gz", ".tar.gz"], ["a.b.pdf", ".pdf"],
+    ["Beach", ""], [".env", ""], ["St. Moritz", ""], ["Rechnung 1.12", ""], ["2026.12.24", ""], ["", ""],
+  ]) {
+    assert.equal(nameEnding(name), ending, name);
+  }
+});
+
+test("A file says what it is in a word a person uses", () => {
+  const word = (name, mime, kind = "file") => kindWord({ name, mime, kind });
+  assert.deepEqual([
+    word("Rent contract.pdf", "application/pdf"), word("sea.JPG", ""), word("IMG_1.heic", "image/heic"),
+    word("beach.mov", "video/quicktime"), word("song.mp3", "audio/mpeg"), word("list.txt", "text/plain"),
+    word("notes.md", "text/markdown"), word("budget.csv", "text/csv"), word("a.zip", "application/zip"), word("tool.bin", ""),
+    word("budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    word("letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    word("Holidays", "inode/directory", "directory"), word("elsewhere", "", "link"),
+  ], ["PDF", "Photo", "Photo", "Video", "Music", "Text", "Text", "Table", "Packed files", "File", "Table", "Document", "Folder", "Link"]);
+});
+
+test("A day is said as a person says it, over midnight and the turn of a year", () => {
+  const now = new Date(2027, 0, 3, 0, 5);
+  const day = (...parts) => dayWord(new Date(...parts).getTime() / 1000, now);
+  assert.equal(day(2027, 0, 3, 0, 1), "Today");
+  assert.equal(day(2027, 0, 2, 23, 59), "Yesterday");
+  assert.equal(day(2026, 11, 29, 12), "Tuesday");
+  assert.equal(day(2026, 11, 27, 12), "27 December 2026");
+  assert.equal(day(2027, 0, 9, 12), "9 January");
+  assert.equal(dayWord(0, now), "-");
+  assert.equal(dayWord(new Date(2027, 5, 1).getTime() / 1000, new Date(2027, 9, 31)), "1 June");
 });

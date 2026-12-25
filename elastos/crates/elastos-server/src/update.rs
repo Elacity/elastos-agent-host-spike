@@ -231,7 +231,7 @@ pub fn verify_source_channel(source: &TrustedSource, signed_channel: &str) -> an
     };
     anyhow::ensure!(
         subscribed == signed_channel || (subscribed == "canary" && signed_channel == "stable"),
-        "Signed release channel '{signed_channel}' differs from trusted source '{name}' subscription '{subscribed}'. To follow '{signed_channel}' releases on this Home, run: elastos source switch-channel {quoted_name} {quoted_channel}, then try again.",
+        "Signed release channel '{signed_channel}' differs from trusted source '{name}' subscription '{subscribed}'. To follow '{signed_channel}' releases on this Home, run: elastos source switch-channel --name {quoted_name} {quoted_channel}, then try again.",
         name = source.name,
         quoted_name = crate::install_transaction::shell_quote(&source.name),
         quoted_channel = crate::install_transaction::shell_quote(signed_channel)
@@ -384,6 +384,10 @@ pub fn evict_changed_capsule_cache(data_dir: &std::path::Path, changed_capsules:
     cleared
 }
 
+/// How the name of the copy starts with which an update tries the new program.
+#[cfg(unix)]
+pub(crate) const CANDIDATE_CHECK: &str = ".elastos.candidate-check-";
+
 /// The owned probe lives beside the installed binary and closes before migration.
 #[cfg(unix)]
 async fn verify_candidate_before_migration(
@@ -402,7 +406,7 @@ async fn verify_candidate_before_migration(
         bytes.len() as u64 + 64 * 1024,
     )?;
     let mut probe = tempfile::Builder::new()
-        .prefix(".elastos.candidate-check-")
+        .prefix(CANDIDATE_CHECK)
         .tempfile_in(parent)?;
     probe
         .as_file()
@@ -2913,7 +2917,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "source\nswitch-channel\nteam releases\nteam's canary\n"
+            "source\nswitch-channel\n--name\nteam releases\nteam's canary\n"
         );
     }
 
@@ -7230,8 +7234,7 @@ mod tests {
     #[tokio::test]
     async fn version_check_outlasts_a_briefly_busy_candidate() {
         let dir = tempfile::tempdir().unwrap();
-        let (bin, release) =
-            crate::install_transaction::tests::briefly_busy_binary(dir.path(), "0.1.0");
+        let bin = crate::install_transaction::tests::briefly_busy_binary(dir.path(), "0.1.0");
         verify_installed_binary_version(
             &bin,
             &format!(
@@ -7245,7 +7248,6 @@ mod tests {
         )
         .await
         .unwrap();
-        release.join().unwrap();
         assert!(
             crate::install_transaction::TEXT_FILE_BUSY_SEEN.get() >= 1,
             "exec must have reported ETXTBSY"
@@ -7683,6 +7685,38 @@ mod tests {
             }
         }
 
+        /// Home's advice for a lost passphrase leads to a new Home: what it
+        /// tells the owner to rename is exactly what the installer needs moved.
+        #[test]
+        fn the_way_back_after_a_lost_passphrase_installs_a_new_home() {
+            let advice = crate::api::home_lock_gateway::FAILED;
+            let candidates = tempfile::tempdir().unwrap();
+            let (fixture, data, binary) = empty();
+            let release = candidate(candidates.path(), &binary, "0.8.0", 7);
+            install(&data, &binary, &release).unwrap();
+            std::fs::write(data.join("private"), "the owner's").unwrap();
+
+            // The data folder alone is not enough: the program stands in the way.
+            let kept = fixture.path().join("earlier-data");
+            assert!(advice.contains("data folder"), "{advice}");
+            std::fs::rename(&data, &kept).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            let error = install(&data, &binary, &release).unwrap_err();
+            assert!(
+                error.to_string().contains("(sources.json) is missing"),
+                "{error:#}"
+            );
+
+            if advice.contains("the program ~/.local/bin/elastos other names") {
+                std::fs::rename(&binary, fixture.path().join("earlier-program")).unwrap();
+            }
+            install(&data, &binary, &release).unwrap();
+            assert_eq!(std::fs::read(&binary).unwrap(), runtime("0.8.0"));
+            assert!(!data.join("private").exists());
+            let private = std::fs::read(kept.join("private")).unwrap();
+            assert_eq!(private, b"the owner's");
+        }
+
         #[tokio::test]
         async fn installer_moves_a_canary_home_to_stable_but_never_stable_to_canary() {
             let candidates = tempfile::tempdir().unwrap();
@@ -7754,7 +7788,7 @@ mod tests {
                 assert!(
                     error.to_string().contains("differs from trusted source")
                         && error.to_string().contains(
-                            "run: elastos source switch-channel 'default' 'canary', then try again"
+                            "run: elastos source switch-channel --name 'default' 'canary', then try again"
                         ),
                     "{error:#}"
                 );

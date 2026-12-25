@@ -58,6 +58,7 @@ DEFAULT_CAPSULES=(
     wallet
     browser
     documents
+    helper
     library
     marketplace
     archive-manager
@@ -91,6 +92,7 @@ REQUIRED_SUPPORTED_CAPSULES=(
     wallet
     browser
     documents
+    helper
     library
     marketplace
     archive-manager

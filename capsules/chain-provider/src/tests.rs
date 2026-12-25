@@ -36,6 +36,7 @@ mod mint_revert;
 mod rate_limit;
 mod rights_read;
 mod rights_v2;
+mod silent_chain;
 mod support;
 
 use support::*;
@@ -2091,6 +2092,7 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
         to: "0x0000000000000000000000000000000000000002".to_string(),
         value: "0x0".to_string(),
         data: Some("0x1234".to_string()),
+        with_funds: false,
     }));
 
     assert_eq!(
@@ -2106,6 +2108,74 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
     assert!(data["network"].get("rpc_url").is_none());
 }
 
+/// With `with_funds` the answer also says what the address can pay with, and a
+/// payment over the balance still gets its fee.
+#[test]
+fn prepares_a_payment_with_what_the_address_can_pay() {
+    const FROM: &str = "0x0000000000000000000000000000000000000001";
+    const TO: &str = "0x0000000000000000000000000000000000000002";
+    for (chain_id, latest, pending, value, estimated, funds) in [
+        // The whole balance: the caller sees that nothing is left for the fee.
+        (20, "0x64", "0x64", "0x64", "0x64", ("0x64", "0x0")),
+        // More than the balance is not estimated as such.
+        (20, "0x64", "0x64", "0x65", "0x0", ("0x64", "0x0")),
+        // Coins on their way out, and coins on their way in.
+        (20, "0x64", "0xa", "0x1", "0x1", ("0xa", "0x0")),
+        (20, "0xa", "0x64", "0x1", "0x1", ("0xa", "0x0")),
+        (8453, "0x64", "0x64", "0x1", "0x1", ("0x64", "0xe")),
+        // A chain with Base's number and without its fee contract.
+        (8453, "0x64", "0x64", "0x2", "0x2", ("0x64", "0x0")),
+    ] {
+        let (url, _) = spawn_scripted_rpc_server(
+            [
+                (
+                    "eth_getTransactionCount",
+                    json!([FROM, "pending"]),
+                    json!("0x7"),
+                ),
+                ("eth_gasPrice", json!([]), json!("0x3b9aca00")),
+                ("eth_getBalance", json!([FROM, "latest"]), json!(latest)),
+                ("eth_getBalance", json!([FROM, "pending"]), json!(pending)),
+                (
+                    "eth_call",
+                    json!([{"to": BASE_FEE_CONTRACT, "data": BASE_DATA_FEE_CALL}, "latest"]),
+                    // Twice of 7 is kept back.
+                    json!(match funds.1 {
+                        "0xe" => format!("0x{:064x}", 7),
+                        _ => "0x".to_string(),
+                    }),
+                ),
+                (
+                    "eth_estimateGas",
+                    json!([{"from": FROM, "to": TO, "value": estimated, "data": "0x"}]),
+                    json!("0x5208"),
+                ),
+            ]
+            .into_iter()
+            .filter(|(method, ..)| *method != "eth_call" || chain_id == 8453)
+            .map(|(method, params, result)| ScriptedReply::rpc(method, params, result))
+            .collect(),
+        );
+        let mut provider = provider_with_rpc(url);
+        provider.networks[0].chain_id = Some(chain_id);
+        let data = ok_data(provider.handle(Request::PrepareTransaction {
+            network: "esc-local".to_string(),
+            from: FROM.to_string(),
+            to: TO.to_string(),
+            value: value.to_string(),
+            data: None,
+            with_funds: true,
+        }));
+        assert_eq!(data["value"], value);
+        assert_eq!(data["gas_limit"], "0x5208");
+        assert_eq!(
+            data["funds"],
+            json!({"balance": funds.0, "data_fee": funds.1}),
+            "{chain_id} {latest} {pending} {value}"
+        );
+    }
+}
+
 #[test]
 fn prepare_transaction_rejects_oversized_data_before_backend() {
     let mut provider = provider_with_rpc("http://127.0.0.1:9".to_string());
@@ -2116,6 +2186,7 @@ fn prepare_transaction_rejects_oversized_data_before_backend() {
         to: "0x0000000000000000000000000000000000000002".to_string(),
         value: "0x0".to_string(),
         data: Some(oversized),
+        with_funds: false,
     });
 
     assert_eq!(error_code(response), "invalid_data");
@@ -9541,4 +9612,61 @@ fn a_listed_name_with_a_private_answer_is_not_asked() {
     // Every client of the helper is built with this one lookup.
     assert!(LOOKED.load(std::sync::atomic::Ordering::SeqCst));
     assert!(here.accept().is_err(), "this computer was asked");
+}
+
+/// A VPN app can answer every name with an address that it made up. Nothing is
+/// asked there, and the owner reads why. Any other refusal keeps its words.
+#[test]
+fn a_name_that_a_vpn_app_answers_for_says_so() {
+    let lookup: named_addresses::Lookup = |name| {
+        let found: &[[u8; 4]] = match name {
+            "hidden.example" => &[[198, 18, 0, 5], [198, 19, 255, 1]],
+            "mixed.example" => &[[198, 18, 0, 5], [10, 0, 0, 1]],
+            "beside.example" => &[[192, 0, 2, 5]],
+            _ => &[],
+        };
+        Ok(found.iter().map(|ip| (*ip, 0).into()).collect())
+    };
+    let mut provider = provider_with_rpc("https://rpc.example".into());
+    provider.client = http_client_with_lookup(
+        outbound_tls::outbound_https_config(),
+        Duration::from_secs(5),
+        lookup,
+    );
+    let network = provider.networks[0].id.clone();
+    let balance = |address: &str| Request::Balance {
+        network: network.clone(),
+        address: address.into(),
+        block: None,
+    };
+    let height = || Request::BlockNumber {
+        network: network.clone(),
+    };
+    let evm = "0x0000000000000000000000000000000000000001";
+    let bitcoin = "bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l";
+    for (kind, request) in [
+        (ChainKind::EvmJsonRpc, &(|| balance(evm)) as &dyn Fn() -> _),
+        (ChainKind::BitcoinRest, &|| balance(bitcoin)),
+        (ChainKind::BitcoinRest, &height),
+        (ChainKind::BitcoinCoreRpc, &height),
+        (ChainKind::MainchainRest, &height),
+    ] {
+        provider.networks[0].kind = kind;
+        for host in ["hidden", "mixed", "beside", "nowhere"] {
+            provider.networks[0].rpc_url = format!("https://{host}.example/key");
+            let Response::Error { code, message } = provider.handle(request()) else {
+                panic!("{host} was asked");
+            };
+            if host == "hidden" {
+                assert_eq!(code, "real_address_unavailable");
+                assert_eq!(
+                    message,
+                    "A VPN app on this computer hides the real address. Turn off its fake-IP mode."
+                );
+            } else {
+                assert_eq!(code, "upstream_unreachable", "{host}");
+                assert!(!message.contains("VPN"), "{message}");
+            }
+        }
+    }
 }

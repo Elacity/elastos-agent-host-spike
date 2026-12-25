@@ -87,13 +87,13 @@ async fn said(number: usize) -> String {
     format!("differs {}", all.iter().map(|one| cut(one, 90)).collect::<Vec<_>>().join(" | "))
 }'''
 
-# What an app is told under each name. A service answers, or says what is missing: the files belong to a person whom an
-# app that a developer started does not have, and the model, tunnel and drive services do not run beside apps here.
-NO_FILES = 'answered error {"code":"library_error"'
+# What an app is told under each name. A service answers, or says what is missing: an installed app gets neither the
+# files of Library nor the AI and hears so when it asks, and the tunnel and drive services do not run beside apps here.
+NOT_YET = 'request refused: BusError::Denied("Installed apps cannot use Library or the AI of this Home yet.")'
 ANSWERED, FAILED = 'answered ok {', 'call refused: BusError::Internal("Provider operation failed")'
 SERVICES = {
     "did": ("get_did", "get_did", "execute", ANSWERED), "wallet": ("meta/status", "status", "read", ANSWERED),
-    "model": ("offers", "offers_list", "read", FAILED), "object": ("roots", "roots", "read", NO_FILES),
+    "model": ("offers", "offers_list", "read", NOT_YET), "object": ("roots", "roots", "read", NOT_YET),
     "inspect": ("capsules", "capsules", "read", ANSWERED), "block-graph": ("status", "status", "read", ANSWERED),
     "browser-engine": ("meta/status", "status", "read", ANSWERED), "tunnel": ("status", "status", "admin", FAILED),
     "operator-drive-adapter": ("status", "status", "read", FAILED),
@@ -113,6 +113,12 @@ SERVICES.update({name: (path, operation, "read", f'request refused: BusError::De
 SYSTEM_ONLY = ("exit", "ipfs", "net")
 
 
+def manifests():
+    """What the release says of its apps and services: {file: text}."""
+    files = [path for folder in ("capsules", "elastos/capsules") for path in ROOT.glob(f"{folder}/*/capsule.json")]
+    return {str(path.relative_to(ROOT)): path.read_text() for path in [ROOT / "components.json", *files]}
+
+
 def local_names():
     """Every name of something local, as the product has them: its table, and what the release's manifests use."""
     source = (ROOT / "elastos/crates/elastos-common/src/localhost.rs").read_text()
@@ -122,9 +128,7 @@ def local_names():
         if not found:
             raise NoResult(f"the product's list {name} is not where this test looks for it")
         return set(re.findall(r'"([^"]+)"', found.group(1)))
-    manifests = [path for folder in ("capsules", "elastos/capsules") for path in ROOT.glob(f"{folder}/*/capsule.json")]
-    used = {name for path in [ROOT / "components.json", *manifests]
-            for name in re.findall(r'"localhost://([^/"*]+)', path.read_text())}
+    used = {name for text in manifests().values() for name in re.findall(r'"localhost://([^/"*]+)', text)}
     return (table("LOCAL_SERVICE_NAMES") | used) - table("ALL_ROOTS")
 
 
@@ -270,6 +274,9 @@ def every_name(home):
     if product != tried:
         raise NoResult(f"nobody tries these local names: {sorted(product - tried)}; gone from the product: "
                        f"{sorted(tried - product)}")
+    old = {file: found for file, text in manifests().items()
+           if (found := [name for name in re.findall(r'"elastos://([^/"*]+)', text) if name in product])}
+    assert not old, f"apps or services of this release still use old names for something local: {old}"
     services = dict(SERVICES)
     if home.platform_key() == "linux-amd64":  # Browser has no Engine on this system, so Home starts no service for one.
         services["browser-engine"] = (*SERVICES["browser-engine"][:3], FAILED)

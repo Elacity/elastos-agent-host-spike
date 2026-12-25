@@ -38,48 +38,40 @@ impl RootfsManager {
         Ok(())
     }
 
-    /// Get or create an overlay for a VM
-    ///
-    /// For now, this just copies the base rootfs to create a writable copy.
-    /// In the future, this could use device-mapper snapshots or overlayfs.
-    pub async fn get_or_create_overlay(&self, vm_id: &str, base_rootfs: &Path) -> Result<PathBuf> {
-        let overlay_path = self.overlay_dir.join(format!("{}.ext4", vm_id));
-
-        if overlay_path.exists() {
-            tracing::debug!("Using existing overlay: {}", overlay_path.display());
-            return Ok(overlay_path);
-        }
-
+    /// Copy the image and the kernel of a VM to files of its own, and return
+    /// their paths. The VM writes into the first one.
+    pub async fn create_overlay(
+        &self,
+        vm_id: &str,
+        base_rootfs: &Path,
+        kernel: &Path,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let [overlay, own_kernel] = self.overlay_paths(vm_id);
         tracing::info!(
             "Creating rootfs overlay for VM '{}' from: {}",
             vm_id,
             base_rootfs.display()
         );
+        crate::private_copy(base_rootfs, &overlay).await?;
+        if let Err(error) = crate::private_copy(kernel, &own_kernel).await {
+            self.remove_overlay(vm_id).await?;
+            return Err(error);
+        }
+        Ok((overlay, own_kernel))
+    }
 
-        // For simplicity, create a copy of the rootfs
-        // This is inefficient but works for development
-        tokio::fs::copy(base_rootfs, &overlay_path)
-            .await
-            .map_err(|e| {
-                ElastosError::Storage(format!(
-                    "Failed to create rootfs overlay: {} -> {}: {}",
-                    base_rootfs.display(),
-                    overlay_path.display(),
-                    e
-                ))
-            })?;
-
-        Ok(overlay_path)
+    fn overlay_paths(&self, vm_id: &str) -> [PathBuf; 2] {
+        ["ext4", "kernel"].map(|kind| self.overlay_dir.join(format!("{vm_id}.{kind}")))
     }
 
     /// Remove an overlay for a VM
     pub async fn remove_overlay(&self, vm_id: &str) -> Result<()> {
-        let overlay_path = self.overlay_dir.join(format!("{}.ext4", vm_id));
-
-        if overlay_path.exists() {
-            tokio::fs::remove_file(&overlay_path)
-                .await
-                .map_err(|e| ElastosError::Storage(format!("Failed to remove overlay: {}", e)))?;
+        for path in self.overlay_paths(vm_id) {
+            if path.exists() {
+                tokio::fs::remove_file(&path).await.map_err(|e| {
+                    ElastosError::Storage(format!("Failed to remove overlay: {}", e))
+                })?;
+            }
         }
 
         Ok(())

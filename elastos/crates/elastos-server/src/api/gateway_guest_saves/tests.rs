@@ -74,10 +74,14 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/home/wallet-connector/evm/link/challenge",
     "POST /api/apps/home/wallet-connector/evm/link/verify",
     "POST /api/apps/inbox/actions",
+    "POST /api/apps/marketplace/capsules/ask-publisher",
+    "POST /api/apps/marketplace/capsules/buy",
     "POST /api/apps/marketplace/capsules/install",
+    "POST /api/apps/marketplace/capsules/pass",
     "POST /api/apps/marketplace/capsules/remove",
     "POST /api/apps/marketplace/channel-access",
     "POST /api/apps/marketplace/listing",
+    "POST /api/apps/people/contacts/look",
     "POST /api/apps/people/contacts/remove",
     "POST /api/apps/people/contacts/request",
     "POST /api/apps/people/discovery",
@@ -121,6 +125,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/wallet-walletconnect/relay-admission",
     "DELETE /api/apps/wallet-walletconnect/storage",
     "POST /api/apps/wallet-walletconnect/storage",
+    "POST /api/apps/wallet/wallet/activity/check",
     "DELETE /api/apps/wallet/wallet/accounts/:account_id",
     "PUT /api/apps/wallet/wallet/accounts/:account_id",
     "POST /api/apps/wallet/wallet/accounts/:account_id/recovery-key",
@@ -136,14 +141,12 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/auth/home/lock",
     "POST /api/auth/home/unlock",
     "POST /api/auth/home/wrap-keys",
-    "POST /api/auth/passkey-step-up/begin",
-    "POST /api/auth/passkey-step-up/cancel",
-    "POST /api/auth/passkey-step-up/complete",
     "POST /api/auth/passkey/add/begin",
     "POST /api/auth/passkey/add/complete",
     "POST /api/auth/passkeys/:proof_binding_id/demote-guest",
     "POST /api/auth/passkeys/:proof_binding_id/promote-admin",
     "POST /api/auth/recovery/full-export",
+    "POST /api/auth/recovery/kit-saved",
     "POST /api/apps/home/frame/picker",
     "POST /api/auth/home/later",
     "POST /api/auth/recovery/full-import",
@@ -336,6 +339,11 @@ impl Home {
         let mut request = HttpRequest::builder()
             .method(method)
             .uri(uri)
+            // The front door takes a terminal's request from this computer only.
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                50_000,
+            ))))
             .header("host", "localhost:61180")
             .header("origin", origin)
             .header("content-type", "application/json")
@@ -588,6 +596,7 @@ async fn a_visitor_looks_at_people_and_changes_nothing() {
             ("public", serde_json::json!({ "enabled": true })),
             ("refresh", serde_json::json!({})),
             ("request", serde_json::json!({ "visible": "ad:a" })),
+            ("look", serde_json::json!({ "id": "did:key:z6MkBo" })),
             ("add", serde_json::json!({ "id": "did:key:z6MkBo" })),
             ("remove", serde_json::json!({ "contact": "contact:a" })),
             ("summary", serde_json::json!({})),

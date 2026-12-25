@@ -613,6 +613,76 @@ fn ordinary_admission_refuses_invalid_installation_authority_without_writes() {
     }
 }
 
+/// A disk without file rights gives every copied file the same ones. The start
+/// is refused as before, says which folder it is about, and its command sets
+/// the rights again without taking them from the programs.
+#[test]
+fn a_home_copied_without_file_rights_names_its_folder_and_one_command() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    drop(acquire_lease(&fixture.directory).unwrap());
+    let person = fixture.data.join("Users/one of 'us'");
+    for (folder, name) in [
+        ("identity", "device.key"),
+        ("ElastOS/System/Auth", "auth-state.json"),
+        ("Users/one of 'us'", "a file.txt"),
+        ("bin", "a-program"),
+        ("capsules/an-app/bin", "an-app"),
+    ] {
+        let folder = fixture.data.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(name), b"its bytes").unwrap();
+    }
+    let refusal = || {
+        let error = acquire_lease(&fixture.directory).err()?;
+        Some(format!("{:#}", explain_lost_rights(&fixture.data, error)))
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    // One file alone is another matter: the sentence is about the whole folder.
+    let lease = fixture.directory.join("controller.lock");
+    fs::set_permissions(
+        fixture.data.join("identity/device.key"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(&lease, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refusal().unwrap(), "private controller file is unsafe");
+
+    let everything = |mode: &str| {
+        let done = std::process::Command::new("chmod")
+            .args(["-R", mode])
+            .arg(&fixture.data)
+            .status();
+        assert!(done.unwrap().success());
+    };
+    everything("0700");
+    let told = refusal().unwrap();
+    assert!(
+        told.starts_with(&format!(
+            "The files in {} have lost their access rights.",
+            fixture.data.display()
+        )) && told.contains("private controller file is unsafe"),
+        "{told}"
+    );
+    let command = told.lines().nth(1).unwrap();
+    let ran = std::process::Command::new("sh")
+        .args(["-c", command])
+        .status();
+    assert!(ran.unwrap().success(), "{command}");
+    assert_eq!(refusal(), None);
+    for private in ["identity/device.key", "ElastOS/System/Auth/auth-state.json"] {
+        assert_eq!(mode(&fixture.data.join(private)), 0o600, "{private}");
+    }
+    assert_eq!(mode(&person.join("a file.txt")), 0o600);
+    assert_eq!(mode(&person), 0o700);
+    for program in ["bin/a-program", "capsules/an-app/bin/an-app"] {
+        assert_eq!(mode(&fixture.data.join(program)), 0o700, "{program}");
+    }
+    assert_eq!(mode(&fixture.controller()), 0o700);
+    assert_eq!(fs::read(person.join("a file.txt")).unwrap(), b"its bytes");
+}
+
 /// A Home that a person starts keeps its update controller, and every app
 /// launch checks it. An unchanged one is read once; a changed one is refused.
 #[test]
@@ -692,7 +762,7 @@ fn a_home_brought_to_another_folder_starts_and_leaves_its_old_place_alone() {
     refused("another ElastOS host already owns");
     drop(host);
     let lease = acquire_lease(&directory).unwrap();
-    refused("Home already has an update controller");
+    refused("Home is starting or updating in another window. Keep that window open.");
     drop(lease);
     let sources = fs::read(data.join("sources.json")).unwrap();
     let elsewhere = source_config(Path::new("/nowhere/alice/.local/bin/elastos"));
@@ -1314,6 +1384,9 @@ async fn apply_keeps_a_head_cid_mismatch_retryable_and_records_no_refusal() {
         status(&fixture.data).unwrap().unwrap().message,
         ApplyFailure::DownloadMismatch.message()
     );
+    // The reason stays in Home's log when the terminal window is closed.
+    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
+    assert_eq!(log, format!("The update did not finish: {error:#}\n"));
     assert!(!fixture.directory.join(REFUSED).exists());
     assert!(!release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
 }
@@ -1669,13 +1742,20 @@ fn home_browser_no_open_launch_plan_is_explicit_and_legacy_compatible() {
 
 #[test]
 fn launch_capture_and_restart_preserve_carrier_mdns_choice() {
-    for choice in [None, Some("0"), Some("1")] {
-        let environment = choice.into_iter().map(|value| {
-            (
-                OsString::from("ELASTOS_CARRIER_MDNS"),
-                OsString::from(value),
-            )
-        });
+    preserves_choice("ELASTOS_CARRIER_MDNS", ["0", "1"]);
+}
+
+/// docs/COMMAND_MATRIX.md tells an owner to set this one.
+#[test]
+fn launch_capture_and_restart_preserve_the_idle_lock_time() {
+    preserves_choice("ELASTOS_HOME_LOCK_IDLE_SECS", ["1800", "43200"]);
+}
+
+fn preserves_choice(name: &str, [first, second]: [&str; 2]) {
+    for choice in [None, Some(first), Some(second)] {
+        let environment = choice
+            .into_iter()
+            .map(|value| (OsString::from(name), OsString::from(value)));
         let launch =
             LaunchPlan::capture_environment(environment, PathBuf::from("/Home fixture"), false);
         for restarting in [false, true] {
@@ -1689,7 +1769,7 @@ fn launch_capture_and_restart_preserve_carrier_mdns_choice() {
             let retained = command
                 .as_std()
                 .get_envs()
-                .find(|(key, _)| *key == OsStr::new("ELASTOS_CARRIER_MDNS"))
+                .find(|(key, _)| *key == OsStr::new(name))
                 .and_then(|(_, value)| value);
             assert_eq!(retained, choice.map(OsStr::new));
         }
@@ -1873,6 +1953,36 @@ fn browser_home_port_check_leaves_a_runtime_that_owns_this_home_to_the_host_lock
         crate::host_lock::acquire_host_process_lock(data.path(), "gateway", "localhost:8090")
             .unwrap();
     refuse_browser_home_port_in_use(data.path(), port).unwrap();
+}
+
+/// Opening Home while it is open says where it is. While it still starts, and
+/// when only an address of a Home that was cut off is left, it says so instead.
+#[test]
+fn opening_home_again_names_the_address_of_the_home_that_runs() {
+    let fixture = PrivateFixture::new();
+    let _lease = acquire_lease(&fixture.directory).unwrap();
+    let said = || {
+        let error = acquire_lease(&fixture.directory).unwrap_err();
+        error.to_string()
+    };
+    let starting = "Home is starting or updating in another window. Keep that window open.";
+    assert_eq!(said(), starting);
+    let coords = |home_url: &str| {
+        json!({"api_url": "http://127.0.0.1:1", "attach_secret": "fixture",
+        "pid": std::process::id(), "runtime_kind": "gateway", "home_url": home_url})
+    };
+    let path = crate::runtime_control::gateway_runtime_coord_path(&fixture.data);
+    write_private(&path, &coords("http://localhost:8090/home/")).unwrap();
+    assert_eq!(said(), starting);
+    let _home =
+        crate::host_lock::acquire_host_process_lock(&fixture.data, "gateway", "localhost:8090")
+            .unwrap();
+    assert_eq!(
+        said(),
+        "Home already runs. Open http://localhost:8090/home/ in your browser."
+    );
+    write_private(&path, &coords("")).unwrap();
+    assert_eq!(said(), starting);
 }
 
 #[tokio::test]
@@ -3720,6 +3830,52 @@ fn a_queued_update_keeps_the_key_files_in_place() {
     fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Another program fills the disk during an update. Home goes on, and its page
+/// gets the result as soon as there is room for it.
+#[tokio::test]
+async fn a_full_disk_during_an_update_leaves_home_running() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let (_, request, _) = choice_fixture();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    let mut controller = idle_controller(&fixture);
+    controller.child = Some(child::OwnedChild::spawn(&mut command).unwrap());
+    controller.generation = "b".repeat(32);
+    controller.host_ready = true;
+    let state = || status(&fixture.data).unwrap().unwrap();
+
+    // Before the update starts: its first status, then its result.
+    controller.publish("ready", "Home is ready.").unwrap();
+    write_private(&fixture.directory.join(REQUEST), &request).unwrap();
+    FULL_DISK.set(2);
+    assert!(controller.process_request().await.unwrap());
+    assert_eq!((FULL_DISK.get(), state().phase.as_str()), (0, "restored"));
+    assert!(controller.home_runs());
+    assert!(!has_queued_update(&fixture.data).unwrap());
+
+    // While it downloads.
+    let active = fixture.directory.join(ACTIVE_REQUEST);
+    write_private(&active, &request).unwrap();
+    let downloading = crate::update::DOWNLOAD_MESSAGE;
+    controller.publish("downloading", downloading).unwrap();
+    FULL_DISK.set(1);
+    let full = Err(storage_full_error().into());
+    assert!(controller.settle_apply(full).await.unwrap());
+    assert_eq!((FULL_DISK.get(), state().phase.as_str()), (0, "failed"));
+    assert_eq!(state().message, ApplyFailure::NotEnoughSpace.message());
+    assert!(controller.home_runs());
+    assert!(!has_queued_update(&fixture.data).unwrap());
+
+    // A status file that cannot be trusted still ends the controller.
+    let path = fixture.directory.join(STATUS);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let full = Err(storage_full_error().into());
+    assert!(controller.settle_apply(full).await.is_err());
+    controller.stop_child().await.unwrap();
+}
+
 /// The page shows a plain sentence, so the reason must be in the log.
 #[test]
 fn a_failed_update_leaves_its_reason_in_the_log() {
@@ -4388,7 +4544,11 @@ struct RealRestartOwner {
     obstruct_at: Option<&'static str>,
     /// Fail before the activation, so the updater goes back at once.
     abort: bool,
+    /// An app of another publisher finishes installing before the old Home ends.
+    app_arrives: bool,
 }
+
+const ARRIVED_APP: &str = "capsules/by-cid/fixture-app/index.html";
 
 /// When a candidate that proved itself ready ends.
 #[derive(Clone, Copy, PartialEq)]
@@ -4466,6 +4626,11 @@ impl crate::update::RestartOwner for RealRestartOwner {
                 b"new owner data",
             )
             .unwrap();
+            if self.app_arrives {
+                let app = self.controller.receipt.data_dir.join(ARRIVED_APP);
+                fs::create_dir_all(app.parent().unwrap()).unwrap();
+                fs::write(app, b"arrived app").unwrap();
+            }
         }
         Box::pin(async move {
             crate::update::RestartOwner::stop(&mut self.controller).await?;
@@ -4846,6 +5011,7 @@ async fn versioned_restart_scenario(
         end_candidate: EndCandidate::Never,
         obstruct_at: None,
         abort: false,
+        app_arrives: false,
     };
     if start_initial {
         if let Err(error) = owner.controller.start_initial().await {
@@ -5077,6 +5243,48 @@ async fn pre_cutover_apply_restores_202_when_300_misses_readiness() {
     for (name, bytes) in user_files {
         assert_eq!(fs::read(fixture.data.join(name)).unwrap(), bytes, "{name}");
     }
+}
+
+#[tokio::test]
+async fn pre_cutover_apply_restores_202_when_300_finds_an_older_linux() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = versioned_restart_scenario(
+        &heavy,
+        |_| format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 3.0.0\\n'; exit 0; fi\n{}",
+            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=3.0.0 RESTART_FIXTURE_LANDLOCK=2")
+        ),
+        0, None, false, ("2.0.2", "3.0.0"), true,
+    ).await;
+    let fixture = &scenario.fixture;
+    fs::create_dir(fixture.data.join("Users")).unwrap();
+    let note = fixture.data.join("Users/note.bin");
+    fixture.file(&note, b"\x00\xffsaved note\x00", 0o600);
+    let (endpoint, serving) =
+        serve_restart_update(fixture, &scenario.request, &scenario.fetch).await;
+    // The local source fixture installs its loopback ticket before the update.
+    let sources = crate::sources::trusted_sources_path(&fixture.data);
+    let old = &mut scenario.old;
+    old.iter_mut().find(|(path, _)| path == &sources).unwrap().1 = fs::read(&sources).unwrap();
+    let mut controller = scenario.owner.controller;
+    let result = crate::update::on_heap(|| controller.apply()).await;
+    endpoint.close().await;
+    serving.await.unwrap();
+    controller.publish_apply_result(&result).unwrap();
+    let error = format!("{:#}", result.unwrap_err());
+    // The new release ended by itself. It was neither ready nor waited for.
+    assert!(
+        error.contains("Home exited before it became ready."),
+        "{error}"
+    );
+    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
+    assert!(log.contains("needs Linux 6.2 or newer"), "{log}");
+    for name in ["candidate-starts", "candidate-ready"] {
+        assert!(!fixture.data.join(name).exists(), "{name}");
+    }
+    controller.finish_request().unwrap();
+    check_restored_home(fixture, &mut controller, old).await;
+    assert_eq!(fs::read(&note).unwrap(), b"\x00\xffsaved note\x00");
 }
 
 #[tokio::test]
@@ -5430,6 +5638,137 @@ async fn ready_candidate_scenario(
     scenario
 }
 
+type Stored = std::result::Result<crate::stage_cmd::Staged, crate::bundle_admission::BundleRefusal>;
+
+/// An app that Home checked before the update is stored while the update stops
+/// that Home. Another try comes before the new one is recorded as good.
+struct AppArrives<'a> {
+    owner: &'a mut RealRestartOwner,
+    store: Box<dyn Fn() -> tokio::task::JoinHandle<Stored> + Send + Sync>,
+    /// The first one waits for this lock with its files checked.
+    checked: Option<(
+        crate::provider_install::ProviderLifecycle,
+        tokio::task::JoinHandle<Stored>,
+    )>,
+    stored: Vec<Stored>,
+}
+
+impl crate::update::RestartOwner for AppArrives<'_> {
+    fn progress(&self, phase: &str, message: &str) -> Result<()> {
+        self.owner.progress(phase, message)
+    }
+    fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+        self.owner.download_plan(completed, total)
+    }
+    fn plan(&self, support: String, previous: &str, candidate: &str) -> Result<RestartPlan> {
+        self.owner.plan(support, previous, candidate)
+    }
+    fn started_home_runs(&self) -> Result<()> {
+        self.owner.started_home_runs()
+    }
+    fn stop<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some((held, first)) = self.checked.take() {
+                drop(held);
+                self.stored.push(first.await?);
+            }
+            self.owner.stop().await
+        })
+    }
+    fn start<'a>(
+        &'a mut self,
+        transaction: &'a InstallTransaction,
+        record: RestartRecord,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.owner.start(transaction, record).await?;
+            self.stored.push((self.store)().await?);
+            Ok(())
+        })
+    }
+}
+
+/// An app that arrives while Home is updated does not keep Home closed: it is
+/// refused until the new Home is recorded as good, and stored afterwards.
+#[tokio::test]
+async fn an_app_that_arrives_during_an_update_waits_and_home_opens() {
+    use crate::bundle_admission::{tests::signed, BundleRefusal};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+    let data = scenario.fixture.data.clone();
+    let publisher = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
+    let work = tempfile::tempdir().unwrap();
+    let app = |name: &str| {
+        let folder = work.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let manifest = crate::runtime::tests::component_manifest_json(name);
+        let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+        manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+        fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+        let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let program = wat::parse_str(wat).unwrap();
+        fs::write(folder.join("app.component.wasm"), program).unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let signature = work.path().join(format!("{name}.sig.json"));
+        fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        (folder, signature)
+    };
+    crate::bundle_start_tests::write_approved_publishers_config(&data, &[&publisher]);
+    let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+    let admission = runtime.configure_capsule_admission(&data, &[], false);
+    admission.await.unwrap();
+    // Before the update this Home stores an app.
+    let (folder, signature) = app("before");
+    crate::stage_cmd::stage_bundle(&runtime, &data, &folder, &signature)
+        .await
+        .unwrap();
+    let held = crate::provider_install::lock_lifecycle(&data)
+        .await
+        .unwrap();
+    let users = crate::provider_install::lifecycle_users(&data);
+    let (runtime, meanwhile, home) = (Arc::new(runtime), app("meanwhile"), data.clone());
+    let store = move || {
+        let (runtime, (folder, signature)) = (runtime.clone(), meanwhile.clone());
+        let home = home.clone();
+        tokio::spawn(async move {
+            crate::stage_cmd::stage_bundle(&runtime, &home, &folder, &signature).await
+        })
+    };
+    let first = store();
+    wait_for_fixture("the app is checked", || {
+        crate::provider_install::lifecycle_users(&data) > users
+    })
+    .await;
+    let mut owner = AppArrives {
+        owner: &mut scenario.owner,
+        store: Box::new(store),
+        checked: Some((held, first)),
+        stored: Vec::new(),
+    };
+    let head = scenario.request.head_cid;
+    let result =
+        crate::update::run_restarting_update(&data, &scenario.fetch, head, &mut owner).await;
+    let AppArrives { store, stored, .. } = owner;
+    let controller = &mut scenario.owner.controller;
+    controller.publish_apply_result(&result).unwrap();
+    let now = status(&data).unwrap().unwrap();
+    let (runs, open) = (controller.host_ready, controller.child.is_some());
+    controller.stop_child().await.unwrap();
+    result.unwrap();
+    assert!(runs && open, "no Home runs after the update");
+    assert_eq!(
+        (now.phase.as_str(), now.current_version.as_str()),
+        ("updated", "0.7.1")
+    );
+    let waits = || Stored::Err(BundleRefusal::HomeIsUpdating);
+    assert_eq!(stored, [waits(), waits()]);
+    assert_no_recovery_files(&scenario.fixture);
+    assert!(store().await.unwrap().unwrap().files_written);
+}
+
 /// A new Home answers, but is not proven good: it ends before the first record,
 /// at the decision or while the second record is saved, or a record may not
 /// last. The previous release comes back by itself each time, also when the file
@@ -5493,6 +5832,41 @@ async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
         for (path, bytes) in scenario.old {
             assert_eq!(fs::read(&path).unwrap(), bytes, "{case} {}", path.display());
         }
+    }
+}
+
+/// An app of another publisher finishes installing while Home restarts for an
+/// update. Home comes back with the new release, or with the previous one when
+/// the new one fails, and the app is there.
+#[tokio::test]
+async fn an_app_that_arrives_during_the_restart_does_not_keep_home_closed() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for (end, phase, version) in [
+        (EndCandidate::Never, "updated", "0.7.1"),
+        (EndCandidate::BeforeTheRecord, "restored", "0.7.0"),
+    ] {
+        let mut scenario = ready_candidate_scenario(&heavy, end).await;
+        scenario.owner.app_arrives = true;
+        let fixture = &scenario.fixture;
+        let result = crate::update::run_restarting_update(
+            &fixture.data,
+            &scenario.fetch,
+            scenario.request.head_cid,
+            &mut scenario.owner,
+        )
+        .await;
+        let controller = &mut scenario.owner.controller;
+        controller.publish_apply_result(&result).unwrap();
+        let after = status(&fixture.data).unwrap().unwrap();
+        assert_eq!(after.phase, phase, "{result:?}");
+        assert_eq!(after.current_version, version);
+        assert!(controller.child.is_some(), "{phase}: Home is closed");
+        controller.stop_child().await.unwrap();
+        assert_no_recovery_files(fixture);
+        assert_eq!(
+            fs::read(fixture.data.join(ARRIVED_APP)).unwrap(),
+            b"arrived app"
+        );
     }
 }
 
@@ -5726,6 +6100,29 @@ async fn a_failed_last_cleanup_ends_the_controller_and_the_next_start_finishes()
 }
 
 use crate::install_transaction::recovery_instruction;
+
+/// A terminal update replaces the program, and Home ends. Its window calls that
+/// update interrupted only when nobody is at it any more.
+#[tokio::test]
+async fn the_window_of_an_ended_home_waits_for_the_update_in_another_window() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let other_window = prepare_host_fence_release(&fixture, &fixture.binary, false);
+    let recovery = recovery_instruction(&fixture.binary).unwrap();
+    assert!(recovery.contains("Run `elastos update` again"));
+    let end = || async {
+        let result = Err(anyhow::anyhow!("Home stopped. Start Home again."));
+        idle_controller(&fixture).end(result).await.unwrap_err()
+    };
+    assert_eq!(
+        end().await.to_string(),
+        "An update is being installed in another window. Wait for it to end, then run `elastos home --browser`."
+    );
+    idle_controller(&fixture).end(Ok(())).await.unwrap();
+    drop(other_window);
+    assert_eq!(end().await.to_string(), recovery);
+}
 
 /// Do what the sentence says, as the person would.
 async fn follow_instruction(
@@ -6853,6 +7250,29 @@ async fn home_recovers_the_previous_release_after_its_start_died() {
     assert_recovered(&_heavy, &fixture, controller, &old, 2).await;
 }
 
+/// The computer was restarted, and another program has the number of the Home
+/// that died. Its start time differs, so the recovery goes on without it.
+#[tokio::test]
+async fn home_recovers_while_another_program_has_the_number_of_the_dead_start() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let path = fixture.binary.parent().unwrap();
+    let path = path.join(".elastos.update-journal.json");
+    let mut journal: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["restart"]["pid"] = other.id().into();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let controller = retained_controller(&fixture);
+    assert_recovered(&_heavy, &fixture, controller, &old, 2).await;
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 #[test]
 fn home_starts_when_record_started_replaces_its_open_journal() {
     use crate::install_transaction::{authorize_host_start_with_generation, JOURNAL_OPEN_HOOK};
@@ -6954,11 +7374,13 @@ async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() 
     assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
     assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
     let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
-    assert_eq!(
-        log.matches("=== Home 0.7.0 rollback start;").count(),
-        PREVIOUS_START_ATTEMPTS,
-        "{log}"
-    );
+    // Each start has a generation of its own. The reason of the failure, which
+    // is in the log too, quotes the lines before it and starts nothing.
+    let starts: std::collections::BTreeSet<_> = log
+        .lines()
+        .filter(|line| line.starts_with("=== Home 0.7.0 rollback start; generation "))
+        .collect();
+    assert_eq!(starts.len(), PREVIOUS_START_ATTEMPTS, "{log}");
     assert_eq!(
         fs::read_to_string(fixture.data.join("previous-starts"))
             .unwrap()
@@ -7206,6 +7628,9 @@ async fn restart_home_fixture() {
         );
     } else {
         assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    }
+    if let Ok(version) = std::env::var("RESTART_FIXTURE_LANDLOCK") {
+        crate::install_transaction::LANDLOCK_FOR_TEST.set(Some(version.parse().unwrap()));
     }
     crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
@@ -7486,6 +7911,87 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert!(!controller.host_ready);
     assert!(controller.generation.is_empty());
     assert!(child::generation_gone(pid, &birth).unwrap());
+}
+
+/// A Home that was copied while it ran brings along the record of an app process
+/// of its old place. The copy stops for an update like any Home. The process and
+/// the records of the old place stay, and so does a record of the copy itself.
+#[tokio::test]
+async fn a_copied_home_stops_for_an_update_and_leaves_its_old_place_alone() {
+    use crate::runtime_control::gateway_children::refuse_unreconciled_groups;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let sleeping = || {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("60");
+        child::OwnedChild::spawn(&mut command).unwrap()
+    };
+    let record = |data: &Path, pid: u32| {
+        let folder = data.join("gateway-owned-runtimes").join("a".repeat(64));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{pid}.json"));
+        let coords_path = data.join("home-runtime-coords.json");
+        write_private(
+            &path,
+            &json!({"pid": pid, "process_start": process_start(pid).unwrap(),
+            "coords_path": coords_path}),
+        )
+        .unwrap();
+        path
+    };
+    let old = PrivateFixture::new();
+    publish_retained_receipt(&old);
+    let old_app = sleeping();
+    let old_record = record(&old.data, old_app.pid());
+    let old_bytes = fs::read(&old_record).unwrap();
+
+    let place = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(place.path()).unwrap().join("elastos");
+    let copied = std::process::Command::new("cp")
+        .arg("-Rp")
+        .args([&old.data, &data])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let refused = refuse_unreconciled_groups(&data).unwrap_err().to_string();
+    assert!(
+        refused.contains("outside their owner data root"),
+        "{refused}"
+    );
+
+    let mut own_app = sleeping();
+    let own_record = record(&data, own_app.pid());
+    let binary = data.join("installed-runtime");
+    drop_receipt_from_elsewhere(&data, &binary).unwrap();
+    let left = fs::read_dir(own_record.parent().unwrap()).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(left, [own_record]);
+    let refused = refuse_unreconciled_groups(&data).unwrap_err().to_string();
+    assert!(refused.contains("still need reconciliation"), "{refused}");
+    own_app.stop().await.unwrap();
+
+    let (_, request, _) = choice_fixture();
+    let mut receipt: Receipt = read_private_json(&old.directory.join(RECEIPT)).unwrap();
+    receipt.data_dir = data.clone();
+    receipt.binary = binary;
+    let mut controller = Controller {
+        receipt,
+        directory: data.join(DIRECTORY),
+        child: Some(sleeping()),
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: request.current_version,
+        generation: "e".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller.stop_child().await.unwrap();
+    assert!(controller.child.is_none());
+    assert!(old_app.observed_exit().unwrap().is_none());
+    assert_eq!(fs::read(&old_record).unwrap(), old_bytes);
+    assert!(old.directory.join(RECEIPT).exists());
 }
 
 struct StagingRestartOwner {
@@ -8246,6 +8752,54 @@ async fn system_update_and_undo_repair_the_installed_release_before_admission() 
     }
 }
 
+/// Home was ended while an update unpacked its parts and tried the new program.
+/// The next update removes both, and only them.
+#[tokio::test]
+async fn an_update_removes_what_a_cut_one_left() {
+    let fixture = PrivateFixture::new();
+    let (source, provider, catalogue_cid, catalogue) =
+        release_with_provider_and_catalogue(&fixture);
+    fixture.file(&fixture.data.join("bin/fixture-provider"), &provider, 0o755);
+    let served = [(raw_cid(&provider), provider), (catalogue_cid, catalogue)];
+    let served = std::collections::HashMap::from(served);
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let bytes = Ok(served[&cid].clone());
+        Box::pin(async move { bytes })
+    });
+    let components = fs::read(fixture.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: None,
+        next: crate::capsule_record::test_release_admission(&components, 71),
+    };
+    let (unpacked, _) = crate::setup::stage_update_support(
+        &fixture.data,
+        &components,
+        &components,
+        &crate::setup::detect_platform(),
+        &records,
+        &fetch,
+        &mut (),
+    )
+    .await
+    .unwrap();
+    // The process ended here, so nothing removed the folder.
+    let unpacked = std::mem::ManuallyDrop::new(unpacked).path().to_path_buf();
+    fs::write(unpacked.join("part"), b"unpacked").unwrap();
+    let programs = fixture.binary.parent().unwrap();
+    let candidate = programs.join(format!("{}x", crate::update::CANDIDATE_CHECK));
+    fixture.file(&candidate, b"new program", 0o700);
+    let others = [fixture.data.join(".tmpother"), programs.join(".tmpother")];
+    for other in &others {
+        fs::write(other, b"not of an update").unwrap();
+    }
+    admit_for_update(&fixture.data, &fixture.binary, &source, &fetch)
+        .await
+        .unwrap();
+    assert!(!unpacked.exists(), "{}", unpacked.display());
+    assert!(!candidate.exists());
+    assert!(others.iter().all(|other| other.exists()));
+}
+
 /// System Update asks first whether the Home is ready, so a refused one leaves
 /// even the installed release's damaged files alone.
 #[cfg(feature = "passphrase-unlock")]
@@ -8770,7 +9324,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
                 assert!(
                     status
                         .message
-                        .contains("Connect to the internet and select Update again."),
+                        .contains("Check that the computer that runs Home is online, then select Update again."),
                     "{outcome}: {}",
                     status.message
                 );
@@ -9887,6 +10441,7 @@ async fn linked_start_controller_fixture() {
     child::watch_parent().unwrap();
     let receipt: Receipt = read_private_json(&path).unwrap();
     let directory = receipt.data_dir.join(DIRECTORY);
+    take_inherited_lease();
     let _lease = inherited_or_new_lease(&directory).unwrap();
     // The native image recorded its executable before execing this libtest helper.
     let native = PathBuf::from(std::env::var_os("LINKED_START_CONTROLLER").unwrap());
@@ -9990,6 +10545,7 @@ async fn linked_start_controller_fixture() {
                 end_candidate: EndCandidate::Never,
                 obstruct_at: None,
                 abort: false,
+                app_arrives: false,
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {
@@ -10728,6 +11284,73 @@ fn file_move_claim_refuses_a_hard_linked_lock_file() {
     }
 }
 
+/// The controller runs beside Home all day. An hour in which nothing happens passes on Tokio's clock, and its looks are
+/// counted. A queued update is still taken as soon as Home says so, and Home's end is seen.
+#[tokio::test]
+async fn a_resting_controller_seldom_looks_and_hears_at_once() {
+    let parks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .worker_park_count(0)
+    };
+    for ends in [false, true] {
+        let fixture = PrivateFixture::new();
+        publish_retained_receipt(&fixture);
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "exec sleep 600"]);
+        let home = child::OwnedChild::spawn(&mut command).unwrap();
+        let pid = home.pid();
+        let mut controller = Controller {
+            receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+            directory: fixture.directory.clone(),
+            child: Some(home),
+            request: None,
+            previous_binary_sha256: String::new(),
+            previous_version: String::new(),
+            generation: "b".repeat(32),
+            host_ready: false,
+            carrier: None,
+            carrier_close: None,
+            download_meter: Default::default(),
+            test_readiness: None,
+        };
+        let serve = tokio::spawn(async move { controller.serve().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::pause();
+        let before = parks();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let looks = parks() - before;
+        // One look each five seconds, and Tokio stops up to three times for one.
+        assert!(
+            looks <= 3 * 720 + 40,
+            "{looks} wake-ups of a resting controller"
+        );
+        // The clock stands still now, so only a word can end the wait.
+        if ends {
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        } else {
+            let (_, request, _) = choice_fixture();
+            write_private(&fixture.directory.join(REQUEST), &request).unwrap();
+            News::tell(std::process::id());
+        }
+        let heard = || match ends {
+            true => serve.is_finished(),
+            false => fixture.directory.join(ACTIVE_REQUEST).is_file(),
+        };
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        while !heard() {
+            assert!(std::time::Instant::now() < limit, "nobody was heard");
+            tokio::task::yield_now().await;
+        }
+        serve.abort();
+        if let (true, Ok(answer)) = (ends, serve.await) {
+            let words = answer.unwrap_err().to_string();
+            assert_eq!(words, "Home stopped. Start Home again.");
+        }
+        tokio::time::resume();
+    }
+}
+
 /// `Controller::serve` leaves `request.json` in place while the file-move claim
 /// is held, and renames it once that claim is released.
 #[tokio::test]
@@ -10991,6 +11614,80 @@ async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() 
     assert!(error.to_string().contains("digest"), "{error:#}");
     assert!(controller.child.is_none());
     assert!(!marker.exists());
+}
+
+/// The number of the lease comes from outside. A file that is not the lease
+/// belongs to somebody else in this process, so a refusal leaves it open.
+#[test]
+fn a_descriptor_that_is_not_the_lease_stays_open() {
+    use std::os::fd::IntoRawFd;
+    let fixture = PrivateFixture::new();
+    drop(acquire_lease(&fixture.directory).unwrap());
+    let lease = fixture.directory.join("controller.lock");
+    let open = |path: &Path| {
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        file.unwrap().into_raw_fd()
+    };
+    let (private, shared) = (fixture.data.join("private"), fixture.data.join("shared"));
+    fixture.file(&private, b"", 0o600);
+    fixture.file(&shared, b"", 0o644);
+    for (other, reason) in [(private, "identity changed"), (shared, "unsafe")] {
+        let fd = open(&other);
+        let error =
+            adopt_lease(&fixture.directory, &fd.to_string()).expect_err("another file is no lease");
+        assert!(error.to_string().contains(reason), "{error:#}");
+        // SAFETY: fstat and close only take the number, which this test owns.
+        unsafe {
+            let mut now: libc::stat = std::mem::zeroed();
+            assert_eq!(
+                libc::fstat(fd, &mut now),
+                0,
+                "{} is closed",
+                other.display()
+            );
+            assert_eq!(now.st_ino, fs::metadata(&other).unwrap().ino());
+            assert_eq!(libc::close(fd), 0);
+        }
+    }
+
+    let held = adopt_lease(&fixture.directory, &open(&lease).to_string()).unwrap();
+    let flags = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    assert!(acquire_lease(&fixture.directory).is_err());
+    drop(held);
+    acquire_lease(&fixture.directory).unwrap();
+}
+
+/// Any thread may read the environment at any time, so Home changes it in one
+/// place only, and there before its first thread.
+#[test]
+fn home_changes_its_environment_only_before_the_first_thread() {
+    use crate::start_census_tests::{code_only, enclosing_fn, production_sources};
+    let sources = production_sources();
+    let mut sites = Vec::new();
+    for (file, text) in &sources {
+        let code = code_only(text);
+        for call in ["env::set_var(", "env::remove_var("] {
+            for (at, _) in code.match_indices(call) {
+                sites.push((file.clone(), enclosing_fn(&code, at)));
+            }
+        }
+    }
+    let only = (
+        "elastos-server/src/update_controller.rs",
+        "take_inherited_lease",
+    );
+    assert_eq!(sites, [(only.0.to_string(), only.1.to_string())]);
+
+    let main = code_only(&sources["elastos-server/src/main.rs"]);
+    let place = |needle: &str| {
+        let mut found = main.match_indices(needle).map(|(at, _)| at);
+        let at = found.next().unwrap_or_else(|| panic!("{needle}"));
+        assert_eq!(found.next(), None, "{needle}");
+        assert_eq!(enclosing_fn(&main, at), "main", "{needle}");
+        at
+    };
+    assert!(place("take_inherited_lease()") < place("Builder::new_multi_thread()"));
 }
 
 #[test]
@@ -11688,7 +12385,8 @@ async fn managed_home_admission() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let data = crate::sources::default_data_dir();
     assert!(data.starts_with(&home));
-    fs::create_dir_all(data.join("managed-install")).unwrap();
+    let mark = data.join("managed-install");
+    fs::create_dir_all(&mark).unwrap();
     let key = elastos_identity::load_or_create_device_key(&data).unwrap();
     let key_path = data.join("identity/device.key");
     let bytes = fs::read(&key_path).unwrap();
@@ -11711,6 +12409,20 @@ async fn managed_home_admission() {
             error.to_string().contains("Ask your administrator"),
             "{error:#}"
         );
+        // Each refusal names the folder and the command that opens Home again.
+        let text = error.to_string();
+        let (_, command) = text.split_once(", run: ").expect("the way back");
+        let (remove_mark, rest) = command.split_once(" && ").expect("the way back");
+        assert_eq!(rest, "elastos setup && elastos home --browser");
+        fs::create_dir_all(&mark).unwrap();
+        let removed = std::process::Command::new("/bin/sh")
+            .args(["-c", remove_mark])
+            .status()
+            .unwrap();
+        assert!(removed.success() && !mark.exists(), "{remove_mark}");
+        resume_restart_recovery().unwrap();
+        enter_browser_home(true).await.unwrap();
+        assert_eq!(fs::read(&key_path).unwrap(), bytes);
     }
 }
 

@@ -1270,33 +1270,77 @@ mod tests {
             )
             .unwrap()
         };
-        let held = lock();
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-        let (short, took) = std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
-                let began = Instant::now();
-                started_tx.send(()).unwrap();
-                let result = crate::agents::try_agent_file_lock(dir.path());
-                (result.is_ok(), began.elapsed())
+        // The recheck waits 100 ms. A lock that was given back before that is
+        // taken. A machine that was too busy to give it back in time has no
+        // short holder, and the test takes the lock again, ten times at most.
+        let took = (0..10).find_map(|_| {
+            let held = lock();
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let (short, took, held_for) = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let began = Instant::now();
+                    started_tx.send(began).unwrap();
+                    let result = crate::agents::try_agent_file_lock(dir.path());
+                    (result.is_ok(), began.elapsed())
+                });
+                let began = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                drop(held);
+                let held_for = began.elapsed();
+                let (short, took) = waiter.join().unwrap();
+                (short, took, held_for)
             });
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            std::thread::sleep(Duration::from_millis(25));
-            drop(held);
-            waiter.join().unwrap()
+            assert!(
+                short || held_for >= Duration::from_millis(100),
+                "short holder refused after {took:?}"
+            );
+            short.then_some(took)
         });
-        assert!(short, "short holder refused after {took:?}");
+        let took = took.expect("the lock was given back too late ten times");
         assert!(
             took >= Duration::from_millis(15),
             "recheck did not wait: {took:?}"
         );
+        // A lock that stays held is refused inside 500 ms, and one try has to show
+        // it. A longer try is red. Only if this process stood still for all of it
+        // but 200 ms it shows nothing, and the test tries again, ten times at
+        // most. This thread looks every 5 ms while the other one waits, and has
+        // then missed 100 ms or more at once.
         let held = lock();
-        let began = Instant::now();
-        let result = crate::agents::try_agent_file_lock(dir.path());
-        let took = began.elapsed();
+        let in_time = (0..10).any(|_| {
+            let (result, took, stood_still) = std::thread::scope(|scope| {
+                let mut stood_still = Duration::ZERO;
+                let mut last = Instant::now();
+                let waiter = scope.spawn(|| {
+                    let began = Instant::now();
+                    let result = crate::agents::try_agent_file_lock(dir.path());
+                    (result, began.elapsed())
+                });
+                loop {
+                    let over = waiter.is_finished();
+                    let missed = last.elapsed();
+                    last += missed;
+                    if missed >= Duration::from_millis(100) {
+                        stood_still += missed;
+                    }
+                    if over {
+                        let (result, took) = waiter.join().unwrap();
+                        break (result, took, stood_still);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert!(matches!(result, Err(crate::agents::LOCK_NOT_FREE)));
+            assert!(took >= Duration::from_millis(100), "{took:?}");
+            let in_time = took < Duration::from_millis(500);
+            assert!(
+                in_time || took < Duration::from_millis(200) + stood_still,
+                "the recheck waited {took:?}, of which {stood_still:?} stood still"
+            );
+            in_time
+        });
         drop(held);
-        assert!(matches!(result, Err(crate::agents::LOCK_NOT_FREE)));
-        assert!(took >= Duration::from_millis(100), "{took:?}");
-        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert!(in_time, "no try of ten was over inside 500 ms");
     }
 
     #[cfg(unix)]

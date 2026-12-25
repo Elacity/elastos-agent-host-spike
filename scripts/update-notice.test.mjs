@@ -78,7 +78,7 @@ async function fixture() {
       state.writes.push({input,token:request.headers["x-elastos-home-token"]});
       if(state.failWrite && state.failStatus==='saved-drop'){state.settings=preference(input.enabled);response.destroy();}
       else if(state.failWrite && state.failStatus==='drop')response.destroy();
-      else if(state.failWrite)jsonResponse(response,{error:"Save failed"},state.failStatus||409);
+      else if(state.failWrite)jsonResponse(response,{error:state.failText||"Save failed"},state.failStatus||409);
       else{state.settings=preference(input.enabled);jsonResponse(response,state.settings);}return true;
     }
     if(url.pathname.startsWith("/icons/")) {
@@ -347,6 +347,26 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
     f.state.guest=true;await page.reload();
     await system.locator("#runtime-update").waitFor({state:"hidden"});
     assert.deepEqual(f.requestFailures,[]);
+    await page.close();
+  } finally {await browser.close();await f.close();}
+});
+
+test("the update switch tells an owner who signed in with a wallet to use the passkey", async () => {
+  const f=await fixture();const browser=await chromium.launch(productSmokeLaunchOptions());
+  try {
+    const page=await browser.newPage({viewport:{width:390,height:844}});
+    await page.goto(f.baseUrl+'/fixture?settings=about');
+    const system=page.frameLocator('#system-frame');
+    await system.getByRole('switch',{name:copy('SWITCH_LABEL')}).waitFor();
+    f.state.failWrite=true;f.state.failStatus=403;
+    for(const [answer,shown] of [["Sign in with your passkey to do this.","Sign in with your passkey to do this."],
+      ["Ask an admin of this Home to change this.","Sign in as an admin of this Home, then open System again from Home."]]) {
+      f.state.failText=answer;
+      await system.locator("label.system-switch:has(#update-background-choice)").click();
+      await system.getByText(shown,{exact:true}).waitFor({timeout:8000});
+      await system.locator('#update-background-choice:not(:disabled)').waitFor({state:'attached'});
+      assert.equal(await system.getByRole('switch',{name:copy('SWITCH_LABEL')}).isChecked(),true,'nothing changed');
+    }
     await page.close();
   } finally {await browser.close();await f.close();}
 });

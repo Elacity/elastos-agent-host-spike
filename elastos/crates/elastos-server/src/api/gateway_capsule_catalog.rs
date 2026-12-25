@@ -76,6 +76,46 @@ fn project_model_memory_fit(
     }
 }
 
+/// Ubuntu 23.10 and later can keep a program without an AppArmor profile from making
+/// the closed space in which a model runs. The start of a model still tries, and
+/// says so; this names it before the download.
+#[cfg(unix)]
+fn model_start_blocked_by(restriction: &str, label: &str, root: bool) -> Option<&'static str> {
+    (restriction.trim() == "1" && label.trim_end_matches(['\n', '\0']) == "unconfined" && !root)
+        .then_some("unprivileged_user_namespaces")
+}
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    /// The folder that stands for `/` in a test, and whether its Home runs as root.
+    pub(super) static TEST_MODEL_HOST: (String, bool);
+}
+
+#[cfg(unix)]
+fn observe_model_start_block() -> Option<&'static str> {
+    let (system, root) = (String::new(), unsafe { libc::geteuid() } == 0);
+    #[cfg(test)]
+    let (system, root) = TEST_MODEL_HOST
+        .try_with(Clone::clone)
+        .unwrap_or((system, root));
+    // Neither file is there on another system, and nothing is said then.
+    let read = |path: &str| std::fs::read_to_string(format!("{system}{path}")).unwrap_or_default();
+    model_start_blocked_by(
+        &read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        &read("/proc/self/attr/current"),
+        root,
+    )
+}
+
+#[cfg(unix)]
+fn project_model_start_block(catalog: &mut CapsuleCatalogResponse, blocked: Option<&'static str>) {
+    for row in &mut catalog.capsules {
+        if row.source == "signed-model-catalog" {
+            row.model_start_blocked_by = blocked;
+        }
+    }
+}
+
 async fn caller_capsule_catalog_summary(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -135,6 +175,7 @@ async fn caller_capsule_catalog_rows(
             &mut catalog,
             elastos_common::host_memory::observe_host_memory(std::env::consts::OS).ok(),
         );
+        project_model_start_block(&mut catalog, observe_model_start_block());
         for row in &mut catalog.capsules {
             if row.model_content.is_some() {
                 row.model_runtime = Some(
@@ -735,6 +776,14 @@ fn preparation_invoke_error(error: anyhow::Error) -> (StatusCode, &'static str, 
             expired.public_message().into(),
         );
     }
+    use crate::api::capsule_inventory::preparation::ModelKeptByOthers;
+    if error.is::<ModelKeptByOthers>() {
+        return (
+            StatusCode::CONFLICT,
+            ModelKeptByOthers::CODE,
+            ModelKeptByOthers::MESSAGE.into(),
+        );
+    }
     if let Some(memory) =
         error.downcast_ref::<crate::api::capsule_inventory::preparation::PreparationMemoryRefusal>()
     {
@@ -1247,6 +1296,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_model_row_says_before_the_download_that_this_linux_blocks_its_start() {
+        use crate::api::capsule_inventory::tests::{
+            model_catalog_fixture, write_model_catalog_fixture,
+        };
+        let root = tempfile::tempdir().unwrap();
+        write_model_catalog_fixture(root.path(), &model_catalog_fixture());
+        let blocked = Some("unprivileged_user_namespaces");
+        // An unchanged Ubuntu 24.04; the profile of the install guide; the setting
+        // switched off; a system without it; and a Home that runs as root.
+        for (restriction, label, as_root, expected) in [
+            ("1\n", "unconfined\n", false, blocked),
+            ("1\n", "elastos (unconfined)\n", false, None),
+            ("0\n", "unconfined\n", false, None),
+            ("", "", false, None),
+            ("1\n", "unconfined\n", true, None),
+        ] {
+            let mut catalog = capsule_catalog_summary(root.path());
+            assert_eq!(catalog.capsules.len(), 1);
+            project_model_start_block(
+                &mut catalog,
+                model_start_blocked_by(restriction, label, as_root),
+            );
+            let row = serde_json::to_value(&catalog.capsules[0]).unwrap();
+            assert_eq!(row["state"], "unprepared");
+            assert_eq!(
+                row.get("model_start_blocked_by")
+                    .and_then(serde_json::Value::as_str),
+                expected,
+                "{restriction:?} {label:?} {as_root}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn model_catalog_device_fit_is_a_signed_row_fact_with_safe_refusals() {
         use crate::api::capsule_inventory::tests::{
             model_catalog_fixture, write_model_catalog_fixture,
@@ -1319,6 +1403,21 @@ mod tests {
             elastos_model_contract::MODEL_REQUEST_EXPIRED_MESSAGE
         ));
         assert_eq!(code, "preparation_unavailable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_remove_says_that_another_person_keeps_the_model() {
+        let kept = crate::api::capsule_inventory::preparation::ModelKeptByOthers;
+        let refused = preparation_invoke_error(anyhow::Error::new(kept).context("private"));
+        assert_eq!(
+            refused,
+            (
+                StatusCode::CONFLICT,
+                "kept_by_another_person",
+                "Another person on this Home keeps this model, so its files stay.".into()
+            )
+        );
     }
 
     #[cfg(unix)]

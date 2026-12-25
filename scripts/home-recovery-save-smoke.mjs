@@ -41,7 +41,6 @@ function hostFixture({ invalid = false, fail = false, ordinary = false } = {}) {
     targetById: () => target,
     pendingWindowLaunches: new Map(), ignoreRepeatedAction: () => false,
     browserWindowCount: () => state.windows.size,
-    focusWindow: () => { focusCount += 1; },
     activateWindowEntry: () => { focusCount += 1; return true; },
     topBrowserWindowEntryForTarget: () => [...state.windows.values()][0],
     renderTargetLaunchError: (_target, error) => { throw error; }, console,
@@ -66,7 +65,7 @@ function hostFixture({ invalid = false, fail = false, ordinary = false } = {}) {
       clearTimeout: (id) => timers.delete(id),
     },
   });
-  vm.runInContext(["openSystemRecoverySave", "refusalText", "requestSystemWindow", "probeSystemWindow", "currentSystemWindowFrame", "handleSystemWindowMessage", "finishSystemWindowRequest", "hasExactKeys", "tearDownWindowEntry", "isSingleWindowTarget", "launchBrowserTargetWindow", "openTarget", "normalizedLaunchQuery", "launchActionKey"].map(name => fn(windows, name)).join("\n"), context);
+  vm.runInContext(["openSystemRecoverySave", "requestSystemWindow", "probeSystemWindow", "currentSystemWindowFrame", "handleSystemWindowMessage", "finishSystemWindowRequest", "hasExactKeys", "tearDownWindowEntry", "isSingleWindowTarget", "launchBrowserTargetWindow", "openTarget", "refusalText", "normalizedLaunchQuery", "launchActionKey"].map(name => fn(windows, name)).join("\n"), context);
   return { context, frame, entry, state, messages, timers, listeners,
     launches: () => launches,
     focused: () => focusCount,

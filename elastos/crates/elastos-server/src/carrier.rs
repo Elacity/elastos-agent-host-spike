@@ -75,7 +75,7 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const DID_MESSAGE_TARGET: &str = "did-message";
 #[path = "carrier_bundle_transfer.rs"]
 mod bundle_transfer;
-pub(crate) use bundle_transfer::{offered, FETCHED_OTHER_FILES};
+pub(crate) use bundle_transfer::{offered, offered_names, FETCHED_OTHER_FILES};
 #[path = "carrier_content_stream.rs"]
 mod content_stream;
 pub use content_stream::{receive_content_stream, request_content_stream};
@@ -85,6 +85,9 @@ mod file_transfer;
 pub mod module_link;
 #[path = "carrier_peer_receive.rs"]
 mod peer_receive;
+pub(crate) use peer_receive::{
+    confirmed_in_time, write_in_time, SenderPlaces, SENDER_MAX_REQUESTS,
+};
 #[path = "carrier_peer_route.rs"]
 mod peer_route;
 #[path = "carrier_relay.rs"]
@@ -99,6 +102,8 @@ mod browser_exit;
 #[path = "carrier_peer_wire.rs"]
 mod peer_wire;
 pub(crate) use peer_wire::fetch_peer_content;
+#[path = "carrier_content_topics.rs"]
+mod content_topics;
 #[path = "carrier_topic.rs"]
 mod topic_store;
 pub(crate) use browser_exit::{
@@ -148,6 +153,8 @@ const MAX_CARRIER_AVAILABILITY_ENDPOINT_ID_LEN: usize = 256;
 const MAX_REMOTE_RECEIPT_REPLICA_SUMMARY_ROWS: usize = 5;
 const GOSSIP_SEND_TIMEOUT: Duration = Duration::from_millis(1_500);
 const GOSSIP_JOIN_PEERS_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// The longest that joining peers waits for them.
+const GOSSIP_NEIGHBOUR_WAIT_MAX: Duration = Duration::from_secs(5);
 /// Bounds one topic subscription. Subscribing only queues a Join on the local
 /// actor, so it stalls only when that actor does; a stalled actor must not
 /// hold the gossip state lock that recovery and shutdown need.
@@ -607,6 +614,7 @@ impl GossipConsumerCursor {
 }
 
 const MAX_BUFFER: usize = 10_000;
+/// The topics that Chat, Community and other callers join by name.
 const MAX_TOPICS: usize = 100;
 const MAX_CURSORS: usize = 1_000;
 
@@ -768,6 +776,7 @@ fn spawn_carrier_gossip_for(
     approved_relay: Option<iroh::RelayUrl>,
 ) -> Gossip {
     Gossip::builder()
+        .shared_addr_filter(relay::shared_gossip_filter(approved_relay.as_ref()))
         .received_addr_filter(relay::lookup_filter(approved_relay))
         .max_message_size(GOSSIP_WIRE_MESSAGE_MAX_BYTES)
         .membership_config(carrier_gossip_membership(community_hub))
@@ -923,7 +932,22 @@ impl CarrierGossipSender {
 }
 
 use crate::marketplace_capsule_discovery::*;
-pub(crate) struct Market(pub Mutex<MarketplaceCapsuleDiscovery>, CarrierGossipSender);
+/// How often a publisher's Home repeats its offers.
+const OFFERS_AGAIN: Duration = Duration::from_secs(900);
+/// The offers on disk are written again at most this often.
+const KEEP_OFFERS: Duration = Duration::from_secs(60);
+pub(crate) struct Market(
+    pub Mutex<MarketplaceCapsuleDiscovery>,
+    CarrierGossipSender,
+    tokio::time::Instant,
+);
+impl Market {
+    /// Until every publisher had the time to repeat its offers, a Home without
+    /// any is still looking.
+    pub(crate) async fn looking(&self) -> bool {
+        self.2.elapsed() < OFFERS_AGAIN && self.0.lock().await.entries().is_empty()
+    }
+}
 type MarketPeers = HashMap<iroh::EndpointId, Weak<Market>>;
 static MARKETS: std::sync::LazyLock<Mutex<MarketPeers>> =
     std::sync::LazyLock::new(Default::default);
@@ -949,6 +973,7 @@ pub struct GossipState {
     mdns_lookup: Option<MdnsAddressLookup>,
     signing_key: Option<ed25519_dalek::SigningKey>,
     joined_topics: std::collections::HashSet<String>,
+    content_topics: content_topics::ContentTopics,
     bootstrap_peers: Vec<iroh::EndpointId>,
     #[cfg(test)]
     last_direct_join_peers: Option<Vec<iroh::EndpointId>>,
@@ -994,6 +1019,7 @@ impl GossipState {
             mdns_lookup: None,
             signing_key,
             joined_topics: std::collections::HashSet::new(),
+            content_topics: Default::default(),
             bootstrap_peers: Vec::new(),
             #[cfg(test)]
             last_direct_join_peers: None,
@@ -1021,12 +1047,20 @@ impl GossipState {
         }
     }
 
+    /// The topics that were joined by name, without those of single items.
+    fn named_topic_count(&self) -> usize {
+        self.joined_topics
+            .len()
+            .saturating_sub(self.content_topics.len())
+    }
+
     /// Stops every topic for shutdown. Recovery that was waiting for this
     /// state finds it closed and starts no new gossip actor.
     fn close(&mut self) -> (Vec<tokio::task::JoinHandle<()>>, Gossip) {
         self.closed = true;
         self.senders.clear();
         self.joined_topics.clear();
+        self.content_topics.clear();
         self.topic_joins.clear();
         let tasks = self.receiver_tasks.drain().map(|(_, task)| task).collect();
         (tasks, self.gossip.clone())
@@ -1729,7 +1763,9 @@ async fn join_gossip_topic_direct(
     let sender_for_recv = sender.clone();
     let local_did = state.did.clone();
     let market = if topic_name == TOPIC {
-        let service = Arc::new(Market(Default::default(), sender.clone()));
+        let kept = MarketplaceCapsuleDiscovery::kept(&state.publication_root);
+        let started = tokio::time::Instant::now();
+        let service = Arc::new(Market(Mutex::new(kept), sender.clone(), started));
         let mut peers = MARKETS.lock().await;
         peers.retain(|_, p| p.strong_count() > 0);
         peers.insert(state.endpoint.id(), Arc::downgrade(&service));
@@ -1746,6 +1782,9 @@ async fn join_gossip_topic_direct(
             let mut again = tokio::time::interval(Duration::from_secs(10));
             again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut announced = (Vec::new(), tokio::time::Instant::now());
+            // New offers that are not on disk yet, and when they were written.
+            let mut unkept = false;
+            let mut kept_at = None::<tokio::time::Instant>;
             loop {
                 let event = tokio::select! {
                     event = rx.next() => match event {
@@ -1756,14 +1795,24 @@ async fn join_gossip_topic_direct(
                 };
                 if let Some(Ok(iroh_gossip::api::Event::Received(msg))) = &event {
                     if let Ok(frame) = serde_json::from_slice::<GossipMessage>(&msg.content) {
-                        let _ = service.0.lock().await.receive(&frame.content);
+                        unkept |= service.0.lock().await.receive(&frame.content).is_ok();
                     }
-                } else if matches!(
+                }
+                if unkept && kept_at.is_none_or(|at| at.elapsed() >= KEEP_OFFERS) {
+                    (unkept, kept_at) = (false, Some(tokio::time::Instant::now()));
+                    let (found, home) = (service.0.lock().await.clone(), home.clone());
+                    let kept = tokio::task::spawn_blocking(move || found.keep(&home)).await;
+                    if !matches!(kept, Ok(Ok(()))) {
+                        unkept = true;
+                        warn!("The apps that Home found were not saved: {kept:?}");
+                    }
+                }
+                if matches!(
                     event,
                     None | Some(Ok(iroh_gossip::api::Event::NeighborUp(_)))
                 ) {
                     let offered = bundle_transfer::offered(&home);
-                    let recent = announced.1.elapsed() < Duration::from_secs(900);
+                    let recent = announced.1.elapsed() < OFFERS_AGAIN;
                     if event.is_none() && recent && offered == announced.0 {
                         continue;
                     }
@@ -1802,6 +1851,32 @@ async fn join_gossip_topic_direct(
 async fn join_gossip_topic(state: &mut GossipState, topic_name: &str) -> Result<()> {
     let bootstrap_peers = state.bootstrap_peers.clone();
     join_gossip_topic_direct(state, topic_name, bootstrap_peers).await
+}
+
+/// Leaves one topic and lets go of everything that was kept for it. `false`
+/// when it was not joined.
+async fn leave_gossip_topic(state: &mut GossipState, topic_name: &str) -> bool {
+    let removed_sender = state.senders.remove(topic_name);
+    let removed_task = state.receiver_tasks.remove(topic_name);
+    let was_joined = state.joined_topics.remove(topic_name);
+    state.content_topics.forget(topic_name);
+    state.topic_joins.remove(topic_name);
+    if removed_sender.is_none() && removed_task.is_none() && !was_joined {
+        return false;
+    }
+    if let Some(task) = removed_task {
+        task.abort();
+        let _ = task.await;
+    }
+
+    state
+        .cursors
+        .lock()
+        .await
+        .retain(|(topic, _), _| topic != topic_name);
+    state.buffers.lock().await.remove(topic_name);
+    state.topic_peers.lock().await.remove(topic_name);
+    true
 }
 
 pub fn source_carrier_addrs(source: &TrustedSource) -> Vec<String> {
@@ -2160,7 +2235,11 @@ fn short_lived_endpoint_builder_with_pin(
 fn carrier_transport_config() -> iroh::endpoint::QuicTransportConfig {
     // Carrier uses no QUIC datagrams. With no receive buffer the endpoint does
     // not offer them, and a peer that sends one anyway loses the connection.
-    let config = iroh::endpoint::QuicTransportConfig::builder().datagram_receive_buffer_size(None);
+    // Gossip and operator peers need few two-way streams or none. The file
+    // ALPN allows more.
+    let config = iroh::endpoint::QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(None)
+        .max_concurrent_bidi_streams(8u32.into());
     // Some Linux network drivers reject batched UDP sends (segmentation offload)
     // with EIO, and the UDP layer reports success, so whole QUIC batches vanish
     // (seen on the Jetson's Wi-Fi). Send one datagram per call on Linux.
@@ -2659,6 +2738,7 @@ async fn start_carrier_node_with_network(
         data_dir: data_dir.clone(),
         provider_registry,
         gossip_state: gossip_state.clone(),
+        places: SenderPlaces::default(),
     };
     let operator_handler = OperatorHandler::new(OperatorRuntimeContext {
         data_dir: data_dir.clone(),
@@ -2748,6 +2828,7 @@ struct FileHandler {
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
     gossip_state: Arc<Mutex<GossipState>>,
+    places: SenderPlaces,
 }
 
 impl std::fmt::Debug for FileHandler {
@@ -2778,11 +2859,27 @@ impl ProtocolHandler for FileHandler {
         let data_dir = self.data_dir.clone();
         let provider_registry = self.provider_registry.clone();
         let gossip_state = self.gossip_state.clone();
+        let places = self.places.clone();
         Box::pin(async move {
-            handle_file_connection(conn, &data_dir, provider_registry, gossip_state)
+            handle_file_connection(conn, &data_dir, provider_registry, gossip_state, places)
                 .await
                 .map_err(|e| AcceptError::from(std::io::Error::other(e.to_string())))
         })
+    }
+}
+
+/// The next request stream of a peer, or `None` when its connection is over.
+/// Homes open no one-way stream here, and nothing reads one: a peer that does
+/// loses the connection.
+pub(crate) async fn next_request_stream(
+    conn: &iroh::endpoint::Connection,
+) -> Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    tokio::select! {
+        streams = conn.accept_bi() => streams.ok(),
+        _ = conn.accept_uni() => {
+            conn.close(1u32.into(), b"one-way stream");
+            None
+        }
     }
 }
 
@@ -2791,14 +2888,21 @@ async fn handle_file_connection(
     data_dir: &std::path::Path,
     provider_registry: Option<Weak<ProviderRegistry>>,
     gossip_state: Arc<Mutex<GossipState>>,
+    places: SenderPlaces,
 ) -> Result<()> {
     let source_endpoint_id = conn.remote_id();
     let mut transport = iroh_transport_observation(&source_endpoint_id)?;
     transport.did_messages = Some(gossip_state.lock().await.did_messages.clone());
-    loop {
-        let (mut send, recv) = match conn.accept_bi().await {
-            Ok(streams) => streams,
-            Err(_) => break,
+    // A contact's browser may have many streams open through this Home.
+    conn.set_max_concurrent_bi_streams(100u32.into());
+    while let Some((mut send, recv)) = next_request_stream(&conn).await {
+        let Some(place) = places.take(*source_endpoint_id.as_bytes(), SENDER_MAX_REQUESTS) else {
+            // Drop the request unread. The answer leaves at once or not at all.
+            drop(recv);
+            let busy = serde_json::json!({"ok":false,"code":CARRIER_CONTENT_BUSY,
+                "error":"This Home still works on your other requests. Try again soon."});
+            let _ = futures_util::FutureExt::now_or_never(write_json_line(&mut send, &busy));
+            continue;
         };
         let data_dir = data_dir.to_path_buf();
         let provider_registry = provider_registry.clone();
@@ -2813,7 +2917,7 @@ async fn handle_file_connection(
                     data_dir: &data_dir,
                     provider_registry,
                     transport: &transport,
-                    hooks: &IrohPeerRequestHooks(gossip_state),
+                    hooks: &IrohPeerRequestHooks(gossip_state, std::sync::Mutex::new(Some(place))),
                 },
             )
             .await
@@ -2910,6 +3014,7 @@ where
 
 /// Most files have a signed exact length. Mutable catalog heads have only a
 /// local byte limit until their envelope has been fetched and verified.
+#[derive(Clone, Copy)]
 pub(crate) enum FileSize {
     Exact(u64),
     AtMost(usize),
@@ -3104,12 +3209,29 @@ where
     let provider_registry = context.provider_registry.clone();
     let transport = context.transport;
     let mut reader = BufReader::new(recv);
-    let line = read_peer_line(
+    let line = match peer_receive::read_request_line(
         &mut reader,
         CARRIER_PEER_REQUEST_MAX_BYTES,
         CARRIER_PEER_LINE_WAIT,
+        context.hooks.knows_sender(data_dir, transport),
     )
-    .await?;
+    .await?
+    {
+        Ok(line) => line,
+        Err(known) => {
+            let refusal = match known {
+                Some(_) => carrier_peer_refusal(
+                    "this Home takes a request this long only from its contacts and the Homes its owner allowed",
+                ),
+                None => serde_json::json!({
+                    "ok": false,
+                    "code": "provider_failure",
+                    "error": "this Home cannot look up the sender now; try again shortly",
+                }),
+            };
+            return peer_receive::reply::<K, S, R, H>(send, &refusal, context.hooks).await;
+        }
+    };
 
     let msg: CarrierMessage = serde_json::from_str(line.trim())?;
 
@@ -3239,11 +3361,15 @@ where
                 .get("path")
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
+            // One whole content at a time for each sender, until it is sent.
+            let sender = decode_did_key(&transport.sending_runtime_did)?.to_bytes();
+            let turn = acquire_content_reply_peer_slot(sender).await?;
             match carrier_content_fetch_bytes(&registry, cid, path).await {
                 Ok(content) => {
                     let len = content.len() as u64;
-                    send.write_all(&len.to_be_bytes()).await?;
-                    send.write_all(&content).await?;
+                    write_in_time(send, &len.to_be_bytes()).await?;
+                    write_in_time(send, &content).await?;
+                    drop((content, turn)); // The confirmation needs neither.
                     context.hooks.finish(send, false).await?;
                     info!(
                         "carrier: served content {}{}{} ({} bytes)",
@@ -3292,15 +3418,29 @@ where
             };
             let mut data = msg.data;
             let legacy = data["target"] == "content" && data["operation"] == "fetch";
+            let mut busy = None;
             let slot = if legacy && content_stream::asks_for_one_reply(&data) {
                 let peer = &transport.sending_runtime_did;
+                let limited = data["request"].get("whole_max_bytes").is_some();
                 match content_stream::ReadSlot::reserve(data_dir, peer) {
-                    Ok(slot) => Some(slot),
+                    Ok(slot) => {
+                        if !limited {
+                            data["request"]["whole_max_bytes"] =
+                                crate::content::HOME_SHARED_CONTENT_MAX_BYTES.into();
+                        }
+                        Some(slot)
+                    }
                     Err(reason) => {
-                        let busy = serde_json::json!({
+                        let answer = serde_json::json!({
                             "ok":false,"code":CARRIER_CONTENT_BUSY,"error":reason
                         });
-                        return peer_receive::reply::<K, S, R, H>(send, &busy, context.hooks).await;
+                        if limited {
+                            return peer_receive::reply::<K, S, R, H>(send, &answer, context.hooks)
+                                .await;
+                        }
+                        // A file that fits one small line needs no free place.
+                        busy = Some(answer);
+                        None
                     }
                 }
             } else {
@@ -3325,9 +3465,16 @@ where
                 let response = if data["request"]["bounded_read"] == true {
                     peer_wire::bounded_content_line(&response)
                 } else {
-                    peer_wire::legacy_content_line(&response)
+                    let line = peer_wire::legacy_content_line(&response);
+                    match busy {
+                        // Not too large for this Home: it only has no free place now.
+                        Some(busy) if peer_wire::says_too_large(&line) => {
+                            peer_wire::legacy_content_line(&busy)
+                        }
+                        _ => line,
+                    }
                 };
-                send.write_all(&response).await?;
+                write_in_time(send, &response).await?;
                 return context.hooks.finish(send, false).await;
             }
             peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
@@ -3373,7 +3520,11 @@ where
     Ok(())
 }
 
-struct IrohPeerRequestHooks(Arc<Mutex<GossipState>>);
+/// The gossip state, and the sender's place until a relay is admitted.
+struct IrohPeerRequestHooks(
+    Arc<Mutex<GossipState>>,
+    std::sync::Mutex<Option<peer_receive::SenderPlace>>,
+);
 
 #[async_trait::async_trait]
 impl
@@ -3390,9 +3541,35 @@ impl
                 .await
                 .context("Carrier file receiver acknowledgement deadline")??;
         } else {
-            send.stopped().await.ok();
+            confirmed_in_time(send.stopped()).await;
         }
         Ok(())
+    }
+    /// Whose long requests this Home reads: contacts of the people here, Homes
+    /// the owner gave a permission, and the buyers of a Home that serves
+    /// protected content.
+    async fn knows_sender(
+        &self,
+        data_dir: &std::path::Path,
+        transport: &CarrierTransportObservation,
+    ) -> Option<bool> {
+        let network = self.0.lock().await.browser_exit_network.clone();
+        let data_dir = data_dir.to_path_buf();
+        let did = transport.sending_runtime_did.clone();
+        let look = tokio::task::spawn_blocking(move || {
+            let known = crate::protected_content_runtime::protected_content_enabled(&data_dir)
+                || crate::operator_control::granted_peer_actions(&data_dir, &did)
+                    .is_some_and(|granted| !granted.is_empty())
+                || network.is_some_and(|network| {
+                    crate::api::gateway::carrier_sender_did_is_contact(&data_dir, &network, &did)
+                });
+            // A locked Home cannot read who its contacts are.
+            (known || !crate::shared_files::home_is_locked(&data_dir)).then_some(known)
+        });
+        tokio::time::timeout(Duration::from_secs(2), look)
+            .await
+            .ok()?
+            .ok()?
     }
     async fn invoke(
         &self,
@@ -3468,6 +3645,11 @@ impl
         let data_dir = context.data_dir;
         let provider_registry = context.provider_registry.clone();
         let gossip_state = &self.0;
+        let place = self
+            .1
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         match msg.op.as_str() {
             "browser_engine_media" => {
                 browser_engine_media::serve(
@@ -3475,8 +3657,8 @@ impl
                     source_endpoint_id,
                     &msg.data,
                     send,
-                    recv,
-                    buffered,
+                    (recv, buffered),
+                    place,
                 )
                 .await
             }
@@ -3487,8 +3669,8 @@ impl
                     source_endpoint_id,
                     &msg.data,
                     send,
-                    recv,
-                    buffered,
+                    (recv, buffered),
+                    place,
                 )
                 .await
             }
@@ -3524,6 +3706,7 @@ impl
                         network,
                         source: source_endpoint_id,
                         reservations,
+                        place,
                     },
                 )
                 .await
@@ -3606,6 +3789,7 @@ struct BrowserExitAdmission {
     network: Option<crate::collaboration_network::VerifiedCollaborationNetworkProfile>,
     source: iroh::PublicKey,
     reservations: browser_exit::BrowserExitReservations,
+    place: Option<peer_receive::SenderPlace>,
 }
 
 async fn handle_browser_carrier_exit_stream(
@@ -3621,6 +3805,7 @@ async fn handle_browser_carrier_exit_stream(
         network,
         source,
         reservations,
+        place,
     } = admission;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let admitted = BrowserExitPermit::admit_incoming(data_dir, async |permit| {
@@ -3661,6 +3846,8 @@ async fn handle_browser_carrier_exit_stream(
                 "code":"browser_exit_permission_denied", "error":"Runtime Exit grant is unavailable or does not authorize this stream"})).await;
         }
     };
+    // The reservation limits this stream from here on.
+    drop(place);
     // Keep every exit after reservation on the exact close path, even if
     // authority changes during the provider call or the acknowledgement fails.
     let splice = async |send: &mut iroh::endpoint::SendStream| {
@@ -5286,7 +5473,7 @@ fn validate_carrier_content_path(path: &str) -> Result<(), String> {
 async fn send_json(send: &mut iroh::endpoint::SendStream, value: &serde_json::Value) -> Result<()> {
     write_json_line(send, value).await?;
     send.finish()?;
-    send.stopped().await.ok();
+    confirmed_in_time(send.stopped()).await;
     Ok(())
 }
 
@@ -5296,8 +5483,7 @@ async fn write_json_line<S: tokio::io::AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
-    send.write_all(&bytes).await?;
-    Ok(())
+    write_in_time(send, &bytes).await
 }
 
 async fn read_browser_carrier_stream_ack(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
@@ -5445,7 +5631,7 @@ impl CarrierAvailabilityProvider {
         }
         for holder in load_local_holder_announcements(data_dir) {
             let request = local_holder_announcement_request(&holder);
-            match self.announce_availability(&request).await {
+            match self.announce(&request, true).await {
                 Ok(response)
                     if response.get("status").and_then(|value| value.as_str()) == Some("ok") =>
                 {
@@ -6324,6 +6510,16 @@ impl CarrierAvailabilityProvider {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.announce(request, false).await
+    }
+
+    /// `stored` says that the request comes from the list of announced items,
+    /// so a start does not write that list again for each of them.
+    async fn announce(
+        &self,
+        request: &serde_json::Value,
+        stored: bool,
+    ) -> Result<serde_json::Value, ProviderError> {
         let cid = match request.get("cid").and_then(|value| value.as_str()) {
             Some(cid) => cid.trim(),
             None => {
@@ -6367,7 +6563,7 @@ impl CarrierAvailabilityProvider {
         let lock_wait_ms = lock_started.elapsed().as_millis();
 
         if !state.joined_topics.contains(&topic_name) {
-            if state.joined_topics.len() >= MAX_TOPICS {
+            if !content_topics::make_room(&mut state).await {
                 return Ok(carrier_availability_error(
                     "too_many_topics",
                     "Carrier availability topic limit reached",
@@ -6388,6 +6584,7 @@ impl CarrierAvailabilityProvider {
                     format!("Carrier availability topic join failed: {err}"),
                 ));
             }
+            state.content_topics.joined(&topic_name);
         } else {
             tracing::debug!(
                 cid = %cid,
@@ -6397,6 +6594,10 @@ impl CarrierAvailabilityProvider {
                 "carrier: availability announce topic ready"
             );
         }
+        state
+            .content_topics
+            .set_announced(&topic_name, replicas > 0);
+        let topic_use = state.content_topics.begin(&topic_name);
 
         let node_did = state
             .did
@@ -6567,7 +6768,9 @@ impl CarrierAvailabilityProvider {
             }
         }
         if let Some(data_dir) = self.data_dir.as_deref() {
-            if replicas > 0 {
+            if replicas > 0 && stored {
+                debug!("carrier: a stored holder announcement stays as it is");
+            } else if replicas > 0 {
                 if let Err(err) = record_local_holder_announcement(
                     data_dir,
                     LocalHolderAnnouncement {
@@ -6609,6 +6812,7 @@ impl CarrierAvailabilityProvider {
             }
             None => "local_only",
         };
+        drop(topic_use);
         drop(state);
 
         let mut remote_proofs = Vec::new();
@@ -6859,10 +7063,11 @@ impl CarrierAvailabilityProvider {
             }
         }
         let topic_name = content_availability_topic_name(cid);
-        {
+        // Held until this fetch ends, so that its topic keeps its place.
+        let _topic_use = {
             let mut state = self.state.lock().await;
             if !state.joined_topics.contains(&topic_name) {
-                if state.joined_topics.len() >= MAX_TOPICS {
+                if !content_topics::make_room(&mut state).await {
                     return Ok(carrier_availability_error(
                         "too_many_topics",
                         "Carrier availability topic limit reached",
@@ -6871,13 +7076,15 @@ impl CarrierAvailabilityProvider {
                 if let Some(data_dir) = self.data_dir.as_deref() {
                     seed_known_pool_member_bootstrap_peers(&mut state, data_dir);
                 }
-                if let Err(err) = join_gossip_topic(&mut state, &topic_name).await {
-                    tracing::debug!(
+                match join_gossip_topic(&mut state, &topic_name).await {
+                    Ok(()) => state.content_topics.joined(&topic_name),
+                    Err(err) => tracing::debug!(
                         "Carrier availability topic join failed; announced holders are unavailable: {err}"
-                    );
+                    ),
                 }
             }
-        }
+            state.content_topics.begin(&topic_name)
+        };
 
         let Some(registry) = self
             .provider_registry
@@ -8648,24 +8855,70 @@ fn carrier_connect_ticket(endpoint: &Endpoint) -> Result<String> {
     export_connect_ticket(&local_carrier_connect_ticket(endpoint))
 }
 
-/// A ticket for a peer this Home is connected to, with the direct addresses in
-/// use. None when it knows no address, so an older ticket is not replaced.
-pub(crate) async fn known_peer_ticket(
-    endpoint: &Endpoint,
-    peer: iroh::EndpointId,
-) -> Option<String> {
-    let info = endpoint.remote_info(peer).await?;
-    let addrs = info.addrs().map(|known| known.addr().clone());
+/// A ticket for a peer, with the direct addresses this Home uses for it. It names
+/// the peer also when Home knows no such address: a running Home finds it then.
+pub(crate) async fn known_peer_ticket(endpoint: &Endpoint, peer: iroh::EndpointId) -> String {
+    let info = endpoint.remote_info(peer).await;
+    let addrs = info.iter().flat_map(|info| info.addrs());
     let addr = shared_endpoint_addr(iroh::EndpointAddr {
         id: peer,
-        addrs: addrs.collect(),
+        addrs: addrs.map(|known| known.addr().clone()).collect(),
     });
-    if addr.addrs.is_empty() {
-        return None;
+    let ticket = serde_json::json!({"topic":null,"endpoints":[addr]}).to_string();
+    data_encoding::BASE32_NOPAD
+        .encode(ticket.as_bytes())
+        .to_ascii_lowercase()
+}
+
+/// The devices a running Home asks for a publisher's catalog: the one that the
+/// publisher's newest valid offer names, then the saved ones.
+pub(crate) async fn publisher_devices(
+    endpoint: &Endpoint,
+    publisher_did: &str,
+    saved: &[&TrustedSource],
+) -> Vec<iroh::EndpointAddr> {
+    let saved = saved.iter();
+    let saved = saved.flat_map(|source| decode_ticket_endpoints(&source.connect_ticket));
+    let mut devices: Vec<_> = saved.collect();
+    let Ok(market) = market(endpoint).await else {
+        return devices;
+    };
+    let mut found = market.0.lock().await;
+    let offers = found.entries().iter().map(|offer| &offer.payload);
+    let newest = offers
+        .filter(|offer| offer.publisher_did == publisher_did)
+        .max_by_key(|offer| offer.published_at);
+    if let Some(peer) = newest.and_then(|offer| did_to_public_key(&offer.holder_did)) {
+        if devices.iter().all(|device| device.id != peer) {
+            devices.push(peer.into());
+        }
+        devices.sort_by_key(|device| device.id != peer);
     }
-    let bytes = serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[addr]})).ok()?;
-    let encoded = data_encoding::BASE32_NOPAD.encode(&bytes);
-    Some(encoded.to_ascii_lowercase())
+    devices
+}
+
+/// Read one file from this device over the running Home's own connections. The
+/// caller checks what the file says.
+pub(crate) async fn fetch_file_through_home(
+    endpoint: &Endpoint,
+    device: &iroh::EndpointAddr,
+    path: &str,
+    file: &mut tokio::fs::File,
+    size: FileSize,
+) -> Result<()> {
+    let client = CarrierClient::connect_known_endpoint(endpoint, device.clone(), 10).await?;
+    match size {
+        FileSize::Exact(size) => {
+            client
+                .fetch_file_to(path, file, size, &mut |_, _| Ok(()))
+                .await
+        }
+        FileSize::AtMost(limit) => {
+            let bytes = client.fetch_file_bounded(path, limit).await?;
+            file.write_all(&bytes).await?;
+            Ok(file.flush().await?)
+        }
+    }
 }
 
 // Local shell and named isolated fixtures retain local reachability.
@@ -9628,8 +9881,7 @@ fn save_local_holder_announcements(
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(store)?;
-    std::fs::write(path, bytes)?;
-    Ok(())
+    Ok(elastos_common::durable_file::replace(&path, &bytes, None)?)
 }
 
 fn record_local_holder_announcement(
@@ -9994,7 +10246,7 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"already_joined","message":"already joined"}),
                     );
                 }
-                if state.joined_topics.len() >= MAX_TOPICS {
+                if state.named_topic_count() >= MAX_TOPICS {
                     return Ok(
                         serde_json::json!({"status":"error","code":"too_many_topics","message":"topic limit reached"}),
                     );
@@ -10018,7 +10270,7 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"already_joined","message":"already joined"}),
                     );
                 }
-                if state.joined_topics.len() >= MAX_TOPICS {
+                if state.named_topic_count() >= MAX_TOPICS {
                     return Ok(
                         serde_json::json!({"status":"error","code":"too_many_topics","message":"topic limit reached"}),
                     );
@@ -10040,27 +10292,11 @@ impl Provider for CarrierGossipProvider {
                     );
                 }
 
-                let removed_sender = state.senders.remove(topic_name);
-                let removed_task = state.receiver_tasks.remove(topic_name);
-                let was_joined = state.joined_topics.remove(topic_name);
-                state.topic_joins.remove(topic_name);
-                if removed_sender.is_none() && removed_task.is_none() && !was_joined {
+                if !leave_gossip_topic(&mut state, topic_name).await {
                     return Ok(
                         serde_json::json!({"status":"error","code":"not_joined","message":"not joined"}),
                     );
                 }
-                if let Some(task) = removed_task {
-                    task.abort();
-                    let _ = task.await;
-                }
-
-                state
-                    .cursors
-                    .lock()
-                    .await
-                    .retain(|(topic, _), _| topic != topic_name);
-                state.buffers.lock().await.remove(topic_name);
-                state.topic_peers.lock().await.remove(topic_name);
 
                 Ok(serde_json::json!({"status":"ok","data":{"topic": topic_name}}))
             }
@@ -10123,12 +10359,17 @@ impl Provider for CarrierGossipProvider {
                     }
                 }
 
+                // A frame for one peer (`to`) reached somebody only if that peer is
+                // there, whoever else is.
                 let remote_peer_count = state
                     .topic_peers
                     .lock()
                     .await
                     .get(topic_name)
-                    .map(|peers| peers.len())
+                    .map(|peers| match request["to"].as_str() {
+                        Some(to) => usize::from(peers.contains(to)),
+                        None => peers.len(),
+                    })
                     .unwrap_or_default();
                 match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
                     Ok(Ok(_)) if remote_peer_count > 0 => Ok(serde_json::json!({
@@ -10292,10 +10533,17 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"missing_peers","message":"peers required"}),
                     );
                 }
+                let wanted: Vec<String> = peer_ids.iter().map(ToString::to_string).collect();
                 match tokio::time::timeout(GOSSIP_JOIN_PEERS_TIMEOUT, sender.join_peers(peer_ids))
                     .await
                 {
                     Ok(Ok(_)) => {
+                        if let Some(wait) = request["wait_ms"].as_u64() {
+                            let topic_peers = state.topic_peers.clone();
+                            drop(state);
+                            let wait = Duration::from_millis(wait).min(GOSSIP_NEIGHBOUR_WAIT_MAX);
+                            wait_for_topic_peers(&topic_peers, topic_name, &wanted, wait).await;
+                        }
                         Ok(serde_json::json!({"status":"ok","data":{"topic": topic_name}}))
                     }
                     Ok(Err(err)) => Ok(
@@ -10453,6 +10701,7 @@ async fn recv_loop(
                 let neighbor_up = matches!(&event, iroh_gossip::api::Event::NeighborUp(_));
                 handle_gossip_event(event, &buffers, &peers, &topic_peers, &topic).await;
                 if neighbor_up {
+                    TOPIC_NEIGHBOUR_UP.notify_waiters();
                     rebroadcast_local_content_availability_catchup(
                         &buffers,
                         &topic,
@@ -10472,6 +10721,35 @@ async fn recv_loop(
             }
         }
     }
+}
+
+/// Tells whoever waits that some topic has a new neighbour.
+static TOPIC_NEIGHBOUR_UP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Returns when the wanted peers are neighbours in the topic, or after `wait`.
+/// A frame sent before that does not reach them.
+async fn wait_for_topic_peers(
+    topic_peers: &Mutex<HashMap<String, HashSet<String>>>,
+    topic: &str,
+    wanted: &[String],
+    wait: Duration,
+) {
+    let _ = tokio::time::timeout(wait, async {
+        loop {
+            let mut up = std::pin::pin!(TOPIC_NEIGHBOUR_UP.notified());
+            up.as_mut().enable();
+            let peers = topic_peers.lock().await;
+            if peers
+                .get(topic)
+                .is_some_and(|there| wanted.iter().all(|peer| there.contains(peer)))
+            {
+                return;
+            }
+            drop(peers);
+            up.await;
+        }
+    })
+    .await;
 }
 
 // ── Client and provider-plane invocation ─────────────────────────
@@ -10675,7 +10953,10 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
         *client.conn.remote_id().as_bytes()
     }
     async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
-        client.conn.open_bi().await.context(CarrierNothingSent)
+        tokio::time::timeout(file_transfer::IDLE_TIMEOUT, client.conn.open_bi())
+            .await
+            .context(CarrierNothingSent)?
+            .context(CarrierNothingSent)
     }
     fn is_closed(client: &CarrierClient) -> bool {
         client.conn.close_reason().is_some()
@@ -11257,6 +11538,13 @@ pub fn record_published_bundle(data_dir: &Path, cid: &str) -> Result<()> {
     bundle_transfer::PublishedCapsuleStore::record(data_dir, &cid)
 }
 
+pub(crate) fn remove_published_bundle(
+    data_dir: &Path,
+    cid: &elastos_bundle_identity::LabCid,
+) -> Result<()> {
+    bundle_transfer::PublishedCapsuleStore::remove(data_dir, cid)
+}
+
 impl CarrierClient {
     pub async fn fetch_published_bundle_to_tempdir(&self, cid: &str) -> Result<tempfile::TempDir> {
         bundle_transfer::fetch_from_peer(&self.conn, cid).await
@@ -11444,11 +11732,10 @@ impl CarrierClient {
     }
 
     pub async fn release_head(&self) -> Result<Option<serde_json::Value>> {
-        let (mut send, recv) = self.conn.open_bi().await?;
+        let (mut send, recv) =
+            tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, self.conn.open_bi()).await??;
         let msg = serde_json::json!({"op":"release_head","path":""});
-        let mut bytes = serde_json::to_vec(&msg)?;
-        bytes.push(b'\n');
-        send.write_all(&bytes).await?;
+        write_json_line(&mut send, &msg).await?;
         send.finish()?;
         let mut reader = BufReader::new(recv);
         let line = read_peer_line(
@@ -11766,6 +12053,7 @@ pub(crate) mod tests {
     // AUDIT-REPRO J1 (red tests, no fix).
     mod audit_j1_placement_status;
     mod remote_seal;
+    mod sender_limits;
 
     const TEST_REQUEST_NONCE: &str = "fedcba9876543210fedcba9876543210";
     const NONCANONICAL_ALIAS_DID: &str = "did:key:z2DQYePVrytqCLfdq5VSDGtksAZC9NAt75iCed5WwSKKVXt";
@@ -12723,7 +13011,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    struct MockCarrierProviderPlaneInvoker {
+    pub(crate) struct MockCarrierProviderPlaneInvoker {
         requests: Mutex<Vec<serde_json::Value>>,
         tickets: Mutex<HashMap<String, String>>,
         holder_keys: StdMutex<HashMap<String, [u8; 32]>>,
@@ -18426,6 +18714,7 @@ pub(crate) mod tests {
         Registry,
         Delay(u64),
         HoldAck,
+        HoldAnswer,
     }
 
     #[async_trait::async_trait]
@@ -18434,7 +18723,7 @@ pub(crate) mod tests {
     {
         async fn finish(&self, send: &mut WriteHalf<DuplexStream>, ack: bool) -> Result<()> {
             send.shutdown().await?;
-            if ack && matches!(self, Self::HoldAck) {
+            if ack && matches!(self, Self::HoldAck) || matches!(self, Self::HoldAnswer) {
                 std::future::pending::<()>().await;
             }
             Ok(())
@@ -18777,17 +19066,19 @@ pub(crate) mod tests {
         assert_eq!(error["code"], CARRIER_PEER_REFUSED);
     }
 
-    /// A person on a version before 3.0 opens a file that a contact shares from
-    /// 3.0: that version asks for one reply with the whole file. One contact
-    /// gets one such reply at a time, as with the file stream.
+    /// A Home that shares `files` as `cid` with anybody, and what it reads.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn an_earlier_home_gets_a_shared_file_as_one_reply() {
+    async fn home_that_shares(
+        cid: &str,
+        files: &[(&str, &[u8])],
+    ) -> (
+        tempfile::TempDir,
+        Arc<ProviderRegistry>,
+        Arc<StdMutex<Vec<serde_json::Value>>>,
+    ) {
         let home = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        let cid = raw_bytes_cid(&bytes);
-        crate::library::publish_cid_for_test(home.path(), &cid);
+        crate::library::publish_cid_for_test(home.path(), cid);
         let content = crate::content::ContentProvider::new(
             home.path().to_path_buf(),
             Arc::downgrade(&registry),
@@ -18801,7 +19092,10 @@ pub(crate) mod tests {
             .register_sub_provider(
                 "ipfs",
                 Arc::new(BoundedClosureBackend {
-                    files: std::collections::BTreeMap::from([(String::new(), bytes.clone())]),
+                    files: files
+                        .iter()
+                        .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
+                        .collect(),
                     requests: requests.clone(),
                     delay: Duration::ZERO,
                     serial: None,
@@ -18816,8 +19110,19 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        (home, registry, requests)
+    }
+
+    /// The line with which a version before 3.0 asks for a whole file. `extra`
+    /// is what `source` adds to it.
+    #[cfg(unix)]
+    fn earlier_whole_file_line(
+        source: &str,
+        cid: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
         let invocation = ProviderInvocation {
-            source: "home-shared-content".into(),
+            source: source.into(),
             target: "content".into(),
             op: "fetch".into(),
             request: serde_json::Value::Null,
@@ -18826,18 +19131,108 @@ pub(crate) mod tests {
             progress: None,
             transport: ProviderInvocationTransport::Local,
         };
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "op":"fetch","cid":cid,"local_only":true,"transfer":"stream",
-            "whole_max_bytes":crate::content::HOME_SHARED_CONTENT_MAX_BYTES,
             "_runtime_invocation":{"schema":"elastos.provider.invocation/v1",
-                "source":"home-shared-content","target":"content","op":"fetch",
-                "transfer":"stream","capability":"provider:home-shared-content->content:fetch",
+                "source":source,"target":"content","op":"fetch",
+                "transfer":"stream","capability":format!("provider:{source}->content:fetch"),
                 "transport":"carrier-provider-plane","carrier":null,
                 "stream":{"schema":"elastos.provider.stream/v1","encoding":"base64-chunks",
                     "chunk_size":65536}}
         });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
         let line = carrier_provider_invoke_line(&invocation, request).unwrap();
-        let line: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    /// A person on a version before 3.0 opens a link, a folder or a bought item
+    /// that a 3.0 Home holds: that version asks for each whole file without a
+    /// limit. The file comes, read within the limit of a shared file. While
+    /// this Home has no free place, a small file still comes, and a larger one
+    /// is told to try again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_home_gets_a_whole_file_that_it_asks_for_without_a_limit() {
+        let large: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let small = b"a small cover".as_slice();
+        // The raw bytes fit the small limit, but their one line does not.
+        let nearly = vec![7; 98_304];
+        let (home, registry, requests) = home_that_shares(
+            FIXTURE_CID,
+            &[
+                ("", large.as_slice()),
+                ("covers/large.png", large.as_slice()),
+                ("covers/small.png", small),
+                ("covers/nearly.png", nearly.as_slice()),
+            ],
+        )
+        .await;
+        let ask = |path: &str| {
+            let extra = match path {
+                "" => serde_json::json!({}),
+                path => serde_json::json!({ "path": path }),
+            };
+            earlier_whole_file_line("carrier-availability", FIXTURE_CID, extra)
+        };
+        let arrived = |reply: Vec<u8>| {
+            let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply["ok"], true, "{}", reply["code"]);
+            remote_content_provider_response_bytes(&reply["result"]).unwrap()
+        };
+        for (path, bytes) in [
+            ("", large.as_slice()),
+            ("covers/large.png", large.as_slice()),
+            ("covers/small.png", small),
+            ("covers/nearly.png", nearly.as_slice()),
+        ] {
+            let reply = content_stream_reply(home.path(), &registry, ask(path)).await;
+            assert_eq!(arrived(reply), bytes, "{path}");
+            let read = requests.lock().unwrap().pop().unwrap();
+            assert_eq!(read["path"].as_str().unwrap_or_default(), path);
+            assert_eq!(
+                read["whole_max_bytes"],
+                crate::content::HOME_SHARED_CONTENT_MAX_BYTES
+            );
+        }
+
+        // No limit is not the same as a limit that cannot be read.
+        let mut unreadable = ask("");
+        unreadable["request"]["whole_max_bytes"] = serde_json::Value::Null;
+        let reply = content_stream_reply(home.path(), &registry, unreadable).await;
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["code"], "invalid_provider_invocation");
+        assert!(requests.lock().unwrap().is_empty());
+
+        let peer = iroh_transport_observation(&iroh::SecretKey::from_bytes(&[42; 32]).public())
+            .unwrap()
+            .sending_runtime_did;
+        let _reading = content_stream::ReadSlot::reserve(home.path(), &peer).unwrap();
+        let reply = content_stream_reply(home.path(), &registry, ask("covers/small.png")).await;
+        assert_eq!(arrived(reply), small);
+        for path in ["", "covers/large.png", "covers/nearly.png"] {
+            let reply = content_stream_reply(home.path(), &registry, ask(path)).await;
+            assert_stream_busy(&reply, "This Home is already sending you content.");
+        }
+    }
+
+    /// A person on a version before 3.0 opens a file that a contact shares from
+    /// 3.0: that version asks for one reply with the whole file. One contact
+    /// gets one such reply at a time, as with the file stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_earlier_home_gets_a_shared_file_as_one_reply() {
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let cid = raw_bytes_cid(&bytes);
+        let (home, registry, requests) = home_that_shares(&cid, &[("", bytes.as_slice())]).await;
+        let line = earlier_whole_file_line(
+            "home-shared-content",
+            &cid,
+            serde_json::json!({
+                "whole_max_bytes": crate::content::HOME_SHARED_CONTENT_MAX_BYTES
+            }),
+        );
         let reply = content_stream_reply(home.path(), &registry, line.clone()).await;
         let mut reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(reply["ok"], true, "{}", reply["code"]);
@@ -19321,6 +19716,17 @@ pub(crate) mod tests {
                     *self.wrapped.lock().unwrap() = Some(file.clone());
                     serde_json::json!({"status":"ok","data":{"cid":file,"stored_root":"fixture-root"}})
                 }
+                // A file on its own, as Home 2.0.2 stored a shared one.
+                Some("add_bytes") => {
+                    assert_eq!(request["pin"], true);
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(request["data"].as_str().unwrap())
+                        .unwrap();
+                    let file = raw_bytes_cid(&bytes);
+                    self.added.lock().unwrap().insert(file.clone(), bytes);
+                    self.pinned.lock().unwrap().insert(file.clone());
+                    serde_json::json!({"status":"ok","data":{"cid":file}})
+                }
                 Some("runtime_remove_stored_copy") => {
                     assert_eq!(request["shared"], false);
                     assert_eq!(self.wrapped.lock().unwrap().take(), Some(cid.clone()));
@@ -19760,6 +20166,36 @@ pub(crate) mod tests {
                 .insert(topic_name.to_string(), test_topic_buffer(messages, 0));
         }
         state
+    }
+
+    /// Whoever has the list of announced items open reads the old one to its
+    /// end, and a write that stops leaves the list of before.
+    #[test]
+    fn the_list_of_announced_items_is_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let announce = |cid: &str| {
+            let holder = LocalHolderAnnouncement {
+                cid: cid.to_string(),
+                uri: format!("elastos://{cid}"),
+                policy: "network_default".to_string(),
+                object_did: None,
+                publisher_did: None,
+            };
+            record_local_holder_announcement(dir.path(), holder)
+        };
+        let one = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        announce(one).unwrap();
+        let path = carrier_local_holder_announcements_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        announce("bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy").unwrap();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+        assert_eq!(seen, before);
+
+        use elastos_common::durable_file::stop_after;
+        assert!(stop_after(2, || forget_local_holder_announcement(dir.path(), one)).is_none());
+        assert_eq!(load_local_holder_announcements(dir.path()).len(), 2);
     }
 
     #[tokio::test]
@@ -27523,6 +27959,138 @@ pub(crate) mod tests {
         shutdown_test_carrier_node(node1).await;
         shutdown_test_carrier_node(node2).await;
         panic!("provider gossip bootstrap sequence did not deliver marker");
+    }
+
+    /// A Home that joins a topic to tell one peer something can wait for that
+    /// peer. A frame sent at once would reach nobody.
+    #[tokio::test]
+    async fn joining_a_peer_can_wait_until_it_is_there() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let (sk1, did1) = elastos_identity::derive_did(&[71u8; 32]);
+        let (sk2, did2) = elastos_identity::derive_did(&[72u8; 32]);
+        let node1 =
+            start_isolated_carrier_node_with_registry(&sk1, &did1, dir1.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let node2 =
+            start_isolated_carrier_node_with_registry(&sk2, &did2, dir2.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let provider1 = CarrierGossipProvider::new(node1.gossip_state.clone());
+        let provider2 = CarrierGossipProvider::new(node2.gossip_state.clone());
+        let topic = "__test/wait-for-a-peer";
+        let ticket = provider1
+            .send_raw(&serde_json::json!({"op": "get_ticket"}))
+            .await
+            .unwrap()["data"]["ticket"]
+            .clone();
+        provider2
+            .send_raw(&serde_json::json!({"op": "remember_peer", "ticket": ticket}))
+            .await
+            .unwrap();
+        let exact = serde_json::json!({"op": "gossip_join_exact", "topic": topic, "peers": []});
+        let meet = |wait_ms: u64| {
+            serde_json::json!({
+                "op": "gossip_join_peers",
+                "topic": topic,
+                "peers": [node1.endpoint.id().to_string()],
+                "wait_ms": wait_ms,
+            })
+        };
+        let send = serde_json::json!({"op": "gossip_send", "topic": topic, "message": "hello"});
+        provider2.send_raw(&exact).await.unwrap();
+
+        // Nobody else is in the topic: the wait has an end.
+        assert_eq!(provider2.send_raw(&meet(50)).await.unwrap()["status"], "ok");
+        let alone = provider2.send_raw(&send).await.unwrap();
+        provider1.send_raw(&exact).await.unwrap();
+        assert_eq!(
+            provider2.send_raw(&meet(5_000)).await.unwrap()["status"],
+            "ok"
+        );
+        let met = provider2.send_raw(&send).await.unwrap();
+        shutdown_test_carrier_node(node1).await;
+        shutdown_test_carrier_node(node2).await;
+        assert_eq!(alone["data"]["remote_peer_count"], 0, "{alone}");
+        assert_eq!(met["data"]["remote_peer_count"], 1, "{met}");
+    }
+
+    /// Somebody else in the topic is not the peer that a message is for.
+    #[tokio::test]
+    async fn a_message_for_one_peer_waits_for_that_peer_and_counts_only_it() {
+        let mut homes = Vec::new();
+        for seed in [73u8, 74, 75] {
+            let dir = tempfile::tempdir().unwrap();
+            let (key, did) = elastos_identity::derive_did(&[seed; 32]);
+            let node =
+                start_isolated_carrier_node_with_registry(&key, &did, dir.path().into(), None)
+                    .await
+                    .unwrap();
+            let provider = CarrierGossipProvider::new(node.gossip_state.clone());
+            homes.push((dir, node, provider));
+        }
+        for (_, _, from) in &homes {
+            let ticket = from
+                .send_raw(&serde_json::json!({"op": "get_ticket"}))
+                .await
+                .unwrap()["data"]["ticket"]
+                .clone();
+            for (_, _, to) in &homes {
+                to.send_raw(&serde_json::json!({"op": "remember_peer", "ticket": ticket}))
+                    .await
+                    .unwrap();
+            }
+        }
+        let topic = "__test/wait-for-the-named-peer";
+        let ids: Vec<String> = homes
+            .iter()
+            .map(|(_, node, _)| node.endpoint.id().to_string())
+            .collect();
+        let [(_, _, asking), (_, _, other), (_, _, asked)] = &homes[..] else {
+            unreachable!()
+        };
+        let exact = serde_json::json!({"op": "gossip_join_exact", "topic": topic, "peers": []});
+        let meet = |peer: usize, wait_ms: u64| {
+            serde_json::json!({
+                "op": "gossip_join_peers",
+                "topic": topic,
+                "peers": [ids[peer]],
+                "wait_ms": wait_ms,
+            })
+        };
+        let send = |peer: usize| {
+            serde_json::json!({
+                "op": "gossip_send",
+                "topic": topic,
+                "message": "hello",
+                "to": ids[peer],
+            })
+        };
+        asking.send_raw(&exact).await.unwrap();
+        other.send_raw(&exact).await.unwrap();
+        asking.send_raw(&meet(1, 5_000)).await.unwrap();
+        let to_other = asking.send_raw(&send(1)).await.unwrap();
+        let to_absent = asking.send_raw(&send(2)).await.unwrap();
+
+        // The asked Home joins only after the other one began to wait for it.
+        let (to_asked, _) = tokio::join!(
+            async {
+                asking.send_raw(&meet(2, 5_000)).await.unwrap();
+                asking.send_raw(&send(2)).await.unwrap()
+            },
+            async {
+                asked.send_raw(&exact).await.unwrap();
+                asked.send_raw(&meet(0, 5_000)).await.unwrap()
+            }
+        );
+        for (_, node, _) in homes {
+            shutdown_test_carrier_node(node).await;
+        }
+        assert_eq!(to_other["data"]["remote_peer_count"], 1, "{to_other}");
+        assert_eq!(to_absent["data"]["remote_peer_count"], 0, "{to_absent}");
+        assert_eq!(to_absent["broadcast"], "local_only", "{to_absent}");
+        assert_eq!(to_asked["data"]["remote_peer_count"], 1, "{to_asked}");
     }
 
     async fn remote_frames(provider: &CarrierGossipProvider, topic: &str) -> u64 {

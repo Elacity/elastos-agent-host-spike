@@ -164,7 +164,7 @@ def uses_the_built_in(home):
 
 def meet(alice, bob, how):
     """Alice asks Bob to be a contact and Bob says yes. Both ways cross the connection between their Homes."""
-    people_app.People(alice).add(people_app.People(bob).own_id(), "Request sent.")
+    people_app.People(alice).ask(people_app.People(bob).own_id())
     people_app.accept(bob)
     for home in (alice, bob):
         if not home.until(lambda: people_app.connected(home)):

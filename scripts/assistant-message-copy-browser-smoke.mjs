@@ -198,6 +198,9 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  // Home's question belongs to this check. It stands in a browser that does not
+  // tell which window was pressed; home-copy-just-copies.test.mjs has the rest.
+  await context.addInitScript(() => { delete MessageEvent.prototype.userActivation; });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   const open = async (document, query = "") => {
     fixture.stored = { schema, revision: 1, document: structuredClone(document) };

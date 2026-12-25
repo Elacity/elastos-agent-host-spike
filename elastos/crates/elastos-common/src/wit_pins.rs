@@ -148,6 +148,38 @@ mod tests {
         (resolve, [core_id, ui_id, modules_id, messaging_id])
     }
 
+    /// Every app made with ElastOS 3.0 names its packages by these values, and
+    /// Home opens it only while they stand. Until 3.0 is released a changed
+    /// file takes its value here along. After that neither may change: a new
+    /// version stands beside it (docs/BUS_V2.md).
+    #[test]
+    fn the_packages_of_3_0_keep_the_digests_that_apps_name() {
+        for (pin_id, sha256) in [
+            (
+                "elastos:core@0.1",
+                "abe56a88d27a30ad51fc7aa593a77ffeefddd2a3e202fb5bd6e804722bd32477",
+            ),
+            (
+                "elastos:ui@0.2",
+                "b7ceeb4d0d106dff1d120c8978323aefc1fea5328521a28bb89cb6d1808a08a8",
+            ),
+            (
+                "elastos:modules@0.1",
+                "8a71e46c5f19e10c42f666928b75d084e977a088ba1b6af18db3b0c03a3b269d",
+            ),
+            (
+                "elastos:messaging@0.1",
+                "95b70ca8b4bc26821d362387f04cfa4b7862f15611c51d0638b6d78fdf340f07",
+            ),
+        ] {
+            assert_eq!(
+                wit_interface_sha256(pin_id).as_deref(),
+                Some(sha256),
+                "{pin_id} is not the package that apps of 3.0 name"
+            );
+        }
+    }
+
     fn defining_interface(
         resolve: &Resolve,
         package: PackageId,

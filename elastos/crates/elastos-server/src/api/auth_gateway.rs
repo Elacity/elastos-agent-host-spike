@@ -2,7 +2,7 @@
 
 #[path = "auth_passkey_limits.rs"]
 mod passkey_limits;
-pub(in crate::api) use passkey_limits::admit_passkey_begin;
+pub(in crate::api) use passkey_limits::{admit_passkey_begin, signin_source};
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -48,10 +48,17 @@ use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
 const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
 const FULL_RECOVERY_BUNDLE_SCHEMA: &str = "elastos.full-recovery-bundle/v1";
 const FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA: &str = "elastos.people.recovery-identity/v1";
+const RECOVERY_KIT_SAVED_REQUEST_SCHEMA: &str = "elastos.full-recovery-bundle.saved.request/v1";
+const RECOVERY_KIT_FORGOTTEN: &str =
+    "Home does not know this Recovery Kit file any more. Save the kit again.";
+/// Kits that wait for a person's word. The oldest goes first.
+const MAX_EXPORTED_KITS: usize = 64;
 const FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA: &str =
     "elastos.full-recovery-bundle.export.request/v1";
 const FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA: &str =
     "elastos.full-recovery-bundle.import.request/v1";
+const FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA: &str =
+    "elastos.full-recovery-bundle.import.step-up-intent/v1";
 const FULL_RECOVERY_BUNDLE_PACKAGE_SCHEMA: &str = "elastos.full-recovery-bundle.package/v1";
 const FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA: &str =
     "elastos.full-recovery-bundle.import.response/v2";
@@ -162,6 +169,9 @@ fn default_btc_network() -> String {
 pub struct AuthRevokeResponse {
     pub status: String,
     pub session_id: String,
+    /// Home is locked and still stops an app. The sign-in picture shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_unfinished: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -360,9 +370,22 @@ pub struct FullRecoveryBundleExportRequest {
     pub step_up_token: RecoveryField<String>,
     #[serde(default)]
     pub download_password: Option<RecoveryField<String>>,
+    /// The name of a Profile to make first, confirmed with the passkey.
+    #[serde(default)]
+    pub profile_display_name: Option<String>,
+    /// Parts that the person agreed to save this kit without.
+    #[serde(default)]
+    pub leave_out: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKitSavedRequest {
+    pub schema: String,
+    pub bundle_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullRecoveryBundleImportRequest {
     pub schema: String,
@@ -491,6 +514,7 @@ pub struct PasskeyVerifyResponse {
     pub expires_at: u64,
     pub home_token: String,
     pub system_token: String,
+    pub role: String,
     pub profile_readiness: super::gateway::ProfileReadinessSummary,
 }
 
@@ -505,6 +529,8 @@ pub struct AuthSessionRefreshResponse {
     pub expires_at: u64,
     pub home_token: String,
     pub system_token: String,
+    /// The page of a locked Home tells a guest to ask an owner.
+    pub role: String,
 }
 
 pub async fn evm_challenge(
@@ -616,12 +642,43 @@ pub async fn full_recovery_bundle_export(
     }
 }
 
+pub async fn recovery_kit_saved(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<RecoveryKitSavedRequest>,
+) -> Response {
+    match recovery_kit_saved_inner(&state, &headers, input) {
+        Ok(true) => Json(json!({"saved": true})).into_response(),
+        Ok(false) => (StatusCode::CONFLICT, RECOVERY_KIT_FORGOTTEN).into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
 pub async fn full_recovery_bundle_import(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(input): Json<FullRecoveryBundleImportRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
-    match full_recovery_bundle_import_inner(&state, &headers, input).await {
+    if !request_has_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "full recovery bundle import requires JSON",
+        )
+            .into_response();
+    }
+    let input = match serde_json::from_slice::<FullRecoveryBundleImportRequest>(&body) {
+        Ok(input) => input,
+        Err(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid full recovery bundle import request",
+            )
+                .into_response()
+        }
+    };
+    let intent = full_recovery_bundle_import_intent(&body);
+    drop(body);
+    match full_recovery_bundle_import_inner(&state, &headers, input, &intent).await {
         Ok(response) => {
             let home_token = response
                 .get("home_token")
@@ -641,6 +698,28 @@ pub async fn full_recovery_bundle_import(
         Err(err) => principal_root_migration_required_response(&err)
             .unwrap_or_else(|| auth_error_response(err)),
     }
+}
+
+fn request_has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers
+        .get("content-type")
+        .and_then(|header| header.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    let kind = kind.trim();
+    let subtype = subtype.trim();
+    kind.eq_ignore_ascii_case("application")
+        && !subtype.contains('/')
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype
+                .to_ascii_lowercase()
+                .strip_suffix("+json")
+                .is_some_and(|prefix| !prefix.is_empty()))
 }
 
 fn principal_root_migration_required_response(err: &anyhow::Error) -> Option<Response> {
@@ -829,7 +908,7 @@ pub async fn passkey_authenticate_begin(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
-    match passkey_authenticate_begin_for_peer(&state, &headers, peer.map(|p| p.0.ip())).await {
+    match passkey_authenticate_begin_for_peer(&state, &headers, peer.map(|p| p.0)).await {
         Ok(response) => Json(response).into_response(),
         Err(err) => auth_error_response(err),
     }
@@ -1297,6 +1376,7 @@ pub async fn revoke_session(
             Json(AuthRevokeResponse {
                 status: "revoked".to_string(),
                 session_id,
+                lock_unfinished: None,
             })
             .into_response()
         }
@@ -1306,19 +1386,51 @@ pub async fn revoke_session(
 
 pub async fn sign_out_session(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let secure = super::gateway::request_uses_tls(&headers);
+    let mut ended = true;
     let mut http_response = match sign_out_session_inner(&state, &headers) {
-        Ok((response, principal)) => {
+        Ok((mut response, principal)) => {
             match after_sign_out(&state, &principal, &response.session_id).await {
-                Ok(()) => Json(response).into_response(),
+                Ok(unfinished) => {
+                    response.lock_unfinished = unfinished;
+                    Json(response).into_response()
+                }
                 Err(err) => auth_error_response(err),
             }
         }
-        Err(err) => auth_error_response(err),
+        Err(err) => {
+            // The browser keeps a sign-in that Home could not end, so the
+            // person can end it with the next try.
+            ended = browser_session(&state, &headers).is_none();
+            auth_error_response(err)
+        }
     };
-    if let Ok(cookie) = super::gateway::home_session_clear_cookie_header(&headers, secure) {
-        http_response.headers_mut().append(SET_COOKIE, cookie);
+    if ended {
+        if let Ok(cookie) = super::gateway::home_session_clear_cookie_header(&headers, secure) {
+            http_response.headers_mut().append(SET_COOKIE, cookie);
+        }
     }
     http_response
+}
+
+/// Locks Home when no owner remains. The keys are closed when this returns, and
+/// a sentence says when an app or the wallet may still run.
+async fn lock_after_sign_out(
+    state: &GatewayState,
+    principal: &str,
+) -> anyhow::Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        let registry = state.provider_registry.clone();
+        let who = Some(principal.to_owned());
+        let unfinished =
+            crate::wallet_key_custody::lock_for_sign_out(&state.data_dir, registry, who).await?;
+        Ok(unfinished.then(|| super::home_lock_gateway::LOCK_GOES_ON.to_owned()))
+    }
+    #[cfg(not(unix))]
+    {
+        lock_wallet_when_no_owner_remains(state, Some(principal)).await?;
+        Ok(None)
+    }
 }
 
 pub(in crate::api) async fn lock_wallet_when_no_owner_remains(
@@ -1341,18 +1453,19 @@ pub(in crate::api) async fn lock_wallet_when_no_owner_remains(
 }
 
 /// What a session held ends with it, also when a new sign-in of the same browser ended it.
+/// Returns what [`lock_after_sign_out`] says.
 async fn after_sign_out(
     state: &GatewayState,
     principal: &str,
     session_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     #[cfg(unix)]
     super::home_door::retire_ended(&state.data_dir);
     super::gateway::drop_frame_shells_for(principal).await;
     let held = super::gateway::end_holds_of_session(state, principal, session_id).await;
-    let locked = lock_wallet_when_no_owner_remains(state, Some(principal)).await;
+    let locked = lock_after_sign_out(state, principal).await;
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;
-    locked.and(retired).and(held)
+    locked.and_then(|unfinished| retired.and(held).map(|()| unfinished))
 }
 
 fn sign_out_session_inner(
@@ -1364,6 +1477,7 @@ fn sign_out_session_inner(
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
+        lock_unfinished: None,
     };
     Ok((response, context.principal_id().to_string()))
 }
@@ -2188,6 +2302,15 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
     if !recovery_configured {
         required_actions.push("verify_recovery_before_public_guest_hosting".to_string());
     }
+    // Until an import is finished only its kit has everything, so nothing here
+    // asks for a new one.
+    let note = super::recovery_note::read(data_dir, principal_id);
+    let unfinished = note.waits_for_wallet();
+    if unfinished {
+        required_actions.push("finish_recovery_import".to_string());
+    } else if note.lacks_a_part() {
+        required_actions.push("download_complete_recovery_kit".to_string());
+    }
     // A Profile that cannot be read asks for no new Kit: this status is what the
     // person needs to bring the Profile back.
     let covered =
@@ -2195,11 +2318,13 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
     if !covered.unwrap_or_else(|error| {
         tracing::warn!("Recovery status without the Profile: {error:#}");
         true
-    }) {
+    }) && !unfinished
+    {
         required_actions.push("download_recovery_kit_with_profile".to_string());
     }
     match protection_covers_wallet_keys(data_dir, principal_id, &protection) {
         Ok(true) => {}
+        Ok(false) if unfinished => {}
         Ok(false) => {
             required_actions.push("download_recovery_kit_with_wallet_keys".to_string());
         }
@@ -2249,8 +2374,9 @@ fn protection_covers_current_profile(
 }
 
 /// Whether a protector's Recovery Kit left this Home after every Wallet key in
-/// use was made or imported here. A kit whose export time is not on record, or
-/// falls in the same second as a key, does not count.
+/// use was made or imported here, except the keys that came from that kit. A kit
+/// whose export time is not on record, or falls in the same second as a key, does
+/// not count.
 fn protection_covers_wallet_keys(
     data_dir: &std::path::Path,
     principal_id: &str,
@@ -2260,7 +2386,12 @@ fn protection_covers_wallet_keys(
     #[cfg(not(unix))]
     let (newest, _) = (None::<u64>, (data_dir, principal_id));
     #[cfg(unix)]
-    let newest = crate::wallet_key_custody::newest_wallet_key_at(data_dir, principal_id)?;
+    let newest = {
+        let note = super::recovery_note::read(data_dir, principal_id);
+        crate::wallet_key_custody::newest_wallet_key_at(data_dir, principal_id, |account| {
+            note.holds(principal_id, account)
+        })?
+    };
     Ok(newest.is_none_or(|made_at| {
         protection.protectors.iter().any(|protector| {
             protector
@@ -2276,6 +2407,8 @@ pub(in crate::api) enum PrincipalRootRecoveryReadiness {
     Ready,
     KitOutdated,
     KitMissing,
+    /// An import has not brought every Wallet account of its kit back yet.
+    Unfinished,
 }
 
 /// The periodic Home stream and the identity summary project Recovery
@@ -2300,6 +2433,13 @@ pub(in crate::api) fn principal_root_recovery_readiness_for_verified_principal(
         .any(|protector| protector.verified_at.is_some());
     if !recovery_configured {
         return Ok(PrincipalRootRecoveryReadiness::KitMissing);
+    }
+    let note = super::recovery_note::read(data_dir, principal_id);
+    if note.waits_for_wallet() {
+        return Ok(PrincipalRootRecoveryReadiness::Unfinished);
+    }
+    if note.lacks_a_part() {
+        return Ok(PrincipalRootRecoveryReadiness::KitOutdated);
     }
     if protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection)?
         && protection_covers_wallet_keys(data_dir, principal_id, &protection)?
@@ -2332,6 +2472,15 @@ pub(crate) fn finish_stopped_protection(
     go_on: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     crate::auth::reads::finish_stopped_protection(data_dir, go_on, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
+}
+
+/// Files that somebody put into a folder of a locked Home: see
+/// [`crate::auth::reads::plain_files_wait_for_unlock`].
+#[cfg(unix)]
+pub(crate) fn plain_files_wait_for_unlock(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    crate::auth::reads::plain_files_wait_for_unlock(data_dir, |protections| {
         configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
     })
 }
@@ -2481,6 +2630,49 @@ pub(crate) fn principal_root_protected_object_inventory(
     inventory
 }
 
+/// A Recovery Kit and a new Profile need a person's files alone. Library may be
+/// reading them: this waits for it beside the async threads. The caller keeps
+/// what it gets and hands it to [`begin_activation`].
+async fn files_alone(data_dir: &std::path::Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    use crate::auth::reads::{lock_lifecycle_after_readers, READERS_TAKE_AT_MOST};
+    let data_dir = data_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        lock_lifecycle_after_readers(&data_dir, READERS_TAKE_AT_MOST)
+    })
+    .await?
+}
+
+/// The same from a step that is not async: the other tasks of this thread go on
+/// elsewhere meanwhile.
+fn files_alone_in_place(data_dir: &std::path::Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    use crate::auth::reads::{lock_lifecycle_after_readers, READERS_TAKE_AT_MOST};
+    use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+    let wait = || lock_lifecycle_after_readers(data_dir, READERS_TAKE_AT_MOST);
+    match Handle::try_current() {
+        Ok(here) if here.runtime_flavor() == MultiThread => tokio::task::block_in_place(wait),
+        _ => wait(),
+    }
+}
+
+/// Counts the files and starts their protection. The protection takes `alone`
+/// over, so nobody begins to read them in between.
+fn begin_activation(
+    data_dir: &std::path::Path,
+    principal: &crate::auth::PrincipalRecord,
+    alone: crate::host_lock::FileLock,
+) -> anyhow::Result<crate::auth::PrincipalRootProtectionActivationWithPlaintext> {
+    let inventory = principal_root_protected_object_inventory(data_dir, &principal.localhost_root);
+    #[cfg(test)]
+    crate::auth::reads::after_readers_test::protection_starts(data_dir);
+    crate::auth::begin_principal_root_protection_activation_alone(
+        alone,
+        data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+        &inventory,
+    )
+}
+
 pub(in crate::api) fn initialize_local_profile(
     state: &GatewayState,
     principal: &crate::auth::PrincipalRecord,
@@ -2507,11 +2699,8 @@ pub(in crate::api) fn initialize_local_profile(
         None,
     )?;
     {
-        let inventory =
-            principal_root_protected_object_inventory(&state.data_dir, &principal.localhost_root);
-        let activation = crate::auth::begin_declarative_principal_root_protection_activation_migrating_plaintext(
-            &state.data_dir, &principal.principal_id, &principal.localhost_root, &inventory,
-        )?;
+        let alone = files_alone_in_place(&state.data_dir)?;
+        let activation = begin_activation(&state.data_dir, principal, alone)?;
         if crate::auth::load_principal_root_protection(
             &state.data_dir,
             &principal.principal_id,
@@ -2590,14 +2779,24 @@ fn local_profile_setup_test_fault(data_dir: &std::path::Path, point: &str) -> an
     })
 }
 
-/// Kit export was refused after its approval was used. Names the reason and
-/// tells the person a fresh approval follows.
+/// Kit export was refused. Names the reason and tells the person whether a
+/// fresh approval follows.
 #[derive(Debug)]
 pub(in crate::api) struct RecoveryKitPreparationRefused {
     notice: String,
+    approval_used: bool,
 }
 
 impl RecoveryKitPreparationRefused {
+    fn before_approval(err: anyhow::Error) -> anyhow::Error {
+        let notice = err.to_string().trim_end_matches('.').to_string();
+        Self {
+            notice,
+            approval_used: false,
+        }
+        .into()
+    }
+
     fn from_activation_error(err: anyhow::Error) -> anyhow::Error {
         let text = err.to_string();
         let notice = text
@@ -2606,7 +2805,11 @@ impl RecoveryKitPreparationRefused {
             .unwrap_or(&text)
             .trim_end_matches('.')
             .to_string();
-        Self { notice }.into()
+        Self {
+            notice,
+            approval_used: true,
+        }
+        .into()
     }
 }
 
@@ -2615,13 +2818,79 @@ impl std::fmt::Display for RecoveryKitPreparationRefused {
         write!(
             formatter,
             "Home could not prepare your Recovery Kit: {}. After that, select Download Recovery \
-             Kit again; you will approve with your passkey again.",
-            self.notice
+             Kit again{}.",
+            self.notice,
+            match self.approval_used {
+                true => "; you will approve with your passkey again",
+                false => "",
+            }
         )
     }
 }
 
 impl std::error::Error for RecoveryKitPreparationRefused {}
+
+/// The largest kit file that Home saves and takes back. The pages say the same.
+/// Both contact files, each at its own limit, fit in it with a password.
+pub(in crate::api) const MAX_RECOVERY_KIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// The kit and the few fields that travel beside it.
+pub(in crate::api) const RECOVERY_KIT_BODY_LIMIT: usize = MAX_RECOVERY_KIT_BYTES + 64 * 1024;
+
+/// A kit that Home could not take back is not handed out. System writes the file
+/// in lines, so it is measured that way.
+fn require_kit_that_home_takes_back(kit: &Value) -> anyhow::Result<()> {
+    struct Length(usize);
+    impl std::io::Write for Length {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut length = Length(0);
+    serde_json::to_writer_pretty(&mut length, kit)?;
+    if length.0 > MAX_RECOVERY_KIT_BYTES {
+        return Err(RecoveryKitPreparationRefused {
+            notice: "it would be larger than 8 MB, and Home could not take it back. Remove contacts that you do not need"
+                .to_string(),
+            approval_used: true,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Parts of a kit that Home may not be able to read, as the request names them.
+const KIT_WALLET_KEYS: &str = "wallet_keys";
+const KIT_CONTACTS: &str = "contacts";
+
+fn kit_parts_in_words(parts: &[&str]) -> String {
+    let words = [(KIT_WALLET_KEYS, "Wallet keys"), (KIT_CONTACTS, "contacts")];
+    (words.iter())
+        .filter(|(part, _)| parts.contains(part))
+        .map(|(_, words)| *words)
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// Home cannot read these parts now. The person may save a kit with the rest.
+#[derive(Debug)]
+pub(in crate::api) struct RecoveryKitPartsUnread(Vec<&'static str>);
+
+impl std::fmt::Display for RecoveryKitPartsUnread {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Home cannot read your {} now, so this Recovery Kit would not have them. You can save it without them.",
+            kit_parts_in_words(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for RecoveryKitPartsUnread {}
 
 #[cfg(test)]
 static FULL_RECOVERY_SCAN_DELAY_HOOKS: std::sync::LazyLock<
@@ -2659,13 +2928,20 @@ fn full_recovery_bundle_establish_kit(
     principal: &crate::auth::PrincipalRecord,
     input: &FullRecoveryBundleExportRequest,
     now: u64,
+    alone: crate::host_lock::FileLock,
 ) -> anyhow::Result<BundleKit> {
-    let intent = WipingJson::from(serde_json::json!({
+    let mut intent = WipingJson::from(serde_json::json!({
         "principal_id": input.principal_id,
         "localhost_root": input.localhost_root,
         "label": input.label,
         "download_password": input.download_password,
     }));
+    if let Some(name) = &input.profile_display_name {
+        intent.insert("profile_display_name", json!(name));
+    }
+    if !input.leave_out.is_empty() {
+        intent.insert("leave_out", json!(input.leave_out));
+    }
     // A person without storage protection has no agent to ask about: an agent is
     // made only under its owner's protection, which is replaced and never taken
     // away.
@@ -2681,6 +2957,8 @@ fn full_recovery_bundle_establish_kit(
     } else {
         None
     };
+    // The files are alone until they have their protection, so a reader costs
+    // no approval.
     // The approval is validated and consumed before the scan, so a scan of
     // any length cannot outlive it. A refusal after this point costs one
     // more passkey approval: nothing was written yet, and the used approval
@@ -2693,15 +2971,7 @@ fn full_recovery_bundle_establish_kit(
         "auth.full-recovery-bundle.export",
         &intent,
     )?;
-    let protected_object_inventory =
-        principal_root_protected_object_inventory(&state.data_dir, &principal.localhost_root);
-    let protection_activation =
-        crate::auth::begin_declarative_principal_root_protection_activation_migrating_plaintext(
-            &state.data_dir,
-            &principal.principal_id,
-            &principal.localhost_root,
-            &protected_object_inventory,
-        )
+    let protection_activation = begin_activation(&state.data_dir, principal, alone)
         .map_err(RecoveryKitPreparationRefused::from_activation_error)?;
     #[cfg(test)]
     run_full_recovery_scan_delay_test_hook(&state.data_dir);
@@ -2787,18 +3057,51 @@ async fn full_recovery_bundle_export_inner(
         );
     }
 
+    if let Some(name) = &input.profile_display_name {
+        crate::collaboration_profile_authority::validate_profile_authority_update(
+            &state.data_dir,
+            name,
+            None,
+        )?;
+    }
+    let alone = files_alone(&state.data_dir)
+        .await
+        .map_err(RecoveryKitPreparationRefused::before_approval)?;
     let now = crate::auth::now_ts();
-    let kit =
-        full_recovery_bundle_establish_kit(state, &launch, &context, &principal, &input, now)?;
-    let wallet_recovery_set = export_managed_recovery_set(state, &wallet_authority).await?;
+    let kit = full_recovery_bundle_establish_kit(
+        state, &launch, &context, &principal, &input, now, alone,
+    )?;
+    if let Some(name) = &input.profile_display_name {
+        // A Profile that is there already keeps its name.
+        initialize_local_profile(state, &principal, context.session_id(), name)?;
+    }
+    let mut left_out = Vec::new();
+    let wallet_recovery_set = match export_managed_recovery_set(state, &wallet_authority).await {
+        Ok(set) => set,
+        Err(error) => {
+            tracing::warn!("Recovery Kit without the Wallet keys: {error:#}");
+            left_out.push(KIT_WALLET_KEYS);
+            ManagedRecoverySetV1::new(Vec::new()).map_err(|error| anyhow::anyhow!("{error}"))?
+        }
+    };
     let wallet_recovery_key_count = wallet_recovery_set.keys.len();
     let wallet_recovery_keys =
         WipingJson::from(full_bundle_wallet_recovery_keys(wallet_recovery_set)?);
-    let people_identity = people_identity_for_full_bundle(
+    let (people_identity, contacts_read) = people_identity_for_full_bundle(
         &state.data_dir,
         &principal.principal_id,
         &principal.localhost_root,
     )?;
+    if !contacts_read {
+        left_out.push(KIT_CONTACTS);
+    }
+    // The person agrees to each missing part by its name.
+    if left_out
+        .iter()
+        .any(|part| !input.leave_out.iter().any(|agreed| agreed == part))
+    {
+        return Err(RecoveryKitPartsUnread(left_out).into());
+    }
     let people_identity_included = people_identity.is_some();
     // This identity comes from the verified bundle being returned, not a later
     // Profile read or the caller's proposed name.
@@ -2833,6 +3136,20 @@ async fn full_recovery_bundle_export_inner(
     if let Some(people_identity) = people_identity {
         bundle.insert("people_identity".to_string(), people_identity);
     }
+    if !left_out.is_empty() {
+        let mut included = bundle["included"].clone();
+        included["left_out"] = json!(left_out);
+        bundle.insert("included", included);
+        let mut instructions = full_recovery_bundle_instructions()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        instructions.insert(0, format!(
+            "This Recovery Kit was saved without your {}, because Home could not read them then. Keep every kit you saved before, and save a new one when Home can read them again.",
+            kit_parts_in_words(&left_out)
+        ));
+        bundle.insert("instructions", json!(instructions));
+    }
     let value = match input
         .download_password
         .as_deref()
@@ -2844,6 +3161,7 @@ async fn full_recovery_bundle_export_inner(
         }
         None => bundle,
     };
+    require_kit_that_home_takes_back(&value)?;
     crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
@@ -2857,14 +3175,137 @@ async fn full_recovery_bundle_export_inner(
             ..AuditEventInput::default()
         }),
     )?;
-    crate::auth::mark_recovery_kit_handed_to_person(&state.data_dir, &kit, profile_coverage, now)?;
+    let bundle_id = full_bundle_str(&value, "bundle_id")?.to_string();
+    let exported = ExportedKit {
+        data_dir: state.data_dir.clone(),
+        principal_id: kit.principal_id.clone(),
+        localhost_root: kit.localhost_root.clone(),
+        data_key_id: kit.data_key_id.clone(),
+        // A kit without a part does not become the current one.
+        profile_coverage: profile_coverage.filter(|_| left_out.is_empty()),
+        left_out,
+        exported_at: now,
+    };
+    remember_exported_kit(bundle_id, exported);
+    if input.profile_display_name.is_some() {
+        let auth_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+        if let Err(error) = crate::principal_did::bind_active(&auth_dir, context.session_id()) {
+            tracing::warn!("the session has no identity until it is refreshed: {error:#}");
+        }
+    }
     Ok(value.into_value())
+}
+
+/// A kit that this Home gave to a browser. Home cannot see if the file was
+/// saved, so the kit counts only when the person says that they have it. A
+/// restart forgets it, and the person saves the kit again. No secret is here.
+#[derive(Clone)]
+struct ExportedKit {
+    data_dir: std::path::PathBuf,
+    principal_id: String,
+    localhost_root: String,
+    data_key_id: String,
+    profile_coverage: Option<elastos_runtime::auth::RecoveryProfileCoverageV1>,
+    /// Parts that the person agreed to save it without.
+    left_out: Vec<&'static str>,
+    exported_at: u64,
+}
+
+static EXPORTED_KITS: std::sync::Mutex<BTreeMap<String, ExportedKit>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn remember_exported_kit(bundle_id: String, exported: ExportedKit) {
+    let mut kits = EXPORTED_KITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    kits.insert(bundle_id, exported);
+    while kits.len() > MAX_EXPORTED_KITS {
+        let oldest = kits
+            .iter()
+            .min_by_key(|(_, kit)| kit.exported_at)
+            .map(|(id, _)| id.clone());
+        oldest.and_then(|id| kits.remove(&id));
+    }
+}
+
+/// The person has the file of this kit. `false` when Home cannot tell which
+/// kit that is, or when its key is not the one in use any more.
+fn recovery_kit_saved_inner(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    input: RecoveryKitSavedRequest,
+) -> anyhow::Result<bool> {
+    if input.schema != RECOVERY_KIT_SAVED_REQUEST_SCHEMA {
+        anyhow::bail!("unsupported Recovery Kit request schema");
+    }
+    let launch = require_home_launch_token_binding(
+        &state.data_dir,
+        headers,
+        &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
+    )?;
+    let context = launch.context;
+    if context.proof_binding_id().is_none() {
+        anyhow::bail!("missing proof-bound auth session");
+    }
+    let principal = require_active_principal_for_context(state, &context)?;
+    let exported = EXPORTED_KITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&input.bundle_id)
+        .cloned();
+    let Some(exported) = exported.filter(|kit| {
+        kit.data_dir == state.data_dir
+            && kit.principal_id == principal.principal_id
+            && kit.localhost_root == principal.localhost_root
+    }) else {
+        return Ok(false);
+    };
+    let protection = crate::auth::load_principal_root_protection(
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    )?;
+    let Some(protection) = protection.filter(|kept| kept.data_key_id == exported.data_key_id)
+    else {
+        return Ok(false);
+    };
+    let Some(archive) = recovery_archive_from_protection(&protection) else {
+        return Ok(false);
+    };
+    let kit = BundleKit(crate::auth::recovery_kit_from_archive(
+        &state.data_dir,
+        archive,
+    )?);
+    // The word for an earlier file takes nothing away from a later one.
+    let newest = protection
+        .protectors
+        .iter()
+        .filter_map(|protector| protector.profile_coverage.as_ref())
+        .map(|coverage| coverage.exported_at)
+        .max();
+    let newest_kit = newest.is_none_or(|newest| newest <= exported.exported_at);
+    if newest_kit {
+        super::recovery_note::kit_saved(
+            &state.data_dir,
+            &principal.principal_id,
+            &exported.left_out,
+        )?;
+    }
+    let coverage = exported.profile_coverage.filter(|_| newest_kit);
+    crate::auth::mark_recovery_kit_handed_to_person(
+        &state.data_dir,
+        &kit,
+        coverage,
+        crate::auth::now_ts(),
+    )?;
+    Ok(true)
 }
 
 async fn full_recovery_bundle_import_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: FullRecoveryBundleImportRequest,
+    step_up_intent: &Value,
 ) -> anyhow::Result<Value> {
     if input.schema != FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA {
         anyhow::bail!("unsupported full recovery bundle import request schema");
@@ -2878,11 +3319,30 @@ async fn full_recovery_bundle_import_inner(
         anyhow::bail!("missing proof-bound auth session");
     }
     let context = launch.context.clone();
+    if input.reassign_to_current_principal {
+        let principal = require_active_passkey_principal_for_context(state, &context)?;
+        anyhow::ensure!(
+            crate::auth::is_admin(&principal),
+            "admin passkey required for full recovery bundle reassignment"
+        );
+    }
+    let step_up_token = headers
+        .get("x-elastos-step-up-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    consume_passkey_step_up_token(
+        &state.data_dir,
+        step_up_token,
+        &launch,
+        180,
+        "auth.full-recovery-bundle.import",
+        step_up_intent,
+    )?;
     let verified_actor = launch.launch_context.executable_actor.clone();
     let pre_recovery_wallet_authority = runtime_wallet_authority(&state.data_dir, &launch)?;
     let bundle = full_recovery_bundle_from_import_request(&input)?;
     validate_full_recovery_bundle(&bundle)?;
-    let recovery_set = managed_recovery_set_from_full_bundle(&bundle)?;
+    let mut recovery_set = managed_recovery_set_from_full_bundle(&bundle)?;
     let data_kit = bundle_kit(&bundle)?;
     crate::auth::require_person_recovery_kit(&data_kit)?;
     crate::auth::verify_recovery_kit_material(&data_kit)?;
@@ -2907,6 +3367,9 @@ async fn full_recovery_bundle_import_inner(
         );
     }
     let expected_wallet_count = recovery_set.keys.len();
+    let kit_wallet_accounts: std::collections::BTreeSet<String> = (recovery_set.keys.iter())
+        .map(|key| key.account_id.clone())
+        .collect();
     let completed_audit_id = |attempt: Option<(Option<&str>, &str)>| {
         full_recovery_outcome_audit_id(
             bundle_id,
@@ -2978,6 +3441,7 @@ async fn full_recovery_bundle_import_inner(
             runtime_audit,
         })?);
     }
+    let mut completed_before = None;
     if !input.reassign_to_current_principal {
         if let Some(completed_event) =
             crate::auth::find_signed_full_recovery_outcome_audit_event(&state.data_dir, |event| {
@@ -3005,36 +3469,83 @@ async fn full_recovery_bundle_import_inner(
                 expected_wallet_count,
                 &bundle_sha256,
             )?;
-            return Ok(serde_json::to_value(FullRecoveryBundleImportResponseV2 {
-                schema: FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA,
-                principal_id: bundle_principal.to_string(),
-                localhost_root: bundle_root.to_string(),
-                status: "imported".to_string(),
-                previous_principal_id: None,
-                previous_localhost_root: None,
-                home_token: None,
-                system_token: None,
-                wallet_restore: FullRecoveryWalletRestoreOutcomeV2 {
-                    status: WALLET_RESTORE_COMPLETE,
-                    expected_count: expected_wallet_count,
-                    imported_count: expected_wallet_count,
-                    reason_code: WALLET_RESTORE_REASON_NONE,
-                },
-                people_identity_restore: Some(recorded_people_identity_restore(
+            // The earlier answer is repeated only while it is still true. What
+            // the person lost since then comes back from the kit, and only that:
+            // the names they gave to the other accounts stay.
+            let here = wallet_accounts_here(state, &pre_recovery_wallet_authority).await;
+            recovery_set
+                .keys
+                .retain(|key| !here.contains(&key.account_id));
+            if recovery_set.keys.is_empty()
+                && people_identity_is_here(&state.data_dir, &bundle, bundle_principal, bundle_root)
+            {
+                let people = recorded_people_identity_restore(
                     &state.data_dir,
                     &bundle,
                     bundle_principal,
                     bundle_root,
-                )),
-                runtime_audit: FullRecoveryRuntimeAuditOutcomeV2 {
-                    status: RUNTIME_AUDIT_COMPLETE,
-                    reason_code: RUNTIME_AUDIT_REASON_NONE,
-                    retry_token: None,
-                },
-            })?);
+                );
+                note_complete_import(
+                    &state.data_dir,
+                    &data_kit,
+                    &bundle,
+                    &kit_wallet_accounts,
+                    &people,
+                );
+                return Ok(serde_json::to_value(FullRecoveryBundleImportResponseV2 {
+                    schema: FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA,
+                    principal_id: bundle_principal.to_string(),
+                    localhost_root: bundle_root.to_string(),
+                    status: "imported".to_string(),
+                    previous_principal_id: None,
+                    previous_localhost_root: None,
+                    home_token: None,
+                    system_token: None,
+                    wallet_restore: FullRecoveryWalletRestoreOutcomeV2 {
+                        status: WALLET_RESTORE_COMPLETE,
+                        expected_count: expected_wallet_count,
+                        imported_count: expected_wallet_count,
+                        reason_code: WALLET_RESTORE_REASON_NONE,
+                    },
+                    people_identity_restore: Some(people),
+                    runtime_audit: FullRecoveryRuntimeAuditOutcomeV2 {
+                        status: RUNTIME_AUDIT_COMPLETE,
+                        reason_code: RUNTIME_AUDIT_REASON_NONE,
+                        retry_token: None,
+                    },
+                })?);
+            }
+            completed_before = Some(completed_event.event_id);
         }
     }
-    let mut recovery_response = recovery_kit_import_inner(
+    // The account comes back before its Wallet accounts. Only a kit that fits this
+    // Home leaves a note, so a refused one says nothing about anybody.
+    let importer = require_active_passkey_principal_for_context(state, &context)?;
+    let fits = if input.reassign_to_current_principal {
+        crate::auth::ensure_recovered_root_reassignable(
+            &state.data_dir,
+            &importer.proof_binding_id,
+            &data_kit.principal_id,
+            &data_kit.localhost_root,
+            &data_kit.data_key_id,
+        )
+        .is_ok()
+    } else {
+        importer.principal_id == bundle_principal && importer.localhost_root == bundle_root
+    };
+    let stored_root = || {
+        crate::auth::load_principal_root_protection(&state.data_dir, bundle_principal, bundle_root)
+            .ok()
+            .flatten()
+    };
+    let root_before = stored_root();
+    let note_began = fits
+        && super::recovery_note::import_begins(
+            &state.data_dir,
+            bundle_principal,
+            &kit_wallet_accounts,
+        )?;
+    let imported = recovery_kit_import_inner(
         state,
         headers,
         RecoveryKitMaterialImport {
@@ -3045,7 +3556,13 @@ async fn full_recovery_bundle_import_inner(
             reassign_to_current_principal: input.reassign_to_current_principal,
         },
     )
-    .await?;
+    .await;
+    // A refusal that changed nothing leaves nothing to finish. A failure after the
+    // account came back does.
+    if imported.is_err() && note_began && stored_root() == root_before {
+        super::recovery_note::import_refused(&state.data_dir, bundle_principal);
+    }
+    let mut recovery_response = imported?;
     let restored_proof_binding_id = context
         .proof_binding_id
         .clone()
@@ -3102,8 +3619,13 @@ async fn full_recovery_bundle_import_inner(
                 .proof_binding_id()
                 .map(ToString::to_string);
             let audit_session_id = authority.verified_context().session_id().to_string();
-            let wallet_restore =
+            let mut wallet_restore =
                 restore_managed_recovery_set(state, &authority, recovery_set).await;
+            // The answer counts the accounts of the kit, also those that were here.
+            wallet_restore.expected_count = expected_wallet_count;
+            if wallet_restore.status == WALLET_RESTORE_COMPLETE {
+                wallet_restore.imported_count = expected_wallet_count;
+            }
             (wallet_restore, audit_proof_binding_id, audit_session_id)
         }
         Err(_) => (
@@ -3115,6 +3637,15 @@ async fn full_recovery_bundle_import_inner(
             context.session_id().to_string(),
         ),
     };
+    if wallet_restore.status == WALLET_RESTORE_COMPLETE {
+        note_complete_import(
+            &state.data_dir,
+            &data_kit,
+            &bundle,
+            &kit_wallet_accounts,
+            &people_identity_restore,
+        );
+    }
     let (event_type, result) = if wallet_restore.status == WALLET_RESTORE_COMPLETE
         && people_identity_restore.status != "incomplete"
     {
@@ -3170,6 +3701,12 @@ async fn full_recovery_bundle_import_inner(
         &state.data_dir,
         signed_outcome_event.clone(),
     );
+    // The same session finished this import before: its outcome is on record.
+    let audit_result = if completed_before.as_ref() == Some(&signed_outcome_event.event_id) {
+        Ok(())
+    } else {
+        audit_result
+    };
     let runtime_audit = match audit_result {
         Ok(()) => FullRecoveryRuntimeAuditOutcomeV2 {
             status: RUNTIME_AUDIT_COMPLETE,
@@ -3197,6 +3734,80 @@ async fn full_recovery_bundle_import_inner(
         people_identity_restore: Some(people_identity_restore),
         runtime_audit,
     })?)
+}
+
+pub(crate) fn full_recovery_bundle_import_intent(body: &[u8]) -> Value {
+    json!({
+        "schema": FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA,
+        "request_sha256": format!("sha256:{}", hex::encode(Sha256::digest(body))),
+    })
+}
+
+/// Every Wallet account of the kit is here, so nothing waits any more.
+fn note_complete_import(
+    data_dir: &std::path::Path,
+    kit: &RecoveryKitV1,
+    bundle: &Value,
+    accounts: &std::collections::BTreeSet<String>,
+    people: &FullRecoveryPeopleIdentityOutcomeV1,
+) {
+    let named = bundle
+        .pointer("/included/left_out")
+        .and_then(Value::as_array);
+    let left_out: Vec<&str> = [KIT_WALLET_KEYS, KIT_CONTACTS]
+        .into_iter()
+        .filter(|part| named.is_some_and(|named| named.iter().any(|name| name == part)))
+        .collect();
+    super::recovery_note::wallet_came_back(data_dir, &kit.principal_id, accounts, &left_out);
+    if let Err(error) = record_imported_kit_coverage(data_dir, kit, bundle, people) {
+        tracing::warn!("Home asks for a new Recovery Kit after this import: {error:#}");
+    }
+}
+
+/// After a complete import this kit has what this Home has: its Profile, and every
+/// Wallet key. Then Home asks for no new one. A key of this Home that is not in
+/// the kit, or another Profile, leaves the kit out of date.
+fn record_imported_kit_coverage(
+    data_dir: &std::path::Path,
+    kit: &RecoveryKitV1,
+    bundle: &Value,
+    people: &FullRecoveryPeopleIdentityOutcomeV1,
+) -> anyhow::Result<()> {
+    let now = crate::auth::now_ts();
+    let saved_at = bundle.get("created_at").and_then(Value::as_u64);
+    let profile_did = bundle
+        .pointer("/people_identity/profile_authority_bundle/signed_profile/payload/profile_did")
+        .and_then(Value::as_str);
+    let (Some(saved_at), Some(profile_did)) = (saved_at, profile_did) else {
+        return Ok(());
+    };
+    // Every key that is here now came with this kit, or it is not covered.
+    #[cfg(unix)]
+    let all_from_the_kit = {
+        let note = super::recovery_note::read(data_dir, &kit.principal_id);
+        crate::wallet_key_custody::newest_wallet_key_at(data_dir, &kit.principal_id, |account| {
+            note.holds(&kit.principal_id, account)
+        })?
+        .is_none()
+    };
+    #[cfg(not(unix))]
+    let all_from_the_kit = true;
+    if !all_from_the_kit
+        || people.profile_did.as_deref() != Some(profile_did)
+        || saved_at < kit.created_at
+        || kit.created_at > now
+    {
+        return Ok(());
+    }
+    crate::auth::mark_recovery_kit_handed_to_person(
+        data_dir,
+        kit,
+        Some(elastos_runtime::auth::RecoveryProfileCoverageV1 {
+            profile_did: profile_did.to_string(),
+            exported_at: saved_at.min(now),
+        }),
+        now,
+    )
 }
 
 // The shared kit format stores its phrase as a String. Keep the phrase
@@ -3269,7 +3880,18 @@ fn full_recovery_bundle_from_parts(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("full recovery bundle password is required"))?;
-    full_recovery_bundle_from_password_package(package, password)
+    // A kit from before `whole_letters` was locked with what its keyboard wrote.
+    let open = |form: &str| full_recovery_bundle_from_password_package(package, form);
+    let forms = crate::letter_forms::keyboard_forms(password);
+    forms[1..].iter().fold(open(&forms[0]), |opened, form| {
+        opened.or_else(|refused| open(form).map_err(|_| refused))
+    })
+}
+
+/// A kit is opened on another computer, whose keyboard may write "ạ" as one
+/// character or as two. The password is kept with whole letters.
+fn whole_letters(password: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(crate::letter_forms::composed(password).into_owned())
 }
 
 /// Did this Recovery Kit reach the person, or was it only minted so their
@@ -3345,11 +3967,13 @@ fn recovery_kit_get_or_create_for_principal(
 /// the signed contact-store state when one exists. `None` when this account
 /// has no saved Profile — a contact store without its Profile would be
 /// unusable, so it never travels alone.
+/// The second answer says whether every contact file could be read.
 fn people_identity_for_full_bundle(
     data_dir: &std::path::Path,
     principal_id: &str,
     localhost_root: &str,
-) -> anyhow::Result<Option<WipingJson>> {
+) -> anyhow::Result<(Option<WipingJson>, bool)> {
+    use crate::collaboration_contact_store as contacts;
     let Some(profile_authority_bundle) =
         crate::collaboration_profile_authority::export_profile_authority_bundle_for_recovery(
             data_dir,
@@ -3357,33 +3981,44 @@ fn people_identity_for_full_bundle(
             localhost_root,
         )?
     else {
-        return Ok(None);
+        return Ok((None, true));
     };
     let mut people_identity = WipingJson::from(json!({
         "schema": FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA,
     }));
     people_identity.insert("profile_authority_bundle", profile_authority_bundle);
-    if let Some(contact_store_state) =
-        crate::collaboration_contact_store::export_contact_store_state_for_recovery(
-            data_dir,
-            principal_id,
-            localhost_root,
-        )?
-    {
-        people_identity.insert("contact_store_state", contact_store_state);
-    }
     // Contacts added by DID live in a sibling file; it travels beside the v1
     // state so a recovered Home keeps them.
-    if let Some(profile_contact_store_state) =
-        crate::collaboration_contact_store::export_profile_contact_store_state_for_recovery(
-            data_dir,
-            principal_id,
-            localhost_root,
-        )?
-    {
-        people_identity.insert("profile_contact_store_state", profile_contact_store_state);
+    let stores = [
+        (
+            "contact_store_state",
+            contacts::export_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        ),
+        (
+            "profile_contact_store_state",
+            contacts::export_profile_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        ),
+    ];
+    let mut read = true;
+    for (name, store) in stores {
+        match store {
+            Ok(Some(state)) => people_identity.insert(name, state),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("Recovery Kit without {name}: {error:#}");
+                read = false;
+            }
+        }
     }
-    Ok(Some(people_identity))
+    Ok((Some(people_identity), read))
 }
 
 /// Restores the People identity, then makes the restored Profile the head in
@@ -3561,34 +4196,32 @@ fn restore_people_identity_inner(
         .get("profile_authority_bundle")
         .ok_or_else(|| anyhow::anyhow!("People identity missing profile authority bundle"))?;
     // A Profile that does not verify is refused, also when this Home has a good one.
-    crate::collaboration_profile_authority::verify_profile_authority_bundle_for_recovery(
+    let kit = crate::collaboration_profile_authority::verify_profile_authority_bundle_for_recovery(
         profile_bundle,
     )
     .map_err(|error| {
         tracing::warn!("Recovery Kit with an unusable Profile: {error:#}");
         anyhow::anyhow!("the Profile in this Recovery Kit cannot be used")
     })?;
-    let profile_readable = matches!(
-        crate::collaboration_profile_authority::load_profile_authority(
-            data_dir,
-            principal_id,
-            localhost_root,
-        ),
-        Ok(Some(_))
-    );
+    let profile_did = kit.document().profile_did.clone();
+    let here = crate::collaboration_profile_authority::load_profile_authority(
+        data_dir,
+        principal_id,
+        localhost_root,
+    )
+    .ok()
+    .flatten();
+    let profile_readable = here.is_some();
     // The Profile that is here stays when it is not older than the kit's.
-    let (profile, profile_kept) =
-        crate::collaboration_profile_authority::restore_profile_authority_bundle_for_recovery(
-            data_dir,
-            principal_id,
-            localhost_root,
-            profile_bundle,
-        )?;
-    let profile_did = profile.document().profile_did.clone();
+    let profile_stays = here
+        .as_ref()
+        .is_some_and(|here| crate::collaboration_profile_authority::is_not_older_than(here, &kit));
+    let older_revision_here =
+        !profile_stays && here.is_some_and(|here| here.document().profile_did == profile_did);
     // Readable contacts of this Profile stay, unless the Profile beside them
     // was readable and older than the kit's.
     let contacts_stay = |here: anyhow::Result<Option<Value>>| {
-        (profile_kept || !profile_readable)
+        (profile_stays || !profile_readable)
             && here.ok().flatten().is_some_and(|state| {
                 state
                     .pointer("/binding/local_profile_did")
@@ -3610,32 +4243,63 @@ fn restore_people_identity_inner(
             localhost_root,
         ),
     );
-    let contact_store_restored = match people_identity.get("contact_store_state") {
-        Some(state) if !contacts_kept => {
+    let contacts = people_identity
+        .get("contact_store_state")
+        .filter(|_| !contacts_kept);
+    let profile_contacts = people_identity
+        .get("profile_contact_store_state")
+        .filter(|_| !profile_contacts_kept);
+    let contact_store_restored = contacts.is_some();
+    let profile_contacts_restored = profile_contacts.is_some();
+    // The contacts are written first and the Profile last. While the older
+    // revision is here, the next import knows that the contacts beside it are
+    // older too, and goes on with an import that stopped.
+    let written = contacts
+        .map_or(Ok(()), |state| {
             crate::collaboration_contact_store::restore_contact_store_state_for_recovery(
                 data_dir,
                 principal_id,
                 localhost_root,
                 state,
                 &profile_did,
-            )?;
-            true
-        }
-        _ => false,
+            )
+        })
+        .and_then(|()| {
+            profile_contacts.map_or(Ok(()), |state| {
+                crate::collaboration_contact_store::restore_profile_contact_store_state_for_recovery(
+                    data_dir,
+                    principal_id,
+                    localhost_root,
+                    state,
+                    &profile_did,
+                )
+            })
+        });
+    // Contacts that no import of this kit can bring do not hold its Profile back.
+    let usable = || {
+        contacts.is_none_or(|state| {
+            crate::collaboration_contact_store::recovered_contact_store_bytes(state, &profile_did)
+                .is_ok()
+        }) && profile_contacts.is_none_or(|state| {
+            crate::collaboration_contact_store::recovered_profile_contact_store_bytes(
+                state,
+                &profile_did,
+            )
+            .is_ok()
+        })
     };
-    let profile_contacts = people_identity
-        .get("profile_contact_store_state")
-        .filter(|_| !profile_contacts_kept);
-    let profile_contacts_restored = profile_contacts.is_some();
-    if let Some(state) = profile_contacts {
-        crate::collaboration_contact_store::restore_profile_contact_store_state_for_recovery(
+    let written = match written {
+        Err(error) if older_revision_here && usable() => return Err(error),
+        written => written,
+    };
+    let (profile, profile_kept) =
+        crate::collaboration_profile_authority::restore_profile_authority_bundle_for_recovery(
             data_dir,
             principal_id,
             localhost_root,
-            state,
-            &profile_did,
+            profile_bundle,
         )?;
-    }
+    written?;
     let (_, device_did) = elastos_identity::load_or_create_did(data_dir)?;
     let rebound_device = if profile.authorizes_endpoint(&device_did) {
         false
@@ -3795,6 +4459,25 @@ fn replacement_wallet_authority(
     Ok(authority)
 }
 
+/// The People part of an import, for a test that stops it at one of its writes.
+#[cfg(all(test, unix))]
+pub(in crate::api) fn restore_people_identity_for_test(
+    data_dir: &std::path::Path,
+    bundle: &Value,
+    principal_id: &str,
+    localhost_root: &str,
+    proof_binding_id: &str,
+) -> Value {
+    serde_json::to_value(restore_people_identity_from_full_bundle(
+        data_dir,
+        bundle,
+        principal_id,
+        localhost_root,
+        proof_binding_id,
+    ))
+    .unwrap()
+}
+
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
 pub(in crate::api) async fn restore_managed_recovery_set_for_test(
     state: &GatewayState,
@@ -3860,6 +4543,77 @@ async fn restore_managed_recovery_set(
         imported_count: expected_count,
         reason_code: WALLET_RESTORE_REASON_NONE,
     }
+}
+
+/// The built-in Wallet accounts whose keys are here. A Wallet that does not
+/// answer names none.
+async fn wallet_accounts_here(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+) -> std::collections::BTreeSet<String> {
+    let Some(registry) = state.provider_registry.as_ref() else {
+        return Default::default();
+    };
+    let listed = RuntimeWalletAdapter::new(registry, authority)
+        .invoke(WalletProviderOperationV2::ListAccounts {
+            include_revoked: false,
+        })
+        .await;
+    let accounts = match listed.map(|response| response.result) {
+        Ok(WalletResultV2::Ok { data }) => data["accounts"].as_array().cloned(),
+        _ => None,
+    };
+    let key_is_here = |account: &&Value| {
+        matches!(
+            account["signing_status"].as_str(),
+            Some("managed_key_available" | "wallet_locked")
+        )
+    };
+    (accounts.unwrap_or_default().iter())
+        .filter(key_is_here)
+        .filter_map(|account| account["account_id"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether the Profile and contacts of a kit can be read here, and the Profile
+/// knows this device.
+fn people_identity_is_here(
+    data_dir: &std::path::Path,
+    bundle: &Value,
+    principal_id: &str,
+    localhost_root: &str,
+) -> bool {
+    use crate::collaboration_contact_store as contacts;
+    let Some(people) = bundle.get("people_identity") else {
+        return true;
+    };
+    let is_here = |name: &str, state: anyhow::Result<Option<Value>>| {
+        people.get(name).is_none() || matches!(state, Ok(Some(_)))
+    };
+    let profile = crate::collaboration_profile_authority::load_profile_authority(
+        data_dir,
+        principal_id,
+        localhost_root,
+    );
+    let device = elastos_identity::load_or_create_did(data_dir);
+    matches!((profile, device), (Ok(Some(profile)), Ok((_, device))) if profile.authorizes_endpoint(&device))
+        && is_here(
+            "contact_store_state",
+            contacts::export_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        )
+        && is_here(
+            "profile_contact_store_state",
+            contacts::export_profile_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        )
 }
 
 fn incomplete_wallet_restore(
@@ -4065,8 +4819,13 @@ fn password_protected_full_recovery_bundle(
         .get("created_at")
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow::anyhow!("full recovery bundle missing created_at"))?;
-    let key =
-        derive_full_recovery_bundle_key(password, &salt, principal_id, localhost_root, bundle_id)?;
+    let key = derive_full_recovery_bundle_key(
+        &whole_letters(password),
+        &salt,
+        principal_id,
+        localhost_root,
+        bundle_id,
+    )?;
     let bytes = recovery_json_bytes(bundle)?;
     let cipher = Aes256Gcm::new_from_slice(&key[..])?;
     let encrypted_bundle = cipher
@@ -4078,6 +4837,13 @@ fn password_protected_full_recovery_bundle(
             },
         )
         .map_err(|_| anyhow::anyhow!("full recovery bundle encryption failed"))?;
+    let mut included = json!({
+        "people_identity": bundle.pointer("/included/people_identity")
+            .and_then(Value::as_bool).unwrap_or(false)
+    });
+    if let Some(left_out) = bundle.pointer("/included/left_out") {
+        included["left_out"] = left_out.clone();
+    }
     Ok(json!({
         "schema": FULL_RECOVERY_BUNDLE_PACKAGE_SCHEMA,
         "principal_id": principal_id,
@@ -4086,10 +4852,7 @@ fn password_protected_full_recovery_bundle(
         "created_at": created_at,
         // Display-only coverage from the exact verified bundle we encrypted.
         // Recovery import continues to trust only the decrypted inner bundle.
-        "included": {
-            "people_identity": bundle.pointer("/included/people_identity")
-                .and_then(Value::as_bool).unwrap_or(false)
-        },
+        "included": included,
         "protection": {
             "cipher": "aes-256-gcm",
             "kdf": "argon2id",
@@ -5095,6 +5858,7 @@ fn refresh_session_inner(
         expires_at: grant.expires_at,
         home_token,
         system_token,
+        role: principal_role_label(principal.role).to_string(),
     })
 }
 
@@ -5447,8 +6211,9 @@ pub async fn passkey_authenticate_cancel(
 async fn passkey_authenticate_begin_for_peer(
     state: &GatewayState,
     headers: &HeaderMap,
-    peer: Option<IpAddr>,
+    peer: Option<SocketAddr>,
 ) -> anyhow::Result<PasskeyBeginResponse<RequestOptions>> {
+    let peer = signin_source(&state.data_dir, headers, peer).map(|peer| peer.ip());
     let ceremony_id = format!("passkey:authenticate:{}", random_hex(16));
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
@@ -6422,6 +7187,7 @@ fn passkey_response_for_grant(
         expires_at: grant.expires_at,
         home_token,
         system_token,
+        role: principal_role_label(principal.role).to_string(),
         profile_readiness,
     })
 }
@@ -6453,6 +7219,13 @@ fn passkey_verified_response(
         http_response.headers_mut().append(SET_COOKIE, cookie);
     }
     http_response
+}
+
+fn disk_is_full(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| matches!(error.kind(), QuotaExceeded | StorageFull))
 }
 
 pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
@@ -6489,7 +7262,10 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
         return (StatusCode::CONFLICT, err.to_string()).into_response();
     }
     let text = err.to_string();
-    let status = if err.is::<PasskeyRegistrationDenied>()
+    let status = if disk_is_full(&err) {
+        // A save that found no room refuses nobody, and the page says what to do.
+        StatusCode::INSUFFICIENT_STORAGE
+    } else if err.is::<PasskeyRegistrationDenied>()
         || err.is::<crate::auth::OwnerEnrollmentDenied>()
         || err.is::<WalletConnectorBridgeRequired>()
         || text.contains("missing")
@@ -6615,6 +7391,289 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
 
+    #[cfg(unix)]
+    fn full_recovery_import_authorization_request(
+        account: &PasskeyAddAccount,
+        reassign_to_current_principal: bool,
+    ) -> FullRecoveryBundleImportRequest {
+        FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: account.principal_id.clone(),
+            localhost_root: account.localhost_root.clone(),
+            bundle: Some(json!({"schema": "unsupported-test-bundle"}).into()),
+            package: None,
+            password: None,
+            reassign_to_current_principal,
+            did_recovery_proof: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn full_recovery_import_body(request: &FullRecoveryBundleImportRequest) -> Vec<u8> {
+        serde_json::to_vec(request).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn full_recovery_import_headers(home_token: &str) -> HeaderMap {
+        let mut headers = home_token_headers(home_token);
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers
+    }
+
+    #[test]
+    fn full_recovery_import_intent_binds_exact_wire_bytes() {
+        let original = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture","amount":100},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let reordered = br#"{"principal_id":"person:owner","schema":"elastos.full-recovery-bundle.import.request/v1","localhost_root":"localhost://owner","bundle":{"amount":100,"bundle_id":"fixture","schema":"elastos.full-recovery-bundle/v1"},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let alternate_number = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture","amount":1e2},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let mut trailing_space = original.to_vec();
+        trailing_space.push(b' ');
+
+        for body in [
+            original.as_slice(),
+            reordered.as_slice(),
+            alternate_number.as_slice(),
+        ] {
+            serde_json::from_slice::<FullRecoveryBundleImportRequest>(body).unwrap();
+        }
+        serde_json::from_slice::<FullRecoveryBundleImportRequest>(&trailing_space).unwrap();
+
+        let intent = full_recovery_bundle_import_intent(original);
+        assert_ne!(intent, full_recovery_bundle_import_intent(reordered));
+        assert_ne!(intent, full_recovery_bundle_import_intent(alternate_number));
+        assert_ne!(intent, full_recovery_bundle_import_intent(&trailing_space));
+    }
+
+    #[test]
+    fn full_recovery_import_accepts_only_json_media_types() {
+        for content_type in [
+            "application/json",
+            "Application/JSON; Charset=UTF-8",
+            "application/problem+json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            assert!(request_has_json_content_type(&headers), "{content_type}");
+        }
+        for content_type in [
+            "application/jsonp",
+            "text/json",
+            "application/json/extra",
+            "application/+json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            assert!(!request_has_json_content_type(&headers), "{content_type}");
+        }
+        assert!(!request_has_json_content_type(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn full_recovery_import_intent_matches_browser_digest_vector() {
+        let body = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture"},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+
+        assert_eq!(
+            full_recovery_bundle_import_intent(body),
+            json!({
+                "schema": FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA,
+                "request_sha256": "sha256:fd0fc10eedf101f1007c54da28c907e14ec14dc1996c28ebcf436a1041ca59d2",
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_recovery_import_intent_stays_small_for_large_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-large-intent",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let mut request = full_recovery_import_authorization_request(&owner, true);
+        request.bundle = Some(
+            json!({
+                "schema": "unsupported-test-bundle",
+                "payload": "x".repeat(128 * 1024),
+            })
+            .into(),
+        );
+
+        let request_bytes = full_recovery_import_body(&request);
+        let intent = full_recovery_bundle_import_intent(&request_bytes);
+        let intent_bytes = serde_json::to_vec(&intent).unwrap();
+
+        assert!(request_bytes.len() > 96 * 1024);
+        assert!(intent_bytes.len() < 256, "{} bytes", intent_bytes.len());
+        assert_eq!(intent.as_object().unwrap().len(), 2);
+        assert_eq!(
+            intent["request_sha256"].as_str().unwrap().len(),
+            "sha256:".len() + 64
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_recovery_import_requires_exact_fresh_step_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-step-up",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+
+        let missing = full_recovery_import_authorization_request(&owner, true);
+        let missing_body = full_recovery_import_body(&missing);
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            full_recovery_import_headers(&owner.system_token),
+            axum::body::Bytes::from(missing_body),
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "full recovery import without fresh approval returned {}",
+            response.status()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("missing passkey step-up token"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let approved = full_recovery_import_authorization_request(&owner, true);
+        let approved_body = full_recovery_import_body(&approved);
+        let approved_intent = full_recovery_bundle_import_intent(&approved_body);
+        let wrong_operation_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &approved_intent,
+        )
+        .unwrap();
+        let mut wrong_operation_headers = full_recovery_import_headers(&owner.system_token);
+        wrong_operation_headers.insert(
+            "x-elastos-step-up-token",
+            wrong_operation_token.parse().unwrap(),
+        );
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            wrong_operation_headers,
+            axum::body::Bytes::from(approved_body.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("passkey step-up intent mismatch"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let exact_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &approved_intent,
+        )
+        .unwrap();
+        let mut substituted_body = approved_body.clone();
+        substituted_body.push(b' ');
+        let mut substituted_headers = full_recovery_import_headers(&owner.system_token);
+        substituted_headers.insert("x-elastos-step-up-token", exact_token.parse().unwrap());
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            substituted_headers,
+            axum::body::Bytes::from(substituted_body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("passkey step-up intent mismatch"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let mut approved_headers = full_recovery_import_headers(&owner.system_token);
+        approved_headers.insert("x-elastos-step-up-token", exact_token.parse().unwrap());
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            approved_headers,
+            axum::body::Bytes::from(approved_body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("unsupported full recovery bundle schema"),
+            "fresh approval did not reach bundle validation: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            super::super::gateway::consumed_passkey_step_up_count_for_test(temp.path()),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_recovery_import_refuses_guest_reassignment_with_forbidden() {
+        let temp = tempfile::tempdir().unwrap();
+        let guest = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-guest",
+            crate::auth::RuntimePrincipalRole::Guest,
+        );
+        let request = full_recovery_import_authorization_request(&guest, true);
+        let body = full_recovery_import_body(&request);
+        let intent = full_recovery_bundle_import_intent(&body);
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &guest.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        let mut headers = full_recovery_import_headers(&guest.system_token);
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
+
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("admin passkey required"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            super::super::gateway::consumed_passkey_step_up_count_for_test(temp.path()),
+            0,
+            "guest refusal must not spend the approval"
+        );
+    }
+
     #[test]
     fn password_recovery_package_preserves_exact_profile_inclusion() {
         for included in [false, true] {
@@ -6645,6 +7704,69 @@ mod tests {
                 *full_recovery_bundle_from_password_package(&changed, "fixture password").unwrap(),
                 bundle
             );
+        }
+    }
+
+    /// Set on one keyboard, typed on another, both ways, also for a kit from
+    /// before the rule, which was locked with the text as typed.
+    #[test]
+    fn a_kit_password_opens_however_the_keyboard_writes_its_letters() {
+        const WHOLE: &str = "mật khẩu";
+        const KEYBOARD: &str = "m\u{e2}\u{323}t kh\u{e2}\u{309}u";
+        const APART: &str = "ma\u{323}\u{302}t kha\u{302}\u{309}u";
+        let (person, root, id) = ("person:fixture", "localhost://fixture", "bundle:fixture");
+        let bundle = json!({
+            "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+            "principal_id": person,
+            "localhost_root": root,
+            "bundle_id": id,
+            "created_at": 123,
+            "data_kit": {
+                "schema": elastos_runtime::auth::RECOVERY_KIT_SCHEMA,
+                "principal_id": person,
+                "localhost_root": root
+            },
+            "wallet_recovery_keys": [],
+            "included": {"data_kit": true, "wallet_recovery_key_count": 0, "people_identity": false}
+        });
+        let open = |kit: &Value, typed: &str| {
+            full_recovery_bundle_from_parts(None, Some(kit), Some(typed)).map(|opened| {
+                assert_eq!(*opened, bundle);
+            })
+        };
+        for set in [WHOLE, KEYBOARD] {
+            let kit = password_protected_full_recovery_bundle(&bundle, set).unwrap();
+            for typed in [WHOLE, KEYBOARD] {
+                open(&kit, typed).unwrap();
+            }
+            let refused = open(&kit, "mat khau").unwrap_err().to_string();
+            assert_eq!(
+                refused,
+                "invalid full recovery bundle password or ciphertext"
+            );
+        }
+
+        for set in [WHOLE, KEYBOARD, APART] {
+            let mut old = password_protected_full_recovery_bundle(&bundle, set).unwrap();
+            let salt = b64_decode_field(&old["protection"], "salt").unwrap();
+            let nonce = b64_decode_field(&old["protection"], "nonce").unwrap();
+            let key = derive_full_recovery_bundle_key(set, &salt, person, root, id).unwrap();
+            let sealed = Aes256Gcm::new_from_slice(&key[..])
+                .unwrap()
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &recovery_json_bytes(&bundle).unwrap(),
+                        aad: full_recovery_bundle_aad(person, root, id).as_bytes(),
+                    },
+                )
+                .unwrap();
+            old["protection"]["encrypted_full_recovery_bundle"] =
+                json!(URL_SAFE_NO_PAD.encode(sealed));
+            for typed in [WHOLE, KEYBOARD, APART] {
+                open(&old, typed).unwrap();
+            }
+            assert!(open(&old, "mat khau").is_err());
         }
     }
 
@@ -8807,6 +9929,19 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_is_told_apart_from_a_refusal() {
+        use std::io::{Error, ErrorKind};
+        let status = |kind| {
+            let error = anyhow::Error::new(Error::from(kind)).context("save the missing record");
+            auth_error_response(error).status()
+        };
+        for full in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            assert_eq!(status(full), StatusCode::INSUFFICIENT_STORAGE);
+        }
+        assert_eq!(status(ErrorKind::PermissionDenied), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
     fn registration_denial_is_typed_even_with_context() {
         for error in [
             anyhow::Error::new(crate::auth::OwnerEnrollmentDenied),
@@ -9311,6 +10446,7 @@ mod tests {
             crate::auth::load_principal_for_proof_binding(temp.path(), &response.proof_binding_id)
                 .unwrap();
         assert_eq!(principal.role, crate::auth::RuntimePrincipalRole::Admin);
+        assert_eq!(response.role, "admin");
         assert!(principal.localhost_root.starts_with("localhost://Users/"));
         assert!(!response.home_token.is_empty());
         assert!(!response.system_token.is_empty());
@@ -11262,7 +12398,7 @@ mod tests {
             &state,
             &test_credential_2(),
             "https://elastos.elacitylabs.com",
-            crate::auth::RuntimePrincipalRole::Guest,
+            crate::auth::RuntimePrincipalRole::Admin,
         );
         let old = issue_passkey_session_grant(
             &state,
@@ -11322,29 +12458,35 @@ mod tests {
 
         let bundle_principal_id = kit.principal_id.clone();
         let bundle_localhost_root = kit.localhost_root.clone();
+        let import_body = serde_json::json!({
+            "schema": FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA,
+            "principal_id": current_principal.principal_id,
+            "localhost_root": current_principal.localhost_root,
+            "reassign_to_current_principal": true,
+            "bundle": {
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "bundle_id": "bundle:cookie-test",
+                "principal_id": bundle_principal_id,
+                "localhost_root": bundle_localhost_root,
+                "data_kit": kit,
+                "wallet_recovery_keys": [],
+            },
+        })
+        .to_string();
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &current.home_token,
+            HOME_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &full_recovery_bundle_import_intent(import_body.as_bytes()),
+        )
+        .unwrap();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
         let response = full_recovery_bundle_import(
             State(state),
             headers,
-            Json(FullRecoveryBundleImportRequest {
-                schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
-                principal_id: current_principal.principal_id,
-                localhost_root: current_principal.localhost_root,
-                reassign_to_current_principal: true,
-                bundle: Some(
-                    serde_json::json!({
-                        "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
-                        "bundle_id": "bundle:cookie-test",
-                        "principal_id": bundle_principal_id,
-                        "localhost_root": bundle_localhost_root,
-                        "data_kit": kit,
-                        "wallet_recovery_keys": [],
-                    })
-                    .into(),
-                ),
-                package: None,
-                password: None,
-                did_recovery_proof: None,
-            }),
+            axum::body::Bytes::from(import_body),
         )
         .await;
         let cookies: Vec<_> = response
@@ -11583,46 +12725,44 @@ mod tests {
         }
     }
 
-    // SEC-2026-11-10 rows: a signed-in Guest imports a Recovery Kit they built
-    // themselves. The Kit may only name a person id this Runtime mints; any
-    // other id is refused before anything is read or written. Without that
-    // rule the import renames the Guest's record to the named principal.
+    // An import takes a Recovery Kit only when it names a person id that this
+    // Runtime makes. Any other id is refused before anything is read or written,
+    // also when an admin imports it, and every account keeps its name.
     #[cfg(unix)]
     const SEC_KIT_REFUSAL: &str = "principal is not a person id this Runtime mints";
 
     #[cfg(unix)]
     struct SecKitHome {
         temp: tempfile::TempDir,
-        guest: PasskeyVerifyResponse,
-        guest_principal: crate::auth::PrincipalRecord,
+        actor: PasskeyVerifyResponse,
+        actor_principal: crate::auth::PrincipalRecord,
         device_principal: String,
     }
 
-    /// An Admin, a signed-in Guest (the importer) and this Runtime's own DID.
+    /// An admin, a second signed-in admin (the importer) and this Runtime's own DID.
     #[cfg(unix)]
     fn sec_kit_home() -> SecKitHome {
         let temp = tempfile::tempdir().unwrap();
         let state = test_gateway_state(temp.path());
         let origin = "https://elastos.elacitylabs.com";
         let admin = crate::auth::RuntimePrincipalRole::Admin;
-        let guest = crate::auth::RuntimePrincipalRole::Guest;
         seed_test_passkey_principal(&state, &test_credential(), origin, admin);
-        seed_test_passkey_principal(&state, &test_credential_2(), origin, guest);
-        let guest = issue_passkey_session_grant(
+        seed_test_passkey_principal(&state, &test_credential_2(), origin, admin);
+        let actor = issue_passkey_session_grant(
             &state,
             "identity-test",
             &test_credential_2(),
             origin,
             true,
-            "guest importer grant",
+            "importer grant",
         )
         .unwrap();
-        let guest_principal =
-            crate::auth::load_principal_for_proof_binding(temp.path(), &guest.proof_binding_id)
+        let actor_principal =
+            crate::auth::load_principal_for_proof_binding(temp.path(), &actor.proof_binding_id)
                 .unwrap();
         assert_eq!(
-            guest_principal.role,
-            crate::auth::RuntimePrincipalRole::Guest
+            actor_principal.role,
+            crate::auth::RuntimePrincipalRole::Admin
         );
         let (_, did) = elastos_identity::load_or_create_did(temp.path()).unwrap();
         let device_principal = elastos_runtime::auth::PrincipalId::device_did(&did)
@@ -11630,8 +12770,8 @@ mod tests {
             .to_string();
         SecKitHome {
             temp,
-            guest,
-            guest_principal,
+            actor,
+            actor_principal,
             device_principal,
         }
     }
@@ -11657,36 +12797,42 @@ mod tests {
         files
     }
 
-    /// The production HTTP handler, called with the Guest's own session and a
+    /// The production HTTP handler, called with the importer's own session and a
     /// plain bundle that asks for reassignment.
     #[cfg(unix)]
     async fn sec_kit_import_over_http(
         home: &SecKitHome,
         kit: &RecoveryKitV1,
     ) -> (StatusCode, String) {
+        let import_body = serde_json::json!({
+            "schema": FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA,
+            "principal_id": home.actor_principal.principal_id,
+            "localhost_root": home.actor_principal.localhost_root,
+            "reassign_to_current_principal": true,
+            "bundle": {
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "bundle_id": "bundle:sec-kit-row",
+                "principal_id": kit.principal_id,
+                "localhost_root": kit.localhost_root,
+                "data_kit": kit,
+                "wallet_recovery_keys": [],
+            },
+        })
+        .to_string();
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            home.temp.path(),
+            &home.actor.home_token,
+            HOME_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &full_recovery_bundle_import_intent(import_body.as_bytes()),
+        )
+        .unwrap();
+        let mut headers = full_recovery_import_headers(&home.actor.home_token);
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
         let response = full_recovery_bundle_import(
             State(test_gateway_state(home.temp.path())),
-            home_token_headers(&home.guest.home_token),
-            Json(FullRecoveryBundleImportRequest {
-                schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
-                principal_id: home.guest_principal.principal_id.clone(),
-                localhost_root: home.guest_principal.localhost_root.clone(),
-                reassign_to_current_principal: true,
-                bundle: Some(
-                    serde_json::json!({
-                        "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
-                        "bundle_id": "bundle:sec-kit-row",
-                        "principal_id": kit.principal_id.clone(),
-                        "localhost_root": kit.localhost_root.clone(),
-                        "data_kit": kit,
-                        "wallet_recovery_keys": [],
-                    })
-                    .into(),
-                ),
-                package: None,
-                password: None,
-                did_recovery_proof: None,
-            }),
+            headers,
+            axum::body::Bytes::from(import_body),
         )
         .await;
         let status = response.status();
@@ -11698,7 +12844,7 @@ mod tests {
 
     /// A valid Kit naming `principal_id` and its canonical root is refused by
     /// name on the HTTP route and on the Kit import it calls. No file under
-    /// the data dir changes (auth state, key material, the named root), and
+    /// the data dir changes except the note that the approval was used (auth state, key material, the named root), and
     /// nothing at the named root is scanned, opened or read.
     #[cfg(unix)]
     async fn sec_kit_assert_refused(home: &SecKitHome, principal_id: &str, decoy: bool) {
@@ -11725,14 +12871,14 @@ mod tests {
         let (status, body) = sec_kit_import_over_http(home, &kit).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{principal_id}: {body}");
         assert!(body.contains(SEC_KIT_REFUSAL), "{principal_id}: {body}");
-        let headers = home_token_headers(&home.guest.home_token);
+        let headers = home_token_headers(&home.actor.home_token);
         let state = test_gateway_state(data_dir);
         let err = recovery_kit_import_inner(
             &state,
             &headers,
             RecoveryKitMaterialImport {
-                principal_id: home.guest_principal.principal_id.clone(),
-                localhost_root: home.guest_principal.localhost_root.clone(),
+                principal_id: home.actor_principal.principal_id.clone(),
+                localhost_root: home.actor_principal.localhost_root.clone(),
                 reassign_to_current_principal: true,
                 kit,
                 did_recovery_proof: None,
@@ -11742,7 +12888,11 @@ mod tests {
         .expect_err("a Kit naming a principal that is not a person must be refused");
         assert!(err.to_string().contains(SEC_KIT_REFUSAL), "{err}");
 
-        let after = sec_kit_snapshot(data_dir);
+        let mut after = sec_kit_snapshot(data_dir);
+        let consumed_root = data_dir.join("ElastOS/System/Auth/passkey-step-up/consumed");
+        let files = after.len();
+        after.retain(|path, _| !path.starts_with(&consumed_root));
+        assert_eq!(files - after.len(), 1, "one answer of the passkey, one try");
         assert_eq!(
             after.keys().collect::<Vec<_>>(),
             before.keys().collect::<Vec<_>>()
@@ -11751,9 +12901,9 @@ mod tests {
         assert_eq!(crate::auth::principal_root_scan_probes(data_dir), scans);
         assert_eq!(crate::auth::principal_object_io::reads(data_dir), reads);
         assert_eq!(crate::auth::principal_root_object_opens(data_dir), opens);
-        // The Guest is still only the Guest, and its session still works.
+        // The importer is still the same person, and their session still works.
         let status = recovery_status_inner(&state, &headers).await.unwrap();
-        assert_eq!(status.principal_id, home.guest_principal.principal_id);
+        assert_eq!(status.principal_id, home.actor_principal.principal_id);
     }
 
     #[cfg(unix)]
@@ -11798,7 +12948,7 @@ mod tests {
         sec_kit_assert_refused(&sec_kit_home(), agent, false).await;
     }
 
-    /// Control: the same Guest, route and request with a Kit that names a
+    /// Control: the same admin, route and request with a Kit that names a
     /// person id of the minted form still reassigns.
     #[cfg(unix)]
     #[tokio::test]
@@ -11819,11 +12969,11 @@ mod tests {
         assert_eq!(body["localhost_root"], root.as_str());
         let rebound = crate::auth::load_principal_for_proof_binding(
             home.temp.path(),
-            &home.guest.proof_binding_id,
+            &home.actor.proof_binding_id,
         )
         .unwrap();
         assert_eq!(rebound.principal_id, person);
-        assert_eq!(rebound.role, crate::auth::RuntimePrincipalRole::Guest);
+        assert_eq!(rebound.role, crate::auth::RuntimePrincipalRole::Admin);
     }
 
     #[cfg(unix)]

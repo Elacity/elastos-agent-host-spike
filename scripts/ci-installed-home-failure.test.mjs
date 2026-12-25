@@ -38,7 +38,7 @@ test("model row, detail and Get waits identify the exact step and stop on unavai
   await assert.rejects(showModelDetail({ locator: () => row, getByText: () => ({ isVisible: async () => true }) },
     "fixture", name => checks.push(name)), { message: "Marketplace cannot show the selected model." });
   assert.deepEqual(checks, ["model_row_click"]);
-  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this device. Model service unavailable."]) {
+  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this Home. Model service unavailable."]) {
     checkModelAvailability(text);
   }
 });

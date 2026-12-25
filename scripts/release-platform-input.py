@@ -100,7 +100,10 @@ BROWSER_IMAGE_RESERVE_BYTES = 2 * 1024**3
 
 
 def check_browser_image_archive(path, platform):
-    """Read the complete shared ARM64 image without extracting or booting it."""
+    """Read the complete shared ARM64 image without extracting or booting it.
+
+    Returns the vm_image entry of its components row: the files that Home checks
+    after it unpacks them, by the bytes read here."""
     if platform not in ("darwin-arm64", "linux-arm64"):
         raise ValueError("This host uses a remote Browser Engine; the shared guest is ARM64")
     records, receipt = {}, None
@@ -143,6 +146,9 @@ def check_browser_image_archive(path, platform):
     preflight = receipt.get("preflight", {})
     if not isinstance(preflight, dict) or preflight.get("ok") is not True or preflight.get("audio_default_ready") is not True:
         raise ValueError("Browser image receipt requires passing media/audio preflight")
+    entry = lambda name: {"path": name, **records[name]}
+    return {**entry("rootfs.ext4"), "image_cid": signer.cid_from_hash(records["rootfs.ext4"]["sha256"]),
+            "kernel": entry("vmlinux"), "initrd": entry("initrd")}
 
 
 def stage_browser_image(args):
@@ -184,10 +190,10 @@ def stage_browser_image(args):
                 raise ValueError("Browser image input changed during staging")
         if destination.stat().st_size != size or digest(destination) != args.sha256:
             raise ValueError("Browser image package SHA-256 differs from operator pin")
-        check_browser_image_archive(destination, platform)
+        vm_image = check_browser_image_archive(destination, platform)
         descriptor = {"strategy": BROWSER_IMAGE, "release_path": relative,
                       "install_path": BROWSER_IMAGE_INSTALL, "extract_path": BROWSER_IMAGE,
-                      "checksum": "sha256:" + args.sha256, "size": size}
+                      "checksum": "sha256:" + args.sha256, "size": size, "vm_image": vm_image}
         args.output.write_text(json.dumps({"external": {BROWSER_IMAGE: {
             "platforms": {platform: descriptor}}}}) + "\n")
     except Exception:
@@ -583,7 +589,12 @@ def check_upstream_archive(path, recipe, receipt, platform):
         "upstream": source_record(recipe["source"]),
         "notices": [notice_record(item)
                     for item in [*recipe["license"]["files"], *recipe.get("notices", [])]]}
-    if metadata["PROVENANCE.json"] != expected_provenance:
+    if "published" in recipe:
+        # The provenance in this package names the recipe of the release that built it.
+        # The pin of the whole file holds every byte, that one too.
+        if "sha256:" + digest(path) != recipe["published"]["checksum"]:
+            raise ValueError("upstream capsule differs from the published package that its recipe names")
+    elif metadata["PROVENANCE.json"] != expected_provenance:
         raise ValueError("upstream capsule provenance differs from its reviewed recipe")
     ordered = [records[name] for name in sorted(records)]
     closure = hashlib.sha256()
@@ -757,7 +768,8 @@ def check_contents(root, platform, omissions):
             if name == BROWSER_IMAGE:
                 if not image_strategy or info.get("extract_path") != BROWSER_IMAGE or expected_install != BROWSER_IMAGE_INSTALL:
                     raise ValueError("Browser image descriptor requires its atomic image-set contract")
-                check_browser_image_archive(path, setup_platform)
+                if info.get("vm_image") != check_browser_image_archive(path, setup_platform):
+                    raise ValueError("Browser image row must name the files in its archive (vm_image)")
                 streamed.add(relative)
                 continue
             if name in upstream_recipes:

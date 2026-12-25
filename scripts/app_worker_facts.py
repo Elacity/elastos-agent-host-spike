@@ -4,6 +4,7 @@ A worker that holds something it must not is an AssertionError. A fact that
 could not be looked at is NotSeen: it proves nothing, so it is never a pass.
 Both systems can show every fact in FACTS.
 """
+import contextlib
 import ctypes
 import errno
 import hashlib
@@ -13,8 +14,10 @@ from pathlib import Path
 import re
 import runpy
 import signal
+import struct
 import subprocess
 import sys
+import threading
 
 # Read as root: the worker refuses inspection by its own user.
 READER = r'''
@@ -51,7 +54,10 @@ FACTS = {
 DENIED = ("read this Home's device key", "read this Home's sign-in record", "read the owner's file", "list the Home folder",
           "read another app's program", "write in the Home folder", "run another program", "start another process",
           "connect to an address", "signal another program")
-WHOLE = ("connect to an address", "signal another program")
+# macOS has one answer for all connections, one for all signals and one for all new processes, and says no even where the
+# rules allow a few. There these are tried as well, under the rules that this very worker was started with.
+TRIED = {"connect to an address": "connect to an address", "signal another program": "signal another process",
+         "start another process": "start another process"}
 # Run as root: the worker lets no program of its own user look into it. For each process, first the control and then the
 # workers, the calls are made in the process itself and its registers and memory are put back as they were.
 CALLER = r'''
@@ -84,6 +90,77 @@ print(json.dumps(answers))
 
 class NotSeen(Exception):
     """This machine did not show a fact. That is no result, neither good nor bad."""
+
+
+def start_command(pid):
+    """The words this process was started with, or [] when it has gone. From the kernel: how many there are, the program's
+    file, filling, the words."""
+    name, size = (ctypes.c_int * 3)(1, 49, pid), ctypes.c_size_t(1 << 20)  # CTL_KERN, KERN_PROCARGS2
+    held = ctypes.create_string_buffer(size.value)
+    if ctypes.CDLL(None).sysctl(name, 3, held, ctypes.byref(size), None, ctypes.c_size_t(0)):
+        return []
+    count, (_, _, words) = struct.unpack_from("<i", held)[0], held.raw[4:size.value].partition(b"\0")
+    return [os.fsdecode(word) for word in words.lstrip(b"\0").split(b"\0")[:count]]
+
+
+class Starts:
+    """The rules that each worker is started with, on a Mac. `sandbox-exec` gets them as words of its command, takes them on
+    and becomes the worker: the same process, which then no longer shows them. So this looks at every new process below
+    `host` while it is open. A worker whose start it did not see has no rules here, and that is no result."""
+
+    def __init__(self, host):
+        self.host, self.seen, self.wrong = host, {}, None
+        self.box = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py")))
+
+    def below(self):
+        found = [self.host]
+        for parent in found:
+            with contextlib.suppress(ProcessLookupError):  # it ended meanwhile
+                found += self.box["macos_children"](parent)
+        return found[1:]
+
+    def look(self):
+        try:
+            while not self.over.is_set():
+                for pid in self.below():
+                    if pid in self.known:
+                        continue
+                    words = start_command(pid)
+                    if words[:2] == ["/usr/bin/sandbox-exec", "-p"]:
+                        with contextlib.suppress(ProcessLookupError):  # it ended meanwhile
+                            self.seen[pid] = self.box["macos_stat"](pid)["start"], words[2:]
+                        self.known.add(pid)
+        except Exception as error:  # of() tells it: here nobody would see it
+            self.wrong = error
+
+    def __enter__(self):
+        if sys.platform == "darwin":
+            self.over, self.known = threading.Event(), set(self.below())
+            self.thread = threading.Thread(target=self.look, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        if sys.platform == "darwin":
+            self.over.set()
+            self.thread.join(30)
+
+    def of(self, pid):
+        """(rules, their names for paths, each followed by the path) of this live process."""
+        if pid not in self.seen:
+            raise NotSeen("its start, which shows the rules of its box" + (f": {self.wrong!r}" if self.wrong else ""))
+        started, (rules, *words) = self.seen[pid]
+        if started != self.box["macos_stat"](pid)["start"]:
+            raise NotSeen("its own start: the one that was seen is another process's")
+        # `sandbox-exec` cuts each "NAME=path" in two where it stands. A look after that sees one word more for each, and
+        # the kernel shows no more words than there were, so the last ones can be missing.
+        paths = {}
+        while words[:1] == ["-D"]:
+            name, whole, path = words[1].partition("=") if words[1:] else ("", "", "")
+            paths[name], words = (path, words[2:]) if whole else ("".join(words[2:3]), words[3:])
+        if not all(paths.get(name) for name in re.findall(r'\(param "([^"]+)"\)', rules)):
+            raise NotSeen("all of its start: a path that the rules of its box name is missing")
+        return rules, [word for pair in paths.items() for word in pair]
 
 
 def run(what, *command):
@@ -225,10 +302,9 @@ def linux_refusals(pids, home, read):
     return dict(zip(pids, (DENIED for _ in answers)))
 
 
-def macos_refusals(pids, home, read):
-    """{pid: what it was refused}, by the system's own answer about the live worker. A worker's rules cannot be read from
-    outside, so nothing can be tried under them. For connections and signals macOS gives one answer for all of them: it
-    would also say no where the rules allow a few, so report() says that these two are not tried one by one here."""
+def macos_refusals(pids, home, read, starts):
+    """{pid: what it was refused}, by the system's own answer about the live worker, and for everything in TRIED also by
+    trying it under the rules of that worker's own box."""
     box, refused = runpy.run_path(str(Path(__file__).with_name("installed-engine-box.py"))), {}
     asked = {**{name: (b"file-read-data", path, 1) for name, path in read.items()},
              "list the Home folder": (b"file-read-data", home, 1),
@@ -244,17 +320,23 @@ def macos_refusals(pids, home, read):
         for pid in pids:
             for name, question in asked.items():
                 assert not box["macos_allowed"](pid, *question), f"it can {name}"
+            rules, named = starts.of(pid)
+            tried = box["macos_try_rules"](rules, "it", named)
+            if not set(TRIED.values()) <= set(tried):
+                raise NotSeen("not everything was tried under its own rules")
             refused[pid] = tuple(asked)
     except box["Unsure"] as error:
         raise NotSeen(str(error)) from error
+    except box["BoxError"] as error:
+        raise AssertionError(str(error)) from error
     return refused
 
 
-def refusals(workers, home, owners_file, other_program):
-    """Each worker in {name: pid} is really refused everything in DENIED, and goes on living."""
+def refusals(workers, home, owners_file, other_program, starts):
+    """Each worker in {name: pid} is really refused everything in DENIED, and goes on living. `starts` saw them start."""
     home = Path(os.path.realpath(home))
     read = targets(home, owners_file, other_program)
-    one = {"darwin": macos_refusals, "linux": linux_refusals}[sys.platform]
+    one = {"darwin": lambda *asked: macos_refusals(*asked, starts), "linux": linux_refusals}[sys.platform]
     for name, pid in workers.items():
         try:
             refused = one([pid], home, read)
@@ -265,8 +347,10 @@ def refusals(workers, home, owners_file, other_program):
         if set(refused[pid]) != set(DENIED):
             raise NotSeen(f"the worker of {name}: not everything was tried")
         os.kill(pid, 0)
-    limit = " (macOS answers for the last two only as a whole; Linux tries each)" if sys.platform == "darwin" else ""
-    return ", ".join((*(name for name in DENIED if name not in WHOLE), *WHOLE)) + limit
+    if sys.platform != "darwin":
+        return ", ".join(DENIED)
+    return (", ".join(name for name in DENIED if name not in TRIED) + "; tried under the rules of each worker's own box, and "
+            "refused: " + ", ".join((*TRIED, "connect to another program's Unix socket")))
 
 
 def report(seen):

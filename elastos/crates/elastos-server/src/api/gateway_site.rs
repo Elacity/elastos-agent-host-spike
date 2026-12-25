@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(unix)]
-use crate::release_publication::Publication;
+use crate::release_publication::{could_not_read, Publication};
 #[cfg(unix)]
 use std::ffi::CString;
 #[cfg(unix)]
@@ -23,6 +23,9 @@ struct PublicationReceipt {
 // requests wait asynchronously for its result. Every request checks receipt
 // content and file identities; response bytes are digest-verified before
 // delivery. Full-set content checks recur at most once per 60 seconds.
+// Files that differ refuse the release until the next one is committed. A check
+// that could not read refuses its own request; the first check of a release is
+// then repeated once at once, and after that at the same 60 seconds.
 // The permit protects cache selection only. Blocking disk work is capped by an
 // async semaphore, and artifact buffering has its own async budget gate held
 // through the blocking read and post-read checks; metadata responses and full
@@ -65,6 +68,9 @@ pub(super) struct ReleaseReadGate {
     pub(super) blocking_reads: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
     cache: Arc<std::sync::Mutex<Option<Arc<CachedPublication>>>>,
+    // The last cause in the log, and when it was written there.
+    #[cfg(unix)]
+    logged: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
     #[cfg(unix)]
     pub(super) artifact_buffer: Arc<tokio::sync::Semaphore>,
     pub(super) max_http_artifact_bytes: u64,
@@ -94,6 +100,8 @@ impl ReleaseReadGate {
             #[cfg(unix)]
             cache: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(unix)]
+            logged: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(unix)]
             artifact_buffer: Arc::new(tokio::sync::Semaphore::new(1)),
             max_http_artifact_bytes: 200 * 1024 * 1024,
             #[cfg(test)]
@@ -111,6 +119,25 @@ impl ReleaseReadGate {
             #[cfg(all(test, unix))]
             artifact_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+}
+
+#[cfg(unix)]
+impl ReleaseReadGate {
+    /// Tells the operator why a request was refused. Anybody can ask, so the
+    /// same cause is written once per interval.
+    fn log_refusal(&self, error: &anyhow::Error) {
+        let cause = format!("{error:#}");
+        let Ok(mut logged) = self.logged.lock() else {
+            return;
+        };
+        if logged.as_ref().is_some_and(|(last, written)| {
+            *last == cause && written.elapsed() < PUBLICATION_SCAN_INTERVAL
+        }) {
+            return;
+        }
+        tracing::warn!("Release page refused a request: {cause}");
+        *logged = Some((cause, std::time::Instant::now()));
     }
 }
 
@@ -157,6 +184,8 @@ struct CachedPublication {
     _head_file: File,
     // OnceCell shares cold admission asynchronously without parking blocking threads.
     publication: tokio::sync::OnceCell<Option<Publication>>,
+    // An admission could not read the files; the next one follows `scan_due`.
+    unread: std::sync::atomic::AtomicBool,
     refused: std::sync::atomic::AtomicBool,
     last_scan: std::sync::Mutex<Option<std::time::Instant>>,
 }
@@ -317,53 +346,45 @@ fn read_publication_receipt(
     Ok((serde_json::from_slice(&bytes)?, file, stamp, sha256))
 }
 
+/// The release this Home publishes, or none when it publishes nothing.
 #[cfg(unix)]
-fn publication_context(data_dir: &std::path::Path) -> Result<PublicationContext, StatusCode> {
+fn publication_context(data_dir: &std::path::Path) -> anyhow::Result<Option<PublicationContext>> {
     // Runtime owns data_dir. Normalize its OS alias (e.g. macOS /var) before
     // the no-follow walk of the publication and its saved policy receipt.
-    let base = data_dir.canonicalize().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    })?;
-    let root_path = elastos_common::localhost::publisher_root_path(&base);
-    let root = publication_directory(&root_path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    })?;
-    let validated = (|| -> anyhow::Result<PublicationContext> {
-        let metadata = root.metadata()?;
-        anyhow::ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
-            "unsafe publisher root"
-        );
-        let (receipt, receipt_file, stamp, sha256) = read_publication_receipt(&root)?;
-        // Receipt promotion precedes the head. Its final identity activates the
-        // new set even when a request refused the intermediate mixed snapshot.
-        let head_file = publication_open_at(&root, "release-head.json", false)?;
-        let head = head_file.metadata()?;
-        anyhow::ensure!(
-            head.is_file() && head.nlink() == 1 && head.len() > 0 && head.len() <= 256 * 1024,
-            "unsafe publication head"
-        );
-        Ok(PublicationContext {
-            key: PublicationKey {
-                root_path,
-                receipt_stamp: stamp,
-                receipt_sha256: sha256,
-                head_stamp: receipt_stamp(&head),
-            },
-            receipt,
-            receipt_file,
-            head_file,
-        })
-    })();
-    validated.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    let opened = data_dir.canonicalize().and_then(|base| {
+        let root_path = elastos_common::localhost::publisher_root_path(&base);
+        publication_directory(&root_path).map(|root| (root_path, root))
+    });
+    let (root_path, root) = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = root.metadata()?;
+    anyhow::ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+        "unsafe publisher root"
+    );
+    let (receipt, receipt_file, stamp, sha256) = read_publication_receipt(&root)?;
+    // Receipt promotion precedes the head. Its final identity activates the
+    // new set even when a request refused the intermediate mixed snapshot.
+    let head_file = publication_open_at(&root, "release-head.json", false)?;
+    let head = head_file.metadata()?;
+    anyhow::ensure!(
+        head.is_file() && head.nlink() == 1 && head.len() > 0 && head.len() <= 256 * 1024,
+        "unsafe publication head"
+    );
+    Ok(Some(PublicationContext {
+        key: PublicationKey {
+            root_path,
+            receipt_stamp: stamp,
+            receipt_sha256: sha256,
+            head_stamp: receipt_stamp(&head),
+        },
+        receipt,
+        receipt_file,
+        head_file,
+    }))
 }
 
 #[cfg(unix)]
@@ -419,7 +440,7 @@ async fn signed_release_response(
         let Ok(blocking) = gate.blocking_reads.clone().acquire_owned().await else {
             return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let cache = gate.cache.clone();
+        let gate = gate.clone();
         let data_dir = data_dir.clone();
         #[cfg(test)]
         let active_blocking = gate.active_blocking_tasks.clone();
@@ -430,16 +451,25 @@ async fn signed_release_response(
                 #[cfg(test)]
                 let _blocking_guard =
                     ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
-                let context = publication_context(&data_dir)?;
-                let mut cache = cache.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let context = publication_context(&data_dir)
+                    .map_err(|error| {
+                        gate.log_refusal(&error);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    })?
+                    .ok_or(StatusCode::NOT_FOUND)?;
+                let mut cache = gate
+                    .cache
+                    .lock()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
                 if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
                     *cache = Some(Arc::new(CachedPublication {
                         key: context.key,
                         _receipt_file: context.receipt_file,
                         _head_file: context.head_file,
                         publication: tokio::sync::OnceCell::new(),
+                        unread: std::sync::atomic::AtomicBool::new(false),
                         refused: std::sync::atomic::AtomicBool::new(false),
-                        last_scan: std::sync::Mutex::new(Some(std::time::Instant::now())),
+                        last_scan: std::sync::Mutex::new(None),
                     }));
                 }
                 cache
@@ -467,12 +497,18 @@ async fn signed_release_response(
         let data_dir_ref = &data_dir;
         let publication = saved
             .publication
-            .get_or_init(move || async move {
+            .get_or_try_init(move || async move {
+                if saved_ref.unread.load(std::sync::atomic::Ordering::Acquire)
+                    && !saved_ref.scan_due()?
+                {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
                 let Ok(blocking) = gate_ref.blocking_reads.clone().acquire_owned().await else {
-                    return None;
+                    return Ok(None);
                 };
                 *admitted_ref = true;
                 let saved = saved_ref.clone();
+                let gate = gate_ref.clone();
                 let data_dir = data_dir_ref.clone();
                 #[cfg(test)]
                 let admissions = gate_ref.admissions.clone();
@@ -493,29 +529,48 @@ async fn signed_release_response(
                         if !delay.is_zero() {
                             std::thread::sleep(delay);
                         }
-                        (|| {
+                        let checked = (|| -> anyhow::Result<Publication> {
                             // open_published already hashes every admitted artifact and verifies
                             // the exact metadata bytes retained for responses: one admission.
-                            let context = publication_context(&data_dir).ok()?;
-                            if context.key != saved.key {
-                                return None;
+                            let context = publication_context(&data_dir)?
+                                .ok_or_else(|| anyhow::anyhow!("release publication is gone"))?;
+                            anyhow::ensure!(
+                                context.key == saved.key,
+                                "release publication changed before its check"
+                            );
+                            let publication = load_release_publication(&context)?;
+                            *saved
+                                .last_scan
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("release check state is lost"))? =
+                                Some(std::time::Instant::now());
+                            Ok(publication)
+                        })();
+                        checked.map(Some).or_else(|error| {
+                            gate.log_refusal(&error);
+                            if could_not_read(&error) {
+                                saved
+                                    .unread
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                return Err(StatusCode::SERVICE_UNAVAILABLE);
                             }
-                            let publication = load_release_publication(&context).ok()?;
-                            *saved.last_scan.lock().ok()? = Some(std::time::Instant::now());
-                            Some(publication)
-                        })()
+                            Ok(None)
+                        })
                     };
                     drop(blocking);
                     result
                 })
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or(Ok(None))
             })
             .await;
         if saved.refused.load(std::sync::atomic::Ordering::Acquire) {
             return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
         }
+        let publication = match publication {
+            Ok(publication) => publication,
+            Err(status) => return release_error_response(status),
+        };
         let Some(publication) = publication.as_ref() else {
             saved
                 .refused
@@ -567,6 +622,12 @@ async fn signed_release_response(
             let _artifact_guard = artifact_permit
                 .as_ref()
                 .map(|_| ActiveCounterGuard::enter(&active_artifacts, Some(&peak_artifacts)));
+            let unread = std::cell::Cell::new(false);
+            let refuse = |error: anyhow::Error| {
+                gate.log_refusal(&error);
+                unread.set(could_not_read(&error));
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             let checked = (|| {
                 use std::sync::atomic::Ordering;
                 if saved.refused.load(Ordering::Acquire) {
@@ -578,13 +639,9 @@ async fn signed_release_response(
                     .and_then(Option::as_ref)
                     .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
                 if !admitted && saved.scan_due()? {
-                    publication
-                        .unchanged_published()
-                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                    publication.unchanged_published().map_err(refuse)?;
                 }
-                publication
-                    .check_published_identity()
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                publication.check_published_identity().map_err(refuse)?;
                 let metadata_name = match &file {
                     ReleaseFile::Head => Some("release-head.json"),
                     ReleaseFile::Release => Some("release.json"),
@@ -594,7 +651,7 @@ async fn signed_release_response(
                 if let Some(name) = metadata_name {
                     publication
                         .verify_published_metadata(name)
-                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                        .map_err(refuse)?;
                 }
                 let response = match file {
                     ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
@@ -615,27 +672,32 @@ async fn signed_release_response(
                                 }
                                 publication
                                     .read_verified_artifact_bounded(&name, max_http_artifact_bytes)
-                                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                                    .map_err(refuse)
                             }
                             None => Err(StatusCode::NOT_FOUND),
                         }
                     }
                 };
+                if matches!(response, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+                    return response;
+                }
                 #[cfg(test)]
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
-                publication
-                    .check_published_identity()
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                let after =
-                    publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                if after.key != saved.key || saved.refused.load(Ordering::Acquire) {
+                publication.check_published_identity().map_err(refuse)?;
+                let after = publication_context(&data_dir).map_err(refuse)?;
+                if after.is_none_or(|after| after.key != saved.key) {
+                    return Err(refuse(anyhow::anyhow!(
+                        "release publication changed while it was read"
+                    )));
+                }
+                if saved.refused.load(Ordering::Acquire) {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 response
             })();
-            if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+            if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) && !unread.get() {
                 saved
                     .refused
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -779,6 +841,7 @@ pub(super) async fn serve_public_root(
     };
     match serve_site_file(&state, &resolved.target, "").await {
         Ok(response) => response,
+        Err(StatusCode::SERVICE_UNAVAILABLE) => site_not_available(),
         Err(status) if resolved.explicit_binding => (status, "Not found").into_response(),
         Err(_) => landing_page().await.into_response(),
     }
@@ -876,8 +939,10 @@ pub(super) async fn serve_site_head_document(
         Ok(resolved) => resolved,
         Err(status) => return (status, "Bad gateway binding").into_response(),
     };
-    let Some(site_head) = load_site_head(&state, &resolved.target).await else {
-        return (StatusCode::NOT_FOUND, "site head not found").into_response();
+    let site_head = match load_site_head(&state, &resolved.target).await {
+        Ok(Some(site_head)) => site_head,
+        Ok(None) => return (StatusCode::NOT_FOUND, "site head not found").into_response(),
+        Err(_) => return site_not_available(),
     };
     match serde_json::to_vec(&site_head) {
         Ok(bytes) => (
@@ -901,14 +966,40 @@ pub(super) async fn serve_public_site_path(
     };
     match serve_site_file(&state, &resolved.target, &path).await {
         Ok(response) => response,
+        Err(StatusCode::SERVICE_UNAVAILABLE) => site_not_available(),
         Err(status) => (status, "Not found").into_response(),
     }
 }
 
-async fn load_site_head(state: &GatewayState, site_root_uri: &str) -> Option<SiteHeadEnvelope> {
+/// What this Home published at `site_root_uri`. `None` only where no such file
+/// is. A file that is there and names no version answers 503: the working
+/// folder is served only for a site that was never published.
+async fn load_site_head(
+    state: &GatewayState,
+    site_root_uri: &str,
+) -> Result<Option<SiteHeadEnvelope>, StatusCode> {
     let path = edge_site_head_path(&state.data_dir, site_root_uri);
-    let bytes = tokio::fs::read(path).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let read = match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
+    read.map(Some).map_err(|error| {
+        tracing::warn!(
+            "The published version of {site_root_uri} is not readable in {}: {error}. \
+             `elastos site activate` writes it again.",
+            path.display()
+        );
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+}
+
+fn site_not_available() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "This site is not available right now",
+    )
+        .into_response()
 }
 
 pub(super) async fn redirect_cid_root(Path(cid): Path<String>) -> Redirect {
@@ -1159,7 +1250,7 @@ async fn serve_site_file(
         validate_file_path(requested).map_err(|_| StatusCode::BAD_REQUEST)?;
     }
 
-    let site_head = load_site_head(state, site_root_uri).await;
+    let site_head = load_site_head(state, site_root_uri).await?;
     if let Some(site_head) = site_head.as_ref() {
         if let Some(bundle_cid) = site_head.payload.bundle_cid.as_deref() {
             let bundle_candidates: Vec<String> = if requested.is_empty() {

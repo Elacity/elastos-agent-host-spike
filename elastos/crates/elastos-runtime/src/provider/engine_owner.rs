@@ -1058,7 +1058,8 @@ async fn actor(
                     break;
                 }
             },
-            _ = ticks.tick(), if !running.as_ref().is_some_and(|r| r.reaper_lost) => {
+            // Only an engine, a start, a waiter or graphics code still to be made needs the tick. Without them the owner sleeps.
+            _ = ticks.tick(), if running.as_ref().map_or(launching.is_some() || !waiters.is_empty() || !deferred.is_empty() || unmade.is_some() && failures.load(std::sync::atomic::Ordering::Acquire) < 2, |r| !r.reaper_lost) => {
                 waiters.retain(|reply| !reply.is_closed());
                 deferred.retain(|(_, reply)| !reply.is_closed());
                 if waiters.is_empty() {

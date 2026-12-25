@@ -7,7 +7,7 @@ use crate::collaboration_product::CollaborationChatProductPort;
 use crate::resource_bridge::BridgePrincipal;
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -15,6 +15,8 @@ use axum::{
 use std::path::PathBuf;
 
 pub(super) const REFUSED: &str = "Guests cannot save on this Home.";
+/// A guest proves a passkey for this alone: removing an account needs one.
+const LEAVE: &str = "auth.account.remove";
 /// Provider operations share one route, so the operation decides.
 const PROVIDER: &str = "/api/provider/:scheme/:op";
 
@@ -28,6 +30,10 @@ const OPEN_TO_GUESTS: &[&str] = &[
     "/api/auth/evm/verify",
     "/api/auth/owner-recovery/begin",
     "/api/auth/owner-recovery/complete",
+    // `begin` refuses a guest every operation but `LEAVE`.
+    "/api/auth/passkey-step-up/begin",
+    "/api/auth/passkey-step-up/cancel",
+    "/api/auth/passkey-step-up/complete",
     "/api/auth/passkey/authenticate/begin",
     "/api/auth/passkey/authenticate/cancel",
     "/api/auth/passkey/authenticate/complete",
@@ -47,6 +53,8 @@ const OPEN_TO_GUESTS: &[&str] = &[
     "/api/apps/home/launch/open",
     "/api/apps/home/runtime/ensure",
     "/api/home/launch/content",
+    // Take back what they allowed an app. This only takes something away.
+    "/api/apps/system/app-rights/withdraw",
     // Use an open Component app.
     "/api/apps/home/frame/change",
     "/api/apps/home/frame/press",
@@ -63,18 +71,37 @@ pub(super) async fn refuse_guest_saves(
 ) -> Response {
     // The cheap checks come first. Only the last one reads the sign-in file.
     if !request.method().is_safe()
-        && crate::host_trust::hosts_visitors(&data_dir)
         && !open_to_guests(&request)
-        && signed_principals(&data_dir, request.headers())
-            .iter()
-            .any(|id| is_visitor(&data_dir, id))
+        && from_a_visitor(&data_dir, request.headers())
     {
-        let body = serde_json::json!({
-            "status": "error", "code": "guest_save_refused", "error": REFUSED, "message": REFUSED,
-        });
-        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+        return refusal();
     }
     next.run(request).await
+}
+
+fn refusal() -> Response {
+    let body = serde_json::json!({
+        "status": "error", "code": "guest_save_refused", "error": REFUSED, "message": REFUSED,
+    });
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
+}
+
+/// A signed-in guest of a Home that is run for visitors.
+pub(super) fn from_a_visitor(data_dir: &std::path::Path, headers: &HeaderMap) -> bool {
+    crate::host_trust::hosts_visitors(data_dir)
+        && signed_principals(data_dir, headers)
+            .iter()
+            .any(|id| is_visitor(data_dir, id))
+}
+
+/// The refusal for a visitor who asks to prove a passkey for anything but
+/// removing their own account. Nothing else they may do needs one.
+pub(super) fn refuse_step_up(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    operation: &str,
+) -> Option<Response> {
+    (operation != LEAVE && from_a_visitor(data_dir, headers)).then(refusal)
 }
 
 /// Somebody Home cannot look up counts as a visitor.

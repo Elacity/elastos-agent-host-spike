@@ -323,6 +323,40 @@ fn a_key_rotation_adds_one_signed_record() {
     assert_eq!(detail["reason"], "lost laptop: 📄");
 }
 
+/// A new key ends permissions, and sign-ins have a record of their own. So the
+/// command and its help say that nobody is signed out.
+#[test]
+fn a_key_rotation_signs_nobody_out_and_says_so() {
+    use elastos_server::auth::{load_active_session_grant, now_ts, store_session_grant};
+    let home = Home::with_events(1);
+    fs::write(home.data.join("signing_key"), [8; 32]).unwrap();
+    let grant = serde_json::from_value(json!({
+        "schema": elastos_runtime::auth::AuthSessionGrantV1::SCHEMA, "grant_id": "grant:test",
+        "session_id": "auth:test", "principal_id": "person:local:test",
+        "proof_binding_id": "proof:test", "issued_at": now_ts(),
+        "expires_at": now_ts() + 3600, "apps": ["home"],
+    }))
+    .unwrap();
+    store_session_grant(&home.data, grant).unwrap();
+
+    let (done, said, error) = home.rotate();
+    assert!(done, "{error}");
+    assert_ne!(fs::read(home.data.join("signing_key")).unwrap(), [8; 32]);
+    load_active_session_grant(&home.data, "auth:test", now_ts()).unwrap();
+    assert!(
+        said.contains("Everybody who is signed in stays signed in."),
+        "{said}"
+    );
+    let help = home.run(&["emergency", "--help"]);
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("It signs nobody out"), "{help}");
+    for text in [&said, &help] {
+        for word in ["session", "token", "invalidate"] {
+            assert!(!text.to_lowercase().contains(word), "{word}: {text}");
+        }
+    }
+}
+
 #[test]
 fn a_rotation_that_cannot_reach_every_key_changes_none() {
     let home = Home::with_events(1);

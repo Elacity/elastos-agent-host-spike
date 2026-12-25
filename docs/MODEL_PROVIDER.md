@@ -189,10 +189,15 @@ Ubuntu 23.10 and later, including stock Ubuntu 24.04, can restrict unprivileged
 user namespaces through AppArmor. After a permission failure, Runtime names this
 restriction and points here. The operator can allow namespaces for the current
 boot with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or
-install an AppArmor profile for the Runtime binary that permits `userns`.
+install an AppArmor profile for the Runtime binary that permits `userns`. The
+[install guide](INSTALL.md#models-on-linux) has its text.
 The profile keeps the system restriction enabled. Runtime always attempts the
 namespace operation, so an authorized profile works with the sysctl set to `1`.
 AppArmor profile distribution is follow-up work.
+
+Another Linux can forbid these namespaces by a rule of its own, such as
+`kernel.unprivileged_userns_clone=0` on Debian or an SELinux policy. The steps above
+do not lift that rule. An admin has to change it in the settings of that Linux.
 
 The owning Runtime DID signs the service offer, which names the admitted
 provider capability and contains only bounded capability and policy facts. The
@@ -207,9 +212,10 @@ prepares and admits the package through the Content provider path in
 
 A hosted web API is a Runtime-owned HTTPS interoperability edge on the Home
 that stores the credential. Runtime checks the exact owner route and sends the
-selected destination and credential through its broker. The installed Mac path
-confines the provider's direct external sockets; Linux product confinement
-still needs proof. Runtime requires the owner's exact Inbox decision for each
+selected destination and credential through its broker. On macOS and Linux the
+installed provider cannot open an external socket itself; it reaches the broker
+through one private Unix socket, and Runtime answers there only the provider
+process it started. Runtime requires the owner's exact Inbox decision for each
 hosted connection, including saved operator connections. End saves the owner's
 decision before Runtime cancels admitted sends. Saved connections and their
 credentials remain available for owner management.
@@ -267,7 +273,19 @@ receives the fixed `request_expired` refusal before new work starts.
 Retained bindings survive their complete freshness window. Before pruning a
 terminal result, its owner persists the maximum pruned issuance time. This
 floor also refuses the old ID after restart or a backwards clock change.
-Unresolved runs retain their binding. A new action needs a new request ID.
+The provider also keeps the identities of the last 4096 requests that it pruned
+and refuses each one by itself. A floor more than one minute ahead of the clock
+is from before the clock was put back, and so is each floor ahead of it that is
+the time of a kept identity. New requests then pass, and the kept identities
+refuse the old ones. When all 4096 places are full, the oldest identity still
+kept is the floor, unless it is ahead of the clock too. An identity ahead of the
+clock stays until its time comes, and at least 2048 others stay beside it. A run
+that is open when the clock is put back ends at the time of its last change,
+never before it began. A result that ended ahead of the clock stays readable,
+also after a restart. When a new run finds no room, the oldest such results are
+pruned before their window ends, if that makes the room. An unknown outcome is
+never pruned for this. Unresolved runs retain their binding. A new action needs
+a new request ID.
 
 The provider binds these facts before dispatch:
 
@@ -310,6 +328,14 @@ created -> dispatched -> streaming -> completed
                        |                         -> settlement_unknown
                        -> failed
 ```
+
+The local models of a Home share one engine and answer one question at a time.
+A run for another local model waits behind the running answer. It then has the
+events `waiting` and `started`, and its `runtime_ms_limit` counts from its
+turn. After ten minutes without a turn it fails with `model_busy`. A second run
+for the same model is refused with `model_busy` before anything is sent.
+Assistant then asks again by itself for up to five minutes and says that another
+answer is running; Stop ends that.
 
 Every request reaches one terminal state. A provider must not leave the Agent
 Host or UI in `responding` after the backend stream has completed, failed, or
@@ -454,10 +480,11 @@ model shared by an earlier version is listed there too. Each person's access end
 when its grant expires, 6 hours after approval, or when the owner selects Revoke
 access in Inbox. The key stays on the provider Home. Consumers see the
 intermediary Home, the selected upstream processor (OpenRouter or Venice), and
-the payer. One
-connection budget covers that provider's private and shared offers, including
-unresolved spend. Provider-side key and account caps cover activity outside
-this Runtime. Qualify the exact model and provider terms before Share.
+the payer. Home sets no spending limit on a connection, and System says so in
+the form for it. Each run has fixed limits: 32 KiB of input and 16,384 reply
+tokens. An agent also has a token limit of its own. The owner sets a limit in
+money at the provider: its caps on the key and the account also cover activity
+outside this Runtime. Qualify the exact model and provider terms before Share.
 OpenRouter Terms 5.1–5.2 and Venice TOS 7.3 End User API terms are starting
 points, not blanket model qualification. Catalogues, browser persistence,
 logs, and API responses omit keys and private URLs. The product surface is

@@ -38,6 +38,7 @@ const COMMANDS: &[(Expect, &[&str])] = &[
     (AsAlways, &["capsule", "dev"]),
     (AsAlways, &["capsule", "install", "cid"]),
     (AsAlways, &["capsule", "remove", "app"]),
+    (AsAlways, &["capsule", "remove-service", "cid"]),
     (AsAlways, &["serve"]),
     (AsAlways, &["serve", "--addr", "127.0.0.1:0"]),
     (AsAlways, &["serve", "--storage-path", "storage"]),

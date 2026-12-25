@@ -207,7 +207,9 @@ pub(super) struct UpdateCheckCache {
 impl UpdateCheckCache {
     #[cfg(test)]
     pub(super) fn expire_response(&mut self) {
-        self.completed = None;
+        if let Some(completed) = &mut self.completed {
+            completed.completed_at -= std::time::Duration::from_secs(CHECK_CACHE_SECONDS);
+        }
     }
 
     /// A request only joins a task which has already finished. Policy changes
@@ -501,10 +503,9 @@ where
     }
     let worker_key = key.clone();
     let worker_source = source.clone();
+    let mut cache = cache.lock().await;
     let snapshot = cache
-        .lock()
-        .await
-        .read(key, std::time::Instant::now(), || {
+        .read(key.clone(), std::time::Instant::now(), || {
             work(
                 worker_key.data_dir,
                 worker_key.source_policy_sha256,
@@ -517,8 +518,31 @@ where
         UpdateCheckSnapshot::Checking => None,
         UpdateCheckSnapshot::Completed(check) => check.as_deref(),
     };
-    update_account_view(data_dir, context, &controller, &source, check, checking)
+    // An offer that Home knows stays while Home looks again, and when nobody answers it.
+    let known = match check {
+        None => cache.confirmed_offer(&key, &source).await,
+        Some(_) => None,
+    };
+    let unanswered = cache
+        .completed
+        .as_ref()
+        .is_some_and(|last| last.unavailable);
+    drop(cache);
+    let known = known
+        .map(|offer| offer.check)
+        .filter(|check| check.update_available);
+    let check = check.or(known.as_ref());
+    let mut view = update_account_view(data_dir, context, &controller, &source, check, checking)?;
+    if known.is_some() && unanswered && view["available"] == true {
+        // An approval could not start it now. It can again when the next look is answered.
+        view["can_apply"] = false.into();
+        view["message"] = NOT_CHECKED.into();
+    }
+    Some(view)
 }
+
+pub(super) const NOT_CHECKED: &str =
+    "Could not check for updates. Check that the computer that runs Home is online.";
 
 pub(super) fn update_inputs(
     data_dir: &std::path::Path,
@@ -592,7 +616,7 @@ pub(super) fn update_account_view(
         "message":match check {
             None if checking => "Checking for updates.",
             Some(check) if check.update_available && refused => crate::update_controller::REFUSED_MESSAGE,
-            Some(check) if check.update_available => "An update is available.",
+            Some(check) if check.update_available => "An update is available. Home will restart after your approval.",
             Some(check) if check.version_status == crate::operator_control::UpdateVersionStatus::InstalledNewer
                 && source.channel == "stable"
                 && semver::Version::parse(&check.current_version).is_ok_and(|version| !version.pre.is_empty())
@@ -600,7 +624,7 @@ pub(super) fn update_account_view(
             Some(check) if check.version_status == crate::operator_control::UpdateVersionStatus::InstalledNewer
                 => "Home has a newer version than the latest release on this channel. The next newer release will be offered.",
             Some(_) => "Home is up to date.",
-            None => "Could not check for updates. Check again when Carrier is connected.",
+            None => NOT_CHECKED,
         },
         "controller":{
             "id":controller.id,
@@ -611,6 +635,8 @@ pub(super) fn update_account_view(
             "completed_bytes":controller.completed_bytes,
             "total_bytes":controller.total_bytes,
         },
+        "last_approved":crate::update_controller::last_approved_update(data_dir)
+            .map(|request| serde_json::json!({"id":request.id,"release_cid":request.release_cid})),
     }))
 }
 
@@ -644,9 +670,12 @@ pub(super) async fn system_update_apply(
     }
 }
 
+/// The cause is not one that Home has a sentence for. System shows the same one.
+const UPDATE_NOT_STARTED: &str = "Home could not start the update. Your current version is unchanged. Check that the computer that runs Home has free disk space, then select Update again. Home's log has the reason.";
+
 pub(super) fn system_update_failure(error: &anyhow::Error) -> Response {
     let (status, message) = if error.is::<crate::update::UpdateSourceUnavailable>() {
-        (StatusCode::FAILED_DEPENDENCY, "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again.")
+        (StatusCode::FAILED_DEPENDENCY, "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again.")
     } else if error.is::<crate::update_controller::UpdateInProgress>() {
         (StatusCode::LOCKED, "Another update was started on this Home. Wait for it to finish, then check the update again.")
     } else if error.is::<crate::update_controller::ApprovalReplaced>() {
@@ -666,8 +695,15 @@ pub(super) fn system_update_failure(error: &anyhow::Error) -> Response {
             Json(serde_json::json!({"error":updater})),
         )
             .into_response();
+    } else if error
+        .chain()
+        .any(|cause| cause.is::<crate::update::ReleaseRefused>())
+    {
+        tracing::warn!("Home refused the update: {error:#}");
+        (StatusCode::UNPROCESSABLE_ENTITY, "The update could not start: the release was refused or verification failed. Select Update again.")
     } else {
-        (StatusCode::CONFLICT, "The update could not start: the release was refused or verification failed. Select Update again.")
+        tracing::warn!("Home could not start the update: {error:#}");
+        (StatusCode::CONFLICT, UPDATE_NOT_STARTED)
     };
     (status, Json(serde_json::json!({"error":message}))).into_response()
 }
@@ -707,14 +743,13 @@ async fn system_update_apply_inner(
     #[cfg(unix)]
     crate::update_controller::require_updater_for_passphrase(&state.data_dir)?;
     let request = input.request()?;
-    anyhow::ensure!(
-        !crate::update_controller::release_refused(
-            &state.data_dir,
-            &request.head_cid,
-            &request.release_cid
-        )?,
-        "Home refused this release"
-    );
+    if crate::update_controller::release_refused(
+        &state.data_dir,
+        &request.head_cid,
+        &request.release_cid,
+    )? {
+        return crate::update::refused(Err(anyhow::anyhow!("Home refused this release")));
+    }
     let intent = input.intent();
     let effect = consume_prepared_passkey_step_up_effect(
         &state.data_dir,
@@ -740,10 +775,10 @@ async fn system_update_apply_inner(
         &effect.request_sha256,
     )? {
         let check = current_update_check(&state.data_dir).await?;
-        anyhow::ensure!(
-            choice_matches(&request, &check),
-            "Home update choice changed"
-        );
+        // Another release is the newest one now, and nobody approved that one.
+        if !choice_matches(&request, &check) {
+            return Err(crate::update_controller::ApprovalReplaced.into());
+        }
     }
     crate::update_controller::queue_owner_update(
         &state.data_dir,

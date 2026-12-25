@@ -100,11 +100,17 @@ export function createHomeClipboardClient({
     );
   }
 
-  function post(message) {
+  // With `pressed` the browser notes on the message whether the person has just
+  // pressed in this window. The app cannot set that itself.
+  function post(message, { pressed = false } = {}) {
     if (!canReachHome()) {
       throw new Error("Trusted Home Clipboard is unavailable.");
     }
-    targetWindow.postMessage(message, homeOrigin);
+    if (pressed) {
+      targetWindow.postMessage(message, { targetOrigin: homeOrigin, includeUserActivation: true });
+    } else {
+      targetWindow.postMessage(message, homeOrigin);
+    }
   }
 
   function postReady() {
@@ -132,6 +138,11 @@ export function createHomeClipboardClient({
     }
     pending = null;
     clearTimeoutFn(record.timeoutId);
+    // Home's question took the keyboard, and the browser forgot which field had it.
+    const page = sourceWindow.document;
+    if (record.focused?.isConnected && page.activeElement === page.body) {
+      record.focused.focus({ preventScroll: true });
+    }
     if (error) {
       record.reject(error);
     } else {
@@ -369,6 +380,7 @@ export function createHomeClipboardClient({
           resolve,
           reject,
           timeoutId: 0,
+          focused: sourceWindow.document?.activeElement,
         };
         pending = record;
         record.timeoutId = setTimeoutFn(() => {
@@ -391,7 +403,7 @@ export function createHomeClipboardClient({
           message.text = text;
         }
         try {
-          post(message);
+          post(message, { pressed: operation === "write" });
         } catch (error) {
           clearPending(record, error);
         }

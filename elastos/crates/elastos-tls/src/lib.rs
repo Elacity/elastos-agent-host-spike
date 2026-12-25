@@ -1,10 +1,11 @@
 //! TLS certificate management for the ElastOS runtime
 //!
 //! Generates a self-signed CA on first boot and creates leaf certificates
-//! signed by that CA. The user trusts the CA once per device, then HTTPS
-//! works from any transport (localhost, LAN, Tailscale, Tor, Boson).
+//! signed by that CA. Only `elastos serve --capsule` with a microVM serves
+//! them. Home's own pages do not, so nobody has to trust the CA.
 
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -34,7 +35,7 @@ impl TlsPaths {
 /// Returns an `axum_server::tls_rustls::RustlsConfig` built with `provider`
 /// rather than the process-wide global default. On first boot, generates a CA
 /// and leaf cert. On subsequent boots, reuses the CA and regenerates the leaf
-/// cert if IPs changed.
+/// cert if IPs changed, it ends soon, or its two files cannot be used together.
 pub async fn load_or_create_tls_config(
     data_dir: &Path,
     provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
@@ -53,15 +54,19 @@ pub async fn load_or_create_tls_config(
     );
 
     // Check if leaf cert needs regeneration
-    let needs_regen = if paths.leaf_cert.exists() && paths.leaf_key.exists() {
-        needs_regeneration(&paths.leaf_cert, &ips)
+    let build = || build_server_config(&paths.leaf_cert, &paths.leaf_key, provider.clone());
+    let reused = if needs_regeneration(&paths.leaf_cert, &ips) {
+        None
     } else {
-        true
+        build().ok()
     };
 
-    if needs_regen {
+    let mut server_config = if let Some(config) = reused {
+        tracing::info!("Reusing existing TLS leaf certificate");
+        config
+    } else {
         tracing::info!("Generating TLS leaf certificate...");
-        generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips)?;
+        generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips, now())?;
         // Store IPs for change detection
         let mut ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
         ip_strs.sort();
@@ -70,12 +75,8 @@ pub async fn load_or_create_tls_config(
             "TLS leaf certificate written to {}",
             paths.leaf_cert.display()
         );
-    } else {
-        tracing::info!("Reusing existing TLS leaf certificate");
-    }
-
-    // Build rustls config from PEM files with the explicit provider.
-    let mut server_config = build_server_config(&paths.leaf_cert, &paths.leaf_key, provider)?;
+        build()?
+    };
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let config =
         axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(server_config));
@@ -104,13 +105,33 @@ fn build_server_config(
     Ok(config)
 }
 
-/// Ensure the CA certificate and key exist. Creates them if not.
+/// Writes a certificate and its key. The old key goes first, so a stop on the
+/// way leaves no key or a cut one, and the next start makes both files again.
+fn write_pair(cert_path: &Path, cert: &str, key_path: &Path, key: &str) -> std::io::Result<()> {
+    match fs::remove_file(key_path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    fs::write(cert_path, cert)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(key_path)?.write_all(key.as_bytes())
+}
+
+/// Ensure the CA certificate and key exist. Creates them if not, or if one of
+/// them holds something else.
 fn ensure_ca(paths: &TlsPaths) -> anyhow::Result<(String, String)> {
     if paths.ca_cert.exists() && paths.ca_key.exists() {
         let cert_pem = fs::read_to_string(&paths.ca_cert)?;
         let key_pem = fs::read_to_string(&paths.ca_key)?;
-        tracing::info!("Loaded existing CA from {}", paths.ca_cert.display());
-        return Ok((cert_pem, key_pem));
+        if KeyPair::from_pem(&key_pem).is_ok()
+            && CertificateParams::from_ca_cert_pem(&cert_pem).is_ok()
+        {
+            tracing::info!("Loaded existing CA from {}", paths.ca_cert.display());
+            return Ok((cert_pem, key_pem));
+        }
     }
 
     tracing::info!("Generating new ElastOS CA certificate...");
@@ -135,28 +156,27 @@ fn ensure_ca(paths: &TlsPaths) -> anyhow::Result<(String, String)> {
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
 
-    fs::write(&paths.ca_cert, &cert_pem)?;
-    fs::write(&paths.ca_key, &key_pem)?;
-
-    // Restrict CA key permissions
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.ca_key, fs::Permissions::from_mode(0o600))?;
-    }
+    write_pair(&paths.ca_cert, &cert_pem, &paths.ca_key, &key_pem)?;
 
     tracing::info!("CA certificate written to {}", paths.ca_cert.display());
-    tracing::info!("Trust this CA on your devices: elastos tls trust");
 
     Ok((cert_pem, key_pem))
 }
 
-/// Generate a leaf certificate signed by the CA.
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+}
+
+/// A start makes a new leaf certificate when the old one has less time left.
+const RENEW_BEFORE_END: time::Duration = time::Duration::days(30);
+
+/// Generate a leaf certificate signed by the CA, valid from `now`.
 fn generate_leaf_cert(
     paths: &TlsPaths,
     ca_cert_pem: &str,
     ca_key_pem: &str,
     ips: &[IpAddr],
+    now: time::OffsetDateTime,
 ) -> anyhow::Result<()> {
     // Reconstruct CA from stored PEM
     let ca_key = KeyPair::from_pem(ca_key_pem)?;
@@ -174,7 +194,6 @@ fn generate_leaf_cert(
     params.is_ca = IsCa::NoCa;
 
     // 1-year validity
-    let now = time::OffsetDateTime::now_utc();
     params.not_before = now;
     params.not_after = now + time::Duration::days(365);
 
@@ -197,15 +216,7 @@ fn generate_leaf_cert(
     let leaf_pem = format!("{}{}", leaf_cert.pem(), ca_cert_pem);
     let leaf_key_pem = leaf_key.serialize_pem();
 
-    fs::write(&paths.leaf_cert, &leaf_pem)?;
-    fs::write(&paths.leaf_key, &leaf_key_pem)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.leaf_key, fs::Permissions::from_mode(0o600))?;
-    }
-
+    write_pair(&paths.leaf_cert, &leaf_pem, &paths.leaf_key, &leaf_key_pem)?;
     Ok(())
 }
 
@@ -215,7 +226,10 @@ fn detect_ips() -> Vec<IpAddr> {
 
     // Parse /proc/net/fib_trie or use a simpler approach: read from ip command
     // For portability, try reading network interfaces
-    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+    if let Ok(output) = std::process::Command::new("/bin/hostname")
+        .arg("-I")
+        .output()
+    {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for part in stdout.split_whitespace() {
@@ -234,7 +248,7 @@ fn detect_ips() -> Vec<IpAddr> {
     ips
 }
 
-/// Check if the leaf cert SANs match the current IPs.
+/// Check if the leaf cert SANs match the current IPs and it stays valid.
 /// Returns true if regeneration is needed.
 fn needs_regeneration(cert_path: &Path, current_ips: &[IpAddr]) -> bool {
     // Simple approach: read the cert PEM and check if each IP is present as a string
@@ -260,34 +274,28 @@ fn needs_regeneration(cert_path: &Path, current_ips: &[IpAddr]) -> bool {
         return true;
     }
 
-    // Also check PEM is not empty/corrupt
-    !cert_pem.contains("BEGIN CERTIFICATE")
+    // The first certificate in the file is the leaf. One that cannot be read
+    // is made again too.
+    match CertificateParams::from_ca_cert_pem(&cert_pem) {
+        Ok(leaf) => leaf.not_after - now() < RENEW_BEFORE_END,
+        Err(_) => true,
+    }
 }
 
-/// Print CA trust instructions
-pub fn print_trust_instructions(data_dir: &Path) {
-    let paths = TlsPaths::new(data_dir);
-
-    if !paths.ca_cert.exists() {
-        println!("No CA certificate found. Run 'elastos serve' first to generate one.");
-        return;
-    }
-
-    let ca_path = paths.ca_cert.display();
-    println!("ElastOS CA certificate: {}\n", ca_path);
-    println!("To trust this CA on your devices:\n");
-    println!("  Linux (Chrome/Chromium):");
-    println!(
-        "    certutil -d sql:$HOME/.pki/nssdb -A -t \"C,,\" -n \"ElastOS\" -i {}\n",
-        ca_path
-    );
-    println!("  Linux (Firefox):");
-    println!("    Settings → Privacy & Security → Certificates → View Certificates → Import\n");
-    println!("  macOS:");
-    println!("    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {}\n", ca_path);
-    println!("  Windows:");
-    println!("    certutil -addstore -user Root {}\n", ca_path);
-    println!("After trusting, HTTPS will work from any device on your network.");
+/// What a person needs to know about the CA certificate: nothing uses it that
+/// they have to trust, and an earlier version may have told them to add it.
+pub fn certificate_notice(data_dir: &Path) -> String {
+    let ca = TlsPaths::new(data_dir).ca_cert;
+    let place = if ca.exists() {
+        format!("The certificate is {}\n", ca.display())
+    } else {
+        String::new()
+    };
+    format!(
+        "{place}Home's pages do not use a certificate, so there is nothing to trust. \
+         Only `elastos serve --capsule` uses one, for an app in a small virtual machine.\n\
+         If you added \"ElastOS CA\" to the trusted certificates of this computer or a browser before, remove it there."
+    )
 }
 
 /// Regenerate the leaf certificate (e.g., after IP change)
@@ -302,7 +310,7 @@ pub fn regenerate_leaf(data_dir: &Path) -> anyhow::Result<()> {
     let ca_key_pem = fs::read_to_string(&paths.ca_key)?;
     let ips = detect_ips();
 
-    generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips)?;
+    generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips, now())?;
 
     // Store IPs for change detection
     let mut ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
@@ -356,13 +364,73 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             "192.168.1.100".parse().unwrap(),
         ];
-        generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips).unwrap();
+        generate_leaf_cert(&paths, &ca_cert_pem, &ca_key_pem, &ips, now()).unwrap();
         assert!(paths.leaf_cert.exists());
         assert!(paths.leaf_key.exists());
 
         // Leaf cert should contain both leaf and CA certs
         let leaf_pem = fs::read_to_string(&paths.leaf_cert).unwrap();
         assert_eq!(leaf_pem.matches("BEGIN CERTIFICATE").count(), 2);
+    }
+
+    /// The lines that a new certificate writes to the log.
+    #[derive(Default)]
+    struct Log(std::sync::Mutex<String>);
+
+    impl tracing::Subscriber for Log {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line<'a>(&'a mut String);
+            impl tracing::field::Visit for Line<'_> {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{value:?}\n"));
+                }
+            }
+            event.record(&mut Line(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Home serves its pages without this certificate. So neither the log of
+    /// the first start nor the command asks anybody to trust it.
+    #[test]
+    fn nobody_is_asked_to_trust_the_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(Log::default());
+        let before = certificate_notice(dir.path());
+        // With one subscriber alone, a test on another thread could switch its
+        // lines off (isolated_test_subscriber.rs in elastos-runtime).
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(log.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            ensure_ca(&TlsPaths::new(dir.path())).unwrap()
+        });
+        let log = log.0.lock().unwrap().clone();
+        assert!(log.contains("CA certificate written to"), "{log}");
+        let after = certificate_notice(dir.path());
+        assert!(after.contains("ca.pem"), "{after}");
+        for text in [&before, &after] {
+            assert!(text.contains("there is nothing to trust"), "{text}");
+        }
+        for text in [&log, &before, &after] {
+            for step in [
+                "elastos tls trust",
+                "sudo",
+                "certutil",
+                "add-trusted",
+                "Import",
+            ] {
+                assert!(!text.contains(step), "{step}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -376,6 +444,83 @@ mod tests {
         // Should reuse same CA
         assert_eq!(pem1, pem2);
         assert_eq!(key1, key2);
+    }
+
+    #[tokio::test]
+    async fn a_start_renews_a_certificate_that_ends_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TlsPaths::new(dir.path());
+        let provider =
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let start = || load_or_create_tls_config(dir.path(), provider.clone());
+        start().await.unwrap();
+        let (ca_cert, ca_key) = ensure_ca(&paths).unwrap();
+        // Made so many days ago; it is valid for 365.
+        for (age, renewed) in [(300, false), (334, false), (336, true), (400, true)] {
+            let made = now() - time::Duration::days(age);
+            generate_leaf_cert(&paths, &ca_cert, &ca_key, &detect_ips(), made).unwrap();
+            let before = fs::read_to_string(&paths.leaf_cert).unwrap();
+            start().await.unwrap();
+            let after = fs::read_to_string(&paths.leaf_cert).unwrap();
+            assert_eq!(after != before, renewed, "{age} days");
+            let leaf = CertificateParams::from_ca_cert_pem(&after).unwrap();
+            assert!(leaf.not_after - now() > RENEW_BEFORE_END, "{age} days");
+        }
+        // The CA is the same one all the time.
+        assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca_cert);
+
+        // A file that holds no certificate is made again as well.
+        fs::write(&paths.leaf_cert, "-----BEGIN CERTIFICATE-----\n").unwrap();
+        start().await.unwrap();
+        let leaf = fs::read_to_string(&paths.leaf_cert).unwrap();
+        CertificateParams::from_ca_cert_pem(&leaf).unwrap();
+    }
+
+    /// What a stop between or inside the writes of an earlier start can leave.
+    #[tokio::test]
+    async fn a_start_makes_a_pair_again_that_does_not_fit_together() {
+        let provider =
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let other_key = KeyPair::generate().unwrap().serialize_pem();
+        for (name, left) in [
+            ("tls.key", other_key.as_str()),
+            ("tls.key", "-----BEGIN PRIVATE KEY-----\n"),
+            ("tls.key", ""),
+            ("tls.pem", ""),
+            ("ca.key", ""),
+            ("ca.pem", ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let start = || load_or_create_tls_config(dir.path(), provider.clone());
+            start().await.unwrap();
+            fs::write(dir.path().join(name), left).unwrap();
+            // Only a start that makes a leaf certificate uses the CA.
+            if name.starts_with("ca") {
+                fs::remove_file(dir.path().join("tls.key")).unwrap();
+            }
+            if let Err(error) = start().await {
+                panic!("{name} with {left:?}: {error}");
+            }
+            assert_ne!(fs::read_to_string(dir.path().join(name)).unwrap(), left);
+        }
+    }
+
+    #[test]
+    fn a_new_certificate_never_stands_beside_the_old_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("a.pem"), dir.path().join("a.key"));
+        fs::write(&key, "old").unwrap();
+        write_pair(&cert, "new", &key, "new").unwrap();
+        assert_eq!(fs::read_to_string(&key).unwrap(), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The certificate cannot be written here, so the writes end there.
+        write_pair(dir.path(), "newer", &key, "newer").unwrap_err();
+        assert!(!key.exists());
     }
 
     #[tokio::test]

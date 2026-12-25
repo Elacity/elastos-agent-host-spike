@@ -111,6 +111,62 @@ async fn marketplace_and_model_detail_share_one_installed_release_read_during_st
     assert_eq!(reads(), 8);
 }
 
+/// What Marketplace gets before Get, on an unchanged Ubuntu 24.04 and after the step
+/// of the install guide.
+#[cfg(unix)]
+#[tokio::test]
+async fn marketplace_gets_the_ubuntu_warning_on_the_row_of_a_model() {
+    use crate::api::capsule_inventory::tests::{
+        model_catalog_fixture, write_model_catalog_fixture,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_catalog_fixture();
+    write_model_catalog_fixture(dir.path(), &model);
+    let app = gateway_router(test_state(dir.path()));
+    let token = issue_home_launch_token(dir.path(), MARKETPLACE_CAPSULE_ID).unwrap();
+
+    let system = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let file = system.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write(
+        "proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+        "1\n",
+    );
+    let host = (system.path().to_str().unwrap().to_string(), false);
+    for (label, expected) in [
+        (
+            "unconfined\n",
+            serde_json::json!("unprivileged_user_namespaces"),
+        ),
+        ("elastos (unconfined)\n", Value::Null),
+    ] {
+        write("proc/self/attr/current", label);
+        let (status, catalog) = super::super::gateway_capsule_catalog::TEST_MODEL_HOST
+            .scope(
+                host.clone(),
+                super::home_system::home_test_get_json(
+                    &app,
+                    "/api/capsules/catalog",
+                    &token,
+                    "null",
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        let row = catalog["capsules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["cid"] == model["entries"][0]["cid"])
+            .unwrap();
+        assert_eq!(row["state"], "unprepared", "{row}");
+        assert_eq!(row["model_start_blocked_by"], expected, "{label:?}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_marketplace_uses_canonical_catalog_and_alias_is_gone() {

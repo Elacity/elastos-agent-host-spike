@@ -8,7 +8,7 @@ import {makeSystemSummary,makeAppearanceRecord,inertSystemApiResponse} from "./s
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
 const root = new URL("../", import.meta.url);
-const consentText = "Browser opens websites using this computer's internet connection, or another connection you chose in Browser settings. Websites can see that connection's address. You can turn this off at any time here in Inbox.";
+const consentText = "Browser opens websites from this computer, or through another connection you chose in Browser settings. Websites can see the address they are opened from. You can turn this off at any time here in Inbox.";
 const hostScript = `window.messages=[];window.approvals=[];window.passkeyAllowed=true;window.holdPasskey=false;
 window.showFixtureApp=(target,query={})=>{
   for(const frame of document.querySelectorAll('iframe')) frame.hidden=true;
@@ -21,6 +21,11 @@ addEventListener('message',e=>{
   messages.push(e.data);
   if(e.data?.type==='home:open-target' && new URLSearchParams(location.search).has('flow')) {
     showFixtureApp(e.data.target,e.data.query);return;
+  }
+  // Home puts the open question in front of Browser: Inbox's page with this one request.
+  if(e.data?.type==='home:ask-in-window' && new URLSearchParams(location.search).has('flow')) {
+    document.querySelector('iframe[data-app="inbox"]')?.remove();
+    showFixtureApp('inbox',{presentation:'question',question:e.data.question,site:e.data.site});return;
   }
   if(e.data?.type==="home:focus-browser" && document.querySelector('iframe[data-app="browser"]')) {showFixtureApp("browser");return;}
   if(e.data?.type!=="elastos.home.passkey-step-up.request/v1")return;
@@ -62,7 +67,7 @@ async function fixture(service = "browser") {
       res.setHeader("content-type","text/html");
       res.end(`<style>html,body,iframe{margin:0;border:0;width:100%;height:100%}</style><script>${hostScript}
         addEventListener('message',e=>{
-          if(['home:open-target','home:focus-browser'].includes(e.data?.type))document.querySelector('#gui').contentWindow.postMessage({fixtureAction:e.data},'*');
+          if(['home:open-target','home:focus-browser','home:ask-in-window'].includes(e.data?.type))document.querySelector('#gui').contentWindow.postMessage({fixtureAction:e.data},'*');
         });</script><iframe id="gui" sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock" src="/shell-gui"></iframe>`);return;
     }
     if(url.pathname === "/shell-gui") {
@@ -72,6 +77,7 @@ async function fixture(service = "browser") {
         import * as core from '/apps/home-gui/shell-core.js?v=home-20261101d';
         import * as windows from '/apps/home-gui/shell-windows.js?v=home-20261101d';
         import * as stages from '/apps/home-gui/shell-stages.js?v=home-20261101d';
+        import {askInWindow} from '/apps/home-gui/shell-window-question.js?v=home-20261101d';
         for(const node of document.querySelectorAll('[data-home-gui-hidden-by-host]')) {node.hidden=false;node.inert=false;}
         core.shellState.currentSummary={targets:[{target:'browser',title:'Browser'},{target:'inbox',title:'Inbox'}]};
         core.shellState.browserContextId='browser:0123456789abcdef0123456789abcdef';
@@ -86,6 +92,11 @@ async function fixture(service = "browser") {
             const owner=[...core.shellState.windows.values()].find(entry=>new URL(entry.node.querySelector('iframe')?.dataset.route || '/',location.href).hash==='#home_token='+action.homeToken);
             if(owner?.targetId==='browser' && action.target==='inbox' && action.query.browser_request_id)window.requestingBrowserInstance=owner.launchQuery.browser_instance;
             windows.openTarget(action.target,{query:action.target==='inbox' ? {notification_id:action.query.notification_id} : action.query});
+          }
+          if(action?.type==='home:ask-in-window') {
+            const owner=[...core.shellState.windows.values()].find(entry=>new URL(entry.node.querySelector('iframe')?.dataset.route || '/',location.href).hash==='#home_token='+action.homeToken);
+            window.requestingBrowserInstance=owner.launchQuery.browser_instance;
+            askInWindow(owner,{question:action.question,site:action.site,place:null});
           }
           if(action?.type==='home:focus-browser')windows.focusOpenBrowserWindow(window.requestingBrowserInstance || '');
         });
@@ -110,10 +121,13 @@ async function fixture(service = "browser") {
       if(req.method==="GET" && state.failedReads>0) {state.failedReads--;res.statusCode=503;json({error:"Fixture read failed"});return;}
       if(input?.action === "revoke") {assert.equal(input.step_up_token,"fixture-step-up");state.consent="revoked";}
       if (input?.action === "end") {json({status:"ended"});return;}
+      // The answers of gateway_browser_internet.rs to somebody who is no owner.
+      const guest=state.guest?{ask_owner:true}:{};
+      if (input?.action === "request" && state.guest) {state.requestAttempts++;res.statusCode=403;json({code:"browser_internet_owner_required",message:"Ask the owner of this Home to allow Browser."});return;}
       if (input?.action === "request" && state.requestError) {state.requestAttempts++;res.statusCode=403;json({error:state.requestError});return;}
       if (input?.action === "request" && state.stopPending) {state.requestAttempts++;res.statusCode=403;json({error:"Finish stopping Browser internet before requesting it again"});return;}
       if (input?.action === "request") {state.requestAttempts++;state.requests++;state.consent="requested";state.expired=false;await state.requestBarrier;}
-      json({status:state.consent,stop_pending:state.stopPending,request_id:state.consent==="granted"?state.grantedRequestId:undefined,request:state.expired?null:{resource:`elastos://${service}/internet`,...(walletconnect?{id:"fixture",issued_at:1794312000}:{grant_id:"fixture-grant",request_id:"fixture"}),text:consentText,expires_at:Math.floor(Date.now()/1000)+3600}});return;
+      json({...guest,status:state.consent,stop_pending:state.stopPending,request_id:state.consent==="granted"?state.grantedRequestId:undefined,request:state.expired?null:{resource:`elastos://${service}/internet`,...(walletconnect?{id:"fixture",issued_at:1794312000}:{grant_id:"fixture-grant",request_id:"fixture"}),text:consentText,expires_at:Math.floor(Date.now()/1000)+3600}});return;
     }
     if (url.pathname === "/api/apps/inbox/summary") {
       const expired=state.consent === "requested" && state.expired;
@@ -121,7 +135,7 @@ async function fixture(service = "browser") {
       const body=expired?"This request expired. It was made.":pending?consentText:state.consent === "granted"?"Browser can open websites. Allowed with your passkey.":state.consent === "refused"?"Browser cannot open websites. Not allowed.":"Browser cannot open websites. Turned off.";
       json({notifications:{unread_count:pending?1:0,attention_count:pending?1:0,entries:[{
         id:`${prefix}:permission`,source_app:walletconnect?"wallet-walletconnect":"browser",kind:`${kind}_${pending?"request":"decision"}`,
-        title:pending?"Allow Browser to use the internet?":"Browser internet access",body,severity:pending?"attention":"info",read:!pending,created_at:1794312000,
+        title:pending?"Let Browser open websites?":"Browser internet access",body,severity:pending?"attention":"info",read:!pending,created_at:1794312000,
         action_ref:{app:"inbox",action_id:pending?`${prefix}-allow:fixture`:state.sharedExit?"browser-internet-turn-off:shared":state.consent==="granted"?`${prefix}-turn-off:${grantedId}`:`${prefix}-request`},
         secondary_action_ref:pending && state.sharedExit ? {app:"inbox",action_id:"browser-internet-turn-off:shared"} : undefined,
       }]}});return;
@@ -258,7 +272,7 @@ test("Allow after denial shows the empty hint and focuses the address without na
  const f=await fixture();const browser=await chromium.launch({headless:true});
  try {
   const page=await browser.newPage({viewport:{width:1280,height:844}});await page.goto(f.url);const frame=page.frameLocator("iframe");
-  await frame.getByRole("button",{name:"Show Request",exact:true}).waitFor();f.state.consent="refused";
+  await frame.getByRole("button",{name:"Show the question",exact:true}).waitFor();f.state.consent="refused";
   await frame.getByRole("button",{name:"Open Inbox",exact:true}).waitFor({timeout:5000});
   f.state.consent="granted";
   await frame.locator("#browser-render-empty").getByText("Type a website address to open it.",{exact:true}).waitFor({timeout:5000});
@@ -274,7 +288,7 @@ test("Inbox decision dates and keyboard focus are readable in light and dark the
   f.state.consent="granted";
   for(const theme of ["light","dark"]) {
    const page=await browser.newPage({viewport:{width:1280,height:844}});await page.goto(f.url+"?app=inbox");const frame=page.frameLocator("iframe");
-   const off=frame.getByRole("button",{name:"Turn off internet access",exact:true});await off.waitFor();
+   const off=frame.getByRole("button",{name:"Turn off",exact:true});await off.waitFor();
    await off.evaluate((e,theme)=>window.elastosTheme.set(theme),theme);
    const expected=await off.evaluate(()=>new Date(1794312000*1000).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}));
    assert.match(await frame.locator("#entry-detail .entry-body").innerText(),new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")));
@@ -291,7 +305,7 @@ test("permission flow copy uses plain connection names and an existing address c
   const text=readFileSync(new URL(path,root),"utf8");assert.doesNotMatch(text,/press Go|this Mac's internet address|Exit Node|Browser exit node/);
  }
  const source=readFileSync(new URL("capsules/browser/browser/browser.js",root),"utf8");
- assert.match(source,/Websites can see this computer's internet address/);
+ assert.match(source,/Websites can see the address of the computer that runs Home/);
  assert.match(source,/Websites can see the address of the connection Browser uses/);
 });
 
@@ -302,20 +316,22 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
       f.state.consent="off";f.state.opens=[];f.state.requests=0;
       const page=await browser.newPage({viewport:{width,height:844},colorScheme:"light"});
       await page.goto(f.url);const frame=page.frameLocator("iframe");
-      await frame.getByText("Waiting for your answer in Inbox.",{exact:true}).waitFor({timeout:4000});
+      await frame.getByText("Waiting for your answer.",{exact:true}).waitFor({timeout:4000});
       assert.equal(await frame.locator("#browser-status").isVisible(),false);
 
       assert.equal(await frame.getByRole("button",{name:"Ask in Inbox",exact:true}).count(),0);
-      await page.waitForFunction(()=>messages.some(m=>m.type==="home:open-target" && m.target==="inbox" && m.query.notification_id==="browser-internet:permission"));
+      await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
+      assert.equal(await page.evaluate(()=>messages.some(m=>m.target==="inbox")),false,"no other window opens over Browser");
+      assert.equal(await page.evaluate(()=>messages.find(m=>m.type==="home:ask-in-window").site),"example.com");
       assert.equal(f.state.requests,1);
-      await frame.getByRole("button",{name:"Show Request",exact:true}).click();
-      assert.equal(f.state.requests,1,"Show Request reuses the current request");assert.equal(f.state.opens.length,0);
-      await frame.getByText("Waiting for your answer in Inbox.",{exact:true}).waitFor();
+      await frame.getByRole("button",{name:"Show the question",exact:true}).click();
+      assert.equal(f.state.requests,1,"Show the question reuses the current request");assert.equal(f.state.opens.length,0);
+      await frame.getByText("Waiting for your answer.",{exact:true}).waitFor();
       await screen(page,"browser-waiting");
       await frame.getByRole("button",{name:"Browser settings",exact:true}).click();
       assert.equal(await frame.locator("#browser-internet").count(),0);
-      await frame.getByText("Internet access: Off",{exact:true}).waitFor();
-      await frame.getByText("Websites can see this computer's internet address.",{exact:true}).waitFor();
+      await frame.getByText("Opening websites: Off",{exact:true}).waitFor();
+      await frame.getByText("Websites can see the address of the computer that runs Home.",{exact:true}).waitFor();
       await frame.locator("#browser-exit").selectOption("sasha-exit");
       await frame.getByText("Websites can see the address of the connection Browser uses.",{exact:true}).waitFor();
       await frame.locator("#browser-exit").selectOption("legacy-exit");
@@ -332,21 +348,21 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
         page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/internet") && r.request().method()==="GET"),
         frame.getByRole("button",{name:"Browser settings",exact:true}).click(),
       ]);
-      await frame.getByText("Internet access: Allowed",{exact:true}).waitFor();
-      await frame.getByText("Pages go out through",{exact:true}).waitFor();await frame.getByText("Websites can see this computer's internet address.",{exact:true}).waitFor();
+      await frame.getByText("Opening websites: Allowed",{exact:true}).waitFor();
+      await frame.getByText("Pages go out through",{exact:true}).waitFor();await frame.getByText("Websites can see the address of the computer that runs Home.",{exact:true}).waitFor();
       await screen(page,"browser-settings");
       assert.equal(f.state.opens.length,1,"refresh does not repeat the open");
       f.state.consent="revoked";
-      await frame.getByText("Internet access is off for Browser.",{exact:true}).waitFor({timeout:4000});
+      await frame.getByText("Browser is not allowed to open websites.",{exact:true}).waitFor({timeout:4000});
       await frame.getByRole("button",{name:"Close Browser settings"}).click();
       await frame.getByRole("button",{name:"Browser settings",exact:true}).click();
-      await frame.getByText("Internet access: Off",{exact:true}).waitFor({timeout:2000});
+      await frame.getByText("Opening websites: Off",{exact:true}).waitFor({timeout:2000});
       await page.close();
     }
     for (const consent of ["refused","revoked"]) {
       f.state.consent=consent;
       const page=await browser.newPage({viewport:{width:1280,height:844},colorScheme:"light"});await page.goto(f.url);const frame=page.frameLocator("iframe");
-      await frame.getByText("Internet access is off for Browser.",{exact:true}).waitFor();
+      await frame.getByText("Browser is not allowed to open websites.",{exact:true}).waitFor();
       await screen(page,"browser-off");
       await frame.getByRole("button",{name:"Open Inbox",exact:true}).click();await inboxMessage(page);
       // The page can still ask while it is being left: count its requests from the moment it is gone.
@@ -357,18 +373,52 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
   } finally {await browser.close();await f.close();}
 });
 
+test("a guest reads whom to ask, and nothing sends them to an Inbox without the request", async () => {
+  const f=await fixture();const browser=await chromium.launch({headless:true});
+  const ask="Ask the owner of this Home to allow Browser.";
+  try {
+    f.state.guest=true;
+    // Not asked yet, asked by an owner, refused, and turned off.
+    for (const [consent,heading] of [["off","Browser can't open websites yet"],["requested","Browser can't open websites yet"],
+      ["refused","Browser is not allowed to open websites."],["revoked","Browser is not allowed to open websites."]]) {
+      f.state.consent=consent;f.state.requestAttempts=0;
+      const page=await browser.newPage({viewport:{width:1280,height:844},colorScheme:"light"});
+      await page.goto(f.url+"?restore=1");const frame=page.frameLocator("iframe");
+      await frame.getByText(ask,{exact:true}).waitFor({timeout:4000});
+      await frame.getByRole("heading",{name:heading,exact:true}).waitFor();
+      await frame.getByRole("textbox",{name:"Web address"}).fill("https://example.com/go");
+      const answered=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/internet") && r.request().method()==="POST");
+      await frame.getByRole("textbox",{name:"Web address"}).press("Enter");await answered;
+      await frame.getByText(ask,{exact:true}).waitFor();
+      assert.equal(f.state.requestAttempts,1);
+      assert.doesNotMatch(await frame.locator("#browser-internet-request").innerText(),/Inbox/,consent);
+      assert.equal(await frame.locator("#browser-internet-review").isVisible(),false,consent);
+      await screen(page,"browser-guest-"+consent);
+      await frame.getByRole("button",{name:"Browser settings",exact:true}).click();
+      await frame.getByText("Opening websites: Off",{exact:true}).waitFor();
+      assert.equal(await frame.getByRole("button",{name:"Manage in Inbox",exact:true}).isVisible(),false,consent);
+      assert.equal(await page.evaluate(()=>messages.some(m=>m.target==="inbox")),false,consent);
+      await page.close();
+    }
+    // The owner allowed it since. The guest's page opens like everybody's.
+    f.state.consent="granted";f.state.opens=[];
+    const page=await browser.newPage();const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
+    await page.goto(f.url);await opened;assert.equal(f.state.opens.length,1);await page.close();
+  } finally {await browser.close();await f.close();}
+});
+
 test("only an explicit Browser action continues once; restore, close, denial and expiry cancel it", async () => {
   const f=await fixture();const browser=await chromium.launch({headless:true});
   try {
     const restored=await browser.newPage({viewport:{width:1280,height:844},colorScheme:"light"});await restored.goto(f.url+"?restore=1");
     await restored.frameLocator("iframe").locator("#browser-internet-request").waitFor();
     await screen(restored,"browser-blocked");
-    assert.equal(f.state.requests,0);assert.equal(await restored.evaluate(()=>messages.some(m=>m.target==="inbox")),false);
+    assert.equal(f.state.requests,0);assert.equal(await restored.evaluate(()=>messages.some(m=>m.target==="inbox" || m.type==="home:ask-in-window")),false);
     const asking=await browser.newPage();await asking.goto(f.url+"?restore=1");const frame=asking.frameLocator("iframe");
     await frame.locator("#browser-internet-request").waitFor();
     await frame.getByRole("textbox",{name:"Web address"}).fill("https://example.com/go");
     await frame.getByRole("textbox",{name:"Web address"}).press("Enter");
-    await asking.waitForFunction(()=>messages.some(m=>m.target==="inbox" && m.query.notification_id==="browser-internet:permission"));
+    await asking.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
     assert.equal(f.state.requests,1);
     f.state.consent="granted";await asking.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
     await asking.waitForTimeout(4300);
@@ -377,11 +427,11 @@ test("only an explicit Browser action continues once; restore, close, denial and
     for(const ending of ["closed","refused","expired"]) {
       f.state.consent="off";f.state.expired=false;f.state.opens=[];
       const page=await browser.newPage();await page.goto(f.url);
-      await page.waitForFunction(()=>messages.some(m=>m.target==="inbox"),{timeout:4000});
+      await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"),null,{timeout:4000});
       if(ending === "closed") await page.close();
       else {
         if(ending === "expired") f.state.expired=true;else f.state.consent="refused";
-        await page.frameLocator("iframe").getByText("Internet access is off for Browser.",{exact:true}).waitFor({timeout:5000});
+        await page.frameLocator("iframe").getByText("Browser is not allowed to open websites.",{exact:true}).waitFor({timeout:5000});
       }
       f.state.expired=false;f.state.consent="granted";
       await new Promise(resolve=>setTimeout(resolve,2300));assert.equal(f.state.opens.length,0,ending+" cancels continuation");
@@ -399,7 +449,7 @@ test("an explicit Home open in a restored Browser uses the same permission reque
     await gui.locator("body").evaluate(()=>document.querySelector("iframe").contentWindow.postMessage({
       type:"elastos.browser.navigate/v1",homeToken:"fixture",url:"https://example.com/from-home",
     },"*"));
-    await page.waitForFunction(()=>messages.some(m=>m.target==="inbox" && m.query.notification_id==="browser-internet:permission"),null,{timeout:4000});
+    await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"),null,{timeout:4000});
     assert.equal(f.state.requests,1);assert.equal(f.state.opens.length,0);
     f.state.consent="granted";await page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
     assert.equal(f.state.opens.length,1);assert.equal(f.state.opens[0].url,"https://example.com/from-home");
@@ -411,7 +461,7 @@ test("a grant for a replacement request cannot resume an earlier denied request"
   const f=await fixture();const browser=await chromium.launch({headless:true});
   try {
     const page=await browser.newPage();await page.goto(f.url);
-    await page.waitForFunction(()=>messages.some(m=>m.target==="inbox"));
+    await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
     // Refusal and a new grant can both happen between two summary polls.
     f.state.grantedRequestId="replacement";f.state.consent="granted";
     await page.waitForTimeout(2300);assert.equal(f.state.opens.length,0);
@@ -426,7 +476,7 @@ test("restoring after approval never creates a fresh page, and reload never repe
     const page=await browser.newPage();await page.goto(f.url+"?restore=1");
     await page.waitForTimeout(2300);assert.equal(f.state.opens.length,0);
     f.state.consent="off";await page.goto(f.url);
-    await page.waitForFunction(()=>messages.some(m=>m.target==="inbox"));
+    await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
     const requests=f.state.requests;
     await page.frameLocator("iframe").locator("body").evaluate(()=>location.reload());
     await page.waitForTimeout(2300);assert.equal(f.state.requests,requests);
@@ -473,7 +523,7 @@ test("Inbox manages active and off grants with confirmation, passkey and retaine
     f.state.consent="granted";
     const page=await browser.newPage({viewport:{width:1280,height:844},colorScheme:"light"});
     await page.goto(f.url+"?app=inbox");const frame=page.frameLocator("iframe");
-    const off=frame.locator("#entry-detail").getByRole("button",{name:"Turn off internet access",exact:true});
+    const off=frame.locator("#entry-detail").getByRole("button",{name:"Turn off",exact:true});
     await off.waitFor({timeout:3000});await screen(page,"inbox-decided-allowed");
     await off.click();await frame.locator("dialog[open]").waitFor();
     assert.equal(await frame.locator('#browser-internet-confirm [value="cancel"]').evaluate(e=>e===document.activeElement),true);
@@ -507,8 +557,8 @@ test("first-run Allow returns focus to the existing Browser, and off links selec
   let release;f.state.requestBarrier=new Promise(r=>release=r);
   await page.goto(f.url+"?flow=1");const frame=page.frameLocator('iframe[data-app="browser"]');
   await frame.locator("#browser-url").fill("https://example.com/first-run");await frame.locator("#browser-url").press("Enter");await screen(page,"flow-1");release();
-  const inbox=page.frameLocator('iframe[data-app="inbox"]');await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor();await screen(page,"flow-2");
-  await page.evaluate(()=>holdPasskey=true);await inbox.getByRole("button",{name:"Allow",exact:true}).click();await page.waitForFunction(()=>approvals.length===1);await screen(page,"flow-3");
+  const inbox=page.frameLocator('iframe[data-app="inbox"]');await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor();await screen(page,"flow-2");
+  await page.evaluate(()=>holdPasskey=true);await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();await page.waitForFunction(()=>approvals.length===1);await screen(page,"flow-3");
   await page.evaluate(()=>completeFixturePasskey());await page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
   await page.waitForFunction(()=>!document.querySelector('iframe[data-app="browser"]').hidden);assert.equal(f.state.opens.length,1);await screen(page,"flow-4");
   await page.close();f.state.consent="revoked";
@@ -523,7 +573,8 @@ test("first-run Allow returns focus to the existing Browser, and off links selec
 
 test("internet grant refusal points to the permission request", async () => {
   const {friendlyOpenError} = await import("../capsules/browser/browser/browser-status.js");
-  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_grant_required"}}),"Internet access is off for Browser. Open Inbox to change it.");
+  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_grant_required"}}),"Browser is not allowed to open websites. Open Inbox to change it.");
+  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_owner_required"}}),"Ask the owner of this Home to allow Browser.");
   assert.equal(friendlyOpenError({status:403,payload:{code:"browser_update_finishing"}}),"Browser opens websites again when the update finishes.");
 });
 
@@ -582,16 +633,16 @@ test("WalletConnect Inbox keeps requests pending, uses passkey consent and separ
 });
 
 test("Browser and WalletConnect confirmations keep Cancel as default after a previous Turn Off", async t => {
-  for (const service of ["browser", "walletconnect"]) await t.test(service, async () => {
+  for (const [service, label] of [["browser", "Turn off"], ["walletconnect", "Turn off internet access"]]) await t.test(service, async () => {
     const f=await fixture(service);const browser=await chromium.launch({headless:true});
     try {
       f.state.consent="granted";
       const page=await browser.newPage({viewport:{width:1280,height:844}});
       await page.goto(f.url+"?app=inbox");
       const frame=page.frameLocator("iframe");
-      const off=frame.locator("#entry-detail").getByRole("button",{name:"Turn off internet access",exact:true});
+      const off=frame.locator("#entry-detail").getByRole("button",{name:label,exact:true});
       const dialog=frame.locator(`#${service}-internet-confirm`);
-      await off.click();await dialog.getByRole("button",{name:"Turn off internet access",exact:true}).click();
+      await off.click();await dialog.getByRole("button",{name:label,exact:true}).click();
       await frame.locator("#entry-detail").getByRole("button",{name:"Allow",exact:true}).click();
       await off.click();
       assert.equal(await dialog.locator(":focus").innerText(),"Cancel");
@@ -624,10 +675,10 @@ test("566a Return after Don't Allow or Turn Off continues once after Inbox passk
       const url="https://example.com/after-"+initial;
       await frame.locator("#browser-url").fill(url);await frame.locator("#browser-url").press("Enter");
       const inbox=page.frameLocator('iframe[data-app="inbox"]');
-      await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor();
+      await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor();
       assert.equal(f.state.requests,1,"Return files a fresh request before Inbox Allow");
       await page.evaluate(()=>holdPasskey=true);
-      await inbox.getByRole("button",{name:"Allow",exact:true}).click();
+      await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();
       await page.waitForFunction(()=>approvals.length===1);
       await page.waitForTimeout(2200);assert.equal(f.state.opens.length+f.state.navigations.length,before,"navigation waits for the passkey");
       const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"),{timeout:5000});
@@ -654,7 +705,7 @@ test("566b a failed permission read recovers Allow and still observes Turn Off",
       const first=when==="watching" ? page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open")) : null;
       await page.goto(f.url);const frame=page.frameLocator("iframe");
       if(first)await first;
-      else await frame.getByRole("button",{name:"Show Request",exact:true}).waitFor({timeout:7000});
+      else await frame.getByRole("button",{name:"Show the question",exact:true}).waitFor({timeout:7000});
       if(when!=="initial") {
         f.state.failedReads=1;
         await page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/internet") && r.status()===503,{timeout:5000});
@@ -738,7 +789,7 @@ test("566e renewing authority preserves the current page and does not repeat the
         await gui.frameLocator('iframe[title="browser"]').getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
         await browserFrame.locator("#browser-url").fill("https://example.com/pending");
         await browserFrame.locator("#browser-url").press("Enter");
-        await page.waitForFunction(()=>messages.some(m=>m.type==="home:open-target" && m.target==="inbox"));
+        await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
       }
       const requests=f.state.requests, opens=f.state.opens.length;
       await page.evaluate(()=>messages=[]);await gui.evaluate(()=>fixtureShell.windows.showDesktopHome());
@@ -796,7 +847,7 @@ test("566r2 expired Inbox entry dates the expiry and renews through a fresh pass
     await page.waitForFunction(()=>approvals.length===1);
     assert.equal(f.state.requests,1);assert.equal(f.state.actions.length,0);
     await page.evaluate(()=>completeFixturePasskey());
-    await inbox.getByRole("button",{name:"Turn off internet access",exact:true}).waitFor();
+    await inbox.getByRole("button",{name:"Turn off",exact:true}).waitFor();
     assert.equal(f.state.actions.length,1);assert.equal(f.state.opens.length,0);
     await page.close();
   } finally {await browser.close();await f.close();}
@@ -811,7 +862,7 @@ test("566r2 Return waits for Turn Off then files once and navigates only after A
     await frame.getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
     await frame.locator("#browser-url").fill("https://example.com/stop-first");
     await frame.locator("#browser-url").press("Enter");
-    await frame.locator("#browser-internet-hint").filter({hasText:"Your request will open in Inbox when this finishes."}).waitFor({timeout:4000});
+    await frame.locator("#browser-internet-hint").filter({hasText:"It asks you when that is done."}).waitFor({timeout:4000});
     await frame.locator("#browser-url").fill("https://example.com/stop-latest");
     await frame.locator("#browser-url").press("Enter");
     await page.waitForTimeout(2300);
@@ -819,10 +870,10 @@ test("566r2 Return waits for Turn Off then files once and navigates only after A
     assert.equal(f.state.requests,0);assert.equal(f.state.opens.length,0);
     f.state.stopPending=false;
     const inbox=page.frameLocator('iframe[data-app="inbox"]');
-    await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor({timeout:5000});
+    await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor({timeout:5000});
     assert.equal(f.state.requests,1);assert.equal(f.state.opens.length,0);
     await page.evaluate(()=>holdPasskey=true);
-    await inbox.getByRole("button",{name:"Allow",exact:true}).click();await page.waitForFunction(()=>approvals.length===1);
+    await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();await page.waitForFunction(()=>approvals.length===1);
     await page.waitForTimeout(2200);assert.equal(f.state.opens.length,0);
     const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
     await page.evaluate(()=>completeFixturePasskey());await opened;
@@ -834,7 +885,7 @@ test("566r2 Return waits for Turn Off then files once and navigates only after A
     const closed=await browser.newPage();await closed.goto(f.url+"?restore=1");
     const b=closed.frameLocator("iframe");await b.getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
     await b.locator("#browser-url").fill("https://example.com/closed");await b.locator("#browser-url").press("Enter");
-    await b.locator("#browser-internet-hint").filter({hasText:"Your request will open in Inbox when this finishes."}).waitFor();
+    await b.locator("#browser-internet-hint").filter({hasText:"It asks you when that is done."}).waitFor();
     await closed.close();f.state.stopPending=false;await new Promise(r=>setTimeout(r,500));assert.equal(f.state.requests,0);
   } finally {await browser.close();await f.close();}
 });
@@ -858,7 +909,7 @@ test("566r3 a refused request without a pending stop shows its error and stops r
     assert.equal(f.state.requestAttempts,1);assert.equal(await hint.isVisible(),true);
     assert.equal(await hint.innerText(),errorMessage,"consent polling preserves the error");
     assert.equal(f.state.requests,0);assert.deepEqual(f.state.opens,[]);assert.deepEqual(f.state.navigations,[]);
-    assert.equal(await page.evaluate(()=>messages.filter(m=>m.type==="home:open-target").length),0);
+    assert.equal(await page.evaluate(()=>messages.filter(m=>["home:open-target","home:ask-in-window"].includes(m.type)).length),0);
     await page.close();
   } finally {await browser.close();await f.close();}
 });
@@ -873,15 +924,15 @@ test("566r3 a stop that stays pending times out with a stable error and needs a 
     await frame.locator("#browser-url").fill("https://example.com/stop-timeout");
     await frame.locator("#browser-url").press("Enter");
     const hint=frame.locator("#browser-internet-hint");
-    await hint.filter({hasText:"Browser is still turning off internet access. Try again in a moment."}).waitFor({timeout:13000});
+    await hint.filter({hasText:"Browser is still closing its websites. Try again in a moment."}).waitFor({timeout:13000});
     f.state.stopPending=false;await page.waitForTimeout(2200);
     assert.equal(await hint.isVisible(),true);
-    assert.equal(await hint.innerText(),"Browser is still turning off internet access. Try again in a moment.");
+    assert.equal(await hint.innerText(),"Browser is still closing its websites. Try again in a moment.");
     assert.equal(f.state.requestAttempts,1);assert.equal(f.state.requests,0);
     assert.deepEqual(f.state.opens,[]);assert.deepEqual(f.state.navigations,[]);
-    assert.equal(await page.evaluate(()=>messages.filter(m=>m.type==="home:open-target").length),0);
+    assert.equal(await page.evaluate(()=>messages.filter(m=>["home:open-target","home:ask-in-window"].includes(m.type)).length),0);
     await frame.locator("#browser-url").press("Enter");
-    await page.frameLocator('iframe[data-app="inbox"]').getByRole("button",{name:"Allow",exact:true}).waitFor();
+    await page.frameLocator('iframe[data-app="inbox"]').getByRole("button",{name:"Open example.com",exact:true}).waitFor();
     assert.equal(f.state.requestAttempts,2);assert.equal(f.state.requests,1);
     assert.deepEqual(f.state.opens,[]);assert.deepEqual(f.state.navigations,[]);
     assert.equal(await hint.evaluate(e=>e.hidden),true,"a new request clears the old error");
@@ -900,12 +951,15 @@ test("566r2 Allow returns to the requesting Browser among several windows", asyn
     const owner=await gui.evaluate(()=>[...fixtureShell.core.shellState.windows.values()][0].id);
     await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{newWindow:true,authorizedLaunch:{target:'browser',title:'browser',attach_kind:'iframe',launch_status:'launched',route:'/apps/browser/?browser_restore=1&browser_instance=browser:other#home_token=other'}}));
     await gui.locator('iframe[title="browser"]').nth(1).waitFor();
+    // A person who types in a window has it in front.
+    await gui.evaluate(id=>fixtureShell.windows.focusWindow(id),owner);
     await first.locator("#browser-url").fill("https://example.com/owner");await first.locator("#browser-url").press("Enter");
-    const inbox=gui.frameLocator('iframe[title="inbox"]');await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor();
+    const inbox=gui.frameLocator(`section.window[data-window-id="${owner}"] .window-question.is-shown iframe`);await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor();
     const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));opened.catch(()=>{});
-    await inbox.getByRole("button",{name:"Allow",exact:true}).click();
+    await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();
     await gui.waitForFunction(id=>fixtureShell.core.shellState.activeWindowId===id,owner,{timeout:5000});
     await opened;await page.waitForTimeout(2300);assert.deepEqual(f.state.opens.map(open=>open.url),["https://example.com/owner"]);
+    assert.equal(await gui.locator('.window[data-target="inbox"], .window-question').count(),0,"the question is gone, and no other window came");
     assert.equal(await gui.evaluate(()=>fixtureShell.windows.focusOpenBrowserWindow('browser:closed')),false,"a closed requester does not focus an unrelated Browser");
     await page.close();
   } finally {await browser.close();await f.close();}

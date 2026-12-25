@@ -42,6 +42,27 @@ test("a payment shows recipient, exact amount, chain and highest fee", () => {
   assert.ok(!plain.includes("cannot explain"));
 });
 
+test("a payment that MetaMask signs is said in coins, by Wallet and by Home", async () => {
+  const payment = { ...transaction, chain_id: 8453, from: "0x1111111111111111111111111111111111111111",
+    value: `0x${(5n * 10n ** 16n).toString(16)}` };
+  for (const app of ["wallet", "home"]) {
+    const { metamaskPayment } = await import(`../capsules/${app}/browser/transaction-text.js`);
+    const lines = metamaskPayment(payment, HASH).split("\n");
+    assert.ok(lines.includes("Amount 0.05 ETH · Nonce 7"), lines.join("\n"));
+    assert.ok(lines.includes("Highest fee, without Base's extra charge 0.000021 ETH (21000 units at 1000000000 wei)"), lines.join("\n"));
+    assert.ok(lines.includes(`To ${payment.to}`) && lines.includes("Data 0x") && lines.includes(`Hash ${HASH}`));
+    assert.match(metamaskPayment({ ...payment, chain_id: 5 }, HASH), /^Amount 50000000000000000 of the smallest unit /m);
+  }
+});
+
+test("on Base the fee says that Base adds a charge", () => {
+  const labels = chain_id => tree(card({ kind: "payment", transaction: { ...transaction, chain_id } }).root)
+    .filter(node => node.tagName === "DT").map(node => node.textContent);
+  assert.ok(labels(8453).includes("Highest fee, without Base's extra charge"));
+  assert.ok(!labels(8453).includes("Highest fee"));
+  assert.ok(labels(20).includes("Highest fee"));
+});
+
 test("an instruction to a contract is not called a payment, and stands open under its warning", () => {
   const data = "0xa9059cbb" + "00".repeat(64);
   const { root, text } = card({ kind: "payment", transaction: { ...transaction, value: "0x0", data } });
@@ -54,6 +75,54 @@ test("an instruction to a contract is not called a payment, and stands open unde
   assert.ok(text.includes(data), "the whole instruction can be read");
   assert.ok(!tree(root).some(node => node.tagName === "DETAILS"), "nothing is folded");
   assert.match(card({ kind: "payment", transaction: { ...transaction, chain_id: 8453, data } }).text, /1\.000000000000000001 ETH/);
+});
+
+test("a purchase in Marketplace shows price, receiver, chain and what one gets", () => {
+  const seller = "0x4444444444444444444444444444444444444444", contract = transaction.to, data = `0xf7580ad9${"00".repeat(160)}`;
+  const none = "0x0000000000000000000000000000000000000000", token = "0x6666666666666666666666666666666666666666";
+  const pay = { ...transaction, chain_id: 8453, value: "0x2386f26fc10000", data };
+  const buy = { step: "buy", seller, price: "0x2386f26fc10000", pay_token: none, app: "pro-notes" };
+  const shown = card({ kind: "payment", transaction: pay, purchase: buy });
+  for (const line of ["Purchase", "You pay\n0.01 ETH", `Receiver\n${seller}`, "You get\nOne pass for pro-notes", "Chain\nBase",
+    `Through the contract\n${contract}`]) assert.ok(shown.text.includes(line), line);
+  assert.ok(shown.text.includes(data), "the whole instruction can be read");
+  assert.ok(!shown.text.includes("cannot explain"));
+  assert.ok(shown.approve);
+  // With a token the coins that are sent along are none, so the price must not be read from them.
+  const usdc = { ...buy, price: "0x4c4b40", pay_token: token, currency: { symbol: "USDC", decimals: 6 } };
+  const inToken = { ...pay, value: "0x0" };
+  assert.match(card({ kind: "payment", transaction: inToken, purchase: usdc }).text, /^You pay\n5 USDC$/m);
+  assert.match(card({ kind: "payment", transaction: inToken, purchase: { ...usdc, currency: undefined } }).text,
+    /^You pay\n5000000 of the smallest unit of 0x6666/m);
+  const allow = card({ kind: "payment", transaction: inToken, purchase: { ...usdc, step: "allow" } }).text;
+  assert.match(allow, /^Allow a payment$/m);
+  assert.match(allow, /^You allow\n5 USDC$/m);
+  assert.match(allow, /asks you once more before you pay/);
+  assert.match(card({ kind: "payment", transaction: pay, purchase: { ...buy, app: null } }).text, /^You get\nAccess to one item$/m);
+  // What cannot be shown has no Approve.
+  assert.equal(card({ kind: "payment", transaction: pay, purchase: { ...buy, price: "much" } }).approve, undefined);
+});
+
+test("a signature that Wallet cannot explain is loud: danger first, no is the large button, Approve last", () => {
+  const data = "0xa9059cbb" + "00".repeat(64);
+  for (const review of [{ kind: "payment", transaction: { ...transaction, value: "0x0", data } }, { kind: "message", hex: "0x48ff" },
+    { kind: "typed_data", primary_type: "Permit", domain: [], fields: [{ path: ["value"], type: "uint256", value: "1" }] }]) {
+    const { root, text, approve } = card(review, { requesting_origin: "https://flower-swap.example" });
+    const nodes = tree(root), at = predicate => nodes.findIndex(predicate);
+    const order = [at(node => node.textContent === "This could take your money"), at(node => node.dataset.walletRequestReject),
+      at(node => node.dataset.walletReadAll), at(node => node.className === "wallet-request-review"), nodes.indexOf(approve)];
+    assert.ok(order.every((place, index) => place > (index ? order[index - 1] : 0)), `${review.kind}: ${order}`);
+    assert.match(text, /A website wants you to sign something Wallet cannot explain\. If you did not expect this, say no\./);
+    const no = nodes.filter(node => node.dataset.walletRequestReject);
+    assert.deepEqual(no.map(node => [node.textContent, node.className]), Array(2).fill(["Don’t sign", "wallet-button"]));
+    assert.equal(approve.className, "wallet-button wallet-button-secondary");
+  }
+  for (const review of [{ kind: "payment", transaction }, { kind: "message", text: "Hello" }, { kind: "message", hex: "0x" }]) {
+    const { text, approve } = card(review);
+    assert.doesNotMatch(text, /This could take your money/);
+    assert.equal(approve.className, "wallet-button");
+    assert.match(text, /^Reject$/m);
+  }
 });
 
 test("a message is complete, and hidden characters are written out", () => {
@@ -130,7 +199,8 @@ test("Send shows Home's prepared payment and signs only that one", async () => {
   const shown = modals.at(-1), text = shown.rows.flatMap(tree).map(node => node.textContent).join("\n");
   for (const part of [to, "1.000000000000000001 ELA", "0.000021 ELA", "7 (counted by Home"]) assert.ok(text.includes(part), part);
   globalThis.window.setTimeout = () => {};
-  await shown.actions.find(action => action.textContent === "Sign").run(new Element("button"));
+  assert.deepEqual(shown.actions.map(action => action.textContent), ["Back", "Send 1.000000000000000001 ELA"], "the button says what it does");
+  await shown.actions[1].run(new Element("button"));
   const intent = { account_id: "a", chain_namespace: "eip155:20", to, amount: "1.0", review_hash: HASH };
   assert.deepEqual(passkeys, [["wallet.send", intent]]);
   assert.deepEqual(calls.at(-1), ["/api/apps/wallet/wallet/send", { ...intent, step_up_token: "proof" }]);

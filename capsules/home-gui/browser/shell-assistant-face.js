@@ -79,6 +79,9 @@ let frame = null;
 let frameReady = false;
 const frameReadiness = createAssistantFrameReadiness();
 let launching = false;
+/* Home refused the launch of this opening. The room says why, and only the
+   person asks again: with Try again, or by opening the room anew. */
+let launchRefused = false;
 let launchQuery = {};
 let authorizedLaunch = null;
 let retirementGeneration = 0;
@@ -263,14 +266,15 @@ function showSpaceError(error) {
     block.hidden = false;
   }
   if (detail) {
-    detail.textContent = String(error?.message || error);
+    detail.textContent = deps.assistantLaunchErrorText(error);
   }
+  console.error("failed to open assistant", error);
 }
 
 /* One launch; the frame keeps its session across open/close (hide, don't
    unload) and is torn down only when the host retires the GUI surface. */
 async function mountAssistantFrame() {
-  if (!frame || launching || frame.dataset.route) {
+  if (!frame || launching || launchRefused || frame.dataset.route) {
     return;
   }
   launching = true;
@@ -310,6 +314,7 @@ async function mountAssistantFrame() {
     frame.dataset.route = route.href;
   } catch (error) {
     if (mountGeneration !== retirementGeneration) return;
+    launchRefused = true;
     frame.hidden = true;
     frameReady = false;
     showSpaceError(error);
@@ -334,6 +339,7 @@ function openAssistantSpace() {
 }
 
 function closeAssistantSpace({ instant = false } = {}) {
+  launchRefused = false;
   if (!spaceEl) {
     return;
   }
@@ -464,7 +470,10 @@ export function syncAssistantFaceAvailability(summary) {
 }
 
 export function showAssistantFace(query = {}, launched = null) {
-  if (launched?.target === TARGET_ID && !frame?.dataset.route) authorizedLaunch = launched;
+  if (launched?.target === TARGET_ID && !frame?.dataset.route) {
+    authorizedLaunch = launched;
+    launchRefused = false;
+  }
   launchQuery = Object.fromEntries(Object.entries(query).filter(([key, value]) =>
     ["model_cid", "offer_id", "mode", "session_id"].includes(key) && typeof value === "string"));
   if (assistantFaceActive()) {
@@ -473,6 +482,7 @@ export function showAssistantFace(query = {}, launched = null) {
   }
   const taskbar = taskbarEl();
   if (!taskbar || !deps || assistantFaceActive() || toggleEl()?.hidden) {
+    launchRefused = false;
     return;
   }
   generation += 1;
@@ -481,6 +491,8 @@ export function showAssistantFace(query = {}, launched = null) {
   closeOtherShellPopovers(FACE_ID);
   idleDockWidth = Math.round(taskbar.getBoundingClientRect().width);
   lockFaceGeometry(taskbar);
+  /* The room opens when the Dock has made way. Its page comes meanwhile. */
+  void mountAssistantFrame();
 
   if (reducedMotion()) {
     taskbar.classList.add("is-assistant-face");
@@ -624,6 +636,7 @@ export function toggleAssistantFace() {
  *   iframeAllowForLaunch: (launched: object) => string,
  *   pushUiPreferencesToFrameWindow: (frameWindow: Window | null | undefined) => void,
  *   escapeHtml: (value: string) => string,
+ *   assistantLaunchErrorText: (error: unknown) => string,
  * }} dependencies
  */
 export function bindAssistantFace(dependencies) {
@@ -647,11 +660,21 @@ export function bindAssistantFace(dependencies) {
   });
   bindAssistantMark(toggleEl(), {
     onActivate: () => toggleAssistantFace(),
+    /* The page is on its way while the chevrons and the Dock move. */
+    onContact: () => {
+      launchRefused = false;
+      launchQuery = {};
+      void mountAssistantFrame();
+    },
     /* Only an opening earns the chevron contact; closing is immediate. */
     animate: () => !assistantFaceActive() && !taskbarEl()?.dataset.assistantMorph,
   });
   document.querySelector("#assistant-space-retry")?.addEventListener("click", () => {
+    launchRefused = false;
     void mountAssistantFrame();
   });
+  for (const button of spaceEl?.querySelectorAll("[data-assistant-space-home]") || []) {
+    button.addEventListener("click", () => hideAssistantFace());
+  }
   window.addEventListener("message", onFrameMessage);
 }

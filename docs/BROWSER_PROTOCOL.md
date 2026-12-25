@@ -46,7 +46,7 @@ second dispatch path.
 
 | Resource | Operations and input | Result/ownership |
 | --- | --- | --- |
-| `elastos://browser/page` | Open with `BrowserOpenRequest`: URL, optional reason, selected Engine/Exit IDs, Browser instance, viewport, display mode, isolation guarantee, and async preference. Navigate and input use the exact acquired page. | Open result, pending open handle, page status, and terminal outcome. Runtime derives principal, session, profile and provider route from authority. |
+| `elastos://browser/page` | Open with `BrowserOpenRequest`: URL, optional reason, selected Engine/Exit IDs, Browser instance, viewport, the time zone and languages of the person's device, display mode, isolation guarantee, and async preference. Navigate and input use the exact acquired page. | Open result, pending open handle, page status, and terminal outcome. Runtime derives principal, session, profile and provider route from authority. |
 | `elastos://browser/display` | Attach to an acquired page; signaling uses `BrowserWebrtcSignalRequest` with display attachment, offer/answer/candidate/end-of-candidates, channel and bounded signaling data. | A page-bound `elastos.browser.display-session/v1`; WebRTC product media and authorized input. |
 | `elastos://browser/exit` | Select an admitted Exit offer for the next launch. Current open input carries `remote_exit_id`; omission selects the local Exit policy. | The launch lifecycle records the exact Exit identity. Net validates destination policy and Exit owns stream execution. |
 | `elastos://browser/profile` | Inspect the projected profile facts and explicitly reset an idle profile. | Principal-owned profile state, separate from package and page lifetime. Reset requires the owning authority and closed pages. |
@@ -110,10 +110,12 @@ available capacity, permission to use a service, and installed-product
 certification are separate facts. Before preparing a profile or reserving launch
 effects, Runtime requests `readiness` for a compatible Engine. The result uses
 `elastos.browser.engine-readiness/v1`, binds the selected adapter ID, and carries
-`ready` or `unavailable` with a typed reason. An explicit selection retains its
-identity; automatic selection tries the compatible default, then other compatible
-entries in the admitted inventory. A failed adapter prewarm retains the inventory
-so Runtime can evaluate the other entries.
+`ready` or `unavailable` with a typed reason. The Runtime of an approved remote
+Engine adds `viewer_supported`; only then is it sent the time zone and languages
+of the person's device. An explicit selection retains its identity; automatic
+selection tries the compatible default, then other compatible entries in the
+admitted inventory. A failed adapter prewarm retains the inventory so Runtime can
+evaluate the other entries.
 
 The VM control service exposes the same readiness report through its private
 `GET /readiness` operation. Its host check verifies the rootfs receipt, kernel and

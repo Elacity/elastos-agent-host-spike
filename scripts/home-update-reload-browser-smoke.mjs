@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // After a Home update only System reloads itself; the Home page, the shell and
 // open windows keep the code they loaded. This runs the real Home page and
-// Desktop shell: when the Runtime comes back on another version, one bar asks
+// Desktop shell: while an update is on its way one bar says that Home restarts
+// soon, and when the Runtime comes back on another version the bar asks
 // for a reload and its Reload button reloads the page. The bar stays away on
 // the first load, after a restart on the same version, while a Home sheet is
 // shown and when the person is signed out. It then runs the real System: the
@@ -22,10 +23,11 @@ import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const screenshots = process.env.HOME_UPDATE_RELOAD_SCREENSHOTS || "";
 const BAR_TEXT = "Home was updated. Reload to finish.";
+const SOON_TEXT = "Home restarts soon for an update. Save your work.";
 const principal = "did:elastos:fixture-update-reload";
 
 // What the Runtime serves now; a "restart" drops every open event stream.
-const runtime = { version: "0.8.0", signedIn: true };
+const runtime = { version: "0.8.0", signedIn: true, restartIsComing: false };
 let publishers = [{ did: "did:key:fixture-publisher", fingerprint: "0123-4567-89ab-cdef" }];
 const counts = { page: 0, summary: 0 };
 const streams = new Set();
@@ -52,7 +54,8 @@ const summary = () => ({
       role: "shell", trust_state: "trusted", launchable: true }],
   },
   appearance: makeAppearanceRecord({ revision: 0, accent: "blue", dock_auto_hide: false }),
-  runtime: { running: true, kind: "local", version: runtime.version, api_url: null, pid: null, running_capsules: [], note: null },
+  runtime: { running: true, kind: "local", version: runtime.version, api_url: null, pid: null, running_capsules: [], note: null,
+    ...(runtime.restartIsComing ? { restart_is_coming: true } : {}) },
   site: { staged: false, root_uri: "", path: "", active_release: null, active_channel: null, active_bundle_cid: null, release_count: 0 },
   room: {
     room_slug: "fixture", title: "", member_count: 0, active_member_count: 0, pending_count: 0, active_session_count: 0,
@@ -175,12 +178,35 @@ const server = createServer(async (req, res) => {
 // The Runtime restarts (as after an update) on `version`: open event streams
 // drop, and Home reconnects and reads the summary again.
 async function restart(page, version, { signedIn = true } = {}) {
-  Object.assign(runtime, { version, signedIn });
+  Object.assign(runtime, { version, signedIn, restartIsComing: false });
   const before = counts.summary;
   for (const stream of streams) stream.destroy();
   await waitUntil(() => counts.summary > before, `Home read the summary after the restart on ${version}`);
   // Let the host apply the summary it just read.
   await page.waitForTimeout(300);
+}
+
+// The update moved on: Home hears it on its open event stream.
+let phases = 0;
+async function updateIsComing(restartIsComing) {
+  Object.assign(runtime, { restartIsComing });
+  const before = counts.summary;
+  const payload = { schema: "elastos.home.events/v1", cursor: `phase-${phases += 1}`, keepalive: false,
+    retry_after_ms: 60_000, events: [{ scope: "home", kind: "home.summary.changed" }] };
+  for (const stream of streams) stream.write(`event: runtime-events\ndata: ${JSON.stringify(payload)}\n\n`);
+  await waitUntil(() => counts.summary > before, "Home read the summary after the update moved on");
+}
+
+async function assertRestartNotice(page, label) {
+  await page.waitForFunction((text) => {
+    const node = document.querySelector("#home-update-bar");
+    return node && !node.hidden && node.querySelector("p").textContent === text;
+  }, SOON_TEXT, { timeout: 10_000 });
+  assert.equal(await bar(page).isVisible(), true, `${label}: the notice shows`);
+  assert.deepEqual(await bar(page).getByRole("button").allTextContents(), [], `${label}: no button`);
+  const box = await bar(page).boundingBox();
+  const viewport = page.viewportSize();
+  assert.ok(box.x >= 0 && box.x + box.width <= viewport.width, `${label}: the notice fits ${JSON.stringify({ box, viewport })}`);
 }
 
 async function waitUntil(check, label, timeout = 15_000) {
@@ -298,6 +324,15 @@ try {
   await restart(page, null);
   await assertNoBar(page, "no bar while Home names no version");
 
+  stage = "an update on its way";
+  await updateIsComing(true);
+  await assertRestartNotice(page, "while an update is on its way");
+  if (screenshots) await page.screenshot({ path: join(screenshots, "restart-notice-desktop.png") });
+  await updateIsComing(false);
+  await page.waitForFunction(() => document.querySelector("#home-update-bar").hidden, null, { timeout: 10_000 });
+  await updateIsComing(true);
+  await assertRestartNotice(page, "another update on its way");
+
   stage = "restart on a new version";
   await restart(page, "0.8.1");
   await assertOneBar(page, "after the update");
@@ -331,11 +366,14 @@ try {
   await page.context().close();
 
   stage = "phone";
-  Object.assign(runtime, { version: "0.8.0", signedIn: true });
+  Object.assign(runtime, { version: "0.8.0", signedIn: true, restartIsComing: false });
   const phone = await openHome(browser, origin,
     { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
   await assertNoBar(phone, "no bar on the first phone load");
   await assertPublisherApprovals(phone);
+  await updateIsComing(true);
+  await assertRestartNotice(phone, "phone while an update is on its way");
+  if (screenshots) await phone.screenshot({ path: join(screenshots, "restart-notice-phone.png") });
   await restart(phone, "0.8.1");
   await assertOneBar(phone, "phone after the update");
   if (screenshots) await phone.screenshot({ path: join(screenshots, "reload-bar-phone.png") });
@@ -355,6 +393,8 @@ try {
         runtime_update: {
           configured: true, available: false, can_apply: false, current_version: done ? "0.8.1" : "0.8.0",
           start_needed: startNeeded,
+          // What Home found when it last looked, as the running Home says it (update_account_view).
+          message: done ? "Home is up to date." : "Checking for updates.",
           controller: { ...controller, phase: updatePhase, message: done ? "Home is up to date." : "Restarting." },
         },
       });
@@ -423,7 +463,7 @@ try {
   assert.equal(await system.locator('[data-field="community-status"]').filter({ hasText: "unavailable" }).count(), 0);
   assert.deepEqual(errors, []);
   assert.deepEqual(systemFixture.requestFailures, []);
-  console.log("PASS Home update reload: one Reload bar after a version change (not on first load, same version, under a sheet or signed out), Reload reloads Home; System reloaded by its update says to reload Home");
+  console.log("PASS Home update reload: a notice while an update is on its way, one Reload bar after a version change (not on first load, same version, under a sheet or signed out), Reload reloads Home; System reloaded by its update says to reload Home");
 } catch (error) {
   console.error(`Home update reload smoke failed at ${stage}`);
   console.error(JSON.stringify({ errors, failures: systemFixture?.requestFailures || [] }, null, 1));

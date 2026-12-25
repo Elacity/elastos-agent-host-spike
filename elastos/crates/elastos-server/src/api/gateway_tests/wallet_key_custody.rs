@@ -19,7 +19,31 @@ use sha3::{Digest, Keccak256};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
+use crate::home_key_custody::{HomeKekBackend, SecretKey32};
+
 struct FailingLock;
+
+/// Takes the lock and never answers.
+struct SilentLock;
+
+#[async_trait]
+impl Provider for SilentLock {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+    fn name(&self) -> &'static str {
+        "silent-lock"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        if request["op"] == "lock" {
+            std::future::pending::<()>().await;
+        }
+        Ok(json!({"status":"ok"}))
+    }
+}
 
 struct FailingUnlock;
 
@@ -374,6 +398,54 @@ async fn sign_out_of_the_last_human_locks_the_wallet() {
         .any(|row| row.event_type == "auth.session.signed_out" && row.session_id.is_some()));
     assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
     assert_signed_home_cycle(&root);
+}
+
+/// The clock was a day ahead at an earlier sign-in and is right again. That
+/// sign-in opens no page, so Sign Out of the present one locks Home.
+#[tokio::test]
+async fn sign_out_locks_home_after_a_sign_in_from_before_the_clock_was_put_right() {
+    use crate::auth::mutate_auth_state_for_test;
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let owner = super::passkey_authority(&root);
+    let present = crate::auth::load_auth_state(&root).unwrap().sessions[0].clone();
+    let earlier_ends = |seconds: u64| {
+        mutate_auth_state_for_test(&root, |state| {
+            state
+                .sessions
+                .retain(|session| session.grant.session_id != "auth:earlier");
+            let mut earlier = present.clone();
+            earlier.grant.session_id = "auth:earlier".into();
+            earlier.grant.grant_id = "grant:earlier".into();
+            earlier.grant.expires_at = crate::auth::now_ts() + seconds;
+            state.sessions.push(earlier);
+        })
+    };
+    let (app, _) = router(&root);
+    let send = |path: &'static str, body: String| {
+        let (app, token) = (app.clone(), owner.home_token.clone());
+        async move {
+            status_body(
+                app.oneshot(post_json(path, &body, Some(&token)))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        }
+    };
+    earlier_ends(36 * 60 * 60);
+    let (status, body) = send("/api/auth/home/unlock", phrase_body().to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send("/api/auth/sessions/sign-out", "{}".to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    // A sign-in on another device that the clock allows still keeps Home open.
+    let open = || crate::home_key_custody::active_session(&root, &root);
+    assert!(!open());
+    earlier_ends(crate::auth::AUTH_SESSION_TTL_SECS);
+    assert!(open());
+    earlier_ends(crate::auth::AUTH_SESSION_TTL_SECS + 3_600);
+    assert!(!open());
 }
 
 #[test]
@@ -1540,6 +1612,40 @@ async fn failed_lock_still_retires_after_the_last_human_signs_out() {
     .is_err());
 }
 
+/// The wallet takes its time over the lock. The keys close without it, and the
+/// person hears that Home goes on. The audit keeps both: closed, and not
+/// confirmed by the wallet.
+#[tokio::test]
+async fn a_sign_out_does_not_wait_for_a_wallet_that_hangs() {
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let owner = super::passkey_authority(&root);
+    let (app, registry) = router(&root);
+    register(&registry, Arc::new(SilentLock)).await;
+    let post = |uri: &'static str, body: String| {
+        let request = post_json(uri, &body, Some(&owner.home_token));
+        let app = app.clone();
+        async move { status_body(app.oneshot(request).await.unwrap()).await }
+    };
+    let (status, body) = post("/api/auth/home/unlock", phrase_body()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post("/api/auth/sessions/sign-out", "{}".into()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("may still be running"), "{body}");
+    assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&root));
+    let closed = crate::auth::load_auth_state(&root).unwrap().audit;
+    let closed = closed.last().unwrap();
+    assert_eq!(closed.event_type, "auth.home.locked");
+    assert_eq!(closed.result, "ok");
+    assert_eq!(closed.principal_id.as_ref(), Some(&owner.principal_id));
+    // The lock itself goes on and ends when the wallet has had its time.
+    let gate = crate::wallet_key_custody::operation(&root);
+    assert!(gate.try_lock().is_err(), "the lock was given up");
+    let bound = std::time::Duration::from_secs(60);
+    drop(tokio::time::timeout(bound, gate.lock()).await.unwrap());
+    assert_failed_lock(&root, "The wallet provider did not confirm the lock.");
+}
+
 #[tokio::test]
 async fn failed_lock_still_revokes_the_last_human_session() {
     let (_dir, root) = home();
@@ -2464,6 +2570,399 @@ impl Provider for SettlingWallet {
         }
         Ok(())
     }
+}
+
+/// The wallet lets go at the second try, and then an app hangs. Home says that
+/// something may still run from the moment it is locked until all has stopped.
+#[tokio::test]
+async fn a_lock_with_a_slow_wallet_says_so_until_the_apps_have_stopped() {
+    let (_dir, root) = home();
+    crate::HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+    let wallet = Arc::new(SettlingWallet {
+        home: root.clone(),
+        attempts: Default::default(),
+        succeeds_on: 2,
+        retried: Notify::new(),
+    });
+    let registry = Arc::new(ProviderRegistry::new());
+    register(&registry, wallet).await;
+    let done = StatusCode::NO_CONTENT;
+    let (go, held) = tokio::sync::watch::channel(false);
+    let calls = super::home_lock::managed_runtime_that_waits(&root, done, done, held).await;
+    let says_so = || {
+        let status = crate::api::home_lock_gateway::home_lock_status(&root).unwrap();
+        assert!(status.locked);
+        status.lock_unfinished.is_some()
+    };
+    let soon = || tokio::time::sleep(Duration::from_millis(10));
+    let lock = crate::wallet_key_custody::lock_if_idle(&root, Some(registry), None);
+    let look = async {
+        while crate::HomeKeyVault::is_unlocked(&root) {
+            soon().await;
+        }
+        assert!(says_so(), "the wallet has not let go");
+        while calls.lock.load(Ordering::SeqCst) == 0 {
+            soon().await;
+        }
+        assert!(says_so(), "the app hangs");
+        go.send_replace(true);
+    };
+    let both = async { tokio::join!(lock, look) };
+    let (locked, ()) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the lock goes on");
+    let unconfirmed = "The wallet provider did not confirm the lock.";
+    assert_eq!(locked.unwrap_err().to_string(), unconfirmed);
+    assert!(!says_so());
+}
+
+/// The same moment as in `a_sign_out_whose_lock_has_just_ended_says_nothing_of_a_running_app`,
+/// with a wallet that let go only at the second try.
+#[test]
+fn a_sign_out_says_nothing_of_a_slow_wallet_that_has_just_stopped() {
+    // The lock has the one worker. The sign-out's own step comes after it.
+    let runtime = super::home_lock::one_worker();
+    let _entered = runtime.enter();
+    let (_dir, root) = home();
+    crate::HomeKeyVault::unlock_with_kek(&root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+    let wallet = Arc::new(SettlingWallet {
+        home: root.clone(),
+        attempts: Default::default(),
+        succeeds_on: 2,
+        retried: Notify::new(),
+    });
+    runtime.block_on(async {
+        let registry = Arc::new(ProviderRegistry::new());
+        register(&registry, wallet).await;
+        let done = StatusCode::NO_CONTENT;
+        let (go, held) = tokio::sync::watch::channel(false);
+        let calls = super::home_lock::managed_runtime_that_waits(&root, done, done, held).await;
+        let sign_out = crate::wallet_key_custody::lock_for_sign_out(&root, Some(registry), None);
+        let look = async {
+            while calls.lock.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(crate::wallet_key_custody::lock_is_unfinished(&root));
+            // The sign-out waits this long, and it began earlier.
+            tokio::time::sleep(crate::wallet_key_custody::STOP_WAIT).await;
+            go.send_replace(true);
+        };
+        let both = async { tokio::join!(sign_out, look) };
+        let (may_run, ()) = tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("the sign-out is answered");
+        assert!(!may_run.unwrap());
+        assert!(!crate::wallet_key_custody::lock_is_unfinished(&root));
+        assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    });
+}
+
+/// A lock has ended and Home was opened again before the sign-out closes the
+/// keys. What was opened may run, so the end of the earlier lock says nothing.
+#[test]
+fn a_sign_out_after_a_new_unlock_says_what_may_run() {
+    let runtime = super::home_lock::one_worker();
+    let _entered = runtime.enter();
+    let (_dir, root) = home();
+    let gate = crate::wallet_key_custody::operation(&root);
+    runtime.block_on(async {
+        let other = gate.lock().await;
+        let sign_out = crate::wallet_key_custody::lock_for_sign_out(&root, None, None);
+        // It has the one worker before the sign-out has waited long enough.
+        let change = async {
+            let dir = root.clone();
+            tokio::task::spawn_blocking(move || {
+                let lock = crate::wallet_key_custody::lock_under_gate;
+                lock(&dir, &dir, None, None, "an earlier lock").unwrap();
+                let phrase = zeroize::Zeroizing::new(PHRASE.into());
+                crate::HomeKeyVault::unlock_with_kek(&dir, phrase).unwrap();
+            })
+            .await
+            .unwrap();
+        };
+        let (may_run, ()) = tokio::join!(sign_out, change);
+        assert!(may_run.unwrap());
+        assert!(!crate::HomeKeyVault::is_unlocked(&root));
+        assert!(crate::wallet_key_custody::lock_is_unfinished(&root));
+        drop(other);
+        let settled = tokio::time::timeout(Duration::from_secs(30), gate.lock()).await;
+        drop(settled.expect("the lock ends"));
+        assert!(!crate::wallet_key_custody::lock_is_unfinished(&root));
+    });
+}
+
+/// When the apps of a sign-out's lock answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Apps {
+    AtOnce,
+    AfterTheAnswer,
+    /// The sign-out has stopped waiting, and its own step comes after the end.
+    BeforeItsStep,
+    /// The step has begun and waits for its turn at the keys.
+    AtItsStep,
+}
+
+/// Who else changes something while a sign-out waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    Nobody,
+    /// Home locks and opens before the sign-out has its turn.
+    LockAndUnlock,
+    /// An unlock ends after the sign-out has closed the keys.
+    Unlock,
+    /// Home opens again between the end of the lock and the step.
+    UnlockAfterTheEnd,
+    /// Home opens again between the look of the step and its closing.
+    UnlockAtItsStep,
+    /// The watcher finishes an earlier lock.
+    Retry,
+    /// An owner signs in while the lock goes on.
+    SignIn,
+    /// An owner signs in before the sign-out has its turn. Home stays open.
+    SignInFirst,
+    /// Home has no passphrase yet, so nothing is locked and its wallet stays.
+    NoPassphrase,
+}
+
+struct Order {
+    /// The question at which the wallet lets go. Without one there is no wallet.
+    wallet: usize,
+    refused: bool,
+    apps: Apps,
+    other: Other,
+    /// The answer of the sign-out: something may still run.
+    says: bool,
+    /// The lock has ended and something is left for the watcher.
+    left: bool,
+}
+
+/// Every order in which the stop, the wait of a sign-out, a further try, the
+/// step of the sign-out and the end of its lock can meet. In each the answer is
+/// what the lock status says, and that sentence comes once and goes once.
+#[test]
+fn every_order_of_a_sign_out_and_its_lock_says_what_may_run() {
+    use {Apps::*, Other::*};
+    let orders = [
+        // (wallet, refused, apps, other, says, left)
+        (0, false, AtOnce, Nobody, false, false),
+        (0, true, AtOnce, Nobody, true, true),
+        (0, false, AfterTheAnswer, Nobody, true, false),
+        (0, true, AfterTheAnswer, Nobody, true, true),
+        (0, false, BeforeItsStep, Nobody, false, false),
+        (0, true, BeforeItsStep, Nobody, true, true),
+        (2, false, AfterTheAnswer, Nobody, true, false),
+        (2, false, BeforeItsStep, Nobody, false, false),
+        (2, true, BeforeItsStep, Nobody, true, true),
+        // The wallet lets go just when the sign-out stops waiting.
+        (3, false, AfterTheAnswer, Nobody, true, false),
+        (4, false, AtOnce, Nobody, true, true),
+        (4, false, AfterTheAnswer, Nobody, true, true),
+        (0, false, AtOnce, LockAndUnlock, true, false),
+        (0, false, AfterTheAnswer, Unlock, true, false),
+        (0, false, BeforeItsStep, UnlockAfterTheEnd, false, false),
+        (0, false, AtItsStep, UnlockAtItsStep, false, false),
+        (4, false, AfterTheAnswer, Retry, true, false),
+        (0, false, AfterTheAnswer, SignIn, true, false),
+        (0, false, AtOnce, SignInFirst, false, false),
+        (1, false, AtOnce, NoPassphrase, false, false),
+    ];
+    let ready = orders.map(|(wallet, refused, apps, other, says, left)| {
+        let one = apps == BeforeItsStep || other == LockAndUnlock;
+        let runtime = if one {
+            super::home_lock::one_worker()
+        } else {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_all().build().unwrap()
+        };
+        let entered = runtime.enter();
+        let home = home();
+        if other != NoPassphrase {
+            open_with_phrase(&home.1);
+        }
+        drop(entered);
+        let order = Order {
+            wallet,
+            refused,
+            apps,
+            other,
+            says,
+            left,
+        };
+        (runtime, home, order)
+    });
+    // Side by side, because each waits for some seconds.
+    let failed = std::thread::scope(|scope| {
+        let runs = ready.map(|(runtime, home, order)| {
+            scope.spawn(move || {
+                let _entered = runtime.enter();
+                // The folder goes only when the order has ended.
+                let (_dir, root) = home;
+                let walk = walk(&root, &order);
+                let bound = tokio::time::timeout(Duration::from_secs(30), walk);
+                runtime.block_on(bound).expect("the order ends");
+            })
+        });
+        let ended = runs.map(|run| run.join().is_err());
+        let rows = ended.into_iter().enumerate();
+        rows.filter_map(|(row, failed)| failed.then_some(row))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(failed, [0usize; 0], "these orders say something else");
+}
+
+fn open_with_phrase(root: &Path) {
+    crate::HomeKeyVault::unlock_with_kek(root, zeroize::Zeroizing::new(PHRASE.into())).unwrap();
+}
+
+/// An unlock that has its turn at the keys and opens Home when the lock ends.
+struct WhenTheLockEnds(Arc<tokio::sync::Mutex<()>>);
+
+impl HomeKekBackend for WhenTheLockEnds {
+    fn derive_passphrase_kek(self, salt: &[u8; 16]) -> anyhow::Result<SecretKey32> {
+        drop(self.0.blocking_lock());
+        zeroize::Zeroizing::new(PHRASE.to_owned()).derive_passphrase_kek(salt)
+    }
+}
+
+async fn walk(root: &Path, order: &Order) {
+    use crate::wallet_key_custody as custody;
+    let soon = || tokio::time::sleep(Duration::from_millis(2));
+    let says = || crate::api::home_lock_gateway::unfinished_lock(root).is_some();
+    let registry = Arc::new(ProviderRegistry::new());
+    if order.wallet > 0 {
+        let wallet = SettlingWallet {
+            home: root.to_owned(),
+            attempts: Default::default(),
+            succeeds_on: order.wallet,
+            retried: Notify::new(),
+        };
+        register(&registry, Arc::new(wallet)).await;
+    }
+    let done = StatusCode::NO_CONTENT;
+    let lock = if order.refused {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        done
+    };
+    let at_once = order.apps == Apps::AtOnce;
+    let (go, held) = tokio::sync::watch::channel(at_once || order.other == Other::Retry);
+    let calls = super::home_lock::managed_runtime_that_waits(root, done, lock, held).await;
+    let gate = custody::operation(root);
+    if order.other == Other::Retry {
+        let earlier = custody::lock_if_idle(root, Some(registry.clone()), None);
+        earlier.await.unwrap_err();
+        assert!(says(), "the wallet has not let go");
+        calls.lock.store(0, Ordering::SeqCst);
+        go.send_replace(false);
+    }
+    let waits = matches!(
+        order.other,
+        Other::LockAndUnlock | Other::Unlock | Other::SignInFirst | Other::NoPassphrase
+    );
+    let turn = waits.then(|| gate.clone().try_lock_owned().unwrap());
+
+    let retry = async {
+        if order.other == Other::Retry {
+            custody::finish_lock_again(root, Some(&registry)).await;
+        }
+    };
+    let sign_out = async {
+        let answer = custody::lock_for_sign_out(root, Some(registry.clone()), None);
+        assert_eq!(answer.await.unwrap(), order.says, "the answer");
+        assert_eq!(says(), order.says, "the lock status");
+        if order.other == Other::Unlock {
+            custody::unfinished_lock_is_over(root);
+            assert!(says(), "the lock still waits for its turn");
+        }
+        go.send_replace(true);
+        drop(turn);
+    };
+    let others = async {
+        let dir = root.to_owned();
+        let asked = || async {
+            while calls.lock.load(Ordering::SeqCst) == 0 {
+                soon().await;
+            }
+        };
+        let opened = match order.other {
+            Other::LockAndUnlock => Some(tokio::task::spawn_blocking(move || {
+                custody::lock_under_gate(&dir, &dir, None, None, "an earlier lock").unwrap();
+                open_with_phrase(&dir);
+            })),
+            Other::UnlockAfterTheEnd => {
+                asked().await;
+                let gate = gate.clone();
+                Some(tokio::task::spawn_blocking(move || {
+                    let _turn = gate.blocking_lock();
+                    open_with_phrase(&dir);
+                }))
+            }
+            Other::UnlockAtItsStep => {
+                asked().await;
+                let ends = WhenTheLockEnds(gate.clone());
+                Some(tokio::task::spawn_blocking(move || {
+                    crate::HomeKeyVault::unlock_with_kek(&dir, ends).unwrap();
+                }))
+            }
+            Other::SignIn => {
+                asked().await;
+                super::passkey_authority(root);
+                None
+            }
+            Other::SignInFirst => {
+                super::passkey_authority(root);
+                None
+            }
+            _ => None,
+        };
+        if matches!(order.apps, Apps::BeforeItsStep | Apps::AtItsStep) {
+            asked().await;
+            // The sign-out waits this long, and it began earlier.
+            tokio::time::sleep(custody::STOP_WAIT).await;
+            go.send_replace(true);
+        }
+        if let Some(opened) = opened {
+            opened.await.unwrap();
+        }
+    };
+    let story = async {
+        tokio::join!(retry, sign_out, others);
+        drop(gate.lock().await);
+        let open = matches!(
+            order.other,
+            Other::UnlockAfterTheEnd | Other::UnlockAtItsStep | Other::SignInFirst
+        );
+        assert_eq!(crate::HomeKeyVault::is_unlocked(root), open);
+        if order.other == Other::NoPassphrase {
+            let stays = registry.sub_provider_schemes().await;
+            assert_eq!(stays, ["wallet"], "the wallet of this Home goes on");
+        }
+        assert_eq!(says(), order.left, "the lock has ended");
+        if order.left {
+            if order.refused {
+                std::fs::remove_file(crate::runtime_control::home_runtime_coord_path(root))
+                    .unwrap();
+            }
+            custody::finish_lock_again(root, Some(&registry)).await;
+            assert!(!says(), "everything has stopped");
+        }
+    };
+    let mut seen = vec![says()];
+    let look = async {
+        loop {
+            soon().await;
+            let now = says();
+            if now != seen[seen.len() - 1] {
+                seen.push(now);
+            }
+        }
+    };
+    tokio::select! {
+        () = story => {}
+        () = look => {}
+    }
+    let came = seen.iter().filter(|says| **says).count();
+    assert!(came <= 1, "the sentence went and came again: {seen:?}");
 }
 
 async fn check_idle_shutdown(succeeds_on: usize, expected: usize) {

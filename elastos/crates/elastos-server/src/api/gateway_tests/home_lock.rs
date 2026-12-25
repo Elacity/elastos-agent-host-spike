@@ -143,7 +143,7 @@ async fn home_unlock_allows_four_failures_then_refuses() {
         // Page and terminal show this sentence, so it names the way back.
         assert_eq!(
             text,
-            "Home unlock failed. If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit."
+            "Home unlock failed. If the passphrase is lost, Home cannot reset it. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit."
         );
         assert!(crate::api::home_lock_gateway::is_displayable_home_lock_error(&text));
     }
@@ -519,6 +519,31 @@ async fn guest_cannot_keep_home_open_after_last_owner_signs_out() {
         StatusCode::OK
     );
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+/// The page of a locked Home asks an owner for the passphrase, and tells a
+/// guest whom to ask. It learns from the renewal which of the two is there.
+#[tokio::test]
+async fn a_locked_home_tells_its_page_who_is_signed_in() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let guest = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "guest-on-a-locked-home",
+    );
+    crate::HomeKeyVault::lock(dir);
+    for (person, role) in [(&owner, "admin"), (&guest, "guest")] {
+        let token = Some(person.home_token.as_str());
+        let (status, text) = send(dir, "POST", "/api/auth/sessions/refresh", token, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(session["role"], role);
+    }
 }
 
 #[tokio::test]
@@ -970,7 +995,7 @@ async fn the_owner_reads_which_key_file_is_missing() {
     assert!(!enc.exists() && plain.exists());
 }
 
-fn one_worker() -> tokio::runtime::Runtime {
+pub(super) fn one_worker() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -1592,6 +1617,17 @@ pub(super) async fn managed_runtime(
     unlock: impl Into<Option<StatusCode>>,
     lock: StatusCode,
 ) -> std::sync::Arc<ManagedCalls> {
+    let (_go, now) = tokio::sync::watch::channel(true);
+    managed_runtime_that_waits(dir, unlock, lock, now).await
+}
+
+/// The same, and it answers the lock only once `go` says so.
+pub(super) async fn managed_runtime_that_waits(
+    dir: &Path,
+    unlock: impl Into<Option<StatusCode>>,
+    lock: StatusCode,
+    go: tokio::sync::watch::Receiver<bool>,
+) -> std::sync::Arc<ManagedCalls> {
     use axum::routing::{get, post};
     use std::sync::atomic::Ordering::SeqCst;
     let unlock = unlock.into();
@@ -1614,6 +1650,8 @@ pub(super) async fn managed_runtime(
             "/api/capsules/lock-home",
             post(move || async move {
                 closed.lock.fetch_add(1, SeqCst);
+                let mut go = go;
+                go.wait_for(|go| *go).await.expect("the test ended");
                 lock
             }),
         );
@@ -1683,6 +1721,214 @@ async fn lock_and_unlock_reach_the_apps_process_once_each() {
     assert_eq!(calls.lock.load(SeqCst), 1);
 }
 
+/// What everybody reads from Home about a lock that has not ended yet.
+async fn lock_goes_on(dir: &Path) -> Option<String> {
+    let (status, text) = send(dir, "GET", "/api/auth/home/lock-status", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(status["locked"], true, "{text}");
+    status["lock_unfinished"].as_str().map(str::to_owned)
+}
+
+/// The owner locks Home by hand and an app hangs. Another window, or the same
+/// one after a reload, reads that before the lock has its answer.
+#[tokio::test]
+async fn a_lock_by_hand_says_meanwhile_that_an_app_may_still_run() {
+    let bound = std::time::Duration::from_secs(30);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let done = StatusCode::NO_CONTENT;
+    let (go, held) = tokio::sync::watch::channel(false);
+    let _calls = managed_runtime_that_waits(dir, done, done, held).await;
+    let token = Some(owner.home_token.as_str());
+    let lock = send(dir, "POST", "/api/auth/home/lock", token, None);
+    let look = async {
+        while !crate::wallet_key_custody::lock_is_unfinished(dir) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let sentence = lock_goes_on(dir).await.unwrap();
+        assert!(sentence.contains("may still be running"), "{sentence}");
+        go.send_replace(true);
+    };
+    let both = async { tokio::join!(lock, look) };
+    let ((status, text), ()) = tokio::time::timeout(bound, both)
+        .await
+        .expect("nobody could read that the lock goes on");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(lock_goes_on(dir).await, None);
+}
+
+const SIGN_OUT: &str = "/api/auth/sessions/sign-out";
+
+fn session_lives(dir: &Path, person: &super::TestPasskeyAuthority) -> bool {
+    let now = crate::auth::now_ts();
+    crate::auth::load_active_session_grant(dir, &person.session_id, now).is_ok()
+}
+
+/// The process of the apps does not answer. The sign-in has ended and the keys
+/// are closed, so the person hears that at once. The lock goes on without them.
+#[tokio::test]
+async fn a_sign_out_does_not_wait_for_an_app_that_hangs() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bound = std::time::Duration::from_secs(30);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let done = StatusCode::NO_CONTENT;
+    let (go, held) = tokio::sync::watch::channel(false);
+    let calls = managed_runtime_that_waits(dir, done, done, held).await;
+    let answer = send(dir, "POST", SIGN_OUT, Some(&owner.home_token), None);
+    let (status, text) = tokio::time::timeout(bound, answer)
+        .await
+        .expect("the sign-out waited for the app");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let sentence = answer["lock_unfinished"].as_str().unwrap();
+    assert!(sentence.contains("may still be running"), "{sentence}");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert!(!session_lives(dir, &owner));
+    // Whoever signs in or reloads now reads the same sentence.
+    assert_eq!(lock_goes_on(dir).await.as_deref(), Some(sentence));
+    // The next change of the keys waits until the lock has ended.
+    let gate = crate::wallet_key_custody::operation(dir);
+    assert!(gate.try_lock().is_err(), "the lock was given up");
+    go.send_replace(true);
+    drop(tokio::time::timeout(bound, gate.lock()).await.unwrap());
+    assert_eq!(calls.lock.load(SeqCst), 1);
+    assert!(!crate::wallet_key_custody::lock_is_unfinished(dir));
+    assert_eq!(lock_goes_on(dir).await, None);
+}
+
+/// The app stops just after the sign-out has stopped waiting for it. The one
+/// worker finishes the lock first and looks after the sign-out then, so nothing
+/// runs any more, and neither the answer nor Home says that something may.
+#[test]
+fn a_sign_out_whose_lock_has_just_ended_says_nothing_of_a_running_app() {
+    let runtime = one_worker();
+    let _entered = runtime.enter();
+    let bound = std::time::Duration::from_secs(30);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let done = StatusCode::NO_CONTENT;
+    runtime.block_on(async {
+        let (go, held) = tokio::sync::watch::channel(false);
+        let calls = managed_runtime_that_waits(dir, done, done, held).await;
+        let answer = send(dir, "POST", SIGN_OUT, Some(&owner.home_token), None);
+        let look = async {
+            // The lock notes this after it has waited as long as the sign-out,
+            // and it began later. So the sign-out waits no more.
+            while !crate::wallet_key_custody::lock_is_unfinished(dir) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            go.send_replace(true);
+        };
+        let both = async { tokio::join!(answer, look) };
+        let ((status, text), ()) = tokio::time::timeout(bound, both).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(calls.lock.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        assert_eq!(lock_goes_on(dir).await, None);
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["lock_unfinished"].as_str(), None, "{text}");
+    });
+}
+
+/// Another change of the keys is under way, so the lock has not begun. The
+/// sign-out closes the keys, and Home says what may still run from then on.
+#[tokio::test]
+async fn a_sign_out_that_waits_for_its_turn_leaves_the_same_sentence() {
+    let bound = std::time::Duration::from_secs(30);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let gate = crate::wallet_key_custody::operation(dir);
+    let other = gate.lock().await;
+    let (status, text) = send(dir, "POST", SIGN_OUT, Some(&owner.home_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let sentence = answer["lock_unfinished"].as_str().unwrap();
+    assert_eq!(lock_goes_on(dir).await.as_deref(), Some(sentence));
+    drop(other);
+    drop(tokio::time::timeout(bound, gate.lock()).await.unwrap());
+    assert_eq!(lock_goes_on(dir).await, None);
+}
+
+/// Home could not confirm that all apps stopped. The person is signed out all
+/// the same, and reads that Home goes on with it.
+#[tokio::test]
+async fn a_sign_out_succeeds_while_home_still_stops_an_app() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), b"{}").unwrap();
+    let (status, text) = send(dir, "POST", SIGN_OUT, Some(&owner.home_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("Home keeps trying to stop it."), "{text}");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert!(!session_lives(dir, &owner));
+    assert!(crate::wallet_key_custody::lock_is_unfinished(dir));
+}
+
+/// Nothing can be saved, so the sign-in goes on. The browser keeps it, and the
+/// next try ends it. One that has ended leaves the browser, also when a later
+/// step of the save failed.
+#[tokio::test]
+async fn a_sign_in_that_did_not_end_stays_in_the_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    let other = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "owner-with-a-late-failure",
+    );
+    let sign_out = |token: String| async move {
+        let request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri(SIGN_OUT)
+            .header("x-elastos-home-token", token)
+            .body(Body::empty())
+            .unwrap();
+        let answer = gateway_router(test_state(dir)).oneshot(request).await;
+        let answer = answer.unwrap();
+        let mut cookies = answer.headers().get_all("set-cookie").iter();
+        let cleared = cookies.any(|cookie| cookie.to_str().unwrap().contains("Max-Age=0"));
+        (answer.status(), cleared)
+    };
+    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+    let full = crate::auth::RecoveryReassignmentTestFault::AuthStateSave;
+    crate::auth::inject_recovery_reassignment_test_fault(dir, full);
+    assert_eq!(sign_out(owner.home_token.clone()).await, (failed, false));
+    assert!(session_lives(dir, &owner));
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    let done = (StatusCode::OK, true);
+    assert_eq!(sign_out(owner.home_token.clone()).await, done);
+    assert!(!session_lives(dir, &owner));
+    // This one fails after the new state has replaced the old one.
+    let late: crate::auth_state_files::AuthStateWriteHook =
+        Box::new(|_| anyhow::bail!("the folder was not saved"));
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    let state = crate::auth::auth_state_path(dir).unwrap();
+    hooks.lock().unwrap().insert(state, late);
+    assert_eq!(sign_out(other.home_token.clone()).await, (failed, true));
+    assert!(!session_lives(dir, &other));
+}
+
 #[tokio::test]
 async fn a_saved_recovery_kit_lets_an_updated_home_set_its_passphrase() {
     const SET: &str = "/api/auth/home/wrap-keys";
@@ -1704,7 +1950,7 @@ async fn a_saved_recovery_kit_lets_an_updated_home_set_its_passphrase() {
     // The Home works without a passphrase, so the owner can save a kit first.
     let app = gateway_router(wallet_test_state(dir).await);
     let export =
-        super::recovery::export_full_recovery_bundle_response(&app, dir, &owner, &principal).await;
+        super::recovery::save_full_recovery_bundle_response(&app, dir, &owner, &principal).await;
     assert_eq!(export.status(), StatusCode::OK);
     // Home made a kit. It cannot know whether the file was saved, so it asks.
     let (status, text) = send(dir, "POST", SET, token, Some(GOOD)).await;
@@ -1825,6 +2071,8 @@ async fn a_locked_home_gives_an_attached_program_no_grant_and_no_file() {
     assert_eq!(list, StatusCode::OK);
     let taken_back = ask("DELETE", "/api/capability/request", json!(null)).await;
     assert_eq!(taken_back, StatusCode::NO_CONTENT);
+    let taken_back = ask("DELETE", "/api/capability/request/none", json!(null)).await;
+    assert_eq!(taken_back, StatusCode::NOT_FOUND);
 }
 
 /// What a person had open is kept in memory for its page. A lock empties that,

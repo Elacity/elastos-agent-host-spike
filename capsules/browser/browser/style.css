@@ -340,6 +340,42 @@ select {
   overflow: hidden;
 }
 
+/* Names the key that leaves the page, for a while, when the page takes the keyboard. */
+.browser-keyboard-hint {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 1;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-strong);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 12px;
+  transform: translateX(-50%);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.browser-render-panel:focus-within .browser-keyboard-hint {
+  animation: browser-keyboard-hint 8s;
+}
+
+:root[data-el-form-factor="phone"] .browser-keyboard-hint {
+  display: none;
+}
+
+@keyframes browser-keyboard-hint {
+  from,
+  to {
+    visibility: visible;
+  }
+}
+
 .browser-remote-display {
   display: block;
   width: 100%;
@@ -537,7 +573,9 @@ body[data-loading="true"] .browser-address {
   font-size: 13px;
 }
 
-/* The first-open decision belongs to the page, separate from Settings. */
+/* The first-open decision and a website's question belong to the page,
+   separate from Settings. */
+#browser-page-question,
 #browser-internet-request {
   z-index: 10;
   top: 24px;
@@ -548,7 +586,29 @@ body[data-loading="true"] .browser-address {
   max-height: calc(100% - 96px);
   overflow: auto;
 }
+#browser-page-question h2,
 #browser-internet-request h2 { margin-top: 0; }
+#browser-page-question .browser-settings-action,
 #browser-internet-request .browser-settings-action { min-height: 44px; }
+#browser-page-question h2 { font-size: 15px; }
+#browser-page-question h2,
+#browser-page-question p { overflow-wrap: anywhere; }
+#browser-page-question p { white-space: pre-wrap; }
+.browser-page-question-field {
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--el-inset);
+  color: var(--ink);
+  padding: 0 12px;
+  font-size: 16px;
+}
 
 .browser-status[hidden] { display: none; }
+
+/* Home's question lies over this page and says it all (browser.js). */
+body[data-asked-here="true"] #browser-internet-request {
+  visibility: hidden;
+}

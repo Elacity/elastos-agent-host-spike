@@ -527,7 +527,8 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "elastos-block-graph-provider-test-{name}-{}",
+            "elastos-block-graph-provider-test-{name}-{}-{}",
+            std::process::id(),
             now_unix_secs()
         ));
         let _ = fs::remove_dir_all(&dir);

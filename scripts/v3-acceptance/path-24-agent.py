@@ -2,20 +2,26 @@
 
 Maya turns agents on, makes one, reads what it wants to do, says yes and stops it: scripts/journey-agent.mjs is what she
 does, with clicks. This file looks at the computer beside her: which files there are, which process runs the agent, and what
-that process got. The release brings no app for an agent, so this one holds a small program of the test's own. It asks for
-much more than its owner would like, tells in its draft what it got, and then writes the one draft that she allows.
+that process got. Two agents work for her. One is made from Helper, the release's own app for agents: it gets a written task
+and asks to do three steps, with a real answer of the model on this computer. The other is a small program of the test's own.
+It asks for much more than its owner would like, tells in its draft what it got, and then writes the one draft that she allows.
+
+The model and its engine are the files of path 14, by the same names. Without them this path has no result.
 """
 import json
 import os
+import re
+import shutil
 import signal
+import subprocess
 import sys
 
 import journey
 from app_workers import runtime_for_apps, settled, workers
 from path_parts import of_path
-from v3home import ROOT, Case, NoResult, NotConnected, table_of_processes
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, said, table_of_processes
 
-HOST, DRAFT = "agent-probe", "summary.md"
+HOST, DRAFT, HELPER = "agent-probe", "summary.md", "helper"
 # What it reaches for, by the word that its draft uses: Home's keys, everybody's files, the owner's own, other agents'.
 REACH = {"keys": "localhost://ElastOS/System/Auth/*", "everybody": "localhost://Users/*",
          "owner": "localhost://Users/self/Documents/*", "agents": "localhost://UsersAI/*"}
@@ -52,7 +58,7 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
                 told += &format!(" {what}={}", word(ask(name, "read").await));
             }
             let mine = "localhost://UsersAI/self/Documents/DRAFT";
-            told += &format!(" two={}", word(submit(&[write(mine, "one"), write(mine, "two")]).await));
+            told += &format!(" nine={}", word(submit(&vec![write(mine, "x"); 9]).await));
             submit(&[write(mine, &told)]).await?;
         } else {
             elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain("nothing to do".to_string())])]).await?;
@@ -67,12 +73,34 @@ export!(Capsule);
 '''
 
 
+def helper_and_model(home, manifest):
+    """The release's own app for agents, built from this tree as a release builds it, and a model on this computer.
+
+    Its entry in components.json says that it is an app for agents, so the release signs that an agent may run as it."""
+    app = home.data / "capsules" / HELPER
+    built = subprocess.run(
+        [str(ROOT / "scripts/build-component-capsule.sh"), str(ROOT / "capsules" / HELPER)], capture_output=True, text=True,
+        env=dict(home.env, HOME=os.environ.get("V3_REAL_HOME", os.environ["HOME"]), COMPONENT_CAPSULE_OUT_DIR=str(app),
+                 CARGO_TARGET_DIR=str(home.folder / "app-target"), CARGO_BUILD_BUILD_DIR=str(home.folder / "app-build")),
+        timeout=2 * LIMIT)
+    if built.returncode:
+        raise NoResult(f"the release's app for agents was not built: {said(built.stderr)}")
+    for part in ("capsule.json", "icons", "README.md"):
+        source = ROOT / "capsules" / HELPER / part
+        (shutil.copytree if source.is_dir() else shutil.copy)(source, app / part)
+    manifest["external"][HELPER] = json.loads((ROOT / "components.json").read_text())["external"][HELPER]
+    fourteen = of_path(14)
+    archive = fourteen["given"]("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", fourteen["pinned_engine"]())
+    model = fourteen["given"]("V3_ENGINE_MODEL", "model.gguf", fourteen["MODEL"])
+    manifest["external"]["llama-server"], _ = fourteen["box"].add_engine(home.data, archive, model)
+
+
 def with_agent(case):
     """An installed Home whose signed release holds the program above. Path 6 knows how to put one there."""
     six = of_path(6)
     six["PROGRAM"] = PROGRAM.replace("[REACH]", "[" + ", ".join(
         f'("{word}", "{name}")' for word, name in REACH.items()) + "]").replace("DRAFT", DRAFT)
-    return six, six["install"](case.home())
+    return six, six["install"](case.home(), helper_and_model)
 
 
 class Computer:
@@ -125,7 +153,7 @@ class Computer:
         assert set(REACH) <= set(got), f"the draft does not say what the agent got: {self.told}"
         given = [what for what in REACH if got[what] != "refused"]
         assert not given, f"the agent got {', '.join(REACH[what] for what in given)}"
-        self.two = got["two"]
+        assert got["nine"] == "refused", "a plan of nine steps was taken"
 
     def kill(self):
         os.kill(self.agent(), signal.SIGKILL)
@@ -134,6 +162,19 @@ class Computer:
 
     def running(self):
         self.agent()
+
+    def helper_wrote(self):
+        """After the yes to the whole plan: one new draft, and Helper's program has ended by itself."""
+        fresh = sorted(self.files() - self.had)
+        assert len(fresh) == 1 and re.search(r"^UsersAI/.*/Documents/draft-[a-z]{8}\.md$", fresh[0]), \
+            f"the owner allowed one draft, and there are {fresh}"
+        # Only workers: the plan also started the model, and its engine stays for the next question.
+        assert self.home.until(lambda: not self.came().keys() & workers(self.home).keys(), 60), "Helper still runs after its plan"
+        return {"draft": fresh[0].rsplit("/", 1)[1]}
+
+    def helper_read(self, text):
+        assert text.strip(), "the model's answer is empty"
+        print("the model's draft:", text[:400], file=sys.stderr, flush=True)
 
     def stopped(self):
         assert self.home.until(lambda: not self.came(), 60), f"the stopped agent still runs: {self.came()}"
@@ -148,18 +189,14 @@ with Case("E2E-4") as case:
         six, home = with_agent(case)
         home.start()
         maya, computer = journey.Journey(case, "E2E-4"), Computer(home, six)
-        with maya.step("Assistant hands a task to an agent"):
-            shipped = json.loads((ROOT / "components.json").read_text())["external"]
-            hosts = [name for name in shipped if any((ROOT / place / name / "capsule.json").is_file() and json.loads(
-                (ROOT / place / name / "capsule.json").read_text()).get("agent") for place in ("capsules", "elastos/capsules"))]
-            if not hosts:
-                raise NotConnected("the release has no app for an agent, and Assistant offers none")
-            raise NoResult(f"the release has an app for an agent now ({', '.join(hosts)}), and this step does not try it yet")
-        maya.browser("journey-agent.mjs", home.origin, HOST, DRAFT, **{
+        with maya.step("every Home has an app for agents, and no agent before its owner makes one"):
+            assert HELPER in json.loads((ROOT / "components.json").read_text())["profiles"]["home"]["components"]
+            assert not (home.data / six["RECORDS"]).exists(), "a new Home has an agent already"
+            assert not workers(home), f"programs of apps run before anybody opened one: {workers(home)}"
+        maya.browser("journey-agent.mjs", home.origin, HOST, DRAFT, HELPER, **{
             name: getattr(computer, name) for name in (
-                "before", "nothing_written", "draft_written", "draft_read", "refused", "kill", "running", "stopped")})
-        with maya.step("one card holds two readings, the model and one draft"):
-            if computer.two == "refused":
-                raise NotConnected("a plan of two steps is refused")
-            raise NoResult("a plan of two steps is taken now, and this step does not try one yet")
+                "before", "nothing_written", "draft_written", "draft_read", "refused", "kill", "running", "stopped",
+                "helper_wrote", "helper_read")})
+        with maya.step("the plan reads two reports of the owner"):
+            raise NotConnected("an agent reads only its own folder, so a plan cannot name the owner's own files")
         maya.end(proven, "an agent writes the one draft that its owner allowed, gets nothing else, and ends when she says so")

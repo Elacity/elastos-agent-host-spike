@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js";
 
@@ -72,7 +73,7 @@ test("Home shows literal app name, fingerprint and full DID; approval waits for 
   assert.equal(name.children[0].attributes.get("dir"), "auto");
   assert.equal(name.children[0].style.unicodeBidi, "isolate");
   assert.equal(h.windowListeners.length, 1, "publisher keys bind once on the window");
-  assert.equal(fingerprint.textContent, `Fingerprint: ${row.fingerprint}`);
+  assert.equal(fingerprint.textContent, `Publisher key: ${row.fingerprint}`);
   assert.equal(did.textContent, row.did);
   let resolve;
   h.proof(() => new Promise((done) => { resolve = done; }));
@@ -115,12 +116,20 @@ test("Home sends JSON to the publisher route", async () => {
   assert.deepEqual(calls, [["/api/home/publisher-trust/approve", { method: "POST", body: '{"request_id":"r"}' }]]);
 });
 
-test("an expired request gives the person a terminal recovery step", async () => {
+test("an expired request gives the person a next step that also fits Marketplace", async () => {
   const h = harness(); h.prompt.start(); await settle();
   h.error("publisher request is not waiting");
   h.buttons()[0].click(); await settle();
-  assert.equal(h.nodes.status.textContent, "This publisher request ended. Start it again in your terminal.");
+  assert.equal(h.nodes.status.textContent, "This request ended. Start the installation again.");
   h.prompt.stop();
+});
+
+test("the card names the key as Marketplace does and needs no terminal", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const [, instructions] = read("./index.html").match(/<p id="home-publisher-trust-instructions">([^<]*)<\/p>/);
+  assert.match(instructions, /Compare the publisher key with the one the publisher gave you\. Cancel installs nothing\./);
+  assert.doesNotMatch(instructions, /terminal|fingerprint/i);
+  assert.match(read("../../marketplace/browser/marketplace.js"), /`Publisher key \$\{app\.fingerprint\}`/);
 });
 
 test("saved approvals stay quiet on load and can be reopened after Close for Undo", async () => {
@@ -139,6 +148,27 @@ test("saved approvals stay quiet on load and can be reopened after Close for Und
   assert.match(h.nodes.status.textContent, /removed/);
   h.prompt.stop();
 });
+test("undoing an approval first names the installed apps that stop, and keeps it until the second press", async () => {
+  const h = harness(); h.data({ requests: [], trusted_publishers: [{ ...row, app_name: undefined, apps: ["notes", "chess\u202e"] }] });
+  h.prompt.start(); await settle(); h.nodes.manage.click(); await settle();
+  const words = () => h.nodes.rows.querySelectorAll("p").map((line) => line.textContent);
+  const revoked = () => h.calls.filter(([action]) => action === "revoke");
+  assert.ok(words().includes("Installed: notes, chess\ufffd"), words().join("|"));
+  h.buttons()[0].click(); await settle();
+  assert.deepEqual(revoked(), [], "one press undid the approval");
+  assert.ok(words().includes("These apps stop and do not open until you approve this publisher again: notes, chess\ufffd. Their saved data stays."), words().join("|"));
+  assert.deepEqual(h.buttons().map((button) => button.textContent), ["Keep approval", "Undo and stop the apps"]);
+  assert.equal(h.document.activeElement, h.buttons()[0], "a second key press keeps the approval");
+  // Home's own look at the list leaves the open question alone.
+  await h.schedules[0](); assert.equal(h.buttons().length, 2);
+  h.buttons()[0].click(); await settle();
+  assert.deepEqual(h.buttons().map((button) => button.textContent), ["Undo approval"]);
+  assert.deepEqual(revoked(), []);
+  h.buttons()[0].click(); await settle(); h.buttons()[1].click(); await settle();
+  assert.deepEqual(revoked(), [["revoke", { did: row.did }]]);
+  assert.match(h.nodes.status.textContent, /removed/);
+  h.prompt.stop();
+});
 test("cancel after a dismissed empty state removes every stale action", async () => {
   const h = harness(); h.prompt.start(); await settle();
   h.buttons()[1].click(); await settle(); h.nodes.dismiss.click();
@@ -146,6 +176,28 @@ test("cancel after a dismissed empty state removes every stale action", async ()
   h.buttons()[1].click(); await settle();
   assert.equal(h.buttons().length, 0);
   assert.match(h.nodes.status.textContent, /cancelled/);
+  h.prompt.stop();
+});
+test("an owner who signed in with a wallet reads that a publisher waits, and closing it sends nothing", async () => {
+  const h = harness();
+  const sign_in = "Sign in with your passkey to do this.";
+  h.data({ requests: [], trusted_publishers: [], sign_in });
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.nodes.title.textContent, "Approve a publisher");
+  assert.equal(h.nodes.copy.textContent, `A publisher is waiting for your answer. ${sign_in}`);
+  assert.equal(h.nodes.instructions.hidden, true);
+  assert.equal(h.buttons().length, 0, "a wallet session cannot answer");
+  h.nodes.dismiss.click(); await settle();
+  await h.prompt.refresh();
+  assert.equal(h.nodes.prompt.hidden, true, "Home says it once for what waits");
+  h.data({ requests: [], trusted_publishers: [], sign_in: null }); await h.prompt.refresh();
+  assert.equal(h.nodes.prompt.hidden, true);
+  h.data({ requests: [], trusted_publishers: [], sign_in }); await h.prompt.refresh();
+  assert.equal(h.nodes.prompt.hidden, false, "a later publisher is announced again");
+  h.data({ requests: [], trusted_publishers: [], sign_in: null }); await h.prompt.refresh();
+  assert.equal(h.nodes.prompt.hidden, true, "the note ends with the question");
+  assert.deepEqual([...new Set(h.calls.map(([action]) => action))], ["waiting"]);
   h.prompt.stop();
 });
 test("an authority error stops polling and hides saved controls", async () => {

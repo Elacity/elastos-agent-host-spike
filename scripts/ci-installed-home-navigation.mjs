@@ -152,16 +152,23 @@ export const installedHomePassphrase = "installed Home passphrase";
 
 export async function openInstalledHomeKeys(page, action = "Set passphrase", timeout = 60000, passphrase = installedHomePassphrase) {
   const dialog = page.locator("#home-keys");
-  const button = dialog.getByRole("button", { name: action, exact: true });
+  // A new Home saves its Recovery Kit with the same button.
+  const button = dialog.getByRole("button", { name: action === "Set passphrase" ? /^(Set passphrase|Save the kit and open Home)$/ : action, exact: true });
   await button.waitFor({ state: "visible", timeout });
+  // A new Home offers a passphrase. The journeys use one of their own.
+  const own = dialog.getByRole("button", { name: "Write my own", exact: true });
+  if (await own.isVisible()) await own.click();
   const fields = dialog.locator("input:enabled");
   for (let index = 0; index < await fields.count(); index += 1) {
     await fields.nth(index).fill(passphrase);
   }
   const reloaded = page.waitForEvent("domcontentloaded", { timeout });
+  const kit = action === "Set passphrase" && await button.innerText() === "Save the kit and open Home";
   await button.click();
+  // Home asks if the owner has the file that the browser saves.
+  if (kit) await dialog.getByRole("button", { name: "I have the file", exact: true }).click({ timeout });
   await reloaded;
   // The page of a locked Home is ready and signed too, and shows its question again.
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed"
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed"
     && !document.querySelector("#home-keys")?.open, null, { timeout });
 }

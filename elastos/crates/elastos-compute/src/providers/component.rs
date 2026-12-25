@@ -48,6 +48,7 @@ bindgen!({
 
 mod access;
 pub(super) mod app_bus;
+pub(super) mod guest_clock;
 pub(super) mod worker;
 
 mod v2 {
@@ -219,6 +220,8 @@ const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
 pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 
 static MEDIA_FRAME_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Some app has painted its first frame.
+static FIRST_FRAME: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
@@ -404,6 +407,12 @@ pub trait AppPreparer: Send + Sync {
     /// Drops the programs of every folder for which this is false. `None` is
     /// a program that an early press left, which no folder has taken yet.
     fn keep(&self, folder: &dyn Fn(Option<&Path>) -> bool);
+    /// A person pressed, and the app is being checked now. A worker may be made
+    /// ready beside that. It ends with what this returns if no app that passed
+    /// its checks has claimed it by then.
+    fn expect(self: Arc<Self>) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
 }
 
 /// Only a test build may run an app inside the calling process. A program
@@ -1072,6 +1081,20 @@ impl HostState {
         self.frames.lock().expect("frames").contains_key(id)
     }
 
+    /// Returns when `id` has painted something, at once if it has already. An
+    /// app that ends unpainted never returns: the caller looks for that.
+    pub async fn painted_v2_frame(&self, id: &str) {
+        loop {
+            let painted = FIRST_FRAME.notified();
+            tokio::pin!(painted);
+            painted.as_mut().enable();
+            if self.has_v2_frame(id) {
+                return;
+            }
+            painted.await;
+        }
+    }
+
     /// Keep the refusal cause for input to components without a Runtime registry entry.
     pub fn try_read_v2_frame(
         &self,
@@ -1179,8 +1202,8 @@ pub struct ComponentProvider {
     /// Every load goes to a process from here once it is set.
     worker_launcher: OnceLock<WorkerLauncher>,
     preparer: OnceLock<Arc<dyn AppPreparer>>,
-    /// Launches that wait for the compiler or use it.
-    launching: watch::Sender<usize>,
+    /// The app of each launch that waits for the compiler or uses it.
+    launching: watch::Sender<Vec<[u8; 32]>>,
     /// Test only: holds the next compile job just after its worker has taken
     /// the compile slot, so a test can act while a compile is in progress.
     #[cfg(test)]
@@ -1212,7 +1235,8 @@ impl TestingOpenRead {
     }
 }
 
-const APP_ENDED: &str = "the app ended: ";
+/// Leads the words that an app itself gave for its end.
+pub const APP_ENDED: &str = "the app ended: ";
 /// Leads the error that a v1 app returned from its run.
 const V1_REFUSED: &str = "Component capsule denied: ";
 
@@ -1222,19 +1246,23 @@ fn app_ended(why: &str) -> String {
     format!("{APP_ENDED}{why}")
 }
 
-/// One launch that needs the compiler. Preparing waits for it.
-struct Launching(watch::Sender<usize>);
+/// One launch that needs the compiler. Preparing another app waits for it.
+struct Launching(watch::Sender<Vec<[u8; 32]>>, [u8; 32]);
 
 impl Launching {
-    fn new(launches: watch::Sender<usize>) -> Self {
-        launches.send_modify(|count| *count += 1);
-        Self(launches)
+    fn new(launches: watch::Sender<Vec<[u8; 32]>>, app: [u8; 32]) -> Self {
+        launches.send_modify(|apps| apps.push(app));
+        Self(launches, app)
     }
 }
 
 impl Drop for Launching {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.0.send_modify(|apps| {
+            if let Some(mine) = apps.iter().position(|app| *app == self.1) {
+                apps.swap_remove(mine);
+            }
+        });
     }
 }
 
@@ -1254,7 +1282,9 @@ impl ComponentProvider {
     }
 
     /// Prepares one app. It waits while a launch needs the compiler, and one
-    /// that comes meanwhile takes it: the half-made program is given up.
+    /// that comes meanwhile takes it: the half-made program is given up. A
+    /// launch of the very app that is being prepared waits for it instead,
+    /// because that program is the one it needs.
     pub async fn compile_ahead(
         &self,
         folder: &Path,
@@ -1270,17 +1300,23 @@ impl ComponentProvider {
         };
         let mut launching = self.launching.subscribe();
         loop {
-            let _ = launching.wait_for(|launches| *launches == 0).await;
+            let _ = launching.wait_for(Vec::is_empty).await;
             let permit = self.compile_slot.clone().acquire_owned().await;
             let _permit = permit.map_err(|err| err.to_string())?;
             tokio::select! {
                 biased;
-                _ = launching.wait_for(|launches| *launches > 0) => {}
+                _ = launching.wait_for(|apps| !apps.is_empty() && !apps.contains(&digest)) => {}
                 made = preparer.clone().prepare(folder.into(), digest, source.clone(), manifest.clone()) => {
                     return made;
                 }
             }
         }
+    }
+
+    /// Makes a worker ready for an app that is still being checked. Hold what
+    /// this returns until those checks have ended.
+    pub fn expect_app(&self) -> Option<Box<dyn Send + Sync>> {
+        self.preparer.get()?.clone().expect()
     }
 
     /// Drops the prepared programs of every folder for which this is false.
@@ -1318,7 +1354,7 @@ impl ComponentProvider {
             compile_slot: Arc::new(Semaphore::new(1)),
             worker_launcher: OnceLock::new(),
             preparer: OnceLock::new(),
-            launching: watch::Sender::new(0),
+            launching: watch::Sender::new(Vec::new()),
             #[cfg(test)]
             worker_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -1702,7 +1738,7 @@ impl ComponentProvider {
         let revision = frames.get(id).map_or(1, |stored| {
             stored.revision.checked_add(1).expect("revision")
         });
-        frames.insert(
+        let previous = frames.insert(
             id.to_string(),
             StoredFrame {
                 revision,
@@ -1711,6 +1747,9 @@ impl ComponentProvider {
                 frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
         );
+        if previous.is_none() {
+            FIRST_FRAME.notify_waiters();
+        }
     }
 
     /// Exercise the guest read path against a running activation's book and Runtime bridge.
@@ -2191,24 +2230,7 @@ impl ComponentProvider {
                 config.macos_use_mach_ports(false);
                 profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
-                // The one ticker. A store with no deadline set traps at once,
-                // so a run can never be left without one.
-                let ticker = engine.clone();
-                std::thread::Builder::new()
-                    .name("component-deadline-tick".into())
-                    .spawn(move || {
-                        // Linux workers admit timed futex waits. Keep waiting
-                        // through spurious wakes so each tick lasts a full interval.
-                        let timer = Condvar::new();
-                        let lock = Mutex::new(());
-                        let mut guard = lock.lock().unwrap();
-                        loop {
-                            (guard, _) = timer
-                                .wait_timeout_while(guard, DEADLINE_TICK, |_| true)
-                                .unwrap();
-                            ticker.increment_epoch();
-                        }
-                    })
+                guest_clock::start(&engine, "component-deadline-tick")
                     .map_err(|err| format!("deadline ticker: {err}"))?;
                 Ok(engine)
             })
@@ -2238,13 +2260,7 @@ impl ComponentProvider {
                 config.macos_use_mach_ports(false);
                 profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
-                let ticker = engine.clone();
-                std::thread::Builder::new()
-                    .name("component-v2-deadline-tick".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(DEADLINE_TICK);
-                        ticker.increment_epoch();
-                    })
+                guest_clock::start(&engine, "component-v2-deadline-tick")
                     .map_err(|err| format!("v2 deadline ticker: {err}"))?;
                 Ok(engine)
             })
@@ -2361,7 +2377,7 @@ impl ComponentProvider {
         }
         if let Some(launcher) = self.worker_launcher.get().cloned() {
             let start = launcher(&bytes, &manifest).await.map_err(|why| {
-                ElastosError::Compute(format!(
+                ElastosError::Unavailable(format!(
                     "app_worker_unavailable: this app did not start in a process of its own: {why}"
                 ))
             })?;
@@ -2386,7 +2402,7 @@ impl ComponentProvider {
                 .await;
         }
         if !LOCAL_ENGINE {
-            return Err(ElastosError::Compute(
+            return Err(ElastosError::Unavailable(
                 "app_worker_unavailable: this Home has no program to run apps separately".into(),
             ));
         }
@@ -2493,7 +2509,7 @@ impl ComponentProvider {
             };
             let said = bus.said();
             let run = async {
-                let waits = Launching::new(launching);
+                let waits = Launching::new(launching, root_hash);
                 let permit = tokio::select! {
                     biased;
                     _ = &mut control => return Ok(Outcome::Stopped),
@@ -3171,7 +3187,7 @@ impl ComponentProvider {
             checked
         });
         check.await.map_err(|err| {
-            ElastosError::Compute(format!("Component check task join error: {err}"))
+            ElastosError::Unavailable(format!("Component check task join error: {err}"))
         })?
     }
 
@@ -3203,8 +3219,7 @@ impl ComponentProvider {
             .set_fuel(super::fuel_bucket::V2_BUCKET_CAPACITY)
             .map_err(refused)?;
         store.set_epoch_deadline(u64::from(u32::MAX));
-        ready
-            .instantiate_async(&mut store)
+        guest_clock::counted(ready.instantiate_async(&mut store))
             .await
             .map(|_| ())
             .map_err(refused)
@@ -3236,6 +3251,7 @@ impl ComponentProvider {
         ready: impl FnOnce() -> std::result::Result<(), ActivationOutcome>,
     ) -> std::result::Result<(), ActivationOutcome> {
         // The deadline is armed before instantiation: a start function is guest code.
+        let _guest = guest_clock::enter();
         state.run_started = Instant::now();
         // One tick at a time: the callback is the only place a stop request is
         // seen, so it must run every tick rather than only at the deadline.
@@ -3317,6 +3333,22 @@ impl ComponentProvider {
     }
 
     async fn run_v2_linked(
+        engine: Engine,
+        component: Component,
+        state: ComponentState,
+        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        control: V2RunControl,
+        linker: Linker<ComponentState>,
+        ready: impl AsyncFnOnce(Result<()>) -> Result<()>,
+    ) -> Result<V2End> {
+        guest_clock::counted(Self::drive_v2_linked(
+            engine, component, state, receiver, control, linker, ready,
+        ))
+        .await
+    }
+
+    /// Call it through `run_v2_linked`, which keeps the deadline ticks going.
+    async fn drive_v2_linked(
         engine: Engine,
         component: Component,
         mut state: ComponentState,
@@ -4314,7 +4346,7 @@ impl ResidentLifecycle for ComponentProvider {
                 self.v2_resident_cap,
             )
         {
-            return Err(ElastosError::Compute(format!(
+            return Err(ElastosError::Unavailable(format!(
                 "v2 resident cap {}",
                 self.v2_resident_cap
             )));
@@ -4346,7 +4378,19 @@ impl ResidentLifecycle for ComponentProvider {
             if ready {
                 return Ok(activation);
             }
-            return Err(ElastosError::Compute(match activation.ended().await {
+            let ended = activation.ended().await;
+            // The app's own program can be too large. Any other end of its
+            // process, such as one that had no more time, is not the app's.
+            let refused = match &ended {
+                ActivationOutcome::Driver(DriverCause::Failed(why))
+                    if why.starts_with("app_too_large") =>
+                {
+                    ElastosError::Compute
+                }
+                ActivationOutcome::Driver(_) => ElastosError::Unavailable,
+                _ => ElastosError::Compute,
+            };
+            return Err(refused(match ended {
                 ActivationOutcome::Trapped(_) => {
                     "its program could not be compiled, or failed while it started".into()
                 }
@@ -5226,6 +5270,9 @@ impl ComponentState {
             },
         );
         drop(frames);
+        if previous.is_none() {
+            FIRST_FRAME.notify_waiters();
+        }
         if previous
             .as_ref()
             .is_some_and(|old| old.frame.has_live_media())
@@ -7820,9 +7867,15 @@ mod tests {
                 let id = &handle.id;
                 provider.set_module_bundle(id, bundle).await.unwrap();
             }
-            // The limits an installed Home uses, so that fuel is what ends it.
+            // The time an installed Home gives, so that fuel is what ends it.
+            // Each call costs what it costs there, and the app has a tenth of
+            // the fuel. An installed Home ends such an app in a tenth of a
+            // second. A test build copies a call's bytes one by one, so there
+            // the full fuel is half a minute of work on a slower machine.
             let mut entries = provider.instances.write().await;
-            entries.get_mut(&handle.id).unwrap().test_max_ticks = V2_EPOCH_TICKS;
+            let app = entries.get_mut(&handle.id).unwrap();
+            app.test_max_ticks = V2_EPOCH_TICKS;
+            app.v2_fuel = super::super::fuel_bucket::V2_BUCKET_CAPACITY / 10;
             drop(entries);
             let mut resident = provider.start_resident(&handle).await.unwrap();
             let ended = tokio::time::timeout(Duration::from_secs(60), resident.ended()).await;

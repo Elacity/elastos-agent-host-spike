@@ -29,12 +29,15 @@ const evidence = window.evidence = { actions: [], closes: [], contextClicks: [] 
 const rememberRecentTarget = () => {}, fitLaunchedWindow = () => {}, refreshWindowUi = () => {}, persistBrowserSession = () => {};
 const supportsMenuNewWindow = () => true, browserWindowDisplayTitle = entry => entry.id;
 const taskbarPinMenuItem = () => ({ action: "pin-taskbar", label: "Keep in Shelf" }), appendTargetGroupManagementItems = () => {};
-const targetTitle = (summary, targetId) => targetId, isPhone = () => false;
+const targetTitle = (summary, targetId) => targetId, isPhone = () => false, opensOnlyWithFile = () => false;
+// This page has one Desktop, and no window of it is hidden.
+const desktopStageId = () => "desktop", getActiveStageId = desktopStageId, isDesktopSpace = () => true;
 const contextMenuItems = target => targetContextMenuItems(target);
 const hideDesktopContextMenu = () => { desktopContextMenu.hidden = true; };
 ${["browserWindowEntries", "browserWindowEntriesForTarget", "sortWindowEntriesByZOrder", "focusWindow"].map(name => declaration(windows, name)).join("\n")}
 ${["targetContextMenuItems", "renderContextMenu", "handleContextAction"].map(name => declaration(surface, name)).join("\n")}
 ${menuListener}
+${["activateWindow", "activateWindowEntry"].map(name => declaration(windows, name)).join("\n")}
 desktopContextMenu.addEventListener("click", event => evidence.actions.push({ action: event.target.dataset.contextAction, trusted: event.isTrusted }));
 function addWindow(id, z, active = false) {
   const node = document.createElement("section");

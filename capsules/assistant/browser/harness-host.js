@@ -1,4 +1,5 @@
 import { migrateLegacyWorkspaces, mergeWorkspaceDocuments } from "./workspace-transition.js";
+import { formatBytes, formatBytesOf } from "./byte-format.js?v=download-progress-20261112";
 /* Host seam for the Home Agent capsule.
 
    The harness was written inside Home GUI and imported a handful of shell
@@ -100,6 +101,9 @@ export function syncSpacePager() {}
 const WORKSPACE_URL = "/api/apps/assistant/workspace-v2";
 const WORKSPACE_SCHEMA = "elastos.assistant.workspace/v2";
 const PERSIST_DEBOUNCE_MS = 400;
+/* All chats are one saved document. The Runtime refuses one above this size. */
+const WORKSPACE_MAX_BYTES = 8 * 1024 * 1024;
+const WORKSPACE_WARN_BYTES = 6 * 1024 * 1024;
 
 let snapshotFn = null;
 let persistTimer = 0;
@@ -107,6 +111,8 @@ let persistInFlight = null;
 let persistDirty = false;
 let workspaceRevision = null;
 let lastSnapshot = null;
+/* The document as Home has it, in the words it was sent or read in. */
+let savedDocument = "";
 let migrationRevision = null;
 let applySnapshotFn = null;
 let canApplySnapshot = () => true;
@@ -114,6 +120,7 @@ let mergeDeferred = false;
 export function bindWorkspaceMergeGuard(fn) { canApplySnapshot = fn; }
 let persistError = null;
 let conflictNotice = null;
+let roomNotice = null;
 window.addEventListener("beforeunload", event => {
   if (persistDirty || persistInFlight || persistError) {
     event.preventDefault(); event.returnValue = "";
@@ -123,7 +130,22 @@ export function bindWorkspaceApply(fn) { applySnapshotFn = fn; }
 export function workspaceSaveError() { return persistError; }
 function reportSave(error) {
   persistError = error;
-  window.dispatchEvent(new CustomEvent("assistant:workspace-save", {detail: {error: error || conflictNotice}}));
+  const notice = [conflictNotice, roomNotice].filter(Boolean).join(" ") || null;
+  window.dispatchEvent(new CustomEvent("assistant:workspace-save", {detail: {error: error || notice}}));
+}
+
+/* Counted as the Runtime keeps it: indented, inside its own record. */
+const savedSize = (document) => new Blob([JSON.stringify({ document }, null, 2)]).size;
+
+/** What frees room, with the largest chats by name. */
+function roomAdvice(snap) {
+  const largest = (Array.isArray(snap.sessions) ? snap.sessions : [])
+    .map((session) => ({ title: [...String(session?.title || "Chat")].slice(0, 40).join(""), size: savedSize(session) }))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 3)
+    .map(({ title, size }) => `\u201c${title}\u201d (${formatBytes(size)})`);
+  return "Delete a chat you no longer need. Export keeps a copy of it; Archive frees no room."
+    + (largest.length ? ` Largest: ${largest.join(", ")}.` : "");
 }
 
 export function bindAgentWorkspaceSnapshot(getSnapshot) {
@@ -140,6 +162,7 @@ export async function loadAgentWorkspace() {
   migrationRevision = saved.migration_revision ?? null;
   const document = saved.legacy ? migrateLegacyWorkspaces(saved.legacy) : saved.document;
   lastSnapshot = document && Object.keys(document).length ? structuredClone(document) : null;
+  savedDocument = saved.legacy ? "" : JSON.stringify(document);
   return lastSnapshot;
 }
 
@@ -171,12 +194,18 @@ export async function persistAgentWorkspaceNow() {
   if (!snap || typeof snap !== "object") {
     return null;
   }
-  snap = structuredClone(snap);
+  const document = JSON.stringify(snap);
+  snap = JSON.parse(document);
   persistDirty = false;
+  /* All chats are one document. Home does not write it again when it is the
+     same, as after Assistant was only opened. */
+  if (document === savedDocument && workspaceRevision > 0 && !migrationRevision && !persistError) {
+    return true;
+  }
   persistInFlight = (async () => {
     try {
       const sentRevision = workspaceRevision;
-      const saved = await fetchJson(WORKSPACE_URL, {
+      const saved = await fetchJson(`${WORKSPACE_URL}?answer=revision`, {
         method: "PUT",
         body: JSON.stringify({ schema: WORKSPACE_SCHEMA, if_revision: workspaceRevision, document: snap, ...(migrationRevision ? {migration_revision: migrationRevision} : {}) }),
       });
@@ -186,12 +215,18 @@ export async function persistAgentWorkspaceNow() {
       if (saved) {
         workspaceRevision = saved.revision;
         lastSnapshot = snap;
+        savedDocument = document;
         migrationRevision = null;
+        const size = savedSize(snap);
+        roomNotice = size < WORKSPACE_WARN_BYTES ? null
+          : `Your chats use ${formatBytesOf(size, WORKSPACE_MAX_BYTES)} that Assistant can save. ${roomAdvice(snap)}`;
         reportSave(null);
         return true;
       }
     } catch (error) {
-      reportSave("Your changes are still open here. Workspace save failed; retry before closing.");
+      reportSave(error?.status === 413
+        ? `Your changes are still open here but not saved: all chats together are larger than the ${formatBytes(WORKSPACE_MAX_BYTES)} Assistant can save. ${roomAdvice(snap)}`
+        : "Your changes are still open here. Workspace save failed; retry before closing.");
       if (error?.status === 409) {
         if (!canApplySnapshot()) {
           mergeDeferred = true;
@@ -217,6 +252,7 @@ export async function persistAgentWorkspaceNow() {
           workspaceRevision = current.revision;
           migrationRevision = current.migration_revision ?? null;
           lastSnapshot = structuredClone(remote || {});
+          savedDocument = "";
           persistDirty = true;
           if (merged.conflicts.length) conflictNotice = "Changes from both windows were kept. Review the conflict copies.";
           reportSave(null);

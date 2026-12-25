@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Maya and Sam, each with a Home of their own, in real browsers and with clicks only: Sam adds Maya by the ID that she
-// copied, she says yes, and they write to each other. Path 23 of scripts/v3-acceptance runs this.
-import { NotConnected, WAIT, assert, journey, until } from "./lib/journey.mjs";
+// Maya and Sam, each with a Home of their own, in real browsers and with clicks only: Sam's phone scans Maya's invite, he
+// pastes the one that she copied, she says yes, and they write to each other. Path 23 of scripts/v3-acceptance runs this.
+import { WAIT, assert, journey, until } from "./lib/journey.mjs";
 
 const [screens, mayasHome, samsHome] = process.argv.slice(2);
 assert(screens && mayasHome && samsHome, "usage: journey-friend.mjs <folder for pictures> <Maya's Home URL> <Sam's Home URL>");
@@ -13,14 +13,33 @@ const button = (people, name) => people.getByRole("button", { name, exact: typeo
 // The person's own ID, by the button that Home puts beside it in People.
 async function ownId(who) {
   const people = await who.people();
+  await button(people, "Invite someone").click(WAIT);
+  const invite = await people.locator(".home-invite code").textContent(WAIT);
+  // A phone may have a sheet of its own for sending it.
+  if (who.size === "desk") {
+    await button(people, "Copy invite").click(WAIT);
+    await people.getByText("Copied.", { exact: true }).waitFor(WAIT);
+    assert.equal(await who.page.evaluate(() => navigator.clipboard.readText()), invite);
+  }
+  await button(people, "Your contacts").click(WAIT);
   await button(people, "Your Profile").click(WAIT);
   await people.getByText("Your ID. Give it to somebody who wants to add you.").waitFor(WAIT);
   await button(people, "Copy").click(WAIT);
   await people.getByText("Copied.", { exact: true }).waitFor(WAIT);
   const id = await who.page.evaluate(() => navigator.clipboard.readText());
   assert.match(id, /^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}$/, "Copy ID gave something else");
-  return { id, people };
+  assert(invite.startsWith(`${who.name} invites you`) && invite.endsWith(`\n${id}`), "the invite has another ID in it");
+  return { id, invite, people };
 }
+const toInvite = async (who) => {
+  const people = await who.people();
+  await button(people, "Invite someone").click(WAIT);
+  return people;
+};
+
+// What People says about an ID before anything is sent. Sam's Home knows Maya's name only if it has met her already.
+const whoIs = (id) => new RegExp("^(This is Maya\\.|Your Home does not know this person yet\\.) "
+  + `Their ID ends in ${id.slice(-6)}\\. If that is right, send the request\\.$`);
 
 // The conversation with this friend, opened as a person does it: Message, beside the friend's name in People.
 async function write(who, friend) {
@@ -59,16 +78,23 @@ await journey(screens, async ({ person, step }) => {
   });
 
   await step("the ID is also a picture that a friend can scan", async () => {
-    const pictures = await hers.people.locator("svg, canvas, img").count();
-    if (!pictures) throw new NotConnected("People shows the ID as text only");
-    throw new Error("People shows a picture now, and this step does not read it yet");
+    await (await toInvite(maya)).getByRole("img", { name: "Maya’s invite, to scan" }).waitFor(WAIT);
+    await maya.look("1-invite", maya.page);
+    const screen = await maya.page.screenshot();
+    const people = await toInvite(sam);
+    const camera = sam.page.waitForEvent("filechooser", WAIT);
+    await button(people, "Scan an invite").click(WAIT);
+    await (await camera).setFiles({ name: "photo.png", mimeType: "image/png", buffer: screen });
+    await people.getByText("Scanned. Press Send to see who it is.").waitFor(WAIT);
+    assert.equal(await people.getByLabel("Did you get an invite?").inputValue(), hers.id, "the photo gave another ID");
   });
 
   await step("a request goes out by that ID", async () => {
-    const people = await sam.people();
-    await button(people, "Add somebody").click(WAIT);
-    await people.getByLabel("Their ID").fill(hers.id);
+    const people = await toInvite(sam);
+    await people.getByLabel("Did you get an invite?").fill(hers.invite);
     await button(people, "Send").click(WAIT);
+    await people.getByText(whoIs(hers.id)).waitFor({ timeout: 120000 });
+    await button(people, "Send request").click(WAIT);
     await people.getByText(/^Request sent/).waitFor({ timeout: 120000 });
     await sam.look("2-request", sam.page);
     await sam.closePeople();
@@ -78,7 +104,7 @@ await journey(screens, async ({ person, step }) => {
     await maya.closePeople();
     const inbox = await maya.inbox();
     await inbox.getByText(/^Sam wants to/).first().waitFor({ timeout: 120000 });
-    await inbox.getByRole("button", { name: "Accept" }).first().click(WAIT);
+    await inbox.getByRole("button", { name: "Add Sam" }).first().click(WAIT);
     const people = await maya.people();
     await button(people, /^Sam/).waitFor({ timeout: 120000 });
   });

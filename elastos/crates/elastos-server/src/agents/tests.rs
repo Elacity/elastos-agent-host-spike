@@ -1154,13 +1154,20 @@ fn only_the_listed_operations_change_the_file() {
         file.agents[0].record.updated_at = 9;
     };
     assert!(permits(Operation::Rename, &before, &next(rename_first)));
+    let renew_first = |file: &mut AgentRecordsFile| {
+        let package = file.agents[0].record.agent_host_package.as_mut().unwrap();
+        package.registry_cid = "bafynextagenthost".to_string();
+        package.bundle_cid = "bafynextagenthostbytes".to_string();
+        file.agents[0].record.updated_at = 9;
+    };
+    assert!(permits(Operation::RenewHost, &before, &next(renew_first)));
     let mut enabled_again = disabled.clone();
     enabled_again.sequence += 1;
     enabled_again.enabled = before.enabled.clone();
     assert!(permits(Operation::Enable, &disabled, &enabled_again));
 
     // Anything else, under each operation.
-    let refused: [(Operation, EditFile, &str); 10] = [
+    let refused: [(Operation, EditFile, &str); 16] = [
         (Operation::Enable, |_| {}, "enable when already on"),
         (
             Operation::Disable,
@@ -1233,6 +1240,45 @@ fn only_the_listed_operations_change_the_file() {
             },
             "rename that changes another field",
         ),
+        (
+            Operation::Rename,
+            |file| {
+                renewed(file);
+                file.agents[0].record.display_name = "Renamed".to_string();
+            },
+            "rename that changes the package",
+        ),
+        (
+            Operation::RenewHost,
+            |file| renewed(file).name = "another-host".to_string(),
+            "a package of another app",
+        ),
+        (
+            Operation::RenewHost,
+            |file| renewed(file).bundle_cid.clear(),
+            "a package that names no bytes",
+        ),
+        (
+            Operation::RenewHost,
+            |file| {
+                renewed(file);
+                file.agents[0].record.display_name = "Renamed".to_string();
+            },
+            "a new package that renames",
+        ),
+        (
+            Operation::RenewHost,
+            |file| {
+                renewed(file);
+                file.agents[0].record.retired_at = Some(9);
+            },
+            "a new package that retires",
+        ),
+        (
+            Operation::RenewHost,
+            |file| file.agents[0].record.updated_at = 9,
+            "a new package that is the same one",
+        ),
     ];
     for (operation, change, name) in refused {
         assert!(!permits(operation, &before, &next(change)), "{name}");
@@ -1250,6 +1296,13 @@ fn only_the_listed_operations_change_the_file() {
         !permits(Operation::Retire, &before, &retired),
         "no operation changes the schema"
     );
+}
+
+/// The first agent's package, with other bytes than before.
+fn renewed(file: &mut AgentRecordsFile) -> &mut AgentHostPackage {
+    let package = file.agents[0].record.agent_host_package.as_mut().unwrap();
+    package.bundle_cid = "bafynextagenthostbytes".to_string();
+    package
 }
 
 #[test]
@@ -4374,6 +4427,60 @@ fn rename_changes_display_name_only() {
         snapshot.record.agent_host_package
     );
     assert_eq!(kept.protection, snapshot.protection);
+}
+
+/// An update of the agent's app brings new files. The record then names those,
+/// once, in a signed change of its own, and nothing else about the agent moves.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn new_files_of_the_same_app_change_only_the_package() {
+    use crate::agent_admission::{VerifiedAgentHost, NOT_THE_STORED_HOST, NO_STORED_BYTES};
+    let home = Home::new();
+    turn_on(&home);
+    let agent = create_one(&home, "request-1").agent_id;
+    let snapshot = loaded(&home).agents[0].clone();
+    let stored = snapshot.record.agent_host_package.clone().unwrap();
+    let next = VerifiedAgentHost::unchecked_for_test(&stored.name, "bafynext", "bafynextbytes");
+    let renew = |id: &str, host: &VerifiedAgentHost, now| {
+        renew_host(home.path(), &home.caller(), id, host, now)
+    };
+
+    // Another app, and somebody else's agent, change nothing.
+    let written = home.agent_bytes();
+    let other = VerifiedAgentHost::unchecked_for_test("another-host", "bafynext", "bafynextbytes");
+    assert_eq!(refusal_of(renew(&agent, &other, 10)), NOT_THE_STORED_HOST);
+    assert_eq!(refusal_of(renew(AGENT_B, &next, 10)), NO_SUCH_AGENT);
+    assert_eq!(home.agent_bytes(), written);
+
+    renew(&agent, &next, 11).unwrap();
+    let mut expected = snapshot.clone();
+    expected.record.agent_host_package = Some(next.package().clone());
+    expected.record.updated_at = 11;
+    assert_eq!(loaded(&home).agents, [expected]);
+    let event = home.agent_events().pop().unwrap();
+    assert_eq!(event.event_type, "agent.record.host");
+    assert_eq!(event.principal_id.as_deref(), Some(agent.as_str()));
+
+    let written = home.agent_bytes();
+    renew(&agent, &next, 12).unwrap();
+    assert_eq!(home.agent_bytes(), written, "the same files write nothing");
+
+    // A record from before Home named the files is not filled in here.
+    let unnamed = VerifiedAgentHost::unchecked_for_test(&stored.name, "bafyold", "");
+    let old = create(
+        home.path(),
+        &home.caller(),
+        &request("request-2"),
+        |_| Ok(unnamed),
+        13,
+    )
+    .unwrap()
+    .agent_id;
+    assert_eq!(refusal_of(renew(&old, &next, 14)), NO_STORED_BYTES);
+
+    retire_in_any_build(home.path(), &home.caller(), &agent, 15).unwrap();
+    let last = VerifiedAgentHost::unchecked_for_test(&stored.name, "bafylast", "bafylastbytes");
+    assert_eq!(refusal_of(renew(&agent, &last, 16)), ALREADY_RETIRED);
 }
 
 #[cfg(feature = "prototype-agents")]

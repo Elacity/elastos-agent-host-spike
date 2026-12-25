@@ -318,6 +318,9 @@ globalThis.fetch = async (url, init = {}) => {
   if (url === "/api/apps/home/summary") {
     return jsonResponse(summaryFor(savedShell));
   }
+  if (url === "/api/auth/sessions/refresh") {
+    return jsonResponse({ home_token: "host-token" });
+  }
   if (url === "/api/apps/home/active-shell" && init.method === "POST") {
     savedShell = body?.active;
     return jsonResponse({ active: savedShell });

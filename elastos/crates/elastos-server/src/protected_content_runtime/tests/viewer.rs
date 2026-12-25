@@ -5124,6 +5124,95 @@ fn protected_content_play_receipt_storage_bounds_and_safe_reopen() {
     assert!(write().is_err(), "symlink directory refused");
 }
 
+/// A Home that has played 4,096 times goes on playing, and keeps every receipt.
+#[cfg(unix)]
+#[test]
+fn a_full_receipt_folder_archives_finished_plays_and_the_next_play_starts() {
+    use super::super::{with_runtime_play_receipt_storage, MAX_RUNTIME_PLAY_RECEIPTS};
+    use crate::protected_content_play_receipt::{canonical_bytes, PlayReceipt, SignedPlayReceipt};
+    use std::collections::BTreeMap;
+    let receipt = |index: usize, window_end: u64| {
+        let payload = PlayReceipt {
+            schema: "elastos.protected-content.play-receipt/v1".into(),
+            event: "first-segment-release-prepared".into(),
+            issuer_did: "issuer".into(),
+            content_cid: "content".into(),
+            rights_id: "rights".into(),
+            content_access_id: "access".into(),
+            player_capsule_cid: "player".into(),
+            viewer_did: "viewer".into(),
+            audit_request_id: format!("{index}"),
+            runtime_session_binding: "session".into(),
+            window_start: 1,
+            window_end,
+            nonce: "nonce".into(),
+            play_counter: 1,
+            first_segment_index: 0,
+        };
+        canonical_bytes(&SignedPlayReceipt {
+            payload,
+            signature: "signature".into(),
+            signer_did: "issuer".into(),
+        })
+        .unwrap()
+    };
+    let files = |folder: &Path| -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                (
+                    entry.file_name().into_string().unwrap(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().join("play-receipts");
+    let archive = dir.path().join("play-receipts.archive");
+    let play = |name: &str, bytes: &[u8]| {
+        with_runtime_play_receipt_storage(&root, &root.join(name), |old| {
+            assert!(old.is_none());
+            Ok(Some(bytes.to_vec()))
+        })
+    };
+    let later = crate::auth::now_ts() + 3600;
+    play("open.json", &receipt(0, later)).unwrap();
+    play("unreadable.json", b"receipt").unwrap();
+    for index in 2..MAX_RUNTIME_PLAY_RECEIPTS {
+        let path = root.join(format!("{index}.json"));
+        super::super::write_owner_only_bytes(&path, &receipt(index, 2)).unwrap();
+    }
+    let before = files(&root);
+    assert_eq!(before.len(), MAX_RUNTIME_PLAY_RECEIPTS);
+    assert!(!archive.exists());
+
+    let next = receipt(MAX_RUNTIME_PLAY_RECEIPTS, later);
+    play("next.json", &next).expect("the next play starts");
+
+    // What may still be needed stayed, and nothing was lost or changed.
+    let here = files(&root);
+    assert_eq!(
+        here.keys().collect::<Vec<_>>(),
+        ["next.json", "open.json", "unreadable.json"]
+    );
+    assert_eq!(here["next.json"], next);
+    let kept = files(&archive);
+    assert_eq!(kept.len(), MAX_RUNTIME_PLAY_RECEIPTS - 2);
+    for (name, bytes) in &before {
+        assert_eq!(here.get(name).or(kept.get(name)), Some(bytes), "{name}");
+    }
+    let mode = fs::metadata(&archive).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // An archived play gets no second receipt, and its first one stays.
+    let again = play("2.json", b"second").unwrap_err();
+    assert_eq!(again.to_string(), "play_receipt_conflict");
+    assert!(!root.join("2.json").exists());
+    assert_eq!(files(&archive), kept);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn protected_content_play_receipt_recovery_requires_checked_identity() {

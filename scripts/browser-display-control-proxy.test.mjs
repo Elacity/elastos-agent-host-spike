@@ -77,3 +77,19 @@ test('actual VM WebRTC HTTP route preserves each typed guest error across its Un
   const absent = await fetch(endpoint.replace('owned-page', 'missing-page'), { method: 'POST', body: '{}' });
   assert.equal(absent.status, 404); assert.equal(guestRequests.length, dispatched);
 });
+
+test('the quick page state is asked of the guest as the quick one', async () => {
+  const start = source.indexOf('      const pageReadMatch =');
+  const end = source.indexOf('      const pageInputMatch =', start);
+  assert.ok(start > 0 && end > start);
+  const asked = [];
+  const context = vm.createContext({ config: {}, activeVms: new Map(),
+    activePages: new Map([['page-a', { page: { control_socket_path: '/tmp/guest.sock' } }]]),
+    getJsonOverUnix: async (_socket, path) => { asked.push(path); return {}; } });
+  vm.runInContext(['safeId', 'vmOwnsExactPage', 'ownedVmRecord', 'activePageGuestControl', 'proxyGuestPageRead'].map(declaration).join('\n'), context);
+  const handler = vm.runInContext(`(async function(req, url, sendJson) { ${source.slice(start, end)} })`, context);
+  for (const path of ['/pages/page-a/status', '/pages/page-a/status?fast=1', '/pages/page-a/diagnostics?fast=1']) {
+    await handler({ method: 'GET' }, new URL(path, 'http://service'), (status) => assert.equal(status, 200));
+  }
+  assert.deepEqual(asked, ['/pages/page-a/status', '/pages/page-a/status?fast=1', '/pages/page-a/diagnostics']);
+});

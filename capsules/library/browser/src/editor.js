@@ -1,19 +1,31 @@
 import {
   childUri,
+  isDirectory,
   movedText,
+  nameEnding,
   nextObjectName,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
 
 export function createLibraryEditor({
   content,
   loadCurrentFolder,
   providerApi,
   renderContent,
+  revealObject = () => {},
   setObjects,
   setStatus,
   showError,
   state,
 }) {
+  // Reading the folder again writes its own status, so a result shows after it.
+  async function showAfterReload(status) {
+    try {
+      await loadCurrentFolder();
+    } finally {
+      setStatus(status);
+    }
+  }
+
   function startCreateObject(kind) {
     const isFolder = kind === "directory";
     const name = isFolder
@@ -59,8 +71,8 @@ export function createLibraryEditor({
               data: "",
             });
           }
-          setStatus(`Created ${finalName}.`);
-          await loadCurrentFolder();
+          await showAfterReload(isFolder ? `Created ${finalName}.`
+            : `Created ${finalName}. Home cannot write in it yet: download it, edit it on your computer and upload it again.`);
         },
         cancel() {
           setObjects(state.objects.filter((object) => object.uri !== draft.uri));
@@ -77,8 +89,7 @@ export function createLibraryEditor({
       async commit(name) {
         if (name && name !== object.name) {
           const result = await providerApi("rename", { uri: object.uri, name, if_revision: object.revision });
-          setStatus(movedText(`Renamed ${object.name} to ${name}.`, [result]));
-          await loadCurrentFolder();
+          await showAfterReload(movedText(`Renamed ${object.name} to ${name}.`, [result]));
         } else {
           renderContent();
         }
@@ -90,14 +101,21 @@ export function createLibraryEditor({
   }
 
   function startNameEdit(object, handlers) {
+    revealObject(object.uri);
     const label = content.querySelector(`[data-name-uri="${CSS.escape(object.uri)}"]`);
     if (!label) return;
     const input = document.createElement("input");
     input.className = "rename-input";
     input.value = object.name || "";
+    // Screen readers do not enter a list entry, so the item is none while its name is a field.
+    label.closest?.(".item")?.removeAttribute("role");
     label.replaceWith(input);
     input.focus();
-    input.select();
+    // The person renames the file, not its type: a name without an ending keeps
+    // the one that was there.
+    const ending = isDirectory(object) ? "" : nameEnding(input.value);
+    if (ending) input.setSelectionRange(0, input.value.length - ending.length);
+    else input.select();
     let committed = false;
     let failed = false;
     async function commit() {
@@ -109,7 +127,7 @@ export function createLibraryEditor({
         return;
       }
       try {
-        await handlers.commit(name);
+        await handlers.commit(nameEnding(name) ? name : name + ending);
       } catch (error) {
         committed = false;
         failed = true;
@@ -117,6 +135,8 @@ export function createLibraryEditor({
       }
     }
     input.addEventListener("keydown", (event) => {
+      // A key that only chooses a word. 229: Safari reports it without isComposing.
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
         commit().catch(showError);

@@ -1087,6 +1087,7 @@ pub(crate) async fn register_content_plane(
     provider_registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
 ) -> anyhow::Result<Arc<ContentProvider>> {
+    elastos_server::content::mend_content_lists(data_dir);
     let content_provider = Arc::new(ContentProvider::new(
         data_dir.to_path_buf(),
         Arc::downgrade(provider_registry),
@@ -1879,10 +1880,12 @@ async fn setup_server_infrastructure_impl(
     if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
         tracing::info!("object-provider stays stopped while a refused prepare left ElastOS unmade");
     } else {
+        elastos_server::library::clear_cut_saves_at_start(&data_dir);
         match binaries::resolve_verified_native_provider_binary("object-provider") {
             Ok(Some(path)) => match object_provider_bridge_config(&data_dir, &device_key) {
                 Err(err) => tracing::error!("object helper spawn refused: {err}"),
                 Ok(object_config) => {
+                    let start_again = object_helper_start(&data_dir, &object_config);
                     // The loader census names this call.
                     let object_bridge = spawn_allow_listed_provider(
                         "object-provider",
@@ -1890,27 +1893,42 @@ async fn setup_server_infrastructure_impl(
                         &data_dir,
                         object_config,
                     );
-                    match object_bridge.await {
+                    let first = match object_bridge.await {
                         Ok(bridge) => {
-                            let object_provider =
-                                elastos_server::library::installed_object_provider(
-                                    bridge, &data_dir,
-                                );
-                            if let Err(e) = provider_registry
-                                .register_sub_provider("object", object_provider)
-                                .await
-                            {
-                                tracing::warn!(
-                                    "Failed to register elastos://object sub-provider: {}",
-                                    e
-                                );
-                            }
                             tracing::info!("object-provider capsule from {}", path.display());
+                            Some(Some(bridge))
                         }
                         Err(provider::bridge::BridgeError::NoPublicRuntimeDid) => {
                             tracing::error!("object helper spawn refused: no public runtime DID");
+                            None
                         }
-                        Err(e) => tracing::warn!("Failed to spawn object-provider: {e}"),
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn object-provider: {e}");
+                            // It did not come up in time. Only a refusal is final.
+                            matches!(e, provider::bridge::BridgeError::InitFailed(_))
+                                .then_some(None)
+                        }
+                    };
+                    if let Some(first) = first {
+                        let helper = elastos_server::own_helper::OwnHelper::new(
+                            "object",
+                            first,
+                            start_again,
+                        );
+                        let object_provider =
+                            elastos_server::library::installed_object_provider_through(
+                                Arc::new(helper.await),
+                                &data_dir,
+                            );
+                        if let Err(e) = provider_registry
+                            .register_sub_provider("object", object_provider)
+                            .await
+                        {
+                            tracing::warn!(
+                                "Failed to register elastos://object sub-provider: {}",
+                                e
+                            );
+                        }
                     }
                 }
             },
@@ -2055,30 +2073,25 @@ async fn setup_server_infrastructure_impl(
                         ),
                         Err(refusal) => Err(refusal),
                     };
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(
-                            |(bridge, sockets, vacant, config, listener)| {
-                                (bridge, Some((sockets, vacant)), config, Some(listener))
-                            },
-                        ),
-                        Err(refusal) => Err(refusal),
-                    };
-                    #[cfg(target_os = "linux")]
-                    let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model_linux(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(|(bridge, sockets, vacant, config)| {
-                            (bridge, Some((sockets, vacant)), config, None::<()>)
-                        }),
+                        Ok(()) => {
+                            #[cfg(target_os = "macos")]
+                            let started = provider::ProviderBridge::spawn_confined_model(
+                                &path,
+                                model_config.clone(),
+                            );
+                            #[cfg(target_os = "linux")]
+                            let started = provider::ProviderBridge::spawn_confined_model_linux(
+                                &path,
+                                model_config.clone(),
+                            );
+                            started
+                                .await
+                                .map(|(bridge, sockets, vacant, config, listener)| {
+                                    (bridge, Some((sockets, vacant)), config, Some(listener))
+                                })
+                        }
                         Err(refusal) => Err(refusal),
                     };
                     match bridge_result {
@@ -2098,7 +2111,6 @@ async fn setup_server_infrastructure_impl(
                                 bridge
                                     .register_local_model_ownership(&provider_registry)
                                     .await;
-                                #[cfg(target_os = "macos")]
                                 if let Some(socket) =
                                     model_config.extra["runtime_hosted_socket"].as_str()
                                 {
@@ -2108,13 +2120,9 @@ async fn setup_server_infrastructure_impl(
                                 }
                             }
                             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = local_sockets;
-                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = model_config;
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = hosted_listener;
+                            let _ = (local_sockets, model_config, hosted_listener);
                             let bridge = Arc::new(bridge);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if let Some(listener) = hosted_listener {
                                 if let Err(error) = api::model_provider_egress::start(
                                     listener,
@@ -2766,6 +2774,26 @@ async fn setup_server_infrastructure_impl(
         collaboration_context,
         collaboration_service,
         approved_provider_runtime,
+    })
+}
+
+/// Library's helper once more, with the checks and the fence of the first
+/// start. Its configuration holds no key: each request brings its own.
+fn object_helper_start(
+    data_dir: &Path,
+    config: &provider::BridgeProviderConfig,
+) -> elastos_server::own_helper::Start {
+    let (data_dir, config) = (data_dir.to_owned(), config.clone());
+    Box::new(move || {
+        let (data_dir, config) = (data_dir.clone(), config.clone());
+        Box::pin(async move {
+            let name = "object-provider";
+            let path = binaries::resolve_verified_native_provider_binary(name)?
+                .context("the helper is not installed")?;
+            let bridge = spawn_allow_listed_provider(name, &path, &data_dir, config).await?;
+            tracing::info!("{name} runs again");
+            Ok(bridge)
+        })
     })
 }
 
@@ -3886,10 +3914,10 @@ pub(crate) mod tests {
             "the object helper did not start: {log}"
         );
         let facts = probe_facts(&stdout, &log);
-        for key in ["device_list", "device_roots", "roots"] {
+        for key in ["device_list", "device_roots", "roots", "roots_again"] {
             assert_eq!(facts[key]["status"], "ok", "{key}: {facts}");
         }
-        for key in ["device_roots", "roots"] {
+        for key in ["device_roots", "roots", "roots_again"] {
             assert!(
                 facts[key]["data"]["roots"]
                     .as_array()
@@ -3956,8 +3984,18 @@ pub(crate) mod tests {
             1,
         )
         .unwrap_or_else(|error| panic!("sign-up: {error:#}"));
-        let roots =
-            ask(serde_json::json!({"op": "roots", "principal_id": person.principal_id})).await;
+        let roots_request = serde_json::json!({"op": "roots", "principal_id": person.principal_id});
+        let roots = ask(roots_request.clone()).await;
+        // Home's helpers end while it runs. The click that meets the end may
+        // fail; the next one is answered by a new helper.
+        for helper in own_helpers() {
+            // SAFETY: a signal to one unreaped child of this process.
+            assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
+        }
+        let mut roots_again = ask(roots_request.clone()).await;
+        if roots_again["status"] != "ok" {
+            roots_again = ask(roots_request).await;
+        }
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }
@@ -3969,8 +4007,37 @@ pub(crate) mod tests {
                 "device_roots": device_roots,
                 "unknown": unknown,
                 "roots": roots,
+                "roots_again": roots_again,
             })
         );
+    }
+
+    /// The process numbers of the helpers that this process started. A checked
+    /// helper runs from a private copy, so its program does not tell its name.
+    #[cfg(any(
+        all(target_os = "macos", not(elastos_unsupported_os_check)),
+        all(
+            not(elastos_unsupported_os_check),
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn own_helpers() -> Vec<libc::pid_t> {
+        let listed = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let parent = std::process::id().to_string();
+        let own = listed.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, ppid, program) = (fields.next()?, fields.next()?, fields.next()?);
+            let ps = program.rsplit('/').next() == Some("ps");
+            (ppid == parent && !ps).then(|| pid.parse().unwrap())
+        });
+        let own: Vec<_> = own.collect();
+        assert!(!own.is_empty(), "no helper runs: {listed}");
+        own
     }
 
     /// All five encrypted roots are absent and an update can roll back.
@@ -4982,6 +5049,23 @@ fn main() {
         assert!(block.contains("let _ = start_did_provider_for_server("));
         assert_eq!(block.matches("bridge.shutdown().await").count(), 1);
         assert!(block.contains("CapsuleProvider::from_confined(confined, \"did\")"));
+    }
+
+    /// Home's start takes a half written entry out of the content lists before
+    /// anything reads them.
+    #[tokio::test]
+    async fn the_content_plane_starts_with_whole_lists() {
+        let temp = TempDir::new().unwrap();
+        let folder = temp.path().join("ElastOS/SystemServices/Content");
+        fs::create_dir_all(&folder).unwrap();
+        let list = folder.join("availability-receipts.jsonl");
+        fs::write(&list, "{\"payload\":{},\"signature\":\"\"}\n{\"payl").unwrap();
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let _plane = super::register_content_plane(&registry, temp.path())
+            .await
+            .unwrap();
+        let entries = fs::read_to_string(&list).unwrap();
+        assert_eq!(entries, "{\"payload\":{},\"signature\":\"\"}\n");
     }
 
     #[tokio::test]

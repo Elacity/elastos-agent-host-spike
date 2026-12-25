@@ -1032,7 +1032,7 @@ try {
     return;
   }
   if (phoneLayout) {
-    await homeGui.waitForFunction(() => document.body.dataset.formFactor === "phone", null, {timeout:15000});
+    await homeGui.waitForFunction(() => document.body?.dataset.formFactor === "phone", null, {timeout:15000});
     const device = await homeGui.evaluate(() => ({width:innerWidth,
       coarse:matchMedia("(pointer: coarse)").matches, factor:document.body.dataset.formFactor}));
     assert(device.width === 390 && device.coarse && device.factor === "phone",

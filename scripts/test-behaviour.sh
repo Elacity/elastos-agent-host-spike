@@ -4,6 +4,7 @@
 #   test-behaviour.sh inputs  installs the pinned Browser and wallet test inputs (network)
 #   test-behaviour.sh         runs the suite offline; the spec reporter ends
 #                             with the failing tests by name
+#   test-behaviour.sh 1/2     runs every second file, and 2/2 runs the others: CI's two rows
 # The completion supervisor prints "Node test guard:" messages for missing
 # results, early exits and timeouts, with the file and first unfinished test.
 # Its closing PASS means exit 0: every file completed and every test reported.
@@ -61,4 +62,5 @@ if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-co
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-exec node scripts/run-node-tests.mjs elastos/esp/projections.test.mjs scripts/*.test.mjs scripts/build/*.test.mjs scripts/lib/*.test.mjs capsules/*/browser/*.test.mjs capsules/*/browser/src/*.test.mjs scripts/home-frame-choice-headless-smoke.mjs scripts/home-fixture-contracts-smoke.mjs scripts/home-owner-enrollment-smoke.mjs scripts/gba-save-conflict-smoke.mjs scripts/assistant-shell-smoke.mjs scripts/model-preparation-failure-smoke.mjs scripts/model-management-browser-smoke.mjs scripts/assistant-message-copy-browser-smoke.mjs scripts/assistant-reply-layout-browser-smoke.mjs scripts/assistant-follow-input-browser-smoke.mjs scripts/home-update-reload-browser-smoke.mjs scripts/browser-text-select-smoke.mjs scripts/wallet-product-layout-smoke.mjs scripts/wallet-connectors-uiux-layout-smoke.mjs scripts/wallet-inbox-account-consent-smoke.mjs scripts/wallet-connector-transaction-smoke.mjs
+part="${1:-}"
+exec node scripts/run-node-tests.mjs ${part:+"--part=$part"} elastos/esp/projections.test.mjs scripts/*.test.mjs scripts/build/*.test.mjs scripts/lib/*.test.mjs capsules/*/browser/*.test.mjs capsules/*/browser/src/*.test.mjs scripts/home-frame-choice-headless-smoke.mjs scripts/home-fixture-contracts-smoke.mjs scripts/home-owner-enrollment-smoke.mjs scripts/gba-save-conflict-smoke.mjs scripts/assistant-shell-smoke.mjs scripts/model-preparation-failure-smoke.mjs scripts/model-management-browser-smoke.mjs scripts/assistant-message-copy-browser-smoke.mjs scripts/assistant-reply-layout-browser-smoke.mjs scripts/assistant-follow-input-browser-smoke.mjs scripts/home-update-reload-browser-smoke.mjs scripts/browser-text-select-smoke.mjs scripts/wallet-product-layout-smoke.mjs scripts/wallet-connectors-uiux-layout-smoke.mjs scripts/wallet-inbox-account-consent-smoke.mjs scripts/wallet-connector-transaction-smoke.mjs scripts/home-single-selection-smoke.mjs scripts/home-library-picker-smoke.mjs scripts/browser-library-picker-smoke.mjs scripts/home-recovery-save-smoke.mjs scripts/recovery-profile-setup-smoke.mjs scripts/home-shell-unavailable-shell-fallback-smoke.mjs scripts/assistant-convergence-browser-smoke.mjs scripts/model-selection-browser-smoke.mjs

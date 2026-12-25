@@ -12,10 +12,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use summary::{key, Answer, Done, Summary};
-use view::{contact, State, View};
+use view::{contact, invited, State, View};
 
 /// Home's own People app, and nobody else, gets this right without a question.
 const EVERYTHING: &str = "localhost://people/app/*";
+/// Said to a visitor of this Home.
+const ONLY_LOOK: &str = "You can look at People here, and not change anything.";
 const SILENT: &str = "Home did not answer. Try again.";
 const OLD: &str = "Home did not answer. What you see may be old.";
 /// Whoever opened this app has signed out, perhaps on another device.
@@ -89,6 +91,7 @@ impl People {
         let write = bus.request_grant(EVERYTHING, &["write"], "change your contacts");
         self.write = write.await.map(|grant| grant.id).unwrap_or_default();
         self.load(bus, "").await;
+        self.look(bus).await;
     }
 
     /// Ask Home for the picture of now.
@@ -112,9 +115,19 @@ impl People {
         let Some(profile) = &summary.profile else {
             return;
         };
-        // Without a Profile there is nothing to do with contacts yet.
-        if !self.moved && self.state.view == View::Contacts && profile.state != "ready" {
-            self.state.view = View::Profile;
+        // Without a Profile there is nothing to do with contacts yet. Whoever
+        // opens People without a contact sees the invite, until there is one.
+        let first = self.state.summary.is_none();
+        let somebody = summary.contacts.all > 0;
+        if !self.moved {
+            match self.state.view {
+                View::Contacts if profile.state != "ready" => self.state.view = View::Profile,
+                View::Contacts if first && !somebody && summary.requests == 0 => {
+                    self.state.view = View::Add;
+                }
+                View::Add if somebody => self.state.view = View::Contacts,
+                _ => {}
+            }
         }
         self.state.summary = Some(summary);
     }
@@ -122,7 +135,7 @@ impl People {
     /// Have Home make one change, tell the person, and look again.
     async fn change<B: Bus>(&mut self, bus: &mut B, operation: &str, params: Value) -> bool {
         if self.write.is_empty() {
-            self.state.told = "You can look at People here, and not change anything.".into();
+            self.state.told = ONLY_LOOK.into();
             return false;
         }
         let answer = bus.call(call(&self.write, operation, params)).await;
@@ -134,6 +147,42 @@ impl People {
         let find = self.find().to_string();
         self.load(bus, &find).await;
         changed
+    }
+
+    /// Have Home say who the wanted ID belongs to, before a request goes out.
+    /// Nothing is sent here. An ID that nobody can be asked by is not wanted
+    /// any more, and what Home says about it stays on the screen.
+    async fn look<B: Bus>(&mut self, bus: &mut B) {
+        self.state.who.clear();
+        let summary = self.state.summary.as_ref();
+        // Nobody is added before Home has answered and there is a Profile.
+        if !summary.is_some_and(|summary| !summary.id.is_empty()) {
+            return;
+        }
+        let Some(id) = self.state.wanted.take() else {
+            return;
+        };
+        if self.write.is_empty() {
+            self.state.told = ONLY_LOOK.into();
+            return;
+        }
+        let answer = bus
+            .call(call(&self.write, "look", json!({ "id": id })))
+            .await;
+        match read::<Done>(answer) {
+            Ok(done) if done.new => {
+                self.state.who = done.message;
+                self.state.wanted = Some(id);
+            }
+            Ok(done) => self.state.told = done.message,
+            Err(why) => {
+                // Home may still know. The person can go on or choose another.
+                if why == SILENT {
+                    self.state.wanted = Some(id);
+                }
+                self.state.told = why;
+            }
+        }
     }
 
     fn go(&mut self, view: View) {
@@ -151,7 +200,10 @@ impl People {
                 self.state.wanted = None;
                 self.go(View::Contacts);
             }
-            ("view", "add") => self.go(View::Add),
+            ("view", "add") => {
+                self.go(View::Add);
+                self.look(bus).await;
+            }
             ("view", "profile") => self.go(View::Profile),
             ("view", "public") => self.go(View::Public),
             ("more", _) => self.state.page += 1,
@@ -226,8 +278,12 @@ impl People {
         let text = text.trim();
         match action {
             "name" => self.rename(bus, text).await,
+            // An invite is a message with the ID in it. Anything else goes to
+            // Home as it is, and Home says what is wrong with it.
             "add" => {
-                self.change(bus, "add", json!({ "id": text })).await;
+                self.state.told.clear();
+                self.state.wanted = Some(invited(text).unwrap_or(text).into());
+                self.look(bus).await;
             }
             "find" => {
                 self.go(View::Contacts);
@@ -267,6 +323,7 @@ impl App for People {
                 if let Some(id) = wanted(&bytes) {
                     self.go(View::Add);
                     self.state.wanted = Some(id);
+                    self.look(bus).await;
                 }
             }
             Event::News(answer) => match read::<Summary>(answer) {

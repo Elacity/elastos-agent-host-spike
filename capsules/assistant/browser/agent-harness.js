@@ -38,7 +38,7 @@ import {
 import {
   bindAgentWorkspaceSnapshot,
 } from "./harness-host.js";
-import { clampReasoningEffort, stampMessageNode } from "./agent-context.js";
+import { clampReasoningEffort, cutText, stampMessageNode } from "./agent-context.js";
 import { registerAgentHarnessApi } from "./agent-send.js";
 import {
   bindAgentWorkspaceStore,
@@ -61,6 +61,7 @@ import {
   setTitle,
   renderFollowUpQueue,
   enqueueFollowUp,
+  draftWithWaiting,
   appendMessage,
   renderActiveSession,
   stopAgentStream,
@@ -73,7 +74,7 @@ import {
   beginEditUserMessage,
   cancelEditUserMessage,
   submitEditUserMessage,
-  regenerateLastAgentTurn,
+  regenerateAgentTurn,
   updateJumpToLatestVisibility,
   ensureJumpToLatest,
   followTranscriptToEnd,
@@ -194,8 +195,12 @@ bindAgentWorkspaceStore({
     workspaceHydrated = v;
   },
   getWorkspaceHydrated: () => workspaceHydrated,
-  getComposerDraft,
-  applyComposerDraft,
+  getComposerDraft: () => draftWithWaiting(getComposerDraft(), followUpQueue),
+  applyComposerDraft: (draft) => {
+    followUpQueue = [];
+    renderFollowUpQueue();
+    applyComposerDraft(draft);
+  },
 });
 
 /* The workspace may have no saved blob to restore (restoreAgentSurface only runs
@@ -778,7 +783,7 @@ function buildInstalledModelRows(host, emptyText) {
     const status = document.createElement("p");
     status.className = "agent-model-menu-empty";
     status.setAttribute("role", modelSelectionMessage ? "alert" : "status");
-    status.textContent = modelSelectionMessage || "Keeping this model on this device…";
+    status.textContent = modelSelectionMessage || "Keeping this model on this Home…";
     host.append(status);
   }
   /* Rows are the advertised model offers — nothing else is inference. An
@@ -1192,16 +1197,16 @@ function compactUserParts(parts) {
   }
   const compact = parts
     .filter((p) => p && typeof p === "object")
-    .slice(0, 16)
     .map((p) => ({
       id: String(p.id || "").slice(0, 40),
       kind: String(p.kind || "file").slice(0, 24),
-      name: String(p.name || p.title || "").slice(0, 180),
-      title: String(p.title || p.name || "").slice(0, 48),
-      subtitle: String(p.subtitle || "").slice(0, 32),
+      name: cutText(p.name || p.title, 180),
+      title: cutText(p.title || p.name, 48),
+      subtitle: cutText(p.subtitle, 32),
       size: Number(p.size) || 0,
-      uri: p.uri ? String(p.uri).slice(0, 1024) : "",
-      text: String(p.text || "").slice(0, MAX_DRAFT_PART_TEXT),
+      uri: cutText(p.uri, 1024),
+      text: cutText(p.text, MAX_DRAFT_PART_TEXT),
+      chars: Math.max(Number(p.chars) || 0, String(p.text || "").length),
       version: Number(p.version) || 1,
       hash: String(p.hash || "").slice(0, 16),
       semanticRole: p.semanticRole === "user_input" ? "user_input" : "reference_material",
@@ -1213,7 +1218,7 @@ function compactUserParts(parts) {
 function makeUserSessionMessage(modelText, { displayText, parts, session } = {}) {
   const compact = compactUserParts(parts);
   const typed = String(displayText || "").trim();
-  const text = typed || (compact ? "" : String(modelText || "").slice(0, 80));
+  const text = typed || (compact ? "" : cutText(modelText, 80));
   return stampMessageNode(
     {
       role: "user",
@@ -1642,13 +1647,15 @@ export function bindAgentHarness() {
       beginDeleteMessage(deleteBtn.closest(".agent-msg")?.dataset.msgIndex);
       return;
     }
-    if (event.target.closest?.("[data-retry]") || event.target.closest?.("[data-regenerate]")) {
+    const regenerate = event.target.closest?.("[data-retry], [data-regenerate], [data-regenerate-confirm]");
+    if (regenerate) {
       event.preventDefault();
-      event.target.closest(".agent-msg-stopped")?.remove();
       if (turnBusy) {
         return;
       }
-      regenerateLastAgentTurn();
+      const idx = regenerate.closest(".agent-msg")?.dataset.msgIndex;
+      cancelDeleteMessage();
+      regenerateAgentTurn(idx, { confirmed: regenerate.matches("[data-regenerate-confirm]") });
       return;
     }
     const thinkToggle = event.target.closest?.("[data-truth-thinking-toggle]");
@@ -1780,7 +1787,7 @@ export function bindAgentHarness() {
         persistAgentWorkspaceSoon();
         closeModelMenu();
       }).catch(() => {
-        modelSelectionMessage = "Could not keep this model on this device. Select it again to retry.";
+        modelSelectionMessage = "Could not keep this model on this Home. Select it again to retry.";
       }).finally(() => {
         modelSelectionPending = false;
         renderModelMenu();
@@ -1799,6 +1806,7 @@ export function bindAgentHarness() {
       event.preventDefault();
       followUpQueue = followUpQueue.filter((q) => q.id !== queueRemove.dataset.queueId);
       renderFollowUpQueue();
+      persistAgentWorkspaceSoon();
       return;
     }
     const sessionBtn = event.target.closest?.(".agent-harness-session-btn");

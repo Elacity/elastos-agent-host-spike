@@ -549,6 +549,12 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             self.journal.pruned_issued_floor_ms()?,
         )
         .map_err(|_| ProviderFault::request_expired())?;
+        if self
+            .journal
+            .was_pruned(&request.runtime_binding.request_id, &run_id)?
+        {
+            return Err(ProviderFault::request_expired());
+        }
         if self.journal.archive_recovery_pending()? {
             return Err(ProviderFault::policy_limit(
                 "Model history needs recovery. Reclaim the active models in System, then use them again. Unconfirmed outcomes stay unknown.",
@@ -590,7 +596,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
                 ),
             ));
         }
-        self.journal.prune_expired_terminal_runs()?;
+        self.journal.make_room_for_new_run()?;
 
         let created_at_ms = now_ms();
         let offer_summary = offer.summary();
@@ -754,7 +760,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         };
         run.backend_state = Some(reservation.backend_state.clone());
         run.status = RunStatus::Reconciling;
-        run.updated_at_ms = now_ms();
+        run.touch();
         self.journal.store_run(&run)?;
         match self.adapters.cancel(
             &offer.adapter,
@@ -839,7 +845,13 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         Ok(self
             .journal
             .load_run_if_present(run_id)?
-            .map(|run| !run.status.is_terminal() && deadline_expired(now_ms(), run.deadline_ms))
+            .map(|run| {
+                let deadline_ms = self
+                    .adapters
+                    .local_turn_deadline_ms(run_id)
+                    .unwrap_or(run.deadline_ms);
+                !run.status.is_terminal() && deadline_expired(now_ms(), deadline_ms)
+            })
             .unwrap_or(false))
     }
 
@@ -1076,6 +1088,10 @@ fn normalize_worker_result(
 ) -> Result<Option<ReconcileResult>, ProviderFault> {
     match guard {
         WorkerApplyGuard::None | WorkerApplyGuard::LocalStopSettlement => Ok(Some(result)),
+        // A Stop that came meanwhile keeps its place in the record.
+        WorkerApplyGuard::LocalTurn { .. } => {
+            Ok((run.status == RunStatus::Running).then_some(result))
+        }
         WorkerApplyGuard::HttpArtifactBackendState { backend_state } => {
             if run.backend_state.as_ref() != Some(&backend_state) {
                 return Ok(None);
@@ -1270,7 +1286,7 @@ fn append_event_with_backend_report(
     }
     run.events.push(event);
     run.next_sequence = run.next_sequence.saturating_add(1);
-    run.updated_at_ms = now_ms();
+    run.touch();
     Ok(())
 }
 
@@ -1409,11 +1425,11 @@ fn transition_terminal_with_backend_report(
     }
     run.status = status;
     run.backend_state = None;
-    run.terminal_at_ms = Some(now_ms());
+    run.touch();
+    run.terminal_at_ms = Some(run.updated_at_ms);
     run.retention_until_ms = run
         .terminal_at_ms
         .map(|at| at.saturating_add(offer.retention_secs().saturating_mul(1_000)));
-    run.updated_at_ms = now_ms();
     Ok(())
 }
 
@@ -1484,7 +1500,7 @@ fn apply_dispatch_result(
                 }
                 staged.backend_state = Some(backend_state);
                 staged.status = RunStatus::Running;
-                staged.updated_at_ms = now_ms();
+                staged.touch();
             }
         }
         Ok(())
@@ -1508,7 +1524,7 @@ fn apply_reconcile_result(
                 }
                 staged.backend_state = Some(backend_state);
                 staged.status = status;
-                staged.updated_at_ms = now_ms();
+                staged.touch();
             }
             ReconcileResult::Terminal {
                 events,
@@ -1546,7 +1562,7 @@ fn apply_cancel_result(
                 collect_non_terminal_events(offer, staged, events)?;
                 staged.backend_state = Some(backend_state);
                 staged.status = RunStatus::Reconciling;
-                staged.updated_at_ms = now_ms();
+                staged.touch();
             }
             CancelResult::SettlementUnknown { events } => {
                 collect_non_terminal_events(offer, staged, events)?;
@@ -1813,9 +1829,14 @@ mod tests {
         dispatch_calls: Arc<Mutex<u32>>,
         dispatched_adapters: Arc<Mutex<Vec<AdapterConfig>>>,
         reconcile_calls: Arc<Mutex<u32>>,
+        local_turn_deadline: Arc<Mutex<Option<u64>>>,
     }
 
     impl AdapterExecutor for FakeAdapters {
+        fn local_turn_deadline_ms(&self, _run_id: &str) -> Option<u64> {
+            *self.local_turn_deadline.lock().unwrap()
+        }
+
         fn dispatch(
             &self,
             adapter: &AdapterConfig,
@@ -4730,6 +4751,66 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_waited_for_its_turn_ends_at_the_deadline_of_its_turn() {
+        let root = temp_root("local-turn-deadline");
+        let adapters = FakeAdapters {
+            dispatch_results: Arc::new(Mutex::new(vec![Ok(DispatchResult::Running {
+                events: Vec::new(),
+                backend_state: running_backend_state(),
+            })])),
+            ..Default::default()
+        };
+        let mut short = offer("local-text");
+        short.policy.runtime_ms_limit = 1;
+        let mut state = init_state(&root, vec![short], adapters.clone());
+        let input = serde_json::json!({"schema":"elastos.model.input.text/v1","prompt":"one"});
+        let run = state
+            .handle_runs_create(RunsCreateRequest {
+                expected_execution_binding_hash: None,
+                op: "runs_create".to_string(),
+                offer_id: "local-text".to_string(),
+                operation: "text.generate".to_string(),
+                input: input.clone(),
+                runtime_binding: create_binding("request:turn", "local-text", &input),
+            })
+            .unwrap();
+        let run_id = run["data"]["run_id"].as_str().unwrap();
+        let stored = state.journal.load_run(run_id).unwrap().deadline_ms;
+        while now_ms() < stored {
+            std::hint::spin_loop();
+        }
+        assert!(state.run_deadline_expired(run_id).unwrap());
+        *adapters.local_turn_deadline.lock().unwrap() = Some(now_ms() + 60_000);
+        assert!(!state.run_deadline_expired(run_id).unwrap());
+        *adapters.local_turn_deadline.lock().unwrap() = Some(now_ms());
+        assert!(state.run_deadline_expired(run_id).unwrap());
+
+        // The turn of a run that a Stop has reached changes nothing in it.
+        let turn = |kind| ReconcileResult::StillRunning {
+            events: vec![EventSeed {
+                kind,
+                data: serde_json::json!({}),
+            }],
+            backend_state: running_backend_state(),
+            status: RunStatus::Running,
+        };
+        let guard = || WorkerApplyGuard::LocalTurn { deadline_ms: 1 };
+        state
+            .apply_worker_reconcile_result(run_id, guard(), turn("waiting"))
+            .unwrap();
+        let mut stopping = state.journal.load_run(run_id).unwrap();
+        assert_eq!(stopping.events.last().unwrap().kind, "waiting");
+        stopping.status = RunStatus::Reconciling;
+        state.journal.store_run(&stopping).unwrap();
+        state
+            .apply_worker_reconcile_result(run_id, guard(), turn("started"))
+            .unwrap();
+        let stopping = state.journal.load_run(run_id).unwrap();
+        assert_eq!(stopping.status, RunStatus::Reconciling);
+        assert_eq!(stopping.events.last().unwrap().kind, "waiting");
+    }
+
+    #[test]
     fn private_and_remote_principals_share_one_hosted_concurrency_limit() {
         let root = temp_root("hosted-private-remote-concurrency");
         let id = "model:openrouter";
@@ -6885,6 +6966,255 @@ mod tests {
                 RunStatus::SettlementUnknown
             );
         }
+    }
+
+    /// Two answers began while the clock was an hour ahead, and the clock is
+    /// right again. One is still running and ends, the other was cut off: the
+    /// next start ends it as unknown. The model then takes a new request.
+    #[test]
+    fn answers_from_ahead_of_the_clock_end_and_the_model_goes_on() {
+        let root = temp_root("clock-put-back");
+        let model = offer("local-text");
+        let adapters = FakeAdapters::default();
+        let mut state = init_state(&root, vec![model.clone()], adapters.clone());
+        let input = json!({"schema":"elastos.model.input.text/v1","prompt":"x"});
+        let began = now_ms() + 3_600_000;
+        let running = |label: &str| {
+            let mut binding = create_binding(label, &model.id, &input);
+            binding.request_id = crate::test_support::fixture_model_request_id_at(label, began);
+            let mut run = prepared_run_for_offer(binding, &model, began);
+            run.status = RunStatus::Running;
+            run.backend_state = Some(serialize_local_text_backend_state(false).unwrap());
+            run
+        };
+        let mut answered = running("answered");
+        let cut_off = running("cut-off");
+        for run in [&answered, &cut_off] {
+            state.journal.store_run(run).unwrap();
+        }
+        apply_reconcile_result(
+            &model,
+            &mut answered,
+            ReconcileResult::Terminal {
+                events: vec![],
+                status: RunStatus::Completed,
+                output: Some(json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"reply"})),
+                error: None,
+                backend_report: None,
+            },
+        )
+        .unwrap();
+        state.journal.store_run(&answered).unwrap();
+        state.settle_active_local_text_runs_unknown().unwrap();
+        let mut state =
+            ModelProviderState::from_init(state.config.clone(), adapters.clone()).unwrap();
+        for (run, status) in [
+            (&answered, RunStatus::Completed),
+            (&cut_off, RunStatus::SettlementUnknown),
+        ] {
+            let stored = state.journal.load_run(&run.run_id).unwrap();
+            assert_eq!(stored.status, status);
+            assert_eq!(stored.terminal_at_ms, Some(began));
+        }
+        adapters
+            .dispatch_results
+            .lock()
+            .unwrap()
+            .push(Ok(DispatchResult::Terminal {
+                events: vec![],
+                status: RunStatus::Completed,
+                output: Some(json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"next"})),
+                error: None,
+            }));
+        let next = RunsCreateRequest {
+            op: "runs_create".into(),
+            offer_id: model.id.clone(),
+            operation: model.operation.clone(),
+            input: input.clone(),
+            runtime_binding: create_binding("next", &model.id, &input),
+            expected_execution_binding_hash: None,
+        };
+        assert_eq!(
+            state.handle_runs_create(next).unwrap()["data"]["status"],
+            "completed"
+        );
+    }
+
+    /// The history is full of answers from while the clock was a day ahead, and
+    /// the clock is right again. A start and a refresh remove none of them. Each
+    /// new request takes the place of the oldest known answer. The others stay
+    /// readable, and so do the unknown one and the one that ended now.
+    #[test]
+    fn a_history_full_of_answers_from_ahead_of_the_clock_makes_room_for_new_ones() {
+        let root = temp_root("history-ahead");
+        let model = offer("local-text");
+        let reply = || {
+            Ok(DispatchResult::Terminal {
+                events: vec![],
+                status: RunStatus::Completed,
+                output: Some(json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"reply"})),
+                error: None,
+            })
+        };
+        let adapters = FakeAdapters {
+            dispatch_results: Arc::new(Mutex::new(vec![reply(), reply()])),
+            ..Default::default()
+        };
+        let state = init_state(&root, vec![model.clone()], adapters.clone());
+        let input = json!({"schema":"elastos.model.input.text/v1","prompt":"x"});
+        let mut kept = Vec::new();
+        for index in 0..crate::journal::MAX_NEW_JOURNAL_ENTRIES as u64 {
+            // The first one ended now, and the later the index the later the end.
+            let at = now_ms() + index.min(1) * (24 * 3_600_000 + index * 1_000);
+            let label = format!("kept-{index}");
+            let mut binding = create_binding(&label, &model.id, &input);
+            binding.request_id = crate::test_support::fixture_model_request_id_at(&label, at);
+            let mut run = prepared_run_for_offer(binding.clone(), &model, at);
+            // The oldest one from ahead of the clock ended as unknown.
+            let (status, output, error) = if index == 1 {
+                let error = RunError {
+                    class: ErrorClass::SettlementUnknown,
+                    code: "settlement_unknown".into(),
+                    message: "Unknown".into(),
+                };
+                (RunStatus::SettlementUnknown, None, Some(error))
+            } else {
+                let output = json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"old"});
+                (RunStatus::Completed, Some(output), None)
+            };
+            transition_terminal(&model, &mut run, status, output, error).unwrap();
+            state.journal.store_run(&run).unwrap();
+            kept.push((binding, run.run_id));
+        }
+        let mut state =
+            ModelProviderState::from_init(state.config.clone(), adapters.clone()).unwrap();
+        state
+            .plan_refresh(state.config.clone(), false, &[])
+            .unwrap();
+        for (_, run_id) in &kept {
+            assert!(run_path(&root, run_id).exists(), "nobody asked for a place");
+        }
+        let mut ask = |binding: RuntimeCreateBinding| {
+            state.handle_runs_create(RunsCreateRequest {
+                op: "runs_create".into(),
+                offer_id: model.id.clone(),
+                operation: model.operation.clone(),
+                input: input.clone(),
+                runtime_binding: binding,
+                expected_execution_binding_hash: None,
+            })
+        };
+        for label in ["new", "next"] {
+            let answer = ask(create_binding(label, &model.id, &input)).unwrap();
+            assert_eq!(answer["data"]["status"], "completed");
+        }
+        for (index, (binding, run_id)) in kept.into_iter().enumerate() {
+            let made_room = index == 2 || index == 3;
+            assert_eq!(!run_path(&root, &run_id).exists(), made_room, "{index}");
+            match ask(binding) {
+                Ok(answer) if !made_room => {
+                    assert_eq!(answer["data"]["run_id"], run_id);
+                    let unknown = answer["data"]["status"] == "settlement_unknown";
+                    assert_eq!(unknown, index == 1, "{index}");
+                }
+                answer => assert_eq!(answer.unwrap_err().code(), "request_expired"),
+            }
+        }
+        assert_eq!(*adapters.dispatch_calls.lock().unwrap(), 2);
+    }
+
+    /// Requests were removed while the clock was an hour ahead, and the clock
+    /// is right again. A new request passes. A removed one stays refused, also
+    /// when the clock comes to its time.
+    #[cfg(unix)]
+    #[test]
+    fn a_floor_ahead_of_the_clock_refuses_removed_requests_only() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = temp_root("floor-ahead");
+        let model = offer("local-text");
+        let reply = || {
+            Ok(DispatchResult::Terminal {
+                events: vec![],
+                status: RunStatus::Completed,
+                output: Some(json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"reply"})),
+                error: None,
+            })
+        };
+        let adapters = FakeAdapters {
+            dispatch_results: Arc::new(Mutex::new(vec![reply(), reply()])),
+            ..Default::default()
+        };
+        let state = init_state(&root, vec![model.clone()], adapters.clone());
+        let input = json!({"schema":"elastos.model.input.text/v1","prompt":"x"});
+        // The provider keeps the name of a request when it removes its record.
+        let removed = expired_create_binding("removed", &model.id, &input);
+        let mut run = prepared_run_for_offer(removed.clone(), &model, now_ms());
+        transition_terminal(
+            &model,
+            &mut run,
+            RunStatus::Completed,
+            Some(json!({"schema":RUN_OUTPUT_TEXT_SCHEMA,"text":"old"})),
+            None,
+        )
+        .unwrap();
+        expire_terminal_run(&mut run);
+        state.journal.store_run(&run).unwrap();
+        state.journal.prune_expired_terminal_runs().unwrap();
+        assert!(state
+            .journal
+            .was_pruned(&removed.request_id, &run.run_id)
+            .unwrap());
+        // Another one was removed at a time that the clock reaches soon.
+        let mut soon = create_binding("soon", &model.id, &input);
+        soon.request_id =
+            crate::test_support::fixture_model_request_id_at("soon", now_ms() + 30_000);
+        let journal_root = crate::config::journal_root(&root, None).unwrap();
+        let write = |path: std::path::PathBuf, text: String| {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let issued = elastos_model_contract::model_request_issued_ms(&soon.request_id).unwrap();
+        let name = deterministic_run_id(&soon);
+        let name = format!("{issued}-{}", name.rsplit(':').next().unwrap());
+        write(
+            journal_root.join("pruned-requests").join(name),
+            String::new(),
+        );
+        write(
+            journal_root.join("pruned-request-floor.json"),
+            json!({"schema":"elastos.model.pruned-request-floor/v1",
+                "issued_ms":now_ms() + 3_600_000})
+            .to_string(),
+        );
+        let mut state =
+            ModelProviderState::from_init(state.config.clone(), adapters.clone()).unwrap();
+        let mut ask = |binding: RuntimeCreateBinding| {
+            state.handle_runs_create(RunsCreateRequest {
+                op: "runs_create".into(),
+                offer_id: model.id.clone(),
+                operation: model.operation.clone(),
+                input: input.clone(),
+                runtime_binding: binding,
+                expected_execution_binding_hash: None,
+            })
+        };
+        assert_eq!(ask(soon.clone()).unwrap_err().code(), "request_expired");
+        let mut other = soon;
+        other.request_id =
+            crate::test_support::fixture_model_request_id_at("other", now_ms() + 30_000);
+        for binding in [create_binding("new", &model.id, &input), other] {
+            assert_eq!(ask(binding).unwrap()["data"]["status"], "completed");
+        }
+        assert_eq!(ask(removed).unwrap_err().code(), "request_expired");
+        assert_eq!(*adapters.dispatch_calls.lock().unwrap(), 2);
     }
 
     #[test]

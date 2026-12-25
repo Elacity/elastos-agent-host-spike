@@ -97,6 +97,15 @@ export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set([
   "opus", "mka", "wma",
 ]);
 
+// Of those, the ones that no app shows to a buyer: Elacity Reader has no view
+// for them and Elacity Player does not play them. creator.test.mjs asks Reader.
+const EXTENSIONS_NOBODY_CAN_OPEN = new Set(["html", "tar", "zip"]);
+const NOBODY_CAN_OPEN_MESSAGE =
+  "Nobody could open this file after buying it. Use an image (PNG, JPG, GIF), a PDF, a text, or a video.";
+
+// The largest cover Home takes (RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES in library.rs).
+const COVER_MAX_BYTES = 2 * 1024 * 1024;
+
 const UNSUPPORTED_TYPE_MESSAGE =
   "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
 
@@ -257,10 +266,11 @@ export function resolveMime(file) {
 export function fileTypeRefusal(fileName) {
   const lower = String(fileName || "").toLowerCase();
   if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
-    return "";
+    return NOBODY_CAN_OPEN_MESSAGE;
   }
   const dot = lower.lastIndexOf(".");
   const ext = dot >= 0 ? lower.slice(dot + 1) : "";
+  if (EXTENSIONS_NOBODY_CAN_OPEN.has(ext)) return NOBODY_CAN_OPEN_MESSAGE;
   return RUNTIME_PROTECTABLE_EXTENSIONS.has(ext) ? "" : UNSUPPORTED_TYPE_MESSAGE;
 }
 
@@ -1290,13 +1300,25 @@ export function createPublicIpfsGateFlow({
 // DOM flow — skipped under `node --test` (no `document`/`window` there).
 // ---------------------------------------------------------------------------
 
+// A browser can keep a failed look at a module, so each next one has an address
+// of its own. While the window is open, the next look is a minute away at most.
+async function homeNavigationClient() {
+  for (let tries = 0; ; tries += 1) {
+    try { return await import(`/apps/home/home-navigation-client.js${tries ? `?try=${tries}` : ""}`); }
+    catch (error) {
+      console.warn("Home cannot renew this window's access yet", error);
+      await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
+    }
+  }
+}
+
 /**
  * Lets Home renew this frame's launch authority before it expires (#532).
  * Home serves its navigation client at an absolute path, so it is loaded in
  * the browser only, and this module stays importable under `node --test`.
  */
 function connectHomeNavigation(options) {
-  return import("/apps/home/home-navigation-client.js")
+  return homeNavigationClient()
     .then(({ createHomeNavigationClient }) => createHomeNavigationClient(options))
     .catch((error) => {
       console.warn("Home cannot renew this window's access", error);
@@ -1329,6 +1351,7 @@ function bootCreatorApp() {
     desc: document.querySelector("#desc"),
 
     thumbDrop: document.querySelector("#thumb-drop"),
+    thumbDropMeta: document.querySelector("#thumb-drop-meta"),
     thumbInput: document.querySelector("#thumb-input"),
     thumbPreviewWrap: document.querySelector("#thumb-preview-wrap"),
     thumbPreviewImg: document.querySelector("#thumb-preview-img"),
@@ -1399,6 +1422,9 @@ function bootCreatorApp() {
   // and the price scale comes from whichever token is chosen.
   let offeredChannels = [];
   let offeredPayTokens = [];
+  // The currency the creator chose, kept for the next file and when the list
+  // is read again. Empty until then: the host's first one is the default.
+  let chosenCurrency = "";
   let customThumbnail = null;
   // All three are connected. The method travels with the listing terms and
   // decides the channel's `opType`: free creates no operative at all, buy once
@@ -1578,7 +1604,9 @@ function bootCreatorApp() {
     if (!els.title.value.trim()) {
       els.title.value = entry.name.replace(/\.[^.]+$/, "");
     }
-    setStatus("The earlier attempt was set aside. Review the terms, then choose Protect and list.");
+    const refusal = fileTypeRefusal(entry.name);
+    if (refusal) setStatus(`The earlier attempt was set aside. ${refusal}`, "err");
+    else setStatus("The earlier attempt was set aside. Review the terms, then choose Protect and list.");
     refreshSubmitEnabled();
   }
 
@@ -1592,7 +1620,7 @@ function bootCreatorApp() {
     syncMethodUI();
     if (form.copies) els.copiesInput.value = form.copies;
     if (form.price) els.priceInput.value = form.price;
-    if (form.currency) els.currency.value = form.currency;
+    if (form.currency) els.currency.value = chosenCurrency = form.currency;
     if (form.resellerCutPercent) els.resellerCut.value = form.resellerCutPercent;
     if (form.channel) {
       const offered = offeredChannels.find(
@@ -1647,7 +1675,8 @@ function bootCreatorApp() {
     if (!els.title.value.trim()) {
       els.title.value = entry.name.replace(/\.[^.]+$/, "");
     }
-    setStatus("");
+    const refusal = fileTypeRefusal(entry.name);
+    setStatus(refusal, refusal ? "err" : "");
     refreshSubmitEnabled();
   }
 
@@ -1734,7 +1763,10 @@ function bootCreatorApp() {
     els.resellerCut.addEventListener("input", refreshSubmitEnabled);
     // A currency change alone can invalidate an already-typed amount (e.g.
     // more fractional digits than USDC's 6 decimals allow), so re-check.
-    els.currency.addEventListener("change", refreshSubmitEnabled);
+    els.currency.addEventListener("change", () => {
+      chosenCurrency = els.currency.value;
+      refreshSubmitEnabled();
+    });
     els.channel.addEventListener("change", () => {
       els.channelManual.classList.toggle(
         "hidden",
@@ -1791,9 +1823,10 @@ function bootCreatorApp() {
     listed = false;
     const mime = resolveMime(file);
     const kind = classifyProtection(mime);
-    const opensIn = kind === "media" ? "plays in Elacity Player" : "opens in Elacity Reader";
+    const refusal = fileTypeRefusal(file.name);
+    const opensIn = kind === "media" ? " · plays in Elacity Player" : " · opens in Elacity Reader";
     els.dropTitle.textContent = file.name;
-    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime} · ${opensIn}`;
+    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : opensIn}`;
     els.dropBadge.textContent = kind;
     els.dropBadge.classList.remove("hidden");
     if (!els.title.value.trim()) {
@@ -1809,7 +1842,6 @@ function bootCreatorApp() {
     const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
     if (transcodeStage) transcodeStage.classList.toggle("hidden", !isMedia);
     resetStages();
-    const refusal = fileTypeRefusal(file.name);
     setStatus(refusal, refusal ? "err" : "");
     els.successPanel.classList.add("hidden");
     refreshSubmitEnabled();
@@ -1887,6 +1919,31 @@ function bootCreatorApp() {
     return rows;
   }
 
+  /**
+   * Why the rows cannot be sent as they stand, or "". The rows as they came
+   * ("You" with the whole share) need nothing: the chain pays the creator.
+   * Every other split goes out as shown or not at all.
+   */
+  function royaltyProblem() {
+    if (!isPaidMethod()) return "";
+    const rows = Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
+      .filter((row) => row.dataset.protocol !== "true")
+      .map((row) => ({
+        name: row.querySelector(".ry-addr").value.trim(),
+        units: Math.round((Number.parseFloat(row.querySelector(".ry-pct").value) || 0) * 10),
+      }));
+    if (!rows.length || (rows.length === 1 && rows[0].name === "You" && rows[0].units === CREATOR_ROYALTY_UNITS)) {
+      return "";
+    }
+    const unnamed = rows.find((row) => !EVM_ADDRESS_RE.test(row.name.toLowerCase()));
+    if (unnamed) {
+      return `The share of ${unnamed.units / 10}% for “${unnamed.name || "nobody"}” needs a 0x… address.`;
+    }
+    const empty = rows.find((row) => row.units <= 0);
+    if (empty) return `The row of ${shortAddress(empty.name)} has no share.`;
+    return collectRoyaltyUnits() ? "" : "All shares together must be 100%.";
+  }
+
   // Base64 without a data: URL round trip, and in chunks: a single
   // String.fromCharCode over a whole image blows the argument limit.
   async function fileToBase64(file) {
@@ -1902,6 +1959,13 @@ function bootCreatorApp() {
 
   function setCustomThumbnail(file) {
     if (!file || !file.type.startsWith("image/")) return;
+    if (!file.size || file.size > COVER_MAX_BYTES) {
+      els.thumbInput.value = "";
+      els.thumbDropMeta.textContent = file.size
+        ? `This picture has ${humanSize(file.size)}. A cover can have up to 2 MB.`
+        : "This picture is empty.";
+      return;
+    }
     customThumbnail = file;
     els.thumbPreviewImg.src = URL.createObjectURL(file);
     els.thumbPreviewWrap.classList.remove("hidden");
@@ -1911,6 +1975,7 @@ function bootCreatorApp() {
   function clearCustomThumbnail() {
     customThumbnail = null;
     els.thumbInput.value = "";
+    els.thumbDropMeta.textContent = "click or drop";
     els.thumbPreviewWrap.classList.add("hidden");
     els.thumbDrop.classList.remove("hidden");
   }
@@ -2044,13 +2109,19 @@ function bootCreatorApp() {
     if (!rows.length) {
       els.royaltyTotal.textContent = "";
       els.royaltyTotal.className = "royalty-total";
+      refreshSubmitEnabled();
       return;
     }
     const { sum, ok, overLimit } = summarizeRoyaltyRows(rows);
+    const problem = royaltyProblem();
+    refreshSubmitEnabled();
     let text;
     let variant = "";
     if (overLimit) {
       text = `Total royalty is ${sum.toFixed(1)}% — must not exceed 100%.`;
+      variant = "bad";
+    } else if (problem) {
+      text = `Total royalty is ${sum.toFixed(1)}%. ${problem}`;
       variant = "bad";
     } else if (ok) {
       text = "Total royalty is 100% ✓";
@@ -2188,7 +2259,9 @@ function bootCreatorApp() {
       option.textContent = token.symbol;
       els.currency.append(option);
     }
-    els.currency.value = offeredPayTokens[0].symbol;
+    // A chosen currency that is not offered any more leaves the field empty.
+    // The amount beside it was meant in that one and in no other.
+    els.currency.value = chosenCurrency || offeredPayTokens[0].symbol;
     refreshSubmitEnabled();
   }
 
@@ -2238,7 +2311,8 @@ function bootCreatorApp() {
   function selectedPayToken() {
     const selected = els.currency ? els.currency.value : "";
     const found = offeredPayTokens.find((token) => token.symbol === selected);
-    return found || offeredPayTokens[0] || null;
+    // A free mint has no price, so it has no currency to choose.
+    return found || (isPaidMethod() ? null : offeredPayTokens[0]) || null;
   }
 
   function resellerCutDeciPercent() {
@@ -2300,6 +2374,7 @@ function bootCreatorApp() {
       !!fileTypeRefusal(source.name) ||
       listed ||
       !validResellerCut() ||
+      !!royaltyProblem() ||
       !validCopiesAndPrice();
   }
 
@@ -2364,6 +2439,11 @@ function bootCreatorApp() {
     if (submitting || !source || fileTypeRefusal(source.name)) return;
     const terms = validCopiesAndPrice();
     if (!terms) return;
+    if (!els.title.value.trim()) {
+      setStatus("Give this listing a title.", "err");
+      els.title.focus();
+      return;
+    }
     submitting = true;
     refreshSubmitEnabled();
     setStatus("");
@@ -2879,7 +2959,6 @@ function bootCreatorApp() {
 
     els.copiesInput.value = "";
     els.priceInput.value = "";
-    els.currency.value = "ELA";
     els.resellerCut.value = "90";
     seedDefaultRoyaltyRows();
 

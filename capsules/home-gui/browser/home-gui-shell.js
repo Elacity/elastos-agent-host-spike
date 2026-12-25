@@ -2,6 +2,7 @@ import { openWalletConnectEntry, focusOpenBrowserWindow } from "./shell-windows.
 import {
   bindHomeGuiInteractions,
   attachAuthorizedHomeGuiTarget,
+  askInHomeGuiWindow,
   closeHomeGuiWindowForToken,
   focusHomeGuiWindowForToken,
   fitHomeGuiWalletWindow,
@@ -255,6 +256,15 @@ function handleGuiCommand(message) {
       || !message.browserInstance || message.browserInstance.length > 256)) return false;
     return focusOpenBrowserWindow(message.browserInstance);
   }
+  if (command === "ask-in-window") {
+    // The host checked who asks and for what. The place is the app's word about
+    // its own window, and shell-window-question.js keeps it inside of it.
+    if (!hasExactKeys(message, ["type", "command", "homeToken", "question", "site", "place"])
+      || typeof message.homeToken !== "string" || !message.homeToken || message.homeToken.length > 4096) return false;
+    return askInHomeGuiWindow(message.homeToken, {
+      question: message.question, site: message.site, place: message.place,
+    });
+  }
   if (command === "open-target") {
     return openHomeGuiTarget(message.target, { query: message.query || {} });
   }
@@ -449,6 +459,18 @@ function hasExactKeys(value, expectedKeys) {
     actual.every((key, index) => key === expected[index]);
 }
 
+// The element here, or the app, that had the keyboard last. The browser forgets
+// this place when Home's own page takes the keyboard for a question.
+let keyboardPlace = null;
+document.addEventListener("focusin", (event) => {
+  keyboardPlace = event.target;
+});
+window.addEventListener("blur", () => {
+  if (document.activeElement?.tagName === "IFRAME") {
+    keyboardPlace = document.activeElement;
+  }
+});
+
 window.addEventListener("message", (event) => {
   if (!isTrustedHomeGuiMessage(event, window.parent, homeOrigin)) {
     return;
@@ -469,6 +491,12 @@ window.addEventListener("message", (event) => {
     relayKeyboardInset(message.inset);
     return;
   }
+  if (message.type === "home:restore-focus") {
+    if (keyboardPlace?.isConnected && document.activeElement !== keyboardPlace) {
+      keyboardPlace.focus({ preventScroll: true });
+    }
+    return;
+  }
   if (message.type === "home:link-status") {
     applyHomeLinkStatus(message);
     return;
@@ -481,7 +509,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (message.type === "elastos:runtime-events" && Array.isArray(message.events)) {
-    postToHome({ type: "home:refresh-summary" });
+    if (message.summary_comes !== true) postToHome({ type: "home:refresh-summary" });
     return;
   }
   if (message.type === "home:gui-command") {

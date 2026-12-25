@@ -345,6 +345,33 @@ async fn direct_api_auth_list_and_message_projection_are_bounded_and_redacted() 
     ] {
         assert!(!message_text.contains(forbidden));
     }
+    // The list shows the newest message of each person, and only to a page that
+    // asks for it: a released Chat page refuses a field that it does not know.
+    for (query, last) in [
+        ("", serde_json::Value::Null),
+        ("?community_status=true", serde_json::Value::Null),
+        (
+            "?community_status=true&last_messages=true",
+            json!({"text": "message 200", "created_at": now - 100, "outgoing": true}),
+        ),
+    ] {
+        let list = fixture
+            .app
+            .clone()
+            .oneshot(direct_api_request(
+                Some(&fixture.chat_token),
+                "GET",
+                &format!("/api/apps/chat-room/direct/conversations{query}"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list = json_response(list).await;
+        assert_eq!(list["conversations"][0]["last"], last, "{query}");
+        let fields = list["conversations"][0].as_object().unwrap().len();
+        assert_eq!(fields, 4 + usize::from(!last.is_null()), "{query}");
+    }
     assert_eq!(room_store_snapshot(fixture.dir.path()), group_before);
 
     wait_for_direct_peer_ready(&fixture.peer, &fixture.peer._remote_node).await;

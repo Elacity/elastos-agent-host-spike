@@ -1,6 +1,7 @@
 import {
   shellState,
   mountGlyph,
+  focusedControlTakesKey,
   trapTabWithin,
   launcher,
 } from "./shell-core.js?v=home-20261101d";
@@ -9,6 +10,7 @@ import {
 } from "./shell-surface.js?v=home-20261101d";
 import { toggleSpotlight } from "./shell-spotlight.js?v=home-20261101d";
 import {
+  activateWindow,
   focusWindow,
   closeWindow,
   minimizeWindow,
@@ -43,6 +45,7 @@ import {
   flickStage,
   getActiveStageId,
   desktopStageId,
+  isAgentSpace,
   isDesktopSpace,
 } from "./shell-stages.js?v=home-20261101d";
 
@@ -172,7 +175,7 @@ function commitSwitcher() {
   const entry = switcherState.entries[switcherState.index];
   closeSwitcher();
   if (entry && shellState.windows.has(entry.id)) {
-    focusWindow(entry.id, { moveFocus: true });
+    activateWindow(entry.id);
   }
 }
 
@@ -186,7 +189,7 @@ function cycleVisibleWindows() {
     return false;
   }
   // Frontmost is first; send it to the back of the rotation.
-  focusWindow(visible[visible.length - 1].id, { moveFocus: true });
+  activateWindow(visible[visible.length - 1].id);
   return true;
 }
 
@@ -276,6 +279,8 @@ export function bindShellKeyboard() {
     priority: 50,
     isActive: () =>
       !isDesktopSpace(getActiveStageId()) &&
+      // The Assistant's room is no fullscreen app: Escape there goes back to Home.
+      !isAgentSpace(getActiveStageId()) &&
       !isExposeOpen() &&
       !isQuickLookOpen(),
     dismiss: () => {
@@ -355,7 +360,8 @@ export function bindShellKeyboard() {
         !typingInField(event) &&
         !isExposeOpen() &&
         launcher.hidden &&
-        shellState.selectedDesktopTargetId
+        shellState.selectedDesktopTargetId &&
+        !focusedControlTakesKey(event)
       ) {
         const el = document.activeElement;
         const inAppFrame =

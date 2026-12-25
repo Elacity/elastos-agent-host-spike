@@ -28,6 +28,8 @@ const PURPOSE: &str = "wallet-storage";
 const ARCHIVE_PURPOSE: &str = "recovery-archive";
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// After this a lock counts as unfinished, and a sign-out is answered.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
 const LEGACY_KEY: &str = "the wallet key file is not a 32-byte hex key";
 const KEY_REFUSED: &str = "The wallet provider could not verify the wallet key.";
 const MISMATCH: &str = "the wallet key does not match the wrapped key";
@@ -89,10 +91,12 @@ pub async fn lock_home_wallet(dir: &Path, registry: Option<&ProviderRegistry>) -
     let gate = operation(dir);
     let _guard = gate.lock().await;
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
-    stop_provider(dir, &auth, registry, None, "gateway shutdown").await
+    let lock = Arc::new(());
+    stop_provider(dir, &auth, registry, None, "gateway shutdown", &lock).await
 }
 
 pub(crate) const UNCONFIRMED: &str = "The wallet provider did not confirm the lock.";
+const NO_OWNER: &str = "no active owner session";
 pub(crate) const AUDIT_FAILED: &str = "Home locked, but its audit record could not be saved";
 const DAMAGED: &str =
     "Wallet did not open, because its key or its data cannot be used. Your other files are open.";
@@ -142,23 +146,24 @@ pub(crate) fn lock_under_gate(
     reason: &str,
 ) -> Result<()> {
     tokio::runtime::Handle::current().block_on(async {
+        let lock = Arc::new(());
         // The vault closes and the audit row is saved before the app stops.
-        let locked = stop_provider(dir, auth, registry, principal, reason).await;
-        let stopped = crate::api::home_lock_gateway::stop_apps(dir).await;
-        match &stopped {
-            Ok(()) if locked.is_ok() => drop(unfinished().remove(&home_key(dir))),
-            Ok(()) => {}
-            // This lock's own trouble, not that of an earlier one.
-            Err(_) if locked.is_ok() => {
-                unfinished().insert(home_key(dir), Unfinished::default());
+        let locked = stop_provider(dir, auth, registry, principal, reason, &lock).await;
+        let mut stopping = std::pin::pin!(crate::api::home_lock_gateway::stop_apps(dir));
+        let stopped = match tokio::time::timeout(STOP_WAIT, &mut stopping).await {
+            Ok(stopped) => stopped,
+            Err(_) => {
+                takes_longer(dir, Arc::downgrade(&lock));
+                stopping.await
             }
-            Err(_) => drop(unfinished().entry(home_key(dir)).or_default()),
-        }
+        };
+        let mut homes = unfinished();
+        homes.entry(home_key(dir)).or_default().apps = stopped.is_err();
         locked.and(stopped)
     })
 }
 
-/// What a lock could not confirm. The vault is closed all the same, so nobody
+/// What may still run after a lock. The vault is closed all the same, so nobody
 /// gets a key from Home then.
 #[derive(Default)]
 struct Unfinished {
@@ -166,6 +171,18 @@ struct Unfinished {
     wallet: bool,
     /// Its processes that did not end. Nothing else knows them any more.
     children: Vec<Arc<ProviderBridge>>,
+    /// An app or a service did not confirm that it stopped.
+    apps: bool,
+    /// Locks that take longer. Each keeps its own alive until it has ended and
+    /// has noted above what it left, so its end needs no step here.
+    late: Vec<Weak<()>>,
+}
+
+impl Unfinished {
+    /// What locks that have ended did not stop.
+    fn left(&self) -> bool {
+        self.wallet || self.apps || !self.children.is_empty()
+    }
 }
 
 /// Asks each process to end. Returns those that did not.
@@ -179,15 +196,12 @@ async fn still_running(children: Vec<Arc<ProviderBridge>>) -> Vec<Arc<ProviderBr
     left
 }
 
-/// Home is open, so its unfinished lock is over. A process of the old wallet
-/// that has not ended stays known, and the next lock asks it again.
+/// Home was opened, so what its last lock left is over. A process of the old
+/// wallet that has not ended stays known, and the next lock asks it again. A
+/// lock that waits for its turn stays known too.
 pub(crate) fn unfinished_lock_is_over(dir: &Path) {
-    let mut unfinished = unfinished();
-    let key = home_key(dir);
-    let children = unfinished.remove(&key).unwrap_or_default().children;
-    if !children.is_empty() {
-        let wallet = false;
-        unfinished.insert(key, Unfinished { wallet, children });
+    if let Some(home) = unfinished().get_mut(&home_key(dir)) {
+        (home.wallet, home.apps) = (false, false);
     }
 }
 
@@ -197,9 +211,20 @@ fn unfinished() -> std::sync::MutexGuard<'static, std::collections::HashMap<Path
     LEFT.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Notes a lock that takes longer. One that has ended by now adds nothing.
+fn takes_longer(dir: &Path, lock: Weak<()>) {
+    let mut homes = unfinished();
+    let home = homes.entry(home_key(dir)).or_default();
+    home.late.retain(|lock| lock.strong_count() > 0);
+    home.late.push(lock);
+}
+
 /// Home is locked, and a wallet or an app may still run with what it had.
 pub(crate) fn lock_is_unfinished(dir: &Path) -> bool {
-    unfinished().contains_key(&home_key(dir))
+    let goes_on = |lock: &Weak<()>| lock.strong_count() > 0;
+    unfinished()
+        .get(&home_key(dir))
+        .is_some_and(|home| home.left() || home.late.iter().any(goes_on))
 }
 
 /// One more try at a lock that is not confirmed yet. An owner who has unlocked
@@ -209,26 +234,27 @@ pub(crate) async fn finish_lock_again(dir: &Path, registry: Option<&ProviderRegi
     let _guard = gate.lock().await;
     let key = home_key(dir);
     let (wallet, children) = match unfinished().get(&key) {
-        Some(left) => (left.wallet, left.children.clone()),
-        None => return,
+        Some(home) if home.left() => (home.wallet, home.children.clone()),
+        _ => return,
     };
     let children = still_running(children).await;
-    let ended = children.is_empty();
-    if let Some(left) = unfinished().get_mut(&key) {
-        left.children = children;
-    }
     if HomeKeyVault::is_unlocked(dir) {
+        unfinished().entry(key).or_default().children = children;
         unfinished_lock_is_over(dir);
         return;
     }
-    let gone = match registry.filter(|_| wallet) {
-        Some(registry) => registry.unregister_sub_provider("wallet").await.is_ok(),
-        None => true,
+    let wallet = match registry.filter(|_| wallet) {
+        Some(registry) => registry.unregister_sub_provider("wallet").await.is_err(),
+        None => false,
     };
-    let wallet_stopped = gone && ended;
-    let apps_stopped = crate::api::home_lock_gateway::stop_apps(dir).await.is_ok();
-    if wallet_stopped && apps_stopped {
-        unfinished().remove(&key);
+    let apps = crate::api::home_lock_gateway::stop_apps(dir).await.is_err();
+    let left = {
+        let mut homes = unfinished();
+        let home = homes.entry(key).or_default();
+        (home.wallet, home.children, home.apps) = (wallet, children, apps);
+        home.left()
+    };
+    if !left {
         // The failed lock has its own row. The tries between leave none.
         let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
         let held = "everything has stopped now";
@@ -237,8 +263,6 @@ pub(crate) async fn finish_lock_again(dir: &Path, registry: Option<&ProviderRegi
         if let Err(error) = saved {
             tracing::warn!(%error, "the confirmed lock was not recorded");
         }
-    } else if wallet_stopped {
-        unfinished().insert(key, Unfinished::default());
     }
 }
 
@@ -247,11 +271,22 @@ pub(crate) async fn lock_if_idle(
     registry: Option<Arc<ProviderRegistry>>,
     principal: Option<String>,
 ) -> Result<()> {
+    lock_unless_active(dir, registry, principal, Arc::new(())).await
+}
+
+/// `lock` lives until this lock has ended, and goes before the gate opens.
+async fn lock_unless_active(
+    dir: &Path,
+    registry: Option<Arc<ProviderRegistry>>,
+    principal: Option<String>,
+    lock: Arc<()>,
+) -> Result<()> {
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
     let home = dir.to_owned();
     let gate = operation(&home).lock_owned().await;
     tokio::task::spawn_blocking(move || {
         let _gate = gate;
+        let _lock = lock;
         if !passphrase_set(&home) || crate::home_key_custody::active_session(&home, &auth) {
             return Ok(());
         }
@@ -260,8 +295,50 @@ pub(crate) async fn lock_if_idle(
             &auth,
             registry.as_deref(),
             principal.as_deref(),
-            "no active owner session",
+            NO_OWNER,
         )
+    })
+    .await?
+}
+
+/// `lock_if_idle` for a person who signs out. What does not end at once goes on
+/// ending without them, and the keys are closed before they get their answer.
+/// True when something may still run, as the lock status says at that moment.
+pub(crate) async fn lock_for_sign_out(
+    dir: &Path,
+    registry: Option<Arc<ProviderRegistry>>,
+    principal: Option<String>,
+) -> Result<bool> {
+    let may_run = |dir: &Path| crate::api::home_lock_gateway::unfinished_lock(dir).is_some();
+    let home = dir.to_owned();
+    let who = principal.clone();
+    let held = Arc::new(());
+    let late = Arc::downgrade(&held);
+    let mut lock =
+        tokio::spawn(async move { lock_unless_active(&home, registry, who, held).await });
+    if let Ok(done) = tokio::time::timeout(STOP_WAIT, &mut lock).await {
+        if let Err(error) = done? {
+            if error.is::<LockFailure>() || !lock_is_unfinished(dir) {
+                return Err(error);
+            }
+            tracing::warn!(%error, "Home is locked and goes on stopping its apps");
+        }
+        return Ok(may_run(dir));
+    }
+    let home = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let auth = crate::api::gateway::home_launch_auth_data_dir(&home);
+        if !passphrase_set(&home) {
+            return Ok(false);
+        }
+        // Before the keys close, so no look finds an ordinary lock.
+        takes_longer(&home, late.clone());
+        // A lock that has ended closed the keys itself.
+        let goes_on = || late.strong_count() > 0;
+        let who = principal.as_deref();
+        crate::home_key_custody::record_lock_while(&home, &auth, who, NO_OWNER, goes_on)
+            .map_err(|_| LockFailure(AUDIT_FAILED))?;
+        Ok(may_run(&home))
     })
     .await?
 }
@@ -638,9 +715,14 @@ struct WalletStoreCustodyView {
     recovery_check: Option<Value>,
 }
 
-/// When this person's newest Wallet key was made or imported on this Home.
-/// Deleted keys do not count. The time is readable while Wallet is closed.
-pub(crate) fn newest_wallet_key_at(dir: &Path, principal_id: &str) -> Result<Option<u64>> {
+/// When this person's newest Wallet key was made or imported on this Home, of
+/// those that no kit is known to hold. Deleted keys do not count. The time is
+/// readable while Wallet is closed.
+pub(crate) fn newest_wallet_key_at(
+    dir: &Path,
+    principal_id: &str,
+    in_a_kit: impl Fn(&str) -> bool,
+) -> Result<Option<u64>> {
     #[derive(Deserialize)]
     struct Store {
         #[serde(default)]
@@ -649,6 +731,8 @@ pub(crate) fn newest_wallet_key_at(dir: &Path, principal_id: &str) -> Result<Opt
     #[derive(Deserialize)]
     struct StoredKey {
         principal_id: String,
+        #[serde(default)]
+        account_id: String,
         created_at: u64,
         #[serde(default)]
         revoked_at: Option<u64>,
@@ -661,6 +745,7 @@ pub(crate) fn newest_wallet_key_at(dir: &Path, principal_id: &str) -> Result<Opt
         .managed_wallets
         .iter()
         .filter(|key| key.principal_id == principal_id && key.revoked_at.is_none())
+        .filter(|key| !in_a_kit(&key.account_id))
         .map(|key| key.created_at)
         .max())
 }
@@ -1033,6 +1118,7 @@ async fn stop_provider(
     registry: Option<&ProviderRegistry>,
     principal: Option<&str>,
     reason: &str,
+    lock: &Arc<()>,
 ) -> Result<()> {
     // Keep the same child alive across unregister, even if the registry
     // releases its last strong reference.
@@ -1049,20 +1135,17 @@ async fn stop_provider(
         Some(r) if !taken && r.unregister_sub_provider("wallet").await.is_err() => Some(r),
         _ => None,
     };
-    if stopped && settling.is_none() && children.is_empty() {
-        return finish_lock(dir, auth, principal, reason, Ok(()));
-    }
-
-    // Clear the vault and sign the failed transition once. What these retries
-    // do not settle, the idle watcher tries again until it holds.
+    let confirmed = stopped && settling.is_none() && children.is_empty();
+    // Clear the vault and sign the transition once. What the retries below do
+    // not settle, the idle watcher tries again until it holds.
     // A Settling entry rejects raw dispatch. Only unregister retries shutdown.
-    let result = finish_lock(
-        dir,
-        auth,
-        principal,
-        reason,
-        Err(LockFailure(UNCONFIRMED).into()),
-    );
+    let answer = if confirmed {
+        Ok(())
+    } else {
+        takes_longer(dir, Arc::downgrade(lock));
+        Err(LockFailure(UNCONFIRMED).into())
+    };
+    let result = finish_lock(dir, auth, principal, reason, answer);
     children.extend(held.filter(|_| !stopped));
     // Two retries, one second apart. The 5 s lock request has already
     // ended. Keep the Home gate so a later unlock cannot race this cleanup.
@@ -1079,12 +1162,9 @@ async fn stop_provider(
         }
         children = still_running(children).await;
     }
-    if settling.is_some() || !children.is_empty() {
-        let wallet = !taken;
-        unfinished().insert(home_key(dir), Unfinished { wallet, children });
-    } else {
-        unfinished().remove(&home_key(dir));
-    }
+    let mut homes = unfinished();
+    let home = homes.entry(home_key(dir)).or_default();
+    (home.wallet, home.children) = (settling.is_some(), children);
     result
 }
 
@@ -1133,6 +1213,13 @@ mod tests {
         (Arc::new(bridge), pid.trim().parse().unwrap())
     }
 
+    /// What an earlier lock left.
+    fn note(dir: &Path, wallet: bool, children: Vec<Arc<ProviderBridge>>) {
+        let mut homes = unfinished();
+        let home = homes.entry(home_key(dir)).or_default();
+        (home.wallet, home.children) = (wallet, children);
+    }
+
     fn lives(pid: i32) -> bool {
         // SAFETY: signal 0 only asks whether the process is there.
         unsafe { libc::kill(pid, 0) == 0 }
@@ -1147,15 +1234,21 @@ mod tests {
         assert!(lives(pid));
         let children = vec![child];
         let wallet = true;
-        unfinished().insert(home_key(&dir), Unfinished { wallet, children });
-        let error = stop_provider(&dir, &dir, None, None, "test")
+        note(&dir, wallet, children);
+        let lock = Arc::new(());
+        let error = stop_provider(&dir, &dir, None, None, "test", &lock)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), UNCONFIRMED);
-        // It has ended at the second question, so there is nothing left.
+        // It has ended at the second question. The lock has not asked the apps
+        // yet, and there is nothing left once it has ended too.
         assert!(!lives(pid));
+        assert!(lock_is_unfinished(&dir));
+        drop(lock);
         assert!(!lock_is_unfinished(&dir));
-        stop_provider(&dir, &dir, None, None, "test").await.unwrap();
+        let lock = Arc::new(());
+        let again = stop_provider(&dir, &dir, None, None, "test", &lock);
+        again.await.unwrap();
     }
 
     /// The new wallet took the lock and an old one has not ended. The lock is
@@ -1167,7 +1260,7 @@ mod tests {
         let (child, pid) = stubborn_wallet(&dir).await;
         let children = vec![child];
         let wallet = false;
-        unfinished().insert(home_key(&dir), Unfinished { wallet, children });
+        note(&dir, wallet, children);
         let confirmed = || {
             let audit = crate::auth::load_auth_state(&dir).unwrap().audit;
             let mut events = audit.iter().map(|row| row.event_type.as_str());
@@ -1193,7 +1286,7 @@ mod tests {
         ));
         for (children, known) in [(vec![child], true), (vec![], false)] {
             let wallet = true;
-            unfinished().insert(home_key(&dir), Unfinished { wallet, children });
+            note(&dir, wallet, children);
             unfinished_lock_is_over(&dir);
             assert_eq!(lock_is_unfinished(&dir), known);
         }

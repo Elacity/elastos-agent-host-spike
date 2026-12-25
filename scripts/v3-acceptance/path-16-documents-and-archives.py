@@ -20,7 +20,7 @@ from pathlib import Path
 
 import v3home
 from app_workers import lasting
-from v3home import ROOT, Case, NoResult, NotConnected, confined, one_line
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, confined, one_line
 
 APPS = ("documents", "archive-manager")
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library", *APPS)))
@@ -345,7 +345,7 @@ def browser(home, person):
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     node = v3home.browser_node()
     if not node:
-        raise NoResult("this machine has no browser for tests, so nobody looked at Home's page")
+        raise Outside("tool", "this machine has no browser for tests, so nobody looked at Home's page")
     # The passkey goes through standard input: a command line can be read by others.
     done = subprocess.run([node, str(ROOT / "scripts/archive-installed-browser.mjs"), home.origin],
                           env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=os.environ["ELASTOS_PLAYWRIGHT_MODULE"]),
@@ -353,7 +353,7 @@ def browser(home, person):
     home.record(home.running, "Home's page in a browser")
     person.home.passkey.count += 1000  # the browser counted on from the number it was given
     if "BROWSER DID NOT START" in done.stderr:
-        raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
+        raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"Home's page: {one_line(done.stderr)}"
     assert done.stdout.count("PASS ") == 4, f"not every size was tried: {one_line(done.stdout)}"
 

@@ -74,9 +74,9 @@ curl -fsS http://localhost:61180/api/health
 open http://localhost:61180/apps/home/
 ```
 
-On first launch, Home shows `Set up Home`. Enter a passkey name, choose
-`Create admin passkey`, and complete the macOS passkey prompt. The first
-passkey becomes the Home admin. Later launches show `Sign in` / `Use passkey`.
+On first launch, Home shows `Welcome to your Home`. Type your name, choose
+`Continue`, and complete the macOS passkey prompt. The first passkey becomes
+the Home admin. Later launches show `Sign in`.
 Use `http://localhost:61180/apps/home/`; do not switch the visible origin to
 `127.0.0.1`, because passkey RP/origin state is bound to the browser origin.
 

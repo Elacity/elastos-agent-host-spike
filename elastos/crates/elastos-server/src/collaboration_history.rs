@@ -107,7 +107,9 @@ impl HistoryCadence {
             self.wait = 0;
             self.due_at = now;
         }
-        if now < self.due_at {
+        // A pass further away than the longest wait was noted before the clock
+        // was put back.
+        if now < self.due_at && self.due_at - now <= HISTORY_MAX_WAIT_SECS {
             return false;
         }
         // The pass that follows owns the next wait. This provisional wait
@@ -1169,6 +1171,128 @@ mod tests {
         );
     }
 
+    /// Online signs of three other Homes that are two minutes apart from the
+    /// clock here name that clock, not the members who are missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signs_of_three_homes_with_another_time_name_the_clock_of_this_home() {
+        let now = now_secs();
+        let a = fixture("history-clock", "community", now).await;
+        a.product.set_community_connected(true);
+        a.service.fetch_once(now).await.unwrap();
+        let details = || {
+            let view = a.product.conversation_transport_view();
+            assert!(view.available);
+            let history = view.history.unwrap();
+            assert_eq!(history.status, "unavailable");
+            (view.status.unwrap(), history.detail)
+        };
+        let hear = |peer: &Fixture| {
+            let frame = peer
+                .product
+                .test_core()
+                .prepare_transport_frame(peer.own_presence.as_bytes())
+                .unwrap();
+            let _ = a.product.test_core().ingest_transport_frame(&frame, now);
+        };
+        let alone = ("Community is connected.".to_string(), ALONE_DETAIL.into());
+        for _ in 0..2 {
+            hear(&fixture("history-clock", "community", now + 120).await);
+            assert_eq!(details(), alone);
+        }
+        hear(&fixture("history-clock", "community", now + 120).await);
+        a.service.fetch_once(now).await.unwrap();
+        let wrong = "The clock of the computer that runs Home seems to be wrong. Set its date and time to automatic.";
+        assert_eq!(details(), (wrong.to_string(), wrong.to_string()));
+        // The clock is right again: the next sign fits, and the words go.
+        hear(&fixture("history-clock", "community", now).await);
+        assert_eq!(details(), alone);
+    }
+
+    /// Signs of three Homes with the same time can take almost their whole life
+    /// to arrive, and the words stay. Signs that ended before they came name
+    /// the clock of this Home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_signs_name_the_clock_of_this_home_only_after_they_ended() {
+        use crate::collaboration_core::CollaborationTransportIngestion as Ingestion;
+        let now = now_secs();
+        let a = fixture("history-late", "community", now).await;
+        a.product.set_community_connected(true);
+        a.service.fetch_once(now).await.unwrap();
+        let life = crate::collaboration_presence::PRESENCE_TTL_SECS;
+        for (age, words) in [
+            (31, "Community is connected."),
+            (life - 1, "Community is connected."),
+            (life, crate::collaboration_clock::CLOCK_SEEMS_WRONG_DETAIL),
+        ] {
+            for _ in 0..3 {
+                let peer = fixture("history-late", "community", now - age).await;
+                let core = a.product.test_core();
+                let frame = peer
+                    .product
+                    .test_core()
+                    .prepare_transport_frame(peer.own_presence.as_bytes())
+                    .unwrap();
+                let heard = core.ingest_transport_frame(&frame, now).unwrap();
+                assert_eq!(
+                    matches!(heard, Ingestion::Incoming(_)),
+                    age < life,
+                    "{heard:?}"
+                );
+            }
+            let view = a.product.conversation_transport_view();
+            assert_eq!(view.status.as_deref(), Some(words), "{age} seconds late");
+        }
+    }
+
+    /// The clock here is 40 seconds ahead, so every sign of three other Homes is
+    /// that old when it comes in time. Once this lasts longer than one sign
+    /// lives, the words name the clock here, and they go when it is right again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signs_that_stay_behind_name_the_clock_of_this_home() {
+        let now = now_secs();
+        let a = fixture("history-behind", "community", now).await;
+        a.product.set_community_connected(true);
+        a.service.fetch_once(now).await.unwrap();
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let peer = fixture("history-behind", "community", now).await;
+            let profile = peer.product.test_person_profile("Another person", None);
+            peers.push((peer, profile));
+        }
+        let hear = |signed_at: u64, heard_at: u64| {
+            for (peer, profile) in &peers {
+                let request = format!("sign-{signed_at}");
+                let binding = presence_request_binding(&request, PRINCIPAL, profile).unwrap();
+                let sign = peer
+                    .presence
+                    .prepare_presence(binding, profile, signed_at)
+                    .unwrap();
+                let frame = peer
+                    .product
+                    .test_core()
+                    .prepare_transport_frame(sign.test_envelope_bytes())
+                    .unwrap();
+                let core = a.product.test_core();
+                core.ingest_transport_frame(&frame, heard_at).unwrap();
+            }
+            a.product.conversation_transport_view().status.unwrap()
+        };
+        let life = crate::collaboration_presence::PRESENCE_TTL_SECS;
+        for after in (0..=life).step_by(15) {
+            let words = hear(now + after, now + after + 40);
+            assert_eq!(words, "Community is connected.", "{after}");
+        }
+        assert_eq!(
+            hear(now + life + 15, now + life + 55),
+            crate::collaboration_clock::CLOCK_SEEMS_WRONG_DETAIL
+        );
+        let words = hear(now + life + 30, now + life + 30);
+        assert_eq!(words, "Community is connected.");
+    }
+
     /// `a` observes `b` and reaches it; returns the calls `a` makes.
     #[cfg(unix)]
     async fn reachable_pair(network: &str, now: u64) -> (Fixture, Fixture, Arc<Plane>) {
@@ -1719,6 +1843,22 @@ mod tests {
             passes(false),
             [0, 15, 45, 105, 165, 225, 285, 345, 405, 465, 525, 585]
         );
+    }
+
+    /// The clock was an hour ahead at the last pass and is put right. The next
+    /// check starts a pass, and the usual wait follows.
+    #[test]
+    fn a_clock_that_is_put_back_does_not_stop_the_history_passes() {
+        let ahead = 1_800_000_000;
+        let peer = BTreeSet::from(["did:peer".to_string()]);
+        let mut cadence = HistoryCadence::default();
+        assert!(cadence.due(ahead, true, peer.clone(), false));
+        cadence.pass_finished(ahead, true);
+        let now = ahead - 3_600;
+        assert!(cadence.due(now, true, peer.clone(), false));
+        cadence.pass_finished(now, true);
+        assert!(!cadence.due(now + 1, true, peer.clone(), false));
+        assert!(cadence.due(now + HISTORY_MAX_WAIT_SECS, true, peer, false));
     }
 
     /// Each reason to ask other Homes at once, one check at a time.

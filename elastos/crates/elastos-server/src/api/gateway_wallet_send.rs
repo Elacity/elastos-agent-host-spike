@@ -98,14 +98,21 @@ async fn wallet_send_review(
         (String::new(), String::new()),
     )
     .await?;
-    let intent =
-        gateway_transaction_effects::prepare_chain_transaction(state, &request, authority).await?;
+    let (intent, funds) = gateway_transaction_effects::prepare_chain_transaction_with(
+        state, &request, authority, true,
+    )
+    .await?;
     let unreadable = |_| {
         (
             StatusCode::BAD_GATEWAY,
             "Wallet cannot show this payment, so it cannot be sent.".to_string(),
         )
     };
+    // The chain would refuse it after the signature. It gets no review hash and
+    // is not kept, so nothing can sign it.
+    if let Some(short) = missing_funds(&intent, funds.as_ref()).map_err(unreadable)? {
+        return Ok(serde_json::json!({ "address": request.address, "short": short }));
+    }
     let chain = intent["chain_id"].as_u64().unwrap_or_default();
     let transaction =
         gateway_transaction_effects::checked_tx_fields(&intent, chain, None).map_err(unreadable)?;
@@ -136,6 +143,38 @@ async fn wallet_send_review(
         "address": request.address,
         "review": review,
         "review_hash": review_hash,
+    }))
+}
+
+/// What an address has, the highest fee and the most it can send, when it
+/// cannot pay both the amount and that fee.
+fn missing_funds(
+    intent: &serde_json::Value,
+    funds: Option<&serde_json::Value>,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let quantity = |source: &serde_json::Value, field: &str| {
+        let bytes = gateway_transaction_effects::exact_payload_quantity(source, field)?;
+        // No coin has as many units as the cap.
+        anyhow::Ok(bytes.iter().try_fold(0_u128, |sum, byte| {
+            sum.checked_mul(256).map(|sum| sum + u128::from(*byte))
+        }))
+    };
+    let funds = funds.ok_or_else(|| anyhow::anyhow!("the chain did not say what is there"))?;
+    let balance = quantity(funds, "balance")?.unwrap_or(u128::MAX);
+    let fee = quantity(intent, "gas_limit")?
+        .zip(quantity(intent, "gas_price")?)
+        .and_then(|(gas, price)| gas.checked_mul(price))
+        .zip(quantity(funds, "data_fee")?)
+        .and_then(|(gas, data)| gas.checked_add(data))
+        .unwrap_or(u128::MAX);
+    let most = balance.saturating_sub(fee);
+    let short = quantity(intent, "value")?.is_none_or(|value| value > most);
+    Ok(short.then(|| {
+        serde_json::json!({
+            "balance": format!("0x{balance:x}"),
+            "highest_fee": format!("0x{fee:x}"),
+            "most": format!("0x{most:x}"),
+        })
     }))
 }
 
@@ -193,6 +232,25 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
     match wallet_send_transaction(&state, &context, &authority, &input, &effect_id, &step_up).await
     {
         Ok(payload) => Json(payload).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+/// Activity was opened: Home asks about the payments it could not confirm, and
+/// the next read of the requests says what the chain answered.
+pub(in crate::api::gateway) async fn wallet_app_activity_check(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    let authority = match require_wallet_app_launch_authority(&state.data_dir, &headers) {
+        Ok(authority) => authority,
+        Err(err) => return system_error_response(err),
+    };
+    match ask_about_unconfirmed_payments(&state, &authority).await {
+        Ok(()) => Json(serde_json::json!({
+            "schema": "elastos.wallet.activity-check/v1",
+        }))
+        .into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
 }
@@ -294,6 +352,7 @@ async fn wallet_send_request(
         ));
     };
     validate_wallet_evm_address(to, "to")?;
+    validate_address_case(to)?;
     let value = native_amount_to_hex_quantity(amount, 18)?;
     let accounts = wallet_action_accounts(state, authority).await?;
     let Some(account) = accounts.accounts.iter().find(|account| {
@@ -361,6 +420,21 @@ pub(in crate::api::gateway) fn validate_wallet_evm_address(
     Ok(())
 }
 
+/// Upper and lower case together in an address are a check against typing
+/// errors. An address in one case alone carries no such check.
+fn validate_address_case(address: &str) -> Result<(), (StatusCode, String)> {
+    let digits = address.trim_start_matches("0x");
+    let mixed = digits.contains(|digit: char| digit.is_ascii_lowercase())
+        && digits.contains(|digit: char| digit.is_ascii_uppercase());
+    if mixed && elastos_runtime::auth::checksum_evm_address(address).as_deref() != Ok(address) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "A letter or digit in this address may be wrong. Copy the address again.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::api::gateway) fn native_amount_to_hex_quantity(
     amount: &str,
     decimals: u32,
@@ -384,8 +458,13 @@ pub(in crate::api::gateway) fn native_amount_to_hex_quantity(
     if (whole.is_empty() && fraction.is_empty())
         || !whole.chars().all(|ch| ch.is_ascii_digit())
         || !fraction.chars().all(|ch| ch.is_ascii_digit())
-        || fraction.len() > decimals as usize
     {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Write the amount like 0.5".to_string(),
+        ));
+    }
+    if fraction.len() > decimals as usize {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("amount supports at most {decimals} decimal places"),
@@ -454,4 +533,25 @@ pub(in crate::api::gateway) async fn wallet_chain_provider_data(
 
 pub(crate) fn is_managed_wallet_proof_type(proof_type: &str) -> bool {
     matches!(proof_type, "managed_evm" | "managed_btc_p2wpkh")
+}
+
+#[cfg(test)]
+mod amount_tests {
+    use super::native_amount_to_hex_quantity;
+
+    #[test]
+    fn a_refused_amount_says_what_is_wrong_with_it() {
+        let refused = |amount: &str| native_amount_to_hex_quantity(amount, 18).unwrap_err().1;
+        for amount in ["0,5", "1,234.5", "1 000", "٠٫٥", ".", "1e3"] {
+            assert_eq!(refused(amount), "Write the amount like 0.5", "{amount}");
+        }
+        assert_eq!(
+            refused("0.1234567890123456789"),
+            "amount supports at most 18 decimal places"
+        );
+        assert_eq!(
+            native_amount_to_hex_quantity("0.5", 18).unwrap(),
+            "0x6f05b59d3b20000"
+        );
+    }
 }

@@ -43,6 +43,10 @@ ORIGIN="${RELEASE_ORIGIN:-https://elastos.elacitylabs.com}"
 WORK_ROOT="${RELEASE_WORK:-$HOME/.local/share/elastos-release}"
 SOURCE_ROOT=/opt/elastos/release-source
 PUBLISH_TOOL=/opt/elastos/release-tools/elastos
+# CI jobs a release needs, whatever branch protection names. `required` passes only when every other
+# job passed or was skipped by its own guard; the other two run after the merge, so a merge queue
+# run skips them and still succeeds.
+RELEASE_CI_JOBS='["required", "source-home-macos", "engine-box-static"]'
 
 die() { echo "release-publish: $*" >&2; exit 1; }
 need_env() { local name; for name; do [[ -n "${!name:-}" ]] || die "set $name"; done; }
@@ -183,11 +187,13 @@ checked_ci() {
         || die "cannot read develop required jobs"
     jobs=$(gh api "repos/$REPO/actions/runs/$(jq -r .id <<< "$ci")/jobs?filter=latest&per_page=100" \
         --paginate | jq -s '[.[].jobs[] | {name, status, conclusion}]') || die "cannot read develop CI jobs"
-    refused=$(jq -nr --argjson required "$required" --argjson jobs "$jobs" '
-        $required[] as $name | [$jobs[] | select(.name == $name)] as $matches |
-        if ($matches | length) == 0 then "\($name): missing"
-        else $matches[] | select(.status != "completed" or .conclusion != "success") |
-            "\($name): \(.conclusion // .status)" end') || die "cannot check develop required jobs"
+    refused=$(jq -nr --argjson required "$required" --argjson release "$RELEASE_CI_JOBS" --argjson jobs "$jobs" '
+        # A matrix job is named "NAME (VALUE)", one job for each value.
+        [($required[] as $name | {$name, matches: [$jobs[] | select(.name == $name)]}),
+         ($release[] as $name | {$name, matches: [$jobs[] | select(.name == $name or (.name | startswith($name + " (")))]})
+        | .name as $name | if (.matches | length) == 0 then "\($name): missing"
+        else .matches[] | select(.status != "completed" or .conclusion != "success") |
+            "\(.name): \(.conclusion // .status)" end] | unique[]') || die "cannot check develop required jobs"
     [[ -z "$refused" ]] || die "develop CI run $(jq -r .id <<< "$ci") required jobs refused: $refused"
     echo "$ci"
 }
@@ -287,6 +293,9 @@ prepare() {
     provenance check-bundle-cid --source "$source_helper" || die "bundle CID source helper refused"
     checked_update_pin "$run" "$version" "$(jq -r .source.commit <<< "$approval_json")"
     run_attempt=$(provenance run --run "$run") || die "package producer refused"
+    # These two refuse in seconds; the platform inputs below take hours to download.
+    (checked_artifact "$run" release-seed) > /dev/null || die "seed receipt required; build with seed_package enabled"
+    ci_run=$(checked_ci "$(jq -r .source.commit <<< "$approval_json")")
     work=$(work_dir "$version")
     [[ ! -e "$work" ]] || die "$work exists; remove it to prepare again"
     mkdir -p "$work/state" "$work/data" "$work/relay-receipts"
@@ -353,7 +362,6 @@ prepare() {
     stage_seed_receipt "$run" "$work"
     checked_relay_receipts "$commit" "$work/relay-receipts/"*.json
     name="$pair"
-    ci_run=$(checked_ci "$commit")
     echo "# Develop CI run: $(jq -r '[(.id | tostring), .url] | join(" ")' <<< "$ci_run")"
     if [[ "$channel" == stable ]]; then
         tag=$(checked_tag "$version" "$commit" "$tree")

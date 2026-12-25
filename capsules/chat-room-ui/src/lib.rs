@@ -251,6 +251,9 @@ struct App {
     /// do not render, so the note needs its own wake-up.
     pending_note_render: RefCell<Option<Closure<dyn FnMut()>>>,
     pending_note_timer: Cell<Option<i32>>,
+    /// The Community messages that stand in the list now. The same ones are
+    /// not drawn again, so marked text and a started press stay.
+    shown_messages: RefCell<Option<ShownMessages>>,
     state: RefCell<AppState>,
     document: Document,
     body: HtmlElement,
@@ -304,6 +307,17 @@ struct App {
     node_list: HtmlElement,
 }
 
+/// Everything `render_objects` draws from.
+#[derive(PartialEq)]
+struct ShownMessages {
+    objects: Vec<ConversationObjectView>,
+    attachment_urls: BTreeMap<String, String>,
+    configured: bool,
+    session_active: bool,
+    /// Day separators name today and yesterday.
+    today: (u32, u32, u32),
+}
+
 struct GatewayUi {
     browser_access_stage: HtmlElement,
     browser_access_status_row: HtmlElement,
@@ -352,7 +366,7 @@ impl ShellSessionBootstrapFailure {
             Self::Unauthorized => {
                 "Chat session bootstrap was not authorized. Reopen Chat from Home."
             }
-            Self::Unavailable => "Chat session bootstrap failed. Reopen Chat from Home.",
+            Self::Unavailable => REQUEST_DEADLINE_ERROR,
         }
     }
 }
@@ -1035,6 +1049,7 @@ pub fn start() -> Result<(), JsValue> {
         participant_card_opener: RefCell::new(None),
         direct_pending_seen: RefCell::new(BTreeMap::new()),
         pending_note_render: RefCell::new(None),
+        shown_messages: RefCell::new(None),
         pending_note_timer: Cell::new(None),
         state: RefCell::new(state),
         document: document.clone(),
@@ -1136,14 +1151,15 @@ impl App {
         self.config.access_mode == AccessMode::Shell
     }
 
-    /// The page is on screen: not hidden, and in the shell its window is
-    /// shown (not minimized or switched away).
+    /// A conversation is on screen: the page is not hidden, in the shell its
+    /// window is shown (not minimized or switched away), and the person has
+    /// opened a conversation and not only the list (`chat-view.js`).
     fn view_visible(&self) -> bool {
         chat_view_visible(
             self.document.hidden(),
             self.is_shell_mode(),
             self.shell_visible.get(),
-        )
+        ) && self.body.get_attribute("data-chat-view").as_deref() != Some("list")
     }
 
     fn can_mark_read(&self, conversation_id: Option<&str>) -> bool {
@@ -1479,11 +1495,9 @@ impl App {
         }
         let guard = current_selection_guard(&self.state.borrow());
         let request_token = self.home_token();
-        let response: Result<DirectConversationList, u16> = direct_get_json(
-            &format!("{DIRECT_API_BASE}/conversations?community_status=true"),
-            &self.home_token_headers(),
-        )
-        .await;
+        let (url, with_last_lines) = self.direct_conversations_url();
+        let response: Result<DirectConversationList, u16> =
+            direct_get_json(&url, &self.home_token_headers()).await;
         if self.home_token() != request_token || !self.selection_guard_is_current(&guard) {
             return Ok(false);
         }
@@ -1499,11 +1513,18 @@ impl App {
         let mut state = self.state.borrow_mut();
         let unread_changed = state.community_unread != response.community_unread.unwrap_or(false);
         state.community_unread = response.community_unread.unwrap_or(false);
-        if state.direct.conversations == response.conversations && !unread_changed {
-            return Ok(false);
-        }
-        state.direct.conversations = response.conversations;
-        Ok(true)
+        let conversations = response.conversations;
+        let changed = direct::take_conversations(&mut state.direct, conversations, with_last_lines);
+        Ok(changed || unread_changed)
+    }
+
+    /// Where the list of conversations comes from, and whether this answer will
+    /// carry the newest line of each.
+    fn direct_conversations_url(&self) -> (String, bool) {
+        let ask = !self.state.borrow().direct.last_lines_known;
+        let lines = if ask { "&last_messages=true" } else { "" };
+        let url = format!("{DIRECT_API_BASE}/conversations?community_status=true{lines}");
+        (url, ask)
     }
 
     fn return_to_conversation_selector(&self, unavailable_conversation_id: Option<&str>) {
@@ -1531,11 +1552,9 @@ impl App {
         }
         let conversation_id = guard.selected_conversation_id.clone().ok_or(403u16)?;
         let request_token = self.home_token();
-        let conversations_result: Result<DirectConversationList, u16> = direct_get_json(
-            &format!("{DIRECT_API_BASE}/conversations?community_status=true"),
-            &self.home_token_headers(),
-        )
-        .await;
+        let (url, with_last_lines) = self.direct_conversations_url();
+        let conversations_result: Result<DirectConversationList, u16> =
+            direct_get_json(&url, &self.home_token_headers()).await;
         if self.home_token() != request_token || !self.selection_guard_is_current(guard) {
             return Ok(false);
         }
@@ -1554,11 +1573,12 @@ impl App {
             return Err(403);
         }
         let mark_read = self.can_mark_read(Some(&conversation_id));
+        let earlier = self.state.borrow().direct.earlier_query();
         let mut message_headers = self.home_token_headers();
         message_headers.push(("accept", direct::DELIVERY_DETAILS_ACCEPT.to_string()));
         let messages_result: Result<DirectMessageList, u16> = direct_get_json(
             &format!(
-                "{DIRECT_API_BASE}/conversations/{}/messages?retry_details=true&mark_read={}",
+                "{DIRECT_API_BASE}/conversations/{}/messages?retry_details=true&mark_read={}{earlier}",
                 encode_path_segment(&conversation_id),
                 mark_read
             ),
@@ -1588,9 +1608,13 @@ impl App {
         if mark_read {
             mark_conversation_read(&mut conversation_list, &conversation_id);
         }
-        let Some(result) =
-            apply_direct_refresh_if_current(&mut state, guard, conversation_list, response)
-        else {
+        let Some(result) = apply_direct_refresh_if_current(
+            &mut state,
+            guard,
+            conversation_list,
+            with_last_lines,
+            response,
+        ) else {
             return Ok(false);
         };
         drop(state);
@@ -1598,6 +1622,29 @@ impl App {
             self.publish_home_navigation(guard);
         }
         result.map(|changed| changed || unread_changed)
+    }
+
+    /// Asks Home for earlier messages of the open conversation. The message the
+    /// person was reading stays where it is.
+    async fn show_earlier_messages(&self) {
+        let guard = {
+            let mut state = self.state.borrow_mut();
+            state.direct.earlier_reads += 1;
+            current_selection_guard(&state)
+        };
+        let result = self.refresh_direct_messages_for_guard(&guard).await;
+        if result.is_err() && self.selection_guard_is_current(&guard) {
+            self.state.borrow_mut().direct.earlier_reads -= 1;
+            self.set_error(Some(
+                "Earlier messages could not be shown. Try again.".to_string(),
+            ));
+        }
+        let below = self.message_list.scroll_height() - self.message_list.scroll_top();
+        let _ = self.render();
+        restore_scroll_position(
+            &self.message_list,
+            self.message_list.scroll_height() - below,
+        );
     }
 
     fn publish_home_navigation(&self, guard: &SelectionGuard) {
@@ -2140,10 +2187,15 @@ impl App {
             };
             if let Some(button) = target.closest("[data-direct-action]").ok().flatten() {
                 event.prevent_default();
-                let Some(request_id) = button.get_attribute("data-request-id") else {
+                let Some(action) = button.get_attribute("data-direct-action") else {
                     return;
                 };
-                let Some(action) = button.get_attribute("data-direct-action") else {
+                if action == "earlier" {
+                    let app = Rc::clone(&link_app);
+                    spawn_local(async move { app.show_earlier_messages().await });
+                    return;
+                }
+                let Some(request_id) = button.get_attribute("data-request-id") else {
                     return;
                 };
                 if !matches!(action.as_str(), "retry" | "send-again") {
@@ -2821,6 +2873,22 @@ impl App {
         }
     }
 
+    /// Chat's first start did not get an answer. As after a lost session it
+    /// shows Reconnect and keeps trying; `requested` opens when it is back.
+    fn first_start_failed(
+        self: &Rc<Self>,
+        failure: ShellSessionBootstrapFailure,
+        requested: Option<String>,
+    ) {
+        if failure == ShellSessionBootstrapFailure::Unauthorized {
+            self.set_error(Some(failure.detail().to_string()));
+            return;
+        }
+        self.handle_session_loss(failure.detail());
+        self.state.borrow_mut().pending_direct_launch = requested;
+        self.start_poll_loop();
+    }
+
     fn hydrate_defaults(self: &Rc<Self>) {
         let should_fetch = {
             let state = self.state.borrow();
@@ -2855,6 +2923,7 @@ impl App {
                     "Direct conversations are temporarily unavailable.".to_string(),
                 ));
             }
+            let waiting_direct = requested_direct.clone().filter(|_| !direct_loaded);
             if let Some(conversation_id) = requested_direct {
                 let decision = requested_conversation_decision(
                     direct_loaded,
@@ -2922,11 +2991,10 @@ impl App {
                 Ok(summary) => summary,
                 Err(error) => {
                     if app.is_shell_mode() {
-                        app.set_error(Some(
-                            ShellSessionBootstrapFailure::from_request_error(&error)
-                                .detail()
-                                .to_string(),
-                        ));
+                        app.first_start_failed(
+                            ShellSessionBootstrapFailure::from_request_error(&error),
+                            waiting_direct,
+                        );
                         let _ = app.render();
                     }
                     return;
@@ -2940,7 +3008,7 @@ impl App {
                     .map(|_| ());
                 if let Err(err) = bootstrap {
                     if app.selection_guard_is_current(&shared_guard) {
-                        app.set_error(Some(err.detail().to_string()));
+                        app.first_start_failed(err, waiting_direct);
                     }
                 } else if app.selection_guard_is_current(&shared_guard)
                     && app.state.borrow().session_active
@@ -4325,7 +4393,7 @@ impl App {
         });
     }
 
-    /// "Show me in Community" after Later: Runtime opens the Inbox card
+    /// "Join" after "Just look": Runtime opens the question
     /// again. Chat grants nothing; the decision stays in Inbox.
     fn request_community_presence(self: &Rc<Self>) {
         self.community_presence_request.set_disabled(true);
@@ -4804,6 +4872,15 @@ impl App {
             community_presence_view(community_open, state.community_presence.as_deref());
         set_hidden(&self.community_presence_request, !show_request)?;
         set_hidden(&self.community_presence_hidden, !show_hidden)?;
+        // `chat-view.js` has Home ask here, while the answer is open.
+        self.body.set_attribute(
+            "data-community-presence",
+            state
+                .community_presence
+                .as_deref()
+                .filter(|_| community_open)
+                .unwrap_or_default(),
+        )?;
         set_hidden(
             &self.participant_toggle,
             direct_mode || !session_active || state.community_state == CommunityState::Left,
@@ -4934,6 +5011,44 @@ impl App {
         community_state: Option<CommunityState>,
     ) -> Result<(), JsValue> {
         self.conversation_selector.set_inner_html("");
+        for conversation in direct::in_list_order(&direct.conversations) {
+            let button = self.document.create_element("button")?;
+            button.set_attribute("type", "button")?;
+            button.set_attribute("data-conversation-choice", &conversation.conversation_id)?;
+            button.set_attribute("title", &conversation.display_name)?;
+            let selected = direct.selected_conversation_id.as_deref()
+                == Some(conversation.conversation_id.as_str());
+            button.set_attribute("aria-current", if selected { "true" } else { "false" })?;
+            let unread = conversation.unread;
+            button.set_class_name(match (selected, unread) {
+                (true, true) => "conversation-choice active unread",
+                (true, false) => "conversation-choice active",
+                (false, true) => "conversation-choice unread",
+                (false, false) => "conversation-choice",
+            });
+            append_conversation_choice_content(
+                &self.document,
+                &button,
+                &conversation_initial(&conversation.display_name),
+                &conversation.display_name,
+                &conversation.line(),
+            )?;
+            if let Some(last) = &conversation.last {
+                let time = self.document.create_element("time")?;
+                time.set_class_name("conversation-choice-time");
+                time.set_text_content(Some(&list_time_text(last.created_at)));
+                button.append_child(&time)?;
+            }
+            if unread {
+                let dot = self.document.create_element("span")?;
+                dot.set_class_name("conversation-unread-dot");
+                dot.set_attribute("aria-label", "Unread")?;
+                button.append_child(&dot)?;
+            }
+            self.conversation_selector.append_child(&button)?;
+        }
+
+        // The room of everybody comes last, below the people.
         let shared = self.document.create_element("button")?;
         shared.set_attribute("type", "button")?;
         shared.set_attribute("data-conversation-choice", "shared")?;
@@ -4956,7 +5071,7 @@ impl App {
             &shared,
             "#",
             "Community",
-            community_state.map_or("Opening Community", CommunityState::label),
+            community_line(community_state),
         )?;
         if community_unread {
             shared.set_class_name(if direct.selected_conversation_id.is_none() {
@@ -4971,43 +5086,6 @@ impl App {
         }
         self.conversation_selector.append_child(&shared)?;
 
-        for conversation in &direct.conversations {
-            let button = self.document.create_element("button")?;
-            button.set_attribute("type", "button")?;
-            button.set_attribute("data-conversation-choice", &conversation.conversation_id)?;
-            button.set_attribute("title", &conversation.display_name)?;
-            let selected = direct.selected_conversation_id.as_deref()
-                == Some(conversation.conversation_id.as_str());
-            button.set_attribute("aria-current", if selected { "true" } else { "false" })?;
-            let unread = conversation.unread;
-            button.set_class_name(match (selected, unread) {
-                (true, true) => "conversation-choice active unread",
-                (true, false) => "conversation-choice active",
-                (false, true) => "conversation-choice unread",
-                (false, false) => "conversation-choice",
-            });
-            append_conversation_choice_content(
-                &self.document,
-                &button,
-                &conversation_initial(&conversation.display_name),
-                &conversation.display_name,
-                if conversation.removed {
-                    "Removed contact"
-                } else if unread {
-                    "New message"
-                } else {
-                    "Direct message"
-                },
-            )?;
-            if unread {
-                let dot = self.document.create_element("span")?;
-                dot.set_class_name("conversation-unread-dot");
-                dot.set_attribute("aria-label", "Unread")?;
-                button.append_child(&dot)?;
-            }
-            self.conversation_selector.append_child(&button)?;
-        }
-
         let selected = direct
             .selected_conversation_id
             .as_deref()
@@ -5016,7 +5094,7 @@ impl App {
             (
                 "#".to_string(),
                 "Community".to_string(),
-                community_state.map_or("Opening Community", CommunityState::label),
+                community_line(community_state),
             ),
             |conversation| {
                 (
@@ -5025,7 +5103,7 @@ impl App {
                     if conversation.removed {
                         "Removed contact"
                     } else {
-                        "Direct message"
+                        ""
                     },
                 )
             },
@@ -5033,8 +5111,9 @@ impl App {
         self.conversation_avatar.set_text_content(Some(&avatar));
         self.conversation_title.set_text_content(Some(&title));
         self.conversation_detail.set_text_content(Some(detail));
-        // While Community is live, the subtitle says Live; only history that
-        // cannot be loaded is worth saying instead.
+        set_hidden(&self.conversation_detail, detail.is_empty())?;
+        // While all is well the subtitle says what Community is; only history
+        // that cannot be loaded is worth saying instead.
         if let Some(history) =
             community_history_notice(selected.is_none(), community_state, history)
         {
@@ -5057,6 +5136,7 @@ impl App {
 
     fn render_direct_messages(&self, state: &AppState) -> Result<(), JsValue> {
         let direct = &state.direct;
+        self.shown_messages.replace(None);
         self.message_list.set_inner_html("");
         self.schedule_pending_note_render(None);
         let Some(conversation_id) = direct.selected_conversation_id.as_deref() else {
@@ -5067,6 +5147,9 @@ impl App {
             return Ok(());
         };
         if direct.messages.is_empty() {
+            if !direct.messages_known {
+                return Ok(());
+            }
             let empty = self.document.create_element("li")?;
             empty.set_class_name("empty");
             empty.set_text_content(Some("No messages yet."));
@@ -5078,6 +5161,17 @@ impl App {
         track_pending_since(&mut seen, &direct.messages, now_ms);
         let mut next_note_ms: Option<f64> = None;
         let mut last_day = None;
+        if direct.may_have_earlier() {
+            let item = self.document.create_element("li")?;
+            item.set_class_name("empty");
+            let button = self.document.create_element("button")?;
+            button.set_class_name("secondary");
+            button.set_attribute("type", "button")?;
+            button.set_attribute("data-direct-action", "earlier")?;
+            button.set_text_content(Some("Show earlier messages"));
+            item.append_child(&button)?;
+            self.message_list.append_child(&item)?;
+        }
         for message in &direct.messages {
             self.append_day_separator_if_new(&mut last_day, message.created_at)?;
             let outgoing = message.direction == DirectMessageDirection::Outgoing;
@@ -5123,6 +5217,15 @@ impl App {
             ));
             meta.append_child(&sender)?;
             meta.append_child(&detail)?;
+            // Two ticks stand for the other Home's own receipt, for nothing less.
+            if outgoing && message.delivery_state == DirectDeliveryState::ReceiptSettled {
+                let ticks = self.document.create_element("span")?;
+                ticks.set_class_name("message-arrived");
+                ticks.set_attribute("role", "img")?;
+                ticks.set_attribute("aria-label", "It arrived")?;
+                ticks.set_attribute("title", "It arrived")?;
+                detail.append_child(&ticks)?;
+            }
             let body = self.document.create_element("div")?;
             body.set_class_name("message-body");
             self.append_message_text(&body, &message.text, message_ref.as_deref())?;
@@ -5578,9 +5681,34 @@ impl App {
         attachment_urls: &BTreeMap<String, String>,
         configured: bool,
     ) -> Result<(), JsValue> {
+        let messages = ShownMessages {
+            objects: objects.to_vec(),
+            attachment_urls: attachment_urls.clone(),
+            configured,
+            session_active: self.state.borrow().session_active,
+            today: local_day((js_sys::Date::now() / 1000.0) as u64),
+        };
+        if self.shown_messages.borrow().as_ref() == Some(&messages) {
+            return Ok(());
+        }
+        // Taken off first, so a drawing that fails is done again.
+        self.shown_messages.replace(None);
+        self.draw_objects(&messages)?;
+        self.shown_messages.replace(Some(messages));
+        Ok(())
+    }
+
+    fn draw_objects(&self, messages: &ShownMessages) -> Result<(), JsValue> {
+        let ShownMessages {
+            objects,
+            attachment_urls,
+            configured,
+            session_active,
+            today: _,
+        } = messages;
         self.message_list.set_inner_html("");
         if objects.is_empty() {
-            if self.is_shell_mode() && !self.state.borrow().session_active {
+            if self.is_shell_mode() && !session_active {
                 return Ok(());
             }
             let empty = self.document.create_element("li")?;
@@ -5591,7 +5719,7 @@ impl App {
         }
 
         let mut last_day = None;
-        for object in shared_objects_in_display_order(objects, configured) {
+        for object in shared_objects_in_display_order(objects, *configured) {
             self.append_day_separator_if_new(&mut last_day, object.created_at)?;
             let item = self.document.create_element("li")?;
             item.set_attribute("data-seq", &object.seq.to_string())?;
@@ -5946,7 +6074,7 @@ fn append_conversation_choice_content(
 
 fn clear_selected_direct_conversation(state: &mut AppState) {
     state.direct.selected_conversation_id = None;
-    state.direct.messages.clear();
+    state.direct.clear_messages();
     hold_pending_direct_send(state);
     state.direct.notice = None;
 }
@@ -5972,10 +6100,11 @@ fn commit_direct_selection(state: &mut AppState, conversation_id: &str) -> Optio
     selected_conversation(&state.direct.conversations, clean_id)?;
     state.pending_direct_launch = None;
     if state.direct.selected_conversation_id.as_deref() != Some(clean_id) {
+        state.direct.messages_known = false;
         bump_selection_generation(state);
         hold_pending_direct_send(state);
         state.direct.selected_conversation_id = Some(clean_id.to_string());
-        state.direct.messages.clear();
+        state.direct.clear_messages();
         state.direct.pending_send = state.held_direct_sends.remove(clean_id);
     }
     state.direct.notice = None;
@@ -6489,6 +6618,23 @@ fn apply_session_loss(state: &mut AppState, shell_mode: bool, detail: &str) {
     state.reconnect_needed = shell_mode;
 }
 
+/// A person whose Home is online shows that, and no time. So the time of
+/// their last sign of life, which moves every few seconds, changes nothing.
+fn participants_look_the_same(before: &[ParticipantView], after: &[ParticipantView]) -> bool {
+    let shown = |participant: &ParticipantView| {
+        let mut shown = participant.clone();
+        if shown.card.as_ref().is_some_and(|card| card.active_now) {
+            shown.last_seen_at = 0;
+        }
+        shown
+    };
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(before, after)| before == after || shown(before) == shown(after))
+}
+
 fn apply_active_poll_state(state: &mut AppState, mut poll: RoomPollView) -> bool {
     filter_configured_shared_poll(&mut poll);
 
@@ -6573,7 +6719,7 @@ fn apply_active_poll_state(state: &mut AppState, mut poll: RoomPollView) -> bool
         || previous_display_name != state.display_name
         || previous_latest_seq != state.latest_seq
         || previous_object_count != state.objects.len()
-        || previous_participants != state.participants
+        || !participants_look_the_same(&previous_participants, &state.participants)
         || previous_status_badge != state.status_badge
         || previous_status_detail != state.status_detail;
     changed
@@ -6742,13 +6888,14 @@ fn apply_direct_refresh_if_current(
     state: &mut AppState,
     guard: &SelectionGuard,
     conversations: Vec<direct::DirectConversationView>,
+    with_last_lines: bool,
     response: DirectMessageList,
 ) -> Option<Result<bool, u16>> {
     if !selection_guard_matches(state, guard) {
         return None;
     }
-    let conversations_changed = state.direct.conversations != conversations;
-    state.direct.conversations = conversations;
+    let conversations_changed =
+        direct::take_conversations(&mut state.direct, conversations, with_last_lines);
     Some(
         apply_direct_messages(&mut state.direct, response)
             .map(|messages_changed| conversations_changed || messages_changed)
@@ -7059,6 +7206,7 @@ mod tests {
                 display_name: name.to_uppercase(),
                 removed: false,
                 unread: false,
+                last: None,
             })
             .collect();
         state
@@ -7103,6 +7251,7 @@ mod tests {
             display_name: "A".into(),
             removed: false,
             unread: false,
+            last: None,
         }];
         let restored_generation = state.selection_generation;
         assert!(commit_requested_direct_selection_if_current(
@@ -7250,6 +7399,38 @@ mod tests {
     }
 
     #[test]
+    fn a_new_sign_of_life_of_somebody_online_is_no_change() {
+        use super::ParticipantCard;
+        let mut state = AppState::default();
+        let poll = |last_seen_at: u64, active_now: bool| RoomPollView {
+            participants: vec![ParticipantView {
+                card: Some(ParticipantCard {
+                    participant_ref: "participant:one".to_string(),
+                    relationship: "none".to_string(),
+                    conversation_id: None,
+                    can_add_contact: true,
+                    active_now,
+                }),
+                display_name: "Remote".to_string(),
+                profile_verified: Some(true),
+                device_label: String::new(),
+                last_seen_at,
+                role: None,
+                local_session_count: 0,
+                is_current_session: false,
+            }],
+            ..shared_poll(1)
+        };
+        assert!(apply_active_poll_state(&mut state, poll(100, true)));
+        assert!(!apply_active_poll_state(&mut state, poll(115, true)));
+        assert_eq!(state.participants[0].last_seen_at, 115);
+        // They go offline: the row shows the time again, so both count.
+        assert!(apply_active_poll_state(&mut state, poll(115, false)));
+        assert!(apply_active_poll_state(&mut state, poll(130, false)));
+        assert!(!apply_active_poll_state(&mut state, poll(130, false)));
+    }
+
+    #[test]
     fn community_presence_choice_follows_runtime_and_redraws_when_it_changes() {
         let mut state = AppState::default();
         let with_choice = |choice: &str| RoomPollView {
@@ -7272,8 +7453,10 @@ mod tests {
     #[test]
     fn community_presence_line_and_header_follow_runtime_state() {
         use super::community_presence_view as view;
-        assert_eq!(view(true, Some("deferred")), (true, true));
-        for hidden in ["requested", "refused", "hidden"] {
+        for undecided in ["requested", "deferred"] {
+            assert_eq!(view(true, Some(undecided)), (true, true), "{undecided}");
+        }
+        for hidden in ["refused", "hidden"] {
             assert_eq!(view(true, Some(hidden)), (false, true), "{hidden}");
         }
         for shown in ["always", "while_open"] {
@@ -7281,6 +7464,29 @@ mod tests {
         }
         assert_eq!(view(true, None), (false, false));
         assert_eq!(view(false, Some("deferred")), (false, false));
+        assert_eq!(view(false, Some("requested")), (false, false));
+    }
+
+    #[test]
+    fn the_people_button_counts_only_people_it_can_show() {
+        let label = super::format_participant_toggle_label;
+        assert_eq!(label(0, false), "People");
+        assert_eq!(label(1, false), "1 person");
+        assert_eq!(label(4, false), "4 people");
+        assert_eq!(label(0, true), "Hide people");
+    }
+
+    #[test]
+    fn community_says_what_it_is_unless_something_is_in_its_way() {
+        use super::{community_line as line, CommunityState};
+        assert_eq!(line(None), "Opening Community");
+        assert_eq!(
+            line(Some(CommunityState::Live)),
+            "Open to everyone with a Home"
+        );
+        for state in [CommunityState::Left, CommunityState::Reconnecting] {
+            assert_eq!(line(Some(state)), state.label());
+        }
     }
 
     #[test]
@@ -9235,6 +9441,7 @@ mod tests {
             display_name: "B".into(),
             removed: false,
             unread: false,
+            last: None,
         }];
         let guard = commit_direct_selection(&mut state, "direct:sha256:conversation-b").unwrap();
         let conversations = state.direct.conversations.clone();
@@ -9243,6 +9450,7 @@ mod tests {
                 &mut state,
                 &guard,
                 conversations,
+                false,
                 DirectMessageList {
                     conversation_id: "direct:sha256:conversation-b".into(),
                     messages: vec![]
@@ -9267,6 +9475,7 @@ mod tests {
                 &mut state,
                 &guard,
                 conversations,
+                false,
                 DirectMessageList {
                     conversation_id: "direct:sha256:conversation-b".into(),
                     messages: vec![]
@@ -9843,6 +10052,7 @@ mod tests {
             display_name: id.to_string(),
             removed: false,
             unread,
+            last: None,
         };
         // The list came back before the messages request marked "buddy" read.
         let mut conversations = vec![view("buddy", true), view("other", true)];
@@ -9867,6 +10077,7 @@ mod tests {
             display_name: "Fixture Friend".to_string(),
             removed: false,
             unread: false,
+            last: None,
         }];
         let bootstrap_generation = state.selection_generation;
         let shared_guard = commit_shared_selection(&mut state);
@@ -9894,6 +10105,7 @@ mod tests {
             display_name: "Fixture Friend".to_string(),
             removed: false,
             unread: false,
+            last: None,
         }];
         let direct_guard =
             commit_direct_selection(&mut state, "direct:sha256:fixture-conversation")
@@ -9918,7 +10130,9 @@ mod tests {
                 display_name: "Fixture Friend".to_string(),
                 removed: false,
                 unread: false,
+                last: None,
             }],
+            false,
             direct_messages,
         );
         assert!(stale.is_none());
@@ -9951,6 +10165,7 @@ mod tests {
             display_name: "Fixture Friend".to_string(),
             removed: false,
             unread: false,
+            last: None,
         }];
         let shared_guard = begin_poll_request(&mut state);
         let direct_guard =
@@ -10219,6 +10434,8 @@ fn format_browser_access_count(count: usize) -> String {
 fn format_participant_toggle_label(count: usize, open: bool) -> String {
     match (open, count) {
         (true, _) => "Hide people".to_string(),
+        // Nobody is listed yet. "0 people" would say that the room is empty.
+        (false, 0) => "People".to_string(),
         (false, 1) => "1 person".to_string(),
         (false, _) => format!("{count} people"),
     }
@@ -10355,18 +10572,26 @@ fn chat_view_visible(document_hidden: bool, shell_mode: bool, shell_visible: boo
     !document_hidden && (!shell_mode || shell_visible)
 }
 
-/// Which of (the "Show me in Community" line, the "Hidden from members"
-/// header) Community shows.
-/// The line appears only after Later; other undecided or hidden states
-/// point to Inbox or System, which own the decision.
+/// Which of (the Join button, the line "Nobody sees that you are here.")
+/// Community shows. The button is there until the person has decided. Whoever
+/// chose in System not to be shown reads the line and changes it there.
 fn community_presence_view(community_open: bool, presence: Option<&str>) -> (bool, bool) {
     if !community_open {
         return (false, false);
     }
     match presence {
-        Some("deferred") => (true, true),
-        Some("requested" | "refused" | "hidden") => (false, true),
+        Some("deferred" | "requested") => (true, true),
+        Some("refused" | "hidden") => (false, true),
         _ => (false, false),
+    }
+}
+
+/// What Community is, or what is in its way.
+fn community_line(state: Option<CommunityState>) -> &'static str {
+    match state {
+        None => "Opening Community",
+        Some(CommunityState::Live) => "Open to everyone with a Home",
+        Some(other) => other.label(),
     }
 }
 
@@ -10516,6 +10741,36 @@ fn day_label(day: (u32, u32, u32), today: (u32, u32, u32), yesterday: (u32, u32,
     }
 }
 
+/// When the newest message of a row was written, as short as it can be: the
+/// time today, the weekday for six days, then the date.
+fn list_time_text(timestamp_secs: u64) -> String {
+    let same_year = match viewer_day_label(timestamp_secs) {
+        DayLabel::Today => return format_time(timestamp_secs),
+        DayLabel::Yesterday => return "Yesterday".to_string(),
+        DayLabel::Date { same_year } => same_year,
+    };
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let parts: &[(&str, &str)] = if now.saturating_sub(timestamp_secs) < 6 * 24 * 60 * 60 {
+        &[("weekday", "short")]
+    } else if same_year {
+        &[("month", "short"), ("day", "numeric")]
+    } else {
+        &[("month", "short"), ("day", "numeric"), ("year", "numeric")]
+    };
+    localized_date(timestamp_secs, parts)
+}
+
+fn localized_date(timestamp_secs: u64, parts: &[(&str, &str)]) -> String {
+    let options = JsObject::new();
+    for (part, form) in parts {
+        let _ = Reflect::set(&options, &(*part).into(), &(*form).into());
+    }
+    local_date(timestamp_secs)
+        .to_locale_date_string("default", &options)
+        .as_string()
+        .unwrap_or_default()
+}
+
 fn day_separator_text(timestamp_secs: u64) -> String {
     match viewer_day_label(timestamp_secs) {
         DayLabel::Today => "Today".to_string(),
@@ -10543,17 +10798,16 @@ fn viewer_day_label(timestamp_secs: u64) -> DayLabel {
 
 /// "Mon, Mar 9", with the year when it is not this year.
 fn local_date_text(timestamp_secs: u64, same_year: bool) -> String {
-    let options = JsObject::new();
-    let _ = Reflect::set(&options, &"weekday".into(), &"short".into());
-    let _ = Reflect::set(&options, &"month".into(), &"short".into());
-    let _ = Reflect::set(&options, &"day".into(), &"numeric".into());
-    if !same_year {
-        let _ = Reflect::set(&options, &"year".into(), &"numeric".into());
-    }
-    local_date(timestamp_secs)
-        .to_locale_date_string("default", &options)
-        .as_string()
-        .unwrap_or_default()
+    let parts = [
+        ("weekday", "short"),
+        ("month", "short"),
+        ("day", "numeric"),
+        ("year", "numeric"),
+    ];
+    localized_date(
+        timestamp_secs,
+        &parts[..if same_year { 3 } else { parts.len() }],
+    )
 }
 
 // Community previews use the same decimal rule as attachments and Library.

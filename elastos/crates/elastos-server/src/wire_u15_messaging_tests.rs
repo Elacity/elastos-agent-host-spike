@@ -54,7 +54,7 @@ fn u15_provider_resource_maps_messaging_inbox() {
 }
 
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-mod live_two_homes {
+pub(crate) mod live_two_homes {
     use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -799,7 +799,7 @@ mod live_two_homes {
     /// Receiver component: requests `elastos://messaging/inbox/next_event`
     /// (`message`), calls `elastos:messaging/inbox.next-event()`, and presents
     /// `received|<id>|<from>|<body>|<att_count>` or `err:<tag>:<msg>` via `ui.present`.
-    fn receiver_component_bytes() -> Vec<u8> {
+    pub(crate) fn receiver_component_bytes() -> Vec<u8> {
         let wat = r#"(component
   (import "elastos:core/types@0.1.0" (instance $types
     (type $grant (record (field "id" string) (field "resource" string)
@@ -1570,7 +1570,7 @@ mod live_two_homes {
         store_b
             .record_incoming_profile_contact_request(&reqs_a[0], now)
             .unwrap();
-        let pending_b = store_b.pending_incoming_requests().unwrap();
+        let pending_b = store_b.pending_incoming_requests(now).unwrap();
         svc_b
             .submit_contact_decision(
                 &store_b,

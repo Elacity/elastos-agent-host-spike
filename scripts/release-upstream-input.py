@@ -435,7 +435,7 @@ def archive_members(path, kind, root, maximum, *, source_archive=False, max_file
 def validate_recipe(recipe):
     required = {"schema", "component", "platform", "version", "source", "format", "root",
                 "entrypoint", "extract_path", "install_path", "max_unpacked_bytes", "license"}
-    optional = {"binary_path", "model_content", "notices", "build", "payload_members", "max_unpacked_entries"}
+    optional = {"binary_path", "model_content", "notices", "build", "payload_members", "max_unpacked_entries", "published"}
     if not isinstance(recipe, dict) or set(recipe) - required - optional or required - set(recipe):
         raise ValueError("upstream capsule recipe fields differ from the build contract")
     if recipe["schema"] != SCHEMA:
@@ -468,6 +468,10 @@ def validate_recipe(recipe):
     if maximum > MAX_CAPSULE_BYTES:
         raise ValueError("capsule byte bound exceeds the installed tree contract")
     source_spec(recipe["source"])
+    if "published" in recipe:
+        source_spec(recipe["published"])
+        if "build" in recipe or "model_content" in recipe or not recipe["published"]["checksum"].startswith("sha256:"):
+            raise ValueError("only a plain package can name its published bytes, by SHA-256")
     license_info = recipe["license"]
     if (not isinstance(license_info, dict) or set(license_info) != {"spdx_id", "files"}
             or not isinstance(license_info["spdx_id"], str) or not license_info["spdx_id"].strip()
@@ -674,9 +678,7 @@ def package(recipe, cache, output):
     if recipe.get("model_content") and (len(members) + len(extra) > 32 or total > MAX_BYTES):
         raise ValueError("model content closure exceeds its file or total size bound")
     disk_gate(output, total + METADATA_BYTES)
-    label = recipe["platform"] if recipe["platform"] != "*" else "any"
-    release_path = relative(f"{recipe['component']}-{label}.tar.gz")
-    destination = output / release_path
+    destination = output / package_name(recipe)
     if destination.exists() or destination.is_symlink():
         raise ValueError("capsule output already exists")
     fd, temporary = tempfile.mkstemp(prefix=".capsule-", dir=output)
@@ -747,6 +749,16 @@ def package(recipe, cache, output):
         temporary.unlink(missing_ok=True)
         if "build" in recipe:
             payload.unlink(missing_ok=True)
+    return package_receipt(recipe, destination, capsule, index, executable_checksum)
+
+
+def package_name(recipe):
+    label = recipe["platform"] if recipe["platform"] != "*" else "any"
+    return relative(f"{recipe['component']}-{label}.tar.gz")
+
+
+def package_receipt(recipe, destination, capsule, index, executable_checksum):
+    release_path, root = destination.name, recipe["root"]
     result = {"schema": SCHEMA, "component": recipe["component"], "platform": recipe["platform"],
               "release_path": release_path, "checksum": "sha256:" + digest(destination),
               "size": destination.stat().st_size, "extract_path": recipe["extract_path"],
@@ -759,6 +771,39 @@ def package(recipe, cache, output):
         result["executable_checksum"] = executable_checksum
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
+
+
+def published_package(recipe, cache, output):
+    """The package that an earlier release published, byte for byte, with its receipt.
+
+    An installed AI engine is a folder without write permission, and Homes up to 2.0.2
+    cannot replace one. They leave a package alone whose bytes did not change. Release
+    admission reads the whole archive again, so this only names what is in it."""
+    validate_recipe(recipe)
+    cache, output = directory(cache), directory(output)
+    package_path = cached_input(recipe["published"], cache)
+    disk_gate(output, package_path.stat().st_size + METADATA_BYTES)
+    metadata = {}
+    with tarfile.open(package_path, "r:gz") as archive:
+        for name in ("capsule.json", "_elastos_object.json"):
+            try:
+                with archive.extractfile(recipe["root"] + "/" + name) as stream:
+                    metadata[name] = json.loads(stream.read(METADATA_BYTES + 1))
+            except (KeyError, AttributeError) as error:
+                raise ValueError("published package has no " + name) from error
+    index = metadata["_elastos_object.json"]
+    executable_checksum = None
+    if "binary_path" in recipe:
+        executable = [record["sha256"] for record in index["files"] if record["path"] == recipe["binary_path"]]
+        if len(executable) != 1:
+            raise ValueError("published package has no recorded executable")
+        executable_checksum = "sha256:" + executable[0]
+    destination = output / package_name(recipe)
+    with package_path.open("rb") as source, destination.open("xb") as target:
+        shutil.copyfileobj(source, target)
+    if "sha256:" + digest(destination) != recipe["published"]["checksum"]:
+        raise ValueError("published package changed while it was copied")
+    return package_receipt(recipe, destination, metadata["capsule.json"], index, executable_checksum)
 
 
 def main():

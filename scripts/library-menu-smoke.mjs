@@ -134,6 +134,8 @@ const webspacesUri = "localhost://WebSpaces";
 const webspaceMutableUri = `${webspacesUri}/Mutable`;
 const ops = [];
 const uploadSessions = new Map();
+// What Documents says about its own publications, or null when it does not answer.
+let publishedDocuments = [];
 let revisionCounter = 10;
 
 const SMOKE_LOCAL_CONTENT_CID = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
@@ -1275,6 +1277,19 @@ function createServer() {
       res.end(Buffer.from(uris.length > 1 ? `Smoke selected archive: ${uris.join(",")}` : `Smoke raw download: ${found.name}`));
       return;
     }
+    const documentsMatch = url.pathname.match(/^\/api\/provider\/documents\/(summary|unpublish)$/);
+    if (documentsMatch) {
+      if (req.method !== "POST" || req.headers["x-elastos-home-token"] !== token) {
+        return sendJson(res, 403, JSON.stringify({ status: "error", message: "forbidden" }));
+      }
+      const payload = JSON.parse(await readBody(req) || "{}");
+      ops.push({ op: `documents/${documentsMatch[1]}`, payload });
+      if (!publishedDocuments) return sendJson(res, 200, JSON.stringify({ status: "error", message: "documents provider unavailable" }));
+      if (documentsMatch[1] === "unpublish") {
+        publishedDocuments = publishedDocuments.filter((document) => document.doc_did !== payload.doc_did);
+      }
+      return sendJson(res, 200, ok({ documents: publishedDocuments, files: [] }));
+    }
     const providerMatch = url.pathname.match(/^\/api\/provider\/object\/([^/]+)$/);
     if (providerMatch) {
       if (req.method !== "POST" || req.headers["x-elastos-home-token"] !== token) {
@@ -1574,6 +1589,7 @@ async function dropFileOnContent(page, name, text) {
 async function dropSelectionOnFolder(page, folderName, options = {}) {
   await page.locator(".item").filter({ hasText: folderName }).first().evaluate((item, copy) => {
     const dataTransfer = new DataTransfer();
+    document.querySelector('.item[data-selected="true"]').dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer }));
     item.dispatchEvent(new DragEvent("drop", {
       bubbles: true,
       cancelable: true,
@@ -1891,7 +1907,7 @@ async function run() {
     );
     await page.locator(".place").filter({ hasText: "Desktop" }).first().click();
     await assertOnlyActivePlace(page, "Desktop");
-    await assertEmptyStateCentered(page, "This folder is empty");
+    await assertEmptyStateCentered(page, "Bring in your photos and files");
     await assertSidebarContextMenus(page, "Desktop");
     await clickMenu(page, "Open");
     await page.locator(".crumb-current").filter({ hasText: "Desktop" }).first().waitFor();
@@ -2277,7 +2293,44 @@ async function run() {
     await page.waitForFunction(() => !document.querySelector(".badge-published"));
     const unpublishedRows = await openItemMenu(page, "Published.md");
     includesAll(unpublishedRows, ["Share with contacts"], "unpublished file menu");
-    excludesAll(unpublishedRows, ["Stop sharing", "Copy link"], "unpublished file menu");
+    excludesAll(unpublishedRows, ["Stop sharing", "Copy link", "Unpublish"], "unpublished file menu");
+
+    // What an earlier release published from Documents is shown and taken back here.
+    publishedDocuments = [{ doc_did: "did:key:zReadme", working_copy_uri: `${documentsUri}/Readme.md`, latest_published_cid: SMOKE_PUBLISHED_CID }];
+    await openBackgroundMenu(page);
+    await clickMenu(page, "Refresh");
+    const readmeBadge = page.locator(".item").filter({ hasText: "Readme.md" }).locator(".badge-published").first();
+    await readmeBadge.waitFor();
+    assert(await readmeBadge.textContent() === "Published", "A file published from Documents must be marked Published");
+    await openItemMenu(page, "Readme.md");
+    await clickMenu(page, "Properties");
+    await page.locator(".window-item-properties").filter({ hasText: "Readme.md properties" }).first().waitFor();
+    const oldSharing = (await readProperties(page)).general.Sharing;
+    assert(oldSharing === "Published Unpublish from the item menu", `Properties must say that Documents published it; got ${oldSharing}`);
+    await page.locator(".properties-window-actions [data-dialog-close]").click();
+    includesAll(await openItemMenu(page, "Readme.md"), ["Unpublish", "Share with contacts"], "file published from Documents");
+    await clickMenuExact(page, "Unpublish");
+    await waitForOp((entry) => entry.op === "documents/unpublish" && entry.payload.doc_did === "did:key:zReadme", "Unpublish must name the document");
+    await page.waitForFunction(() => !document.querySelector(".badge-published")
+      && document.querySelector("#status-text")?.textContent === "Unpublished Readme.md. Copies others downloaded stay with them.");
+    excludesAll(await openItemMenu(page, "Readme.md"), ["Unpublish"], "file taken back from Documents");
+    publishedDocuments = null;
+    await openBackgroundMenu(page);
+    await clickMenu(page, "Refresh");
+    await page.waitForFunction(() => document.querySelector("#status-text")?.textContent
+      === "Library could not check which documents are still published. Refresh to try again.");
+    // A document can have any file name, also when no other text is in the folder.
+    const listedDocuments = folders.get(documentsUri);
+    folders.set(documentsUri, [localVideoFile]);
+    publishedDocuments = [{ doc_did: "did:key:zClip", working_copy_uri: localVideoFile.uri, latest_published_cid: SMOKE_PUBLISHED_CID }];
+    await openBackgroundMenu(page);
+    await clickMenu(page, "Refresh");
+    await page.locator(".item").filter({ hasText: "Clip.mp4" }).locator(".badge-published").first().waitFor();
+    folders.set(documentsUri, listedDocuments);
+    publishedDocuments = [];
+    await openBackgroundMenu(page);
+    await clickMenu(page, "Refresh");
+    await page.waitForFunction(() => !document.querySelector(".badge-published"));
 
     await openItemMenu(page, "Bundle.tar.gz");
     await clickMenu(page, "Properties");
@@ -2489,6 +2542,8 @@ async function run() {
       "Text Document must call create-only write",
     );
     assert(await page.evaluate(() => window.__promptCalls) === 0, "Text Document must use inline naming, not window.prompt");
+    const created = "Created Notes.txt. Home cannot write in it yet: download it, edit it on your computer and upload it again.";
+    await page.locator("#status-text:not(.hidden)").filter({ hasText: created }).waitFor();
 
     await page.setInputFiles("#file-input", {
       name: "Upload.txt",
@@ -2497,10 +2552,10 @@ async function run() {
     });
     await page.locator(".item").filter({ hasText: "Upload.txt" }).first().waitFor();
     assert(ops.some((entry) => entry.op === "upload" && entry.payload.uri.endsWith("/Upload.txt") && entry.payload.transport === "raw-body"), "Upload must use the raw Library upload transport");
-    const uploadsSoFar = () => ops.filter((entry) => ["upload", "trash"].includes(entry.op)).length;
+    const uploadsSoFar = () => ops.filter((entry) => ["upload", "trash", "rename"].includes(entry.op)).length;
     for (const [answer, wanted] of [
       ["Cancel", []],
-      ["Replace", [["trash", "Upload.txt"], ["upload", "Upload.txt"]]],
+      ["Replace", [["upload", "Upload 2.txt"], ["trash", "Upload.txt"], ["rename", "Upload 2.txt"]]],
       ["Keep both", [["upload", "Upload 2.txt"]]],
     ]) {
       const before = uploadsSoFar();
@@ -2508,7 +2563,7 @@ async function run() {
       await page.locator("#dialog").filter({ hasText: "\"Upload.txt\" is already there" }).first().waitFor();
       await page.locator("#dialog button").filter({ hasText: answer }).first().click();
       await page.locator("#status-text").filter({ hasText: answer === "Cancel" ? "Nothing was uploaded." : "Uploaded 1 file." }).first().waitFor();
-      const done = ops.filter((entry) => ["upload", "trash"].includes(entry.op)).slice(before);
+      const done = ops.filter((entry) => ["upload", "trash", "rename"].includes(entry.op)).slice(before);
       assert(
         JSON.stringify(done.map((entry) => [entry.op, baseName(entry.payload.uri)])) === JSON.stringify(wanted),
         `An upload with a name that is there must do what "${answer}" says: ${JSON.stringify(done)}`,

@@ -358,6 +358,11 @@ impl ProviderCoordinator {
                     let _ = acknowledge.send(WorkerApplyAck::Rejected);
                     return;
                 }
+                if let WorkerApplyGuard::LocalTurn { deadline_ms } = &guard {
+                    provider
+                        .adapters()
+                        .set_local_turn_deadline(run_id.as_str(), *deadline_ms);
+                }
                 match provider.run_deadline_expired(run_id.as_str()) {
                     Ok(true) => {
                         let owned_stop = matches!(&guard, WorkerApplyGuard::LocalStopSettlement)
@@ -3089,7 +3094,9 @@ mod tests {
     fn duplicate_artifact_cancel_sends_one_post_for_durable_reservation() {
         let (stalled, release, started_flag) = stalled_cancel_json_action();
         let server = start_server(vec![stalled]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // Both cancels must come before the settlement deadline; keep it beyond
+        // any scheduling delay.
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
         let root = temp_root("artifact-cancel-duplicate");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-duplicate", &offer, &input);
@@ -4507,6 +4514,7 @@ mod tests {
         settings.health_timeout_ms = FIXTURE_EVENT_TIMEOUT.as_millis() as u64;
         // No forced reap races the checks below: the engine leaves on release.
         settings.shutdown_timeout_ms = FIXTURE_EVENT_TIMEOUT.as_millis() as u64;
+        std::fs::write(events.with_extension("hold"), b"hold").unwrap();
         let mut provider = ProviderCoordinatorHandle::start();
         init_provider(&provider, &root, vec![offer.clone()]);
 
@@ -4542,6 +4550,66 @@ mod tests {
         let next = create_run(&provider, &offer, &next_binding, &next_input);
         assert_eq!(next["data"]["status"], "running");
 
+        provider.shutdown_on_eof();
+    }
+
+    /// The local models share one engine. A question for the second one waits
+    /// for the first answer, says so, and is answered.
+    #[cfg(unix)]
+    #[test]
+    fn two_local_models_asked_at_once_both_answer() {
+        let root = temp_root("local-llama-two-models");
+        let (mut first, events, root) = local_llama_offer(&root, "active_after_disconnect");
+        first.policy.concurrency_limit = 1;
+        let mut second = first.clone();
+        second.id = "other-local-text".into();
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![first.clone(), second.clone()]);
+
+        let stall = text_input("stall");
+        let first_binding = create_binding("request:first-model", &first, &stall);
+        let running = create_run(&provider, &first, &first_binding, &stall);
+        let first_run_id = running["data"]["run_id"].as_str().unwrap();
+        wait_for_fake_llama_event(&events, "request:stall");
+
+        let question = text_input("later");
+        let second_binding = create_binding("request:second-model", &second, &question);
+        let waiting = create_run(&provider, &second, &second_binding, &question);
+        let second_run_id = waiting["data"]["run_id"].as_str().unwrap();
+        let kinds = || {
+            events_page(
+                &provider,
+                second_run_id,
+                &access_binding(&second_binding),
+                0,
+            )["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let guard = Instant::now() + FIXTURE_HANG_GUARD;
+        while !kinds().iter().any(|kind| kind == "waiting") {
+            assert!(
+                Instant::now() < guard,
+                "the second question says nothing: {:?}",
+                kinds()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        cancel_run(&provider, first_run_id, &access_binding(&first_binding));
+        let answered =
+            wait_for_terminal(&provider, second_run_id, &access_binding(&second_binding));
+        assert_eq!(
+            answered["data"]["terminal"]["output"]["text"], "reply:later",
+            "{answered}"
+        );
+        let kinds = kinds();
+        let place = |kind: &str| kinds.iter().position(|row| row == kind);
+        assert!(place("waiting") < place("started"), "{kinds:?}");
+        assert!(place("started") < place("text_delta"), "{kinds:?}");
         provider.shutdown_on_eof();
     }
 

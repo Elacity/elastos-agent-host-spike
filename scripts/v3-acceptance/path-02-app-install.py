@@ -1,4 +1,4 @@
-"""Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
+"""Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2). app_interfaces.py says what BUS-1 promises."""
 import hashlib
 import json
 import os
@@ -15,7 +15,7 @@ import app_interfaces
 import app_parts
 import local_names
 import native_programs
-from v3home import LIMIT, PERSON, ROOT, Case, NoResult, edit_manifest, said, script, sha
+from v3home import LIMIT, PERSON, ROOT, Case, NoResult, Outside, edit_manifest, said, script, sha
 
 
 def copy(bundle, name):
@@ -264,7 +264,7 @@ def with_browser_host(home):
     row("browser-vm-image", "browser-vm/image-set", b"the archive the image came in", extract_path="browser-vm-image",
         strategy="browser-vm-image", vm_image={
             "path": "rootfs.ext4", **parts["rootfs.ext4"],
-            "cid": raw_cid(bytes.fromhex(parts["rootfs.ext4"]["sha256"])),
+            "image_cid": raw_cid(bytes.fromhex(parts["rootfs.ext4"]["sha256"])),
             "kernel": {"path": "vmlinux", **parts["vmlinux"]}, "initrd": {"path": "initrd", **parts["initrd"]}})
     manifest["profiles"] = {"browser-host": {"components": [name for name in listed if listed[name]]}}
     (home.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
@@ -524,8 +524,8 @@ def programs_of_the_browser(home, service):
         finally:
             put_back()
     if not can_ask:
-        raise NoResult("this computer has no KVM, so nobody can see here that a running Browser Engine is asked only "
-                       "with the signed programs")
+        raise Outside("kvm", "this computer has no KVM, so nobody can see here that a running Browser Engine is asked only "
+                             "with the signed programs")
     return ""
 
 
@@ -540,7 +540,7 @@ def without_kvm(home):
               f'--map-group={os.getgid()} "$@"', str(plain)]
     tried = subprocess.run([*within, "sh", "-c", "test ! -c /dev/kvm && id -u"], capture_output=True, text=True)
     if tried.returncode or tried.stdout.strip() != str(os.getuid()):
-        raise NoResult(f"this computer cannot run a program without its KVM: {said(tried.stderr or tried.stdout)}")
+        raise Outside("tool", f"this computer cannot run a program without its KVM: {said(tried.stderr or tried.stdout)}")
 
     def in_front(command, *more, **options):  # each of these programs becomes the next one, so Home keeps its process
         return popen([*within, *command] if command[0] == str(home.elastos) else command, *more, **options)

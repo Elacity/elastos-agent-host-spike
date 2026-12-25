@@ -44,7 +44,7 @@ async function signIn(size, signCount) {
 }
 
 async function desktop(page) {
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, wait);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible", ...wait });

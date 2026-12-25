@@ -753,14 +753,33 @@ fn documents_static_html(content: &str) -> String {
     include_str!("documents-static.html").replace("{{content}}", content)
 }
 
+/// Why a page of several files is refused. `name` is the first file without room.
+fn documents_share_full(name: &str) -> anyhow::Error {
+    anyhow!(
+        "These files are too long to share as one page. One page holds at most {} headings, paragraphs, lists and other blocks, and each file name counts as one. There is no room left for all of {name}. Share the files one by one, or in smaller folders.",
+        model::MAX_BLOCKS
+    )
+}
+
 /// Renders one Markdown body and counts its blocks against `remaining`.
 /// The shared cap is [`model::MAX_BLOCKS`] across every file in one page.
-fn documents_static_blocks(body: &str, remaining: &mut usize) -> anyhow::Result<String> {
+/// A refusal calls the document `name`.
+fn documents_static_blocks(
+    name: &str,
+    body: &str,
+    remaining: &mut usize,
+) -> anyhow::Result<String> {
     use model::Block;
-    let blocks = model::blocks(model::Kind::Markdown, body)
-        .map_err(|_| anyhow!("Document is too long to publish."))?;
+    let blocks = model::blocks(model::Kind::Markdown, body).map_err(|_| {
+        anyhow!(
+            "{name} is too long to publish. One document holds at most {} headings, paragraphs, lists and other blocks, {} entries in one list, and {} pieces of differently styled text in one heading, paragraph, quote or list entry.",
+            model::MAX_BLOCKS,
+            model::MAX_LIST_ITEMS,
+            model::MAX_SPANS
+        )
+    })?;
     if blocks.len() > *remaining {
-        anyhow::bail!("Document is too long to publish.");
+        return Err(documents_share_full(name));
     }
     *remaining -= blocks.len();
     let mut content = String::new();
@@ -796,7 +815,7 @@ fn documents_static_blocks(body: &str, remaining: &mut usize) -> anyhow::Result<
 /// Render a read-only document for publication or an admitted CLI preview.
 pub fn documents_static_page(body: &str) -> anyhow::Result<String> {
     let mut remaining = model::MAX_BLOCKS;
-    let content = documents_static_blocks(body, &mut remaining)?;
+    let content = documents_static_blocks("This document", body, &mut remaining)?;
     Ok(documents_static_html(&content))
 }
 
@@ -807,20 +826,22 @@ pub(crate) fn documents_static_share_page(files: &[(String, String)]) -> anyhow:
     if files.is_empty() {
         anyhow::bail!("No markdown files to share");
     }
-    if files.len() == 1 {
-        return documents_static_page(&files[0].1);
-    }
     let mut remaining = model::MAX_BLOCKS;
+    if let [(path, body)] = files {
+        let content = documents_static_blocks(&format!("{path:?}"), body, &mut remaining)?;
+        return Ok(documents_static_html(&content));
+    }
     let mut content = String::new();
     for (path, body) in files {
+        let name = format!("{path:?}");
         if remaining == 0 {
-            anyhow::bail!("Document is too long to publish.");
+            return Err(documents_share_full(&name));
         }
         remaining -= 1;
         content.push_str("<h2>");
         content.push_str(&documents_escape_html(path));
         content.push_str("</h2>\n");
-        content.push_str(&documents_static_blocks(body, &mut remaining)?);
+        content.push_str(&documents_static_blocks(&name, body, &mut remaining)?);
     }
     Ok(documents_static_html(&content))
 }
@@ -1216,6 +1237,21 @@ fn documents_load_metadata_index(
             .then_with(|| left.title.cmp(&right.title))
     });
     Ok(documents)
+}
+
+/// Whether the file at `uri`, or a file in the folder at `uri`, is one that the
+/// summary lists as still published.
+pub(crate) fn published_document_in(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+) -> anyhow::Result<bool> {
+    let objects = crate::auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+    let documents = documents_load_metadata_index(&objects, principal_id)?;
+    Ok(documents.iter().any(|document| {
+        document.latest_published_cid.is_some()
+            && format!("{}/", document.working_copy_uri).starts_with(&format!("{uri}/"))
+    }))
 }
 
 fn documents_load_summary(data_dir: &Path, principal_id: &str) -> anyhow::Result<DocumentsSummary> {
@@ -3111,6 +3147,41 @@ mod tests {
             assert!(!html.contains(forbidden), "unexpected {forbidden}: {html}");
         }
         assert!(documents_static_page(&"x\n\n".repeat(model::MAX_BLOCKS + 1)).is_err());
+    }
+
+    #[test]
+    fn a_document_that_is_too_long_to_publish_names_the_limits() {
+        let over = "x\n\n".repeat(model::MAX_BLOCKS + 1);
+        let err = documents_operation_error_message(documents_static_page(&over).unwrap_err());
+        assert!(
+            err.starts_with("This document is too long to publish."),
+            "{err}"
+        );
+        for limit in [model::MAX_BLOCKS, model::MAX_LIST_ITEMS, model::MAX_SPANS] {
+            assert!(err.contains(&limit.to_string()), "missing {limit}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_text_with_too_many_styles_is_refused_with_the_name_of_its_block() {
+        // Each strong word is one piece, and so is each space between two.
+        let styled = |mark: &str, words: usize| format!("{mark}{}", "**a** ".repeat(words));
+        for (mark, block) in [
+            ("# ", "heading"),
+            ("", "paragraph"),
+            ("> ", "quote"),
+            ("- ", "list entry"),
+        ] {
+            documents_static_page(&styled(mark, model::MAX_SPANS / 2)).unwrap();
+            let over = styled(mark, model::MAX_SPANS / 2 + 1);
+            let err = documents_static_page(&over).unwrap_err().to_string();
+            let limit = format!(
+                "{} pieces of differently styled text in one ",
+                model::MAX_SPANS
+            );
+            let (_, blocks) = err.split_once(&limit).unwrap();
+            assert!(blocks.contains(block), "missing {block}: {err}");
+        }
     }
 
     #[test]

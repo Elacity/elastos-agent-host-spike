@@ -8,13 +8,30 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Added
 
+- System > Security shows what the apps that run now may do, in plain words. "Take back" ends one right: the app and its other rights stay. The app is refused at once, in every window. If it asks again, Inbox says that the right was taken back.
 - System > Sharing shows what you share with your contacts: your AI model, hosted models, your Browser Engine and your Browser Exit. You can share each one and stop sharing it. Something you shared with an earlier version is listed there too.
 - In System > Sharing you can ask a contact for one of their AI models, their Browser Engine or their Browser Exit, and see their answer. They answer in Inbox.
 - When an agent asks to write a file, its card in Inbox names the agent and the file and shows the text. The exact step is one click away.
 - Files, beside an agent in System, shows the files that this agent wrote.
+- Home comes with Helper, an app for agents. Nothing changes until you want an agent: turn agents on in System > Agents, make one, write its task beside it and press Start.
+- An agent can ask for a plan of up to eight steps. One card in Inbox shows every step before anything happens. You approve all of them, or only the next one: then Home asks again and shows you the text that the step uses. A step that does not work ends the plan, and so does Stop.
+- A step of a plan can ask the model that you chose in Assistant. The card names the model, says when it runs at an outside service, and says how many tokens the question can use at most.
+- System says beside each agent how far its plan is, and why a plan ended.
+- Marketplace shows the price of a paid app and what you get for it. Buy first checks that this Home can install the app and that your wallet has the price and the fees. Then it hands Wallet one request, and the app installs when its pass arrives. You can close Marketplace in between: the purchase goes on where it stopped, and Home never pays for it twice.
+- Before you send a contact request, People says who the ID belongs to, as far as your Home knows, and how it ends.
+- People has an invite for somebody you know: let them scan the picture, or send the message. They paste it into their People, or scan it with their phone, and you both say yes as before.
+- Chat shows the last line of every conversation and when it was written, and two ticks when your message has arrived.
 
 ### Changed
 
+- For a purchase in Marketplace, Wallet shows what you pay, who receives it, the chain and what you get.
+- System asks twice for the password of a new Recovery Kit.
+- Chat starts with the list of your people. Community, the room for everyone, comes last.
+- Community asks in its own room whether you want to join or just look. Before, the question came in Inbox.
+- Browser asks in its own window whether it may open websites. The yes still needs your passkey, and you can take it back in Inbox.
+- Wallet asks on its own page, once, for the balance and the prices together. It no longer sends a request to Inbox.
+- When somebody wants to add you, the notice has both answers in it: Add, or Not now.
+- The list behind the bell says how many things need your answer, and what you have settled rests below.
 - In People and Chat, what you give to a friend so that they can add you is called your ID.
 - Archive is now an app of its own kind: it runs closed off from Home and from your files. It opens from Library as before, and Home tells it only what is inside the archive you opened. Nothing leaves the archive before you confirm it, each time.
 - In Archive you page through what is inside, in the order of folders and names, find items by name, look into a text file, and copy out one item, the ones you choose, the ones you found, or everything. You choose a folder from a list, and what happens to files with the same name. To copy into another folder, use Extract Here in Library or move the files afterwards. Archive lists up to 512 items, and copies others only with a folder that you choose. To copy out all of a larger archive, use Extract Here in Library. Archive does not copy an item when its name, or the name of its folder, begins or ends with a space. Extract Here copies it, without that space.
@@ -30,28 +47,98 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - In Public, Local and the other folders of Home, an app follows a link only to a place in the same one of these folders. For a link that leads out of it it gets a message that says to open the file where it really is.
 - When you stop trusting a publisher, all open apps of that publisher end at once, and Home does not offer them any more.
 - An app that has the name of one of Home's own apps, in small or capital letters, does not open. Home says so. Remove it, and ask its publisher for it under another name.
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Only an admin of a Home can bring another account into it with a Recovery Kit. Everybody can import the kit of their own account.
 - Importing an older Recovery Kit keeps a Profile and contacts that are newer on this Home, and says so.
 - Home keeps the owner's newest 512 audit records also when other people of this Home fill the record. `elastos security verify-audit` checks them too.
 - `elastos capsule dev` shows a preview that has no files and no rights from Home, so it goes on while Home is locked.
 - A new chat in Assistant says where your messages go with the chosen model: "Private on this Home", or for example "Your messages go to OpenRouter".
 - In Assistant, only a model on this Home gets your notes. Online models and models of your contacts do not get them.
+- Until you choose a model in Assistant, only one on this Home answers. Assistant uses an online model or a model of a contact when you choose it.
+- The form for an online model in System says that Home sets no spending limit. Set one where you got the key.
+- With each message to an online model, Home asks OpenRouter not to switch to a backup provider, and Venice not to add instructions of its own. If the first choice of OpenRouter does not answer, the message fails and you can send it again.
+- Documents shows your text files and does not change them any more. Your files stay as they are, and Library still renames, moves and deletes them. To change a text, download it in Library, edit it on your computer and upload it again.
+- A document that an earlier version published from Documents shows as Published in Library. Unpublish is in its menu. Do that first when you want to rename, move, replace or delete it.
 - When an app waits for files of another person on this Home, its waiting card does not say who that is.
 - When an app wants your conversations with Assistant or something in your Library, Inbox asks you and nobody else, and says that they are meant.
-- When you upload a file and its name is already there, Library asks. Replace moves the old file to Trash, and Keep both gives the new file another name. A file that you drop on a folder goes into that folder.
+- When an app asks for a permission, Inbox says how long your yes lasts: until the app ends, Home locks or you sign out everywhere. Closing the app's window does not end it.
+- When you upload a file and its name is already there, Library asks. Replace moves the old file to Trash as soon as the new one is there, and Keep both gives the new file another name. A file that you drop on a folder goes into that folder.
 - An uploaded file keeps its name as you wrote it, also with letters such as ä.
 - Library moves a folder to Trash only when Home can open every file in it, and names the file that is in the way. If Home stops in between, what is in Trash can be restored.
 - You can restore a single file from a deleted folder. If Home does not know where something in Trash was before, it goes to Documents.
 - Inbox asks the owner of a folder when an app wants files from it, whoever opened the app. An app that asks for the folders of several people at once is refused.
 - If this Home stores files, an update also installs kubo, the program that keeps them. Before, Home could use a copy from another place on the computer.
 - Home answers HTTP first; the local-app file check runs in the background. The first start moves local app files onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops with a plain sentence when identity/device.key cannot be read.
+- `elastos share` makes one page of a Markdown file or of a folder of them. One page holds at most 512 headings, paragraphs, lists and other blocks. When a folder does not fit, the command says so, names the first file without room, and says to share the files one by one or in smaller folders.
+- For the files that you publish, Home keeps few connections open and uses little memory. It leaves the settings of your router as they are and passes on nothing for others.
+- A right for a limited number of uses keeps its count when Home starts again. If Home cannot save the count, it refuses the use.
+- A question of an app leaves Inbox when the app no longer waits for the answer, after 30 seconds at the latest. The app can ask again.
 
 ### Fixed
 
+- "Replace existing file" in Archive keeps the old file until the new one is there. A folder or a link with that name stays, and Archive names it.
+- Files that you choose in an archive do not go into Trash, nor into the folders where Home and the apps keep their own files. They replace nothing beside those folders.
+- "New Text Document" keeps a file in a Space that has the name already. Library says that everybody on this Home sees what is in a Space, and that it is not encrypted.
+- When the disk is full, Library says so and what helps. A damaged file in Trash can be deleted for good.
+- On a Mac, files of an archive whose names differ only in capital letters are all kept.
+- A folder that you download or compress keeps names such as .env.
+- A model that only a removed account kept no longer holds its place: Home frees it when it needs room, and you can remove it. When another person on this Home keeps a model, Remove says so.
+- When a guest picks an online model, Assistant says that these are for admins of this Home, and the chat goes on with a model on this Home.
+- A long chat in Assistant leaves out its oldest messages until it fits the chosen model. When the model has no room for even a part of a message, the message is not sent, and Assistant says so. Before, such a chat could not go on.
+- When Home cannot take over a change to an online model because a reply is still running, System says "Not saved yet". Before, it called the change saved. When System cannot read whether Home kept the change, it says that. After a change that Home saved, the card in System names the new model, also when the list of models cannot be read. A model that you disconnected is gone from System then, too.
+- When somebody starts an update of Home, the Home page of everybody who is signed in says that Home restarts soon.
+- When two people ask the models of this Home at the same moment, the second question waits for the first answer, and Assistant says so. Before, Home refused it, or its time ran out.
+- While a model downloads, you can save and disconnect online models and remove other models.
+- You can undo a publisher approval also while an update of Home downloads. Trusting a publisher waits for the update, and Home says so.
+- Browser opens websites also while an update of Home downloads.
+- Files with letters such as ä, é or 한 in their name open again after your data folder was on a disk that writes these letters in another way, for example an external disk of a Mac.
+- Your Home passphrase and the password of a Recovery Kit work on every keyboard, also when it writes a letter such as ạ as two characters. If an older one does not open on another keyboard, type it on the keyboard you set it with.
+- Assistant saves all chats also when the title of one would have ended in the middle of an emoji.
+- When a text is too long for a model, Assistant finds the part your question is about in every language, not only in English.
+- Chat and Assistant write Hebrew, Arabic and Persian from the right.
+- Websites in Browser show the time and the languages of your device. When Browser runs on the Home of a contact, that Home needs this version too.
+- Wallet understands an amount as your device writes it, such as 0,5, and shows balances in that form. An amount that can mean two things is not sent.
+- Enter that only takes a Japanese or Chinese word no longer renames a file or opens an app.
+- Library and Search find files from a Mac whose names have letters such as ä. Uploaded and unpacked files get these letters as you type them, so Library asks before it replaces such a file.
+- If a ZIP writes its names in an older way, as some Japanese, Chinese or Russian programs do, Library and Archive say so.
 - On a Mac, when Home ended one of its programs just after starting it, for example because you closed Home while it was still opening, your Mac could stop opening new programs for up to 20 minutes, also programs that have nothing to do with Home. Home now waits for the Mac's own check of a program before it starts it, so this no longer happens.
 - A picture whose name has a special space, as screenshots on a Mac often have, is shown after you pick it.
 - Messages go on arriving when you remove one of several passkeys.
+- In Assistant, a question that you ask with a file or a long pasted text goes to the model together with it.
+- Under a message with a long text, Assistant says how much of it the model got. Under a later question it says how much of your earlier long texts the model got with it. A model with more room gets more. A file that Assistant cannot read says so.
+- In a longer chat, Assistant gives the model the newest messages first, so "Make it shorter" means the last answer.
+- Home keeps an unread answer for one hour. If you come back later, "Continue this chat" lets you go on in that chat.
+- Archived chats of Assistant stand in a group at the end of the list, and the search finds them.
+- Assistant asks before it deletes a chat, and stops the answer that is still being written in it.
+- Regenerate keeps the old answer until the new one has text. Regenerate and "Save & submit" say how many later messages they remove.
+- Answers of Assistant on two devices put no technical entries into the list of chats.
+- In Assistant, the Enter that chooses a word in Chinese or Japanese sends nothing. During an answer, Enter lets your next question wait; only the button stops the answer.
+- When your saved chats are full, Assistant says so and what to do.
 - An app that you open from the desktop can send and receive messages after you allow it in Inbox.
+- Documents shows the whole text, with its lines as you wrote them. Next opens the next page, and Document goes back to the beginning. Library itself shows a text that is longer than 16 KB.
+- In Library, the answer to what you did stays on the screen, and your selection stays, when something in the folder changes. A name with a number or a certain word in it no longer hides the answer.
+- A file that you rename keeps its type. A download keeps all letters of its name.
+- One file that cannot be uploaded no longer stops the others, and its row says why. Library also opens photos, videos and songs over 8 MB.
+- Archive extracts only what has a tick. It checks the files in a ZIP before it writes the first one. If it still stops, it says how many files it wrote and where.
+- Player goes on after you jump back, and plays a video again after its end.
+- Creator keeps the currency you chose and sends every share that you typed. Before the upload it says what is wrong with a cover, a title or a file that nobody could open.
+- Reader keeps the book open when one page is damaged, and goes to the page number you type.
+- Documents opens a file and nothing by itself, so it has no icon any more. Open a file from Library. When Documents is opened without one, for example in Marketplace, it shows the document that is open or says how to open one.
 - When you choose a section of System while System is still loading, it stays open. Before, System went back to Accounts.
+- When Home stops while it shares, renames or moves a file, the next start deletes a stored copy that no share names any more. If the file is no longer shared, share it again.
+- Your contacts can get a file you share from Library only while it is in its place. If you moved it without Library, share it again.
+- What Library shows as shared is on the disk, also after a power cut. After an update, Home first restarts a file store that is still running. A file store whose first set-up was cut off gets what it lacks and starts.
+- After a restart, sharing files works at once: Home makes sure that its file store is really there before it uses it.
+- When a file is moved while another share ends, the ended share stays ended.
+- Home gets and offers more than 100 different shared items. Before, it refused every further one.
+- When Home stops while it writes the list of a site or of its shared items, the old list stays. A site whose published version cannot be read says that it is not available.
+- Home and the `elastos` commands reach Home's own programs on this computer directly, also when the computer uses a proxy.
+- When a command cannot open a browser, it says so and names the address to open yourself. On NixOS it opens the browser.
+- An app in a virtual machine starts also when the computer's clock was put back after the app was installed.
+- The certificate for apps in a virtual machine is made again before it runs out, and when it does not fit its key.
+- Disconnect in System deletes the key of an online AI also when you close System meanwhile. When Home stops before that, the next start deletes the key.
+- When an import of a Recovery Kit stops halfway, import the kit again: the contacts of a kit that is newer than this Home come in too.
+- When System > About offers an update, it says so. Before, "Home is up to date." from the last update, or why an earlier update did not work, could still stand above the new one. The offer also stays while Home looks again, and when it cannot reach anybody; you can approve it as soon as Home reaches the publisher again.
 - Home ends within a few seconds when you stop it, also with Community on. Before, it went on running, with its helper programs, until something ended it by force.
 - If a Home update stops, run elastos home --browser. In v2.0.2, this command starts automatic recovery once Home records the planned restart (CandidatePending or later). If the update stopped earlier, during Staging or Prepared, v2.0.2 asks you to run elastos update. This retries the upgrade from the command line. After it succeeds, run elastos home --browser again. Once this release's controller is installed, Home also recovers automatically during those two earlier stages.
 - Home, `elastos identity show` and Chat say when the stored nickname cannot be
@@ -59,6 +146,18 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   Probe. Before, a storage error looked the same as a Home with no nickname. A
   nickname change on such a Home is refused with the same reason and keeps the
   stored file.
+- `elastos security wrap-keys` asks for the new passphrase twice in a terminal. If the two differ, Home keeps its keys as they are.
+- `elastos emergency rotate` says what it does: after a restart of Home all earlier permissions end. It signs nobody out.
+- `elastos tls trust` says that there is nothing to trust: Home's pages do not use a certificate. If you added "ElastOS CA" to the trusted certificates of a computer or a browser before, you can remove it there.
+- `elastos keys generate` keeps a key that is already in the folder, and makes no new one there.
+- When a script runs `elastos`, a question takes your answer, and Ctrl+C ends the command.
+- `elastos run` shows a content folder on this computer only. To publish one, use `elastos share --public`.
+- `elastos home --status` starts with whether Home is stopped, locked or unlocked, and where it is. It leaves no new file behind.
+- The help and the first guides name `elastos home --browser` to open Home. It also opens a Home with a passphrase.
+- Beside a running Home, `elastos capsule` and `elastos run` say where its page is, instead of asking for a second one.
+- A share that you revoked stays revoked, and cannot be archived, until you share it with `--reactivate` or remove it with `elastos shares delete-local`. `elastos shares revoke` says that only this Home marks it, and fails when there is no such share or its notice was not sent.
+- `elastos source switch-channel canary` works with the channel alone. Name another source with `--name`.
+- `elastos config set` refuses a setting that Home does not know, and shows the ones it knows.
 
 ### Removed
 

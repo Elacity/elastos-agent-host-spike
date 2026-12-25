@@ -1,4 +1,5 @@
 //! An executable pinned by the caller's verified release metadata.
+use super::RestartFailure;
 use elastos_common::ProviderAuthority;
 use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -646,7 +647,12 @@ impl PreparedExecutable {
     }
 }
 
-type ChainRestartCheck = fn(&Path, &Path, &ProviderAuthority) -> Result<CheckedExecutable, String>;
+/// The program at the pinned path is not the one the release names.
+pub(super) const CHANGED_PROGRAM: &str =
+    "provider executable differs from verified release checksum";
+
+type ChainRestartCheck =
+    fn(&Path, &Path, &ProviderAuthority) -> Result<CheckedExecutable, RestartFailure>;
 
 /// The release owner supplies the signed component checksum. Runtime checks it
 /// again immediately before each provider process starts.
@@ -735,29 +741,30 @@ impl CheckedExecutable {
         &self,
         data: &Path,
         authority: &ProviderAuthority,
-    ) -> Result<(), String> {
-        let check = self
-            .chain_restart_check
-            .ok_or("chain restart requires release admission")?;
+    ) -> Result<(), RestartFailure> {
+        let refuse = |reason: &str| Err(RestartFailure::Final(reason.into()));
+        let Some(check) = self.chain_restart_check else {
+            return refuse("chain restart requires release admission");
+        };
         // The resolver holds the canonical Home, but a pin can name it through a symlink.
         let resolve_home = |path: Option<&Path>| {
-            path.ok_or("chain restart requires a Home")?
+            path.ok_or_else(|| RestartFailure::Final("chain restart requires a Home".into()))?
                 .canonicalize()
-                .map_err(|error| format!("chain restart cannot resolve Home: {error}"))
+                .map_err(|e| RestartFailure::Retry(format!("chain restart cannot open Home: {e}")))
         };
         let home = resolve_home(Some(data))?;
         if resolve_home(self.home_data_dir.as_deref())? != home {
-            return Err("chain restart Home differs from the original Home".into());
+            return refuse("chain restart Home differs from the original Home");
         }
         let current = check(&home, &self.path, authority)?;
         if let Some(reason) = current.refusal {
-            return Err(reason);
+            return refuse(&reason);
         }
         if current.path != self.path
             || resolve_home(current.home_data_dir.as_deref())? != home
             || current.digest != self.digest
         {
-            return Err("chain restart executable differs from the original pin".into());
+            return refuse("chain restart executable differs from the original pin");
         }
         Ok(())
     }
@@ -881,7 +888,7 @@ impl CheckedExecutable {
             return Err("provider executable changed during verification".into());
         }
         if hash.finalize()[..] != self.digest[..] {
-            return Err("provider executable differs from verified release checksum".into());
+            return Err(CHANGED_PROGRAM.into());
         }
         Ok(file)
     }

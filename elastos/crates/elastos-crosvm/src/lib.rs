@@ -22,6 +22,8 @@
 //! ```
 
 #[cfg(not(windows))]
+mod boot_files;
+#[cfg(not(windows))]
 mod config;
 #[cfg(target_os = "linux")]
 mod network;
@@ -37,6 +39,8 @@ mod rootfs;
 #[cfg(not(windows))]
 mod vm;
 
+#[cfg(not(windows))]
+pub use boot_files::{private_copy, BootFiles};
 #[cfg(not(windows))]
 pub use config::{CrosvmConfig, VmConfig};
 #[cfg(not(windows))]

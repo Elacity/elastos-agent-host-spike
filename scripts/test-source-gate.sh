@@ -6,7 +6,7 @@
 #   test-source-gate.sh quick     runs every section but release, side by side
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
-#                                 redteam, audit, trusted, callers, bus-wit
+#                                 redteam, audit, trusted, callers, bus-wit, locks
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -126,6 +126,11 @@ callers() {
   python3 -I scripts/v3-installed-binary-acceptance-test.py
 }
 
+locks() {
+  # Asks the package index, so it needs a network or an index that is there already.
+  bash scripts/check-lock-files.sh
+}
+
 bus_wit() {
   node scripts/check-elastos-bus-wit.mjs
   node scripts/run-node-tests.mjs scripts/check-elastos-bus-wit.test.mjs
@@ -150,7 +155,7 @@ release() {
   python3 scripts/perf-gate-test.py
   python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
-  python3 -I scripts/ci-download-repeat-test.py
+  python3 -I scripts/run-python-tests.py scripts/ci-download-repeat-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   tests scripts/publish-platform-artifacts-test.py
   python3 scripts/fixture-git-env-test.py
@@ -159,12 +164,12 @@ release() {
   python3 scripts/browser-vm-linux-network.test.py
   python3 scripts/browser-root-helper.test.py
   python3 scripts/owned-removal-test.py
-  python3 scripts/setup-source-home-native-browser-test.py
+  tests scripts/setup-source-home-native-browser-test.py
   bash scripts/setup-source-home-browser-artifacts-smoke.sh
   python3 scripts/media-tools-build-test.py
   python3 scripts/verify-linux-arm64-package-test.py
   python3 scripts/verify-linux-engine-test.py
-  python3 scripts/update-hop-compare-test.py
+  tests scripts/update-hop-compare-test.py
   python3 .github/scripts/release-mac-capacity-test.py
   python3 scripts/local-carrier-setup-smoke-redactor.test.py
 }
@@ -197,7 +202,7 @@ side_by_side() {
 }
 
 # The release section makes and removes folders inside the checkout, so it does not run beside these.
-quick() { side_by_side product-data prepush product-ui redteam audit trusted callers bus-wit; }
+quick() { side_by_side product-data prepush product-ui redteam audit trusted callers bus-wit locks; }
 
 case "${1:-all}" in
   product-data) product_data ;;
@@ -209,7 +214,8 @@ case "${1:-all}" in
   trusted) trusted ;;
   callers) callers ;;
   bus-wit) bus_wit ;;
+  locks) locks ;;
   quick) quick ;;
   all) quick; release ;;
-  *) echo "usage: $0 [quick|product-data|prepush|product-ui|release|redteam|audit|trusted|callers|bus-wit]" >&2; exit 2 ;;
+  *) echo "usage: $0 [quick|product-data|prepush|product-ui|release|redteam|audit|trusted|callers|bus-wit|locks]" >&2; exit 2 ;;
 esac

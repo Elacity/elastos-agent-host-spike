@@ -34,6 +34,7 @@ import {
   uploadPlan,
 } from "./creator.js";
 import * as creator from "./creator.js";
+import { kindFor } from "../../elacity-reader/browser/render.js";
 
 test("targetUriFor builds a Creator-folder object URI", () => {
   assert.equal(
@@ -253,9 +254,12 @@ test("fileTypeRefusal refuses a name Runtime cannot type", () => {
   assert.equal(fileTypeRefusal(undefined), UNSUPPORTED_TYPE_COPY);
 });
 
+const NOBODY_CAN_OPEN_COPY =
+  "Nobody could open this file after buying it. Use an image (PNG, JPG, GIF), a PDF, a text, or a video.";
+
 test("fileTypeRefusal knows Runtime's two-part archive suffix", () => {
-  assert.equal(fileTypeRefusal("backup.tar.gz"), "");
-  assert.equal(fileTypeRefusal("BACKUP.TGZ"), "");
+  assert.equal(fileTypeRefusal("backup.tar.gz"), NOBODY_CAN_OPEN_COPY);
+  assert.equal(fileTypeRefusal("BACKUP.TGZ"), NOBODY_CAN_OPEN_COPY);
 });
 
 // The extension set is a copy of Runtime's `mime_for_name` table, which
@@ -277,6 +281,27 @@ test("RUNTIME_PROTECTABLE_EXTENSIONS matches Runtime's mime_for_name table", () 
   }
   assert.ok(known.has("png") && known.has("mp4"), "the table parsed");
   assert.deepEqual([...RUNTIME_PROTECTABLE_EXTENSIONS].sort(), [...known].sort());
+});
+
+test("the largest cover is the one Home takes", () => {
+  const home = readFileSync(new URL("../../../elastos/crates/elastos-server/src/library.rs", import.meta.url), "utf8");
+  const limit = home.match(/RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = ([\d* ]+);/)[1];
+  assert.ok(readCreatorSource().includes(`const COVER_MAX_BYTES = ${limit};`), limit);
+});
+
+test("a buyer can open every type that Creator takes, and only a type nobody shows is left out", () => {
+  const source = readFileSync(
+    new URL("../../../elastos/crates/elastos-server/src/library.rs", import.meta.url),
+    "utf8",
+  );
+  const table = source.slice(source.indexOf("fn mime_for_name("));
+  // Home types the file by its name, and Reader and Player go by that type.
+  const typeOf = (extension) => table.match(new RegExp(`"${extension}"[^=]*=> "([^"]+)"`))[1];
+  const shown = (extension) => /^(audio|video)\//.test(typeOf(extension)) || kindFor(typeOf(extension)) !== "";
+  const taken = [...RUNTIME_PROTECTABLE_EXTENSIONS].filter((extension) => !fileTypeRefusal(`file.${extension}`));
+  assert.deepEqual(taken, [...RUNTIME_PROTECTABLE_EXTENSIONS].filter(shown));
+  assert.ok(taken.length > 30, "the table parsed");
+  assert.equal(fileTypeRefusal("photos.zip"), NOBODY_CAN_OPEN_COPY);
 });
 
 test("summarizeRoyaltyRows reports ok when rows total exactly 100% (the chain's real default split)", () => {

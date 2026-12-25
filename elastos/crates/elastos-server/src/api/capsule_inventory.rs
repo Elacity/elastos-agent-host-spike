@@ -231,43 +231,82 @@ fn components_manifest(data_dir: &Path) -> Option<crate::setup::ComponentsManife
     serde_json::from_value(value).ok()
 }
 
+/// The installed apps by one reading of `components.json`. Whoever judges more
+/// than one app, or one app in more than one way, asks the same reading: the
+/// file names every part of Home, and reading it for each app again was most of
+/// what a list of the apps cost. It is held for one answer and kept nowhere.
+pub(crate) struct InstalledApps<'a> {
+    data_dir: &'a Path,
+    manifest: crate::setup::ComponentsManifest,
+    platform: String,
+}
+
+impl<'a> InstalledApps<'a> {
+    pub(crate) fn read(data_dir: &'a Path) -> Option<Self> {
+        #[cfg(test)]
+        READINGS.lock().unwrap().push(data_dir.to_path_buf());
+        Some(Self {
+            data_dir,
+            manifest: components_manifest(data_dir)?,
+            platform: crate::setup::detect_platform(),
+        })
+    }
+
+    fn is_installed(&self, component: &crate::setup::Component) -> bool {
+        component_is_installed(self.data_dir, component, &self.platform)
+    }
+
+    fn component_names(&self) -> BTreeSet<String> {
+        let named = self.manifest.external.iter();
+        named
+            .filter(|(_, component)| self.is_installed(component))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The folder and the manifest of one installed app.
+    pub(crate) fn app(&self, name: &str) -> Option<(PathBuf, CapsuleManifest)> {
+        let component = self.manifest.external.get(name)?;
+        if !self.is_installed(component) {
+            return None;
+        }
+        let dir = installed_capsules_root(self.data_dir).join(name);
+        load_capsule_manifest(&dir, name).map(|manifest| (dir, manifest))
+    }
+
+    /// The manifests of all of them, by name.
+    pub(crate) fn manifests(&self) -> Vec<CapsuleManifest> {
+        let names = self.component_names();
+        list_manifests(&installed_capsules_root(self.data_dir), Some(&names))
+    }
+}
+
+#[cfg(test)]
+static READINGS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How often the installed apps of this Home were read.
+#[cfg(test)]
+pub(crate) fn readings(data_dir: &Path) -> usize {
+    let readings = READINGS.lock().unwrap();
+    readings.iter().filter(|home| *home == data_dir).count()
+}
+
 pub(crate) fn active_component_names(data_dir: &Path) -> Option<BTreeSet<String>> {
-    let manifest = components_manifest(data_dir)?;
-    Some(installed_external_component_names_from_manifest(
-        data_dir, &manifest,
-    ))
+    Some(InstalledApps::read(data_dir)?.component_names())
 }
 
 pub(crate) fn active_capsule_names(data_dir: &Path) -> Option<BTreeSet<String>> {
-    let manifest = components_manifest(data_dir)?;
+    let names = InstalledApps::read(data_dir)?.component_names().into_iter();
+    let root = installed_capsules_root(data_dir);
     Some(
-        installed_external_component_names_from_manifest(data_dir, &manifest)
-            .into_iter()
-            .filter(|name| {
-                load_capsule_manifest(&installed_capsules_root(data_dir).join(name), name).is_some()
-            })
+        names
+            .filter(|name| load_capsule_manifest(&root.join(name), name).is_some())
             .collect(),
     )
 }
 
 pub(crate) fn installed_external_component_names(data_dir: &Path) -> Option<BTreeSet<String>> {
-    let manifest = components_manifest(data_dir)?;
-    Some(installed_external_component_names_from_manifest(
-        data_dir, &manifest,
-    ))
-}
-
-fn installed_external_component_names_from_manifest(
-    data_dir: &Path,
-    manifest: &crate::setup::ComponentsManifest,
-) -> BTreeSet<String> {
-    let platform = crate::setup::detect_platform();
-    manifest
-        .external
-        .iter()
-        .filter(|(_, component)| component_is_installed(data_dir, component, &platform))
-        .map(|(name, _)| name.clone())
-        .collect()
+    active_component_names(data_dir)
 }
 
 fn component_is_installed(
@@ -288,13 +327,7 @@ fn component_is_installed(
 }
 
 pub(crate) fn installed_active_capsule_dir(data_dir: &Path, name: &str) -> Option<PathBuf> {
-    let manifest = components_manifest(data_dir)?;
-    let component = manifest.external.get(name)?;
-    if !component_is_installed(data_dir, component, &crate::setup::detect_platform()) {
-        return None;
-    }
-    let dir = installed_capsules_root(data_dir).join(name);
-    load_capsule_manifest(&dir, name).map(|_| dir)
+    InstalledApps::read(data_dir)?.app(name).map(|(dir, _)| dir)
 }
 
 pub(crate) fn load_capsule_manifest(dir: &Path, expected_name: &str) -> Option<CapsuleManifest> {
@@ -336,10 +369,7 @@ fn list_manifests(root: &Path, allowed_names: Option<&BTreeSet<String>>) -> Vec<
 }
 
 pub(crate) fn list_active_capsule_manifests(data_dir: &Path) -> Vec<CapsuleManifest> {
-    let Some(active_capsules) = active_capsule_names(data_dir) else {
-        return Vec::new();
-    };
-    list_manifests(&installed_capsules_root(data_dir), Some(&active_capsules))
+    InstalledApps::read(data_dir).map_or_else(Vec::new, |apps| apps.manifests())
 }
 
 pub(crate) fn read_active_storage_grants(data_dir: &Path) -> Result<Vec<String>, String> {

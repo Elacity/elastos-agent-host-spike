@@ -28,8 +28,8 @@ impl IpfsProvider {
     /// Create a new IPFS provider connected to a local node using a
     /// caller-supplied `reqwest::Client`.
     ///
-    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client()`
-    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
+    /// The node is on this computer, so callers in `elastos-server` build the
+    /// client with `elastos_server::tls_provider::reqwest_loopback_client_builder()`.
     /// Crates that do not depend on `elastos-server` may pass a default
     /// `reqwest::Client` (classical TLS until PQC TLS part 2).
     pub fn new(

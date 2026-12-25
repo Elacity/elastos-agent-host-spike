@@ -1,3 +1,8 @@
+export function markItemSelected(item, selected) {
+  item.dataset.selected = String(selected);
+  item.setAttribute("aria-selected", String(selected));
+}
+
 export function createLibrarySelection({
   content,
   renderFooter,
@@ -103,7 +108,7 @@ export function createLibrarySelection({
 
   function syncSelectionDom() {
     for (const item of content.querySelectorAll(".item[data-uri]")) {
-      item.dataset.selected = state.selectedUris.has(item.dataset.uri) ? "true" : "false";
+      markItemSelected(item, state.selectedUris.has(item.dataset.uri));
     }
     renderFooter();
   }

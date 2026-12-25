@@ -165,6 +165,22 @@ test("conflicting workspace drafts retain both values and a visible recovery ent
   assert.equal(result.document.sessions[0].archived, false);
 });
 
+test("answers in two windows join their usage without a recovery entry", () => {
+  const turn = (at, tokens) => ({ at, day: "2026-12-24", tokens, model: "Local model" });
+  const chat = id => ({ id, title: id, messages: [{ id: `${id}-1`, role: "agent", text: "Hello" }] });
+  const base = { usageTurns: [turn(1, 10)], sessions: [], projects: [] };
+  const local = { ...structuredClone(base), usageTurns: [turn(1, 10), turn(3, 30)], sessions: [chat("computer")] };
+  const remote = { ...structuredClone(base), usageTurns: [turn(1, 10), turn(2, 20)], sessions: [chat("phone")] };
+  const result = mergeWorkspaceDocuments(base, local, remote);
+  assert.deepEqual(result.conflicts, []);
+  assert.deepEqual(result.document.sessions.map(session => session.id).sort(), ["computer", "phone"]);
+  assert.deepEqual(result.document.usageTurns.map(entry => entry.at), [1, 2, 3], "every entry stays, once");
+  assert.deepEqual(mergeWorkspaceDocuments(remote, result.document, remote).document, result.document, "joining again changes nothing");
+  // A list that only one window has, or that is no list, is treated as before.
+  assert.deepEqual(mergeWorkspaceDocuments({}, { usageTurns: [turn(1, 10)] }, {}).document.usageTurns, [turn(1, 10)]);
+  assert.equal(mergeWorkspaceDocuments({}, { usageTurns: "a" }, { usageTurns: "b" }).conflicts.length, 1);
+});
+
 test("duplicate canonical record IDs fail explicitly instead of silently dropping a record", () => {
   assert.throws(() => mergeWorkspaceDocuments({}, { sessions: [{ id: "same" }, { id: "same" }] }, {}), /Duplicate sessions IDs/);
 });

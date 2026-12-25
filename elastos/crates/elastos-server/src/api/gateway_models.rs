@@ -89,6 +89,9 @@ pub const RECOVERY_READINESS_REASON_KIT_MISSING: &str = "recovery_kit_missing";
 /// Recovery setup is required because the verified kit does not cover the Profile
 /// or every Wallet key.
 pub const RECOVERY_READINESS_REASON_KIT_OUTDATED: &str = "recovery_kit_outdated";
+/// An import has not brought back every Wallet account of its kit yet. Only that
+/// kit has them, so Home does not ask for a new one.
+pub const RECOVERY_READINESS_REASON_UNFINISHED: &str = "recovery_unfinished";
 
 impl RecoveryReadinessSummary {
     const SCHEMA: &'static str = "elastos.recovery.readiness/v1";
@@ -304,8 +307,12 @@ struct HomeBrowserStateSummary {
     localhost_root: String,
     #[serde(default)]
     layout: Option<serde_json::Value>,
+    /// The window list saved last.
     #[serde(default)]
     session: Option<serde_json::Value>,
+    /// The window lists of this person's other browsers, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_sessions: Vec<serde_json::Value>,
     #[serde(default)]
     recent_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,6 +804,9 @@ struct HomeRuntimeSummary {
     running_capsules: Vec<String>,
     #[serde(default)]
     note: Option<String>,
+    /// An approved update is on its way, and this Home stops for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    restart_is_coming: bool,
 }
 
 impl Default for HomeRuntimeSummary {
@@ -809,6 +819,7 @@ impl Default for HomeRuntimeSummary {
             pid: None,
             running_capsules: Vec::new(),
             note: None,
+            restart_is_coming: false,
         }
     }
 }
@@ -936,6 +947,10 @@ struct HomeNotificationEntrySummary {
     secondary_action_ref: Option<HomeNotificationActionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_binding: Option<serde_json::Value>,
+    /// The bindings of all steps that an agent's plan card shows, when there
+    /// is more than one. `request_binding` is the first of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    step_bindings: Vec<serde_json::Value>,
     severity: String,
     read: bool,
     created_at: u64,
@@ -943,6 +958,10 @@ struct HomeNotificationEntrySummary {
     /// fresh passkey. Any other account is approved in Wallet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     passkey_approval: bool,
+    /// The app in whose window Home puts this question, over its page. It waits
+    /// there and not in Inbox: it does not count and raises no notice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked_in: Option<&'static str>,
     /// The exact request the entry's passkey approval signs, which Inbox
     /// hands to Home's prompt unchanged and sends back with the action.
     #[serde(skip_serializing_if = "Option::is_none")]

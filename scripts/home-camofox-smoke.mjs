@@ -787,7 +787,7 @@ async function main() {
       assert(system.panelLabels.includes("Access"), "System frame is missing Access", system);
       assert(!system.panelLabels.includes("Elastos Webspace"), "System must not present app inventory as a WebSpace", system);
       assert(!system.panelLabels.includes("Apps & Services"), "System frame still has Apps & Services", system);
-      assert(system.panelLabels.includes("This Device"), "System frame is missing This Device", system);
+      assert(system.panelLabels.includes("This Home"), "System frame is missing This Home", system);
       assert(!system.panelLabels.includes("Profile"), "System frame should keep People profile settings out of System", system);
       assert(system.fieldLabels.includes("Device identity"), "System frame is missing the Device identity section", system);
       assert(system.fieldLabels.includes("Version"), "System frame is missing the runtime version", system);
@@ -799,7 +799,7 @@ async function main() {
       assert(system.fieldLabels.includes("Guest access"), "System frame is missing guest access control", system);
       assert(!system.fieldLabels.includes("Wallet"), "System frame should not duplicate Wallet controls", system);
       assert(system.walletControlsRemoved, "System frame should not include wallet account or approval controls", system);
-      assert(system.fieldLabels.includes("Network status"), "System frame is missing network status diagnostics", system);
+      assert(system.fieldLabels.includes("Chains"), "System frame is missing chain status diagnostics", system);
       assert(!system.fieldLabels.includes("Display name"), "System should keep display-name editing in People", system);
       assert(system.recoveryPasswordPresent, "System frame did not expose Recovery Kit password protection", system);
       assert(system.recoveryPasswordPlaceholder === "Optional password", "System Recovery Kit password copy drifted", system);

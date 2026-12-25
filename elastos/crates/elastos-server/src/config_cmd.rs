@@ -34,52 +34,117 @@ fn set_config(data_dir: &Path, key: &str, value: &str) -> anyhow::Result<()> {
     })
 }
 
+/// What a setting takes.
+#[derive(Clone, Copy)]
+enum Takes {
+    Switch,
+    Number,
+    Text,
+    Address,
+    Hosts,
+    Proxy,
+}
+
+/// Every setting that Home reads and this command can write. A name that is not
+/// here changes nothing in Home, so it is refused.
+const SETTINGS: &[(&str, Takes)] = &[
+    ("developer_mode", Takes::Switch),
+    ("dev_mode", Takes::Switch),
+    (ENABLED_CONFIG_KEY, Takes::Switch),
+    ("public_metadata", Takes::Switch),
+    ("protected_content_remote_dash_sealing", Takes::Switch),
+    ("protected_content_remote_object_sealing", Takes::Switch),
+    ("gateway_allowed_hosts", Takes::Hosts),
+    ("gateway_trusted_proxy", Takes::Proxy),
+    ("gateway_public_publisher_bootstrap", Takes::Switch),
+    ("browser_exit_number", Takes::Text),
+    ("public_ipfs_swarm_port", Takes::Number),
+    ("carrier_bind_addr", Takes::Address),
+    ("carrier_relay_bind_addr", Takes::Address),
+    ("carrier_relay_discovery_bind_addr", Takes::Address),
+    ("carrier_relay_tls_cert", Takes::Text),
+    ("carrier_relay_tls_key", Takes::Text),
+    ("carrier_relay_connections", Takes::Number),
+    ("carrier_relay_pending", Takes::Number),
+    ("carrier_relay_per_network", Takes::Number),
+    ("carrier_relay_pending_per_network", Takes::Number),
+    ("carrier_relay_home_bytes_per_second", Takes::Number),
+    ("carrier_relay_home_burst_bytes", Takes::Number),
+    ("carrier_relay_bytes_per_second", Takes::Number),
+    ("carrier_relay_burst_bytes", Takes::Number),
+    ("carrier_relay_network_bytes_per_second", Takes::Number),
+    ("carrier_relay_network_burst_bytes", Takes::Number),
+];
+
+impl Takes {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Switch => "true or false",
+            Self::Number => "a whole number",
+            Self::Text => "text",
+            Self::Address => "an address with a port, for example 0.0.0.0:4433",
+            Self::Hosts => "a JSON array of authorities, for example [\"home.example.com\"]",
+            Self::Proxy => "the IP address of the proxy, or an empty text for none",
+        }
+    }
+}
+
+fn unknown_setting(key: &str) -> anyhow::Error {
+    use std::fmt::Write as _;
+    let mut text = format!("Home has no setting '{key}', so nothing was changed. It has:");
+    for (name, takes) in SETTINGS {
+        let _ = write!(text, "\n  {name}: {}", takes.words());
+    }
+    text.push_str("\nA list such as trusted_keys is changed in config.toml itself. `elastos config show` names the file.");
+    anyhow::anyhow!(text)
+}
+
 fn updated_config(contents: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    if key == "developer_mode" || key == ENABLED_CONFIG_KEY {
-        value
-            .parse::<bool>()
-            .with_context(|| format!("{key} requires true or false"))?;
-    }
-    if key == "gateway_public_publisher_bootstrap" {
-        value
-            .parse::<bool>()
-            .context("gateway_public_publisher_bootstrap requires true or false")?;
-    }
-    if key == "carrier_bind_addr" {
-        value
-            .parse::<std::net::SocketAddr>()
-            .context("Invalid carrier_bind_addr")?;
-    }
+    let (_, takes) = SETTINGS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .ok_or_else(|| unknown_setting(key))?;
+    let requires = || format!("{key} requires {}", takes.words());
+    let toml_val = match takes {
+        Takes::Switch => toml::Value::Boolean(value.parse().with_context(requires)?),
+        Takes::Number => toml::Value::Integer(value.parse::<u32>().with_context(requires)?.into()),
+        Takes::Text => toml::Value::String(value.to_string()),
+        Takes::Address => {
+            value
+                .parse::<std::net::SocketAddr>()
+                .with_context(requires)?;
+            toml::Value::String(value.to_string())
+        }
+        Takes::Proxy => {
+            if !value.is_empty() {
+                value.parse::<std::net::IpAddr>().with_context(requires)?;
+            }
+            toml::Value::String(value.to_string())
+        }
+        Takes::Hosts => {
+            let hosts: Vec<String> = serde_json::from_str(value).with_context(requires)?;
+            if hosts.len() > 32 {
+                anyhow::bail!("gateway_allowed_hosts exceeds 32 names");
+            }
+            for host in &hosts {
+                let authority = host
+                    .parse::<axum::http::uri::Authority>()
+                    .context("invalid gateway host")?;
+                if host.trim() != host
+                    || host.contains(['/', '@', '?', '#'])
+                    || authority.host().ends_with('.')
+                    || authority.host().contains('%')
+                    || authority.as_str() != authority.host() && authority.port_u16().is_none()
+                {
+                    anyhow::bail!("invalid gateway host");
+                }
+            }
+            toml::Value::Array(hosts.into_iter().map(toml::Value::String).collect())
+        }
+    };
     let mut table: toml::Table = contents
         .parse()
         .context("Invalid config.toml; existing settings preserved")?;
-    let toml_val = if key == "gateway_allowed_hosts" {
-        let hosts: Vec<String> = serde_json::from_str(value)
-            .context("gateway_allowed_hosts requires a JSON array of authorities")?;
-        if hosts.len() > 32 {
-            anyhow::bail!("gateway_allowed_hosts exceeds 32 names");
-        }
-        for host in &hosts {
-            let authority = host
-                .parse::<axum::http::uri::Authority>()
-                .context("invalid gateway host")?;
-            if host.trim() != host
-                || host.contains(['/', '@', '?', '#'])
-                || authority.host().ends_with('.')
-                || authority.host().contains('%')
-                || authority.as_str() != authority.host() && authority.port_u16().is_none()
-            {
-                anyhow::bail!("invalid gateway host");
-            }
-        }
-        toml::Value::Array(hosts.into_iter().map(toml::Value::String).collect())
-    } else if let Ok(b) = value.parse::<bool>() {
-        toml::Value::Boolean(b)
-    } else if let Ok(n) = value.parse::<i64>() {
-        toml::Value::Integer(n)
-    } else {
-        toml::Value::String(value.to_string())
-    };
     table.insert(key.to_string(), toml_val);
     Ok(toml::to_string_pretty(&table)?)
 }
@@ -119,6 +184,49 @@ mod tests {
             elastos_server::config_file::read(dir.path()).unwrap()["developer_mode"].as_bool(),
             Some(true)
         );
+    }
+
+    /// A misspelled name changes nothing in Home. So it is refused, with the
+    /// names that Home knows, and every name in the guides is one of them.
+    #[test]
+    fn only_a_setting_that_home_knows_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        super::set_config(dir.path(), "developer_mode", "true").unwrap();
+        let before = std::fs::read(dir.path().join("config.toml")).unwrap();
+        for unknown in ["develper_mode", "enable_cache", "Developer_mode", ""] {
+            let error = super::set_config(dir.path(), unknown, "false").unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("nothing was changed"), "{text}");
+            assert!(text.contains("  developer_mode: true or false"), "{text}");
+        }
+        for (key, value) in [("public_ipfs_swarm_port", "many"), ("dev_mode", "0")] {
+            assert!(super::set_config(dir.path(), key, value).is_err(), "{key}");
+        }
+        let after = std::fs::read(dir.path().join("config.toml")).unwrap();
+        assert_eq!(after, before);
+        // Text stays text, also when it looks like a number.
+        let text = super::updated_config("", "browser_exit_number", "0102").unwrap();
+        assert_eq!(text.trim(), "browser_exit_number = \"0102\"");
+
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs");
+        let mut named = 0;
+        for guide in std::fs::read_dir(docs).unwrap() {
+            let guide = guide.unwrap().path();
+            if guide.extension().is_none_or(|kind| kind != "md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&guide).unwrap();
+            for rest in text.split("elastos config set ").skip(1) {
+                let name = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap();
+                let known = super::SETTINGS.iter().any(|(known, _)| *known == name);
+                assert!(known, "{}: {name}", guide.display());
+                named += 1;
+            }
+        }
+        assert!(named > 5, "{named}");
     }
 
     #[test]
@@ -174,6 +282,18 @@ mod tests {
         }
         let too_many = serde_json::to_string(&vec!["home.example.test"; 33]).unwrap();
         assert!(super::updated_config("", "gateway_allowed_hosts", &too_many).is_err());
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_one_address_or_nothing() {
+        for value in ["127.0.0.1", "2001:db8::1", ""] {
+            let updated = super::updated_config("", "gateway_trusted_proxy", value).unwrap();
+            let table: toml::Table = updated.parse().unwrap();
+            assert_eq!(table["gateway_trusted_proxy"].as_str(), Some(value));
+        }
+        for invalid in ["localhost", "10.0.0.0/8", "127.0.0.1:443", "true"] {
+            assert!(super::updated_config("", "gateway_trusted_proxy", invalid).is_err());
+        }
     }
 
     #[test]

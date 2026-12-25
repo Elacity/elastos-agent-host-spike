@@ -96,8 +96,13 @@
               </div>
               <p id="wallet-balance-state" class="wallet-state">Loading balances</p>
               <div id="wallet-web-access" class="wallet-web-access" role="status" hidden>
-                <p></p>
-                <button class="wallet-button" type="button" hidden>Allow</button>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16.5 9.5 11l4 4L20 8.5M15 8.5h5v5" /></svg>
+                <div>
+                  <strong></strong>
+                  <p></p>
+                  <small></small>
+                </div>
+                <button class="wallet-button wallet-button-secondary" type="button" hidden>Turn on</button>
               </div>
             </div>
             <div
@@ -193,8 +198,8 @@
     </aside>
 
     <div id="wallet-modal-backdrop" class="wallet-modal-backdrop" hidden></div>
-    <section id="wallet-modal" class="wallet-modal" hidden aria-live="polite"></section>
+    <section id="wallet-modal" class="wallet-modal" role="dialog" aria-modal="true" hidden aria-live="polite"></section>
   </main>
-  <script type="module" src="./wallet.js?v=home-sixth-1"></script>
+  <script type="module" src="./wallet.js?v=wallet-20261225a"></script>
 </body>
 </html>

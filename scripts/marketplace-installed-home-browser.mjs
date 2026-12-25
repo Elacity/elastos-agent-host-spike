@@ -16,7 +16,13 @@ assert(base && about, "usage: marketplace-installed-home-browser.mjs <Home URL> 
 const { name, key, shown, update } = JSON.parse(about);
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const { chromium } = requireProductSmokePlaywright();
-const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+let browser;
+try {
+  browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+} catch (error) {
+  console.error("BROWSER DID NOT START", error);
+  process.exit(1);
+}
 const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
 let step = "start";
 const told = [];
@@ -38,7 +44,7 @@ try {
   assert((await page.goto(`${base}/home/`)).ok(), "Home answers");
   await page.locator("#home-unlock-name").fill("Carol", { timeout: 60000 });
   await page.locator("#home-unlock-primary").click();
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
   step = "set the Home passphrase";
   await openInstalledHomeKeys(page);
@@ -94,7 +100,7 @@ try {
     await shot(pictures[0]);
     const inbox = await open("inbox", toast.getByRole("button", { name: "Review" }));
     await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
-    await inbox.getByRole("button", { name: "Approve" }).first().click();
+    await inbox.getByRole("button", { name: "Allow", exact: true }).first().click();
     await page.locator("#home-v2-frame", { hasText: words }).waitFor({ state: "attached", timeout: 30000 });
     await toast.waitFor({ state: "hidden", timeout: 15000 });
     assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
@@ -122,6 +128,7 @@ try {
   await installed.locator(".store-row-title").click();
   const mine = market.locator("#detail-content");
   await mine.getByRole("button", { name: "Remove" }).click();
+  await page.waitForTimeout(500); // a double-click is no answer to the question
   await mine.getByRole("button", { name: "Remove this app?" }).click();
   await market.getByText("The app is removed. Your saved data stays on this computer.").waitFor({ timeout: 60000 });
   await shot("6-removed");
@@ -129,7 +136,9 @@ try {
     + `allows its note in Inbox${update ? ", presses Update when a newer version appears, finds the note in it" : ""} and removes it`);
 } catch (error) {
   await shot("stopped").catch(() => {});
-  console.error(`at "${step}": ${error.stack || error}\n${told.slice(-12).join("\n")}`);
+  // What Home tells the person on its sign-in card is in no console message.
+  const card = await page.locator("#home-unlock-status").textContent({ timeout: 5000 }).catch(() => "not readable");
+  console.error(`at "${step}": ${error.stack || error}\nHome's sign-in card says: ${card || "nothing"}\n${told.slice(-12).join("\n")}`);
   process.exitCode = 1;
 } finally {
   await browser.close();

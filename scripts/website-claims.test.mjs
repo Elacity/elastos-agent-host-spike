@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { validHostedReceipt, validIsolationClaims, HOSTED_RECEIPT_MAX_AGE_MS } from "./website-claims.mjs";
 
 const origin = "https://elastos.example";
@@ -76,4 +76,25 @@ test("isolation claims refuse stronger guarantees than the source boundary", () 
     assert.equal(validIsolationClaims(incomplete), false, key);
   }
   assert.equal(validIsolationClaims({ ...facts.isolation, fully_isolated: true }), false);
+});
+
+const repo = new URL("../", import.meta.url);
+const publicText = (path) => readFileSync(new URL(path, repo), "utf8");
+
+test("the website says what this version does", () => {
+  const html = publicText("website/elastos/index.html");
+  const section = (id) => html.slice(html.indexOf(`id="${id}"`), html.indexOf("</section>", html.indexOf(`id="${id}"`)));
+  assert.match(section("explore"), /A Home passphrase protects your private files and Wallet\. Nobody can reset it/);
+  assert.match(section("first-steps"), /Home asks for a passphrase/);
+  assert.match(section("status"), /What works in 3\.0/);
+  assert.match(section("isolation"), /Until the owner sets a Home passphrase, a complete data-folder copy contains the keys/);
+  assert.doesNotMatch(html, /no password|write documents|only the model provider|in 2\.0\.0/i);
+});
+
+test("no public text names a branch of our work", () => {
+  const docs = readdirSync(new URL("docs/", repo)).filter((name) => name.endsWith(".md")).map((name) => `docs/${name}`);
+  assert.ok(docs.includes("docs/RELEASE_3.0.md"));
+  const named = [...docs, "README.md", "SECURITY.md", "website/elastos/index.html", "website/elastos/claims.json"]
+    .filter((path) => /(?<![.\w/])claude\/[a-z0-9]/.test(publicText(path)));
+  assert.deepEqual(named, []);
 });

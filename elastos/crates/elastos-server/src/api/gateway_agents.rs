@@ -584,10 +584,17 @@ pub(super) async fn agents_document(
                 &uri,
                 &path,
             )
-            .map_err(|_| {
-                Refused(
-                    "Home could not open this file. It is missing, damaged or too large.".into(),
-                )
+            .map_err(|_| -> anyhow::Error {
+                let missing = std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if missing {
+                    return CodedRefusal {
+                        code: "agent_document_missing",
+                        reason: "This file is not there.",
+                    }
+                    .into();
+                }
+                Refused("Home could not open this file. It is damaged or too large.".into()).into()
             })?;
             let content = String::from_utf8(bytes).map_err(|_| {
                 Refused("This file is not text, so Home cannot show it here.".into())
@@ -1338,10 +1345,24 @@ pub(super) async fn agents_list(State(state): State<GatewayState>, headers: Head
         }
     };
     let _ = confirm_stopping_rows(&state.data_dir).await;
-    agents_response(
-        crate::agents::list(&state.data_dir, &owner.caller())
-            .map(|agents| serde_json::json!({ "agents": agents })),
-    )
+    let live = live_agents(&state.data_dir).await;
+    agents_response((|| {
+        let agents = crate::agents::list(&state.data_dir, &owner.caller())?;
+        let mut rows = serde_json::json!(agents);
+        // Beside each agent stands how far it is with what it was allowed.
+        let owner_id = &owner.principal.principal_id;
+        let mut notes = super::gateway_inspect_actions::agent_plan_notes(&state.data_dir, owner_id);
+        for (row, agent) in rows.as_array_mut().into_iter().flatten().zip(&agents) {
+            if let Some(note) = notes.remove(agent.agent_id.as_str()) {
+                row["plan"] = serde_json::json!(note);
+            }
+            // Only an agent with a live session has this field.
+            if live.contains(&agent.agent_id) {
+                row["running"] = true.into();
+            }
+        }
+        Ok(serde_json::json!({ "agents": rows }))
+    })())
 }
 
 pub(super) async fn agents_retire(
@@ -1749,13 +1770,24 @@ async fn start_agent(
         &owner.principal.principal_id,
         &request.agent_id,
     )?;
-    let host_name = stored
+    let stored_host = stored
         .record
         .agent_host_package
         .as_ref()
-        .map(|package| package.name.clone())
         .ok_or_else(|| anyhow::anyhow!("agent has no host package"))?;
-    let host = crate::agent_admission::verify_agent_host(&state.data_dir, &host_name)?;
+    let host = crate::agent_admission::verify_agent_host(&state.data_dir, &stored_host.name)?;
+    // An update brings new files of the same app, and those just passed the
+    // check that creating an agent makes. The record names them from here on.
+    // The launch still admits only the files the record names.
+    if stored_host.bundle_cid != host.package().bundle_cid {
+        crate::agents::renew_host(
+            &state.data_dir,
+            &owner.caller(),
+            &request.agent_id,
+            &host,
+            now_ts(),
+        )?;
+    }
     let host_sha256 = host_package_sha256(&host)?;
     append_agent_lifecycle_audit(
         &state.data_dir,

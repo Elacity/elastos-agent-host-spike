@@ -22,7 +22,7 @@ use tower_http::services::ServeDir;
 
 use crate::api::handlers::docs::DocsState;
 use crate::api::handlers::identity::IdentityState;
-use crate::api::handlers::{self, CapabilityState, NamespaceState};
+use crate::api::handlers::{self, CapabilityState};
 use crate::api::middleware::{
     auth_middleware, rate_limit_middleware, shell_only_middleware, ApiState, RateLimitState,
     RateLimiter,
@@ -207,8 +207,7 @@ pub(crate) fn shell_capability_routes(
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))
         // Revoke endpoints. Home keeps its own record of what a person allowed
-        // an app it opened (`home_door`): a Home route that calls these for
-        // such an app must end that record too.
+        // an app it opened (`home_door`): `gateway_app_rights` ends both.
         .route("/api/capability/:id", delete(handlers::revoke_capability))
         .route(
             "/api/capability/revoke-all",
@@ -266,7 +265,6 @@ pub(crate) fn resident_frame_routes(
 /// - Session token authentication
 /// - Capability request/grant/deny flow
 /// - Shell-only endpoints for permission management
-/// - Namespace API for content-addressed storage
 /// - File-backed localhost API (localhost://<root>/...)
 ///
 /// `start_server_with_sessions` serves this router, and the test server
@@ -281,10 +279,12 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         capability_manager,
         capability_store,
         pending_store,
-        namespace_store,
+        // Neither has an address. Home signs in through `/api/auth/passkey` and
+        // keeps files behind `/api/localhost`, one way for each.
+        namespace_store: _,
         provider_registry,
         audit_log,
-        identity_state,
+        identity_state: _,
         docs_dir,
         addr,
         capsule_dir,
@@ -368,18 +368,12 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .clone()
         .unwrap_or_else(|| Arc::new(AuditLog::new()));
 
-    // Rate limiters: 100 req/s general, 5 req/s for identity endpoints
+    // Rate limiter: 100 req/s
     let general_rate_limiter = Arc::new(RateLimiter::new(100.0));
-    let identity_rate_limiter = Arc::new(RateLimiter::new(5.0));
 
     let general_rate_state = RateLimitState {
         session_registry: session_registry.clone(),
         rate_limiter: general_rate_limiter,
-    };
-
-    let identity_rate_state = RateLimitState {
-        session_registry: session_registry.clone(),
-        rate_limiter: identity_rate_limiter,
     };
 
     // Public routes (no auth required)
@@ -423,7 +417,9 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         )
         .route(
             "/api/capability/request/:id",
-            get(handlers::request_status).layer(open_home.clone()),
+            get(handlers::request_status)
+                .layer(open_home.clone())
+                .delete(handlers::cancel_request),
         )
         .route("/api/capability/list", get(handlers::list_capabilities))
         .layer(axum_middleware::from_fn_with_state(
@@ -507,32 +503,6 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         Router::new()
     };
 
-    // Namespace routes (require valid session, optional - only if namespace_store is provided)
-    let namespace_routes = if let Some(ns_store) = namespace_store {
-        let namespace_state = NamespaceState {
-            namespace_store: ns_store,
-            capability_manager: Some(capability_manager.clone()),
-        };
-
-        Router::new()
-            .route("/api/namespace/list", get(handlers::list_path))
-            .route("/api/namespace/resolve", get(handlers::resolve_path))
-            .route("/api/namespace/read", get(handlers::read_content))
-            .route("/api/namespace/write", post(handlers::write_content))
-            .route("/api/namespace/delete", delete(handlers::delete_path))
-            .route("/api/namespace/status", get(handlers::namespace_status))
-            .route("/api/namespace/cache", get(handlers::cache_status))
-            .route("/api/namespace/prefetch", post(handlers::prefetch_content))
-            .layer(open_home.clone())
-            .layer(axum_middleware::from_fn_with_state(
-                api_state.clone(),
-                auth_middleware,
-            ))
-            .with_state(namespace_state)
-    } else {
-        Router::new()
-    };
-
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
     let home_key_dir = local_apps_dir.clone().or_else(|| data_dir.clone());
@@ -576,42 +546,6 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             .with_state(proxy_state);
 
         storage_router.merge(proxy_router)
-    } else {
-        Router::new()
-    };
-
-    // Identity routes (require valid session, stricter rate limit: 5 req/s)
-    let identity_routes = if let Some(id_state) = identity_state {
-        Router::new()
-            .route(
-                "/api/identity/status",
-                get(handlers::identity::identity_status),
-            )
-            .route(
-                "/api/identity/register/begin",
-                post(handlers::identity::register_begin),
-            )
-            .route(
-                "/api/identity/register/complete",
-                post(handlers::identity::register_complete),
-            )
-            .route(
-                "/api/identity/authenticate/begin",
-                post(handlers::identity::authenticate_begin),
-            )
-            .route(
-                "/api/identity/authenticate/complete",
-                post(handlers::identity::authenticate_complete),
-            )
-            .layer(axum_middleware::from_fn_with_state(
-                identity_rate_state,
-                rate_limit_middleware,
-            ))
-            .layer(axum_middleware::from_fn_with_state(
-                api_state.clone(),
-                auth_middleware,
-            ))
-            .with_state(id_state)
     } else {
         Router::new()
     };
@@ -743,9 +677,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(home_key_routes)
         .merge(orchestrator_routes)
         .merge(supervisor_routes)
-        .merge(namespace_routes)
         .merge(storage_routes)
-        .merge(identity_routes)
         .merge(docs_routes)
         .merge(capsule_mgmt_routes)
         .layer(Extension(attach_shells))
@@ -918,6 +850,8 @@ pub(crate) mod tests {
     }
 
     fn build_test_router(config: TestRouterConfig) -> Router {
+        // One event record, as `elastos serve` has it.
+        let audit_log = config.capability_manager.audit_log().clone();
         build_router(ServerConfig {
             runtime: config.runtime,
             session_registry: config.session_registry,
@@ -926,7 +860,7 @@ pub(crate) mod tests {
             pending_store: config.pending_store,
             namespace_store: None,
             provider_registry: config.provider_registry,
-            audit_log: None,
+            audit_log: Some(audit_log),
             identity_state: None,
             docs_dir: None,
             addr: "127.0.0.1:0".to_string(),
@@ -1082,6 +1016,73 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(status, 200, "health on the bound port {port} was {status}");
+    }
+
+    /// Home has one way to sign in and one file store. A second set of
+    /// addresses for either is not served, also not to a shell session.
+    #[tokio::test]
+    async fn sign_in_and_files_have_no_second_set_of_addresses() {
+        use elastos_runtime::namespace::{ContentResolver, NullFetcher, ResolverConfig};
+        use elastos_runtime::session::SessionType;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = server_config(&dir).await;
+        let audit = Arc::new(AuditLog::new());
+        let resolver = ContentResolver::new(
+            ResolverConfig::default(),
+            audit.clone(),
+            Arc::new(NullFetcher),
+        );
+        config.namespace_store = Some(Arc::new(NamespaceStore::new(
+            dir.path().join("namespaces"),
+            Arc::new(resolver),
+            audit,
+        )));
+        let manager = elastos_identity::IdentityManager::new(dir.path().into()).unwrap();
+        config.identity_state = Some(IdentityState {
+            manager: Arc::new(tokio::sync::Mutex::new(manager)),
+            session_registry: config.session_registry.clone(),
+            audit_log: None,
+            data_dir: dir.path().into(),
+        });
+        let sessions = config.session_registry.clone();
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let app = build_router(config).unwrap();
+        let ask = async |method: &str, path: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {}", shell.token))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            answer.status().as_u16()
+        };
+        // The session itself is good, so a "not found" is about the address.
+        assert_eq!(ask("GET", "/api/session").await, 200);
+        let mut served = Vec::new();
+        for (method, path) in [
+            ("GET", "/api/identity/status"),
+            ("POST", "/api/identity/register/begin"),
+            ("POST", "/api/identity/register/complete"),
+            ("POST", "/api/identity/authenticate/begin"),
+            ("POST", "/api/identity/authenticate/complete"),
+            ("GET", "/api/namespace/list"),
+            ("GET", "/api/namespace/resolve"),
+            ("GET", "/api/namespace/read"),
+            ("POST", "/api/namespace/write"),
+            ("DELETE", "/api/namespace/delete"),
+            ("GET", "/api/namespace/status"),
+            ("GET", "/api/namespace/cache"),
+            ("POST", "/api/namespace/prefetch"),
+        ] {
+            let status = ask(method, path).await;
+            if status != 404 {
+                served.push(format!("{method} {path}: {status}"));
+            }
+        }
+        assert!(served.is_empty(), "{served:#?}");
     }
 
     #[cfg(unix)]

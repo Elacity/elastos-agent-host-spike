@@ -15,6 +15,10 @@ pub(crate) const DOMAIN_V1: &str = "elastos.capsule.record.v1";
 pub(crate) const DOMAIN_V2: &str = "elastos.capsule.record.v2";
 pub(crate) const SCHEMA_V1: &str = "elastos.capsule.record/v1";
 pub(crate) const SCHEMA_V2: &str = "elastos.capsule.record/v2";
+#[cfg(unix)]
+const DOMAIN_AGENT_APP: &str = "elastos.capsule.agent.v1";
+#[cfg(unix)]
+const SCHEMA_AGENT_APP: &str = "elastos.capsule.agent/v1";
 /// Every signed release carries capsule records.
 pub(crate) const REQUIRED: bool = true;
 /// The installed release predates the signed record contract. Only an update
@@ -623,6 +627,8 @@ pub(crate) fn admit_release(
             .as_str()
             .context("release signer missing")?,
     )?;
+    #[cfg(unix)]
+    let admission = admission.with_agent_apps(payload);
     Ok((manifest, admission))
 }
 
@@ -717,6 +723,7 @@ fn admit_components(
                 manifest: manifest.clone(),
                 records: records.clone(),
                 publisher: publisher.to_owned(),
+                agent_apps: Default::default(),
             })
         }),
         records,
@@ -751,12 +758,72 @@ pub(crate) fn test_release_admission(components: &[u8], release_seed: u8) -> Adm
     .unwrap()
 }
 
+/// The key that signed a release also signs which of its apps an agent may run
+/// as, under a domain of its own. `agent_apps` in the release lists one
+/// envelope for each of them.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentApp {
+    schema: String,
+    name: String,
+    bundle_cid: String,
+    signer_did: String,
+}
+
+/// Name and exact folder of each agent app of one release. A statement that
+/// does not hold is left out: that app is then not offered, and nothing else
+/// of the release changes.
+#[cfg(unix)]
+type AgentApps = std::collections::BTreeSet<(String, String)>;
+
+#[cfg(unix)]
+fn agent_apps(release: &serde_json::Value, publisher: &str) -> AgentApps {
+    let signers = [publisher.to_owned()];
+    let read = |envelope: &serde_json::Value| -> Result<AgentApp> {
+        let (payload, signer) = verify_payload(envelope, &signers, DOMAIN_AGENT_APP)?;
+        let app: AgentApp = serde_json::from_value(payload).context("Agent app refused")?;
+        anyhow::ensure!(
+            app.schema == SCHEMA_AGENT_APP && app.signer_did == signer,
+            "Agent app schema or signer refused"
+        );
+        Ok(app)
+    };
+    let Some(listed) = release.get("agent_apps") else {
+        return AgentApps::new();
+    };
+    let listed = record_list(listed).unwrap_or_else(|error| {
+        tracing::warn!("The release's agent apps are not read: {error:#}");
+        &[]
+    });
+    let told = |error: &anyhow::Error| {
+        tracing::warn!("One agent app of the release is not read: {error:#}");
+    };
+    listed
+        .iter()
+        .filter_map(|envelope| read(envelope).inspect_err(told).ok())
+        .map(|app| (app.name, app.bundle_cid))
+        .collect()
+}
+
+#[cfg(unix)]
+impl Admission {
+    fn with_agent_apps(mut self, release: &serde_json::Value) -> Self {
+        // This admission was just made, so its pins have no other holder yet.
+        if let Some(pins) = self.pins.as_mut().and_then(std::sync::Arc::get_mut) {
+            pins.agent_apps = agent_apps(release, &pins.publisher);
+        }
+        self
+    }
+}
+
 /// Names and destinations from an admitted release, never from a capsule's own name.
 #[cfg(unix)]
 pub(crate) struct ReleasePins {
     manifest: crate::setup::ComponentsManifest,
     records: CapsuleRecords,
     publisher: String,
+    agent_apps: AgentApps,
 }
 
 #[cfg(unix)]
@@ -824,6 +891,13 @@ impl ReleasePins {
         })
     }
 
+    /// Who signed that an agent may run as this exact folder: the publisher of
+    /// this release, or nobody.
+    pub(crate) fn agent_app_signer(&self, name: &str, bundle_cid: &str) -> Option<&str> {
+        let app = (name.to_owned(), bundle_cid.to_owned());
+        self.agent_apps.contains(&app).then_some(&self.publisher)
+    }
+
     pub(crate) fn record(&self, row: &AdmittedRow) -> Result<&CapsuleRecord> {
         self.records.admit(row.name(), row.info())?;
         self.records
@@ -854,6 +928,7 @@ impl ReleasePins {
             manifest: self.manifest.clone(),
             records,
             publisher: self.publisher.clone(),
+            agent_apps: self.agent_apps.clone(),
         }
     }
 
@@ -948,6 +1023,10 @@ impl ReleasePins {
     }
 
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
+        match *self {}
+    }
+
+    pub(crate) fn agent_app_signer(&self, _: &str, _: &str) -> Option<&str> {
         match *self {}
     }
 

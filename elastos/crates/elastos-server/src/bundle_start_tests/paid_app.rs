@@ -627,7 +627,8 @@ async fn a_refresh_keeps_a_paid_app_and_updates_the_others() -> anyhow::Result<(
         install_or_update_staged_app(&buyer, &data, &cid).await?;
         publish_catalog_app(remote, &app(name, "0.2.0"))?;
     }
-    let refresh = crate::app_catalog_sync::refresh_publisher_catalog(rt, &data, key.did(), &source);
+    let refresh =
+        crate::app_catalog_sync::refresh_publisher_catalog(rt, &data, key.did(), [&source]);
     let told = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
     assert_eq!(told.unwrap_err().to_string(), PAID_UPDATE);
     let versions: Vec<_> = list_installed_apps(&data)?

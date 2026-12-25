@@ -225,6 +225,11 @@ impl LocalLlamaEngines {
         *self.runtime_sockets.write().await = sockets;
         *self.runtime_aliases.write().await = aliases;
     }
+    /// Takes the one engine for the next run, or nothing while another run has
+    /// it. Of two runs that ask at the same moment only one gets it.
+    pub(crate) fn free_turn(&self) -> Option<OwnedSemaphorePermit> {
+        self.execution.clone().try_acquire_owned().ok()
+    }
     pub(crate) async fn begin_run(&self) -> Result<LocalRun, LocalLlamaFault> {
         let permit = self
             .execution
@@ -232,16 +237,19 @@ impl LocalLlamaEngines {
             .acquire_owned()
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
+        Ok(self.begin_turn(permit).await)
+    }
+    pub(crate) async fn begin_turn(&self, permit: OwnedSemaphorePermit) -> LocalRun {
         self.cancel_idle_release();
         {
             let _engines = self.engines.lock().await;
             *self.exit_fault.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
-        Ok(LocalRun {
+        LocalRun {
             engines: self.clone(),
             pressure: PressureWatch::new(self.read_memory_pressure, self.pressure_interval),
             _permit: permit,
-        })
+        }
     }
     fn cancel_idle_release(&self) {
         if let Some(task) = self
@@ -984,13 +992,12 @@ mod tests {
                 .unwrap(),
             "idle"
         );
-        // Wait on the same lock until the acknowledged release removed ownership.
-        for _ in 0..100 {
-            if !engines.retains_artifacts().await {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // The timer's task ends when the acknowledged release removed ownership.
+        let idle = engines.idle_release.lock().unwrap().take().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), idle)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!engines.retains_artifacts().await);
         let next = engines.begin_run().await.unwrap();
         warm(&engines).await;

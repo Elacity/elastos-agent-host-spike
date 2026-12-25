@@ -100,7 +100,7 @@ fn rows() -> Vec<Row> {
     let mut listed = vec![
         row(
             "elastos-server/src/worker_load_home.rs",
-            "spawn",
+            "confined",
             "ProviderBridge::spawn",
             "installed app worker",
             "admitted rights+bound executable+OS confinement",
@@ -327,7 +327,7 @@ fn rows() -> Vec<Row> {
             "detect_advertisable_ips",
             "command",
             "host process",
-            "none",
+            "fixed OS-tool: absolute path, no search",
             "P2-8",
             1,
         ),
@@ -519,21 +519,12 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "open_browser",
+            "browser_openers",
             "command",
             "host process",
-            "none",
+            "fixed OS-tool: absolute path, no search",
             "P2-8",
-            2,
-        ),
-        row(
-            "elastos-server/src/main.rs",
-            "open_browser",
-            "spawn()",
-            "host process",
-            "none",
-            "P2-8",
-            2,
+            4,
         ),
         row(
             "elastos-server/src/page_launch.rs",
@@ -815,7 +806,7 @@ fn rows() -> Vec<Row> {
             "current_process_child_pids",
             "command",
             "host process",
-            "none",
+            "fixed OS-tool: absolute path, no search",
             "P2-8",
             1,
         ),
@@ -842,7 +833,7 @@ fn rows() -> Vec<Row> {
             "process_env_contains_runtime_kind",
             "command",
             "host process",
-            "none",
+            "fixed OS-tool: absolute path, no search",
             "P2-8",
             1,
         ),
@@ -1463,12 +1454,12 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
-            "Self::spawn_model_checked(binary, config).await?",
+            "Self::spawn_model_checked(binary, config).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model",
-            "Self::spawn_model_checked(binary, config).await?",
+            "Self::spawn_model_checked(binary, config).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -2760,4 +2751,55 @@ fn mit_core_names_no_product_rights_adapter() {
             "{file} is part of the MIT core list"
         );
     }
+}
+
+/// A program of the operating system is named by its full path, so the search
+/// path of the person who starts Home selects none. The programs left here by
+/// name are a developer's own tools, or another product's on their computer.
+#[test]
+fn programs_of_the_system_are_named_by_their_full_path() {
+    let mut sources = source::sources_with(&["elastos-tls/src/lib.rs"]);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for file in [
+        "capsules/browser-engine-adapter/src/supervisor.rs",
+        "capsules/ipfs-provider/src/main.rs",
+    ] {
+        let text = fs::read_to_string(root.join(file)).unwrap();
+        let text = source::without_test_items(&text.replace("\r\n", "\n"));
+        sources.insert(file.to_string(), text);
+    }
+    let needle = ["Command::", "new("].concat();
+    let mut named = BTreeSet::new();
+    let mut full = 0;
+    for (file, text) in &sources {
+        for (at, _) in text.match_indices(&needle) {
+            let argument = text[at + needle.len()..].trim_start();
+            let Some(name) = argument.strip_prefix('"') else {
+                continue;
+            };
+            let name = name.split('"').next().unwrap();
+            if name.starts_with('/') {
+                full += 1;
+            } else {
+                named.insert((file.as_str(), name));
+            }
+        }
+    }
+    assert!(full >= 11, "the search found only {full} full paths");
+    let expected = BTreeSet::from([
+        (
+            "capsules/browser-engine-adapter/src/supervisor.rs",
+            "docker",
+        ),
+        ("capsules/ipfs-provider/src/main.rs", "taskkill"),
+        ("capsules/ipfs-provider/src/main.rs", "tasklist"),
+        ("capsules/ipfs-provider/src/main.rs", "which"),
+        ("elastos-server/src/build_cmd.rs", "cargo"),
+        ("elastos-server/src/build_cmd.rs", "rustc"),
+        ("elastos-server/src/init.rs", "rustc"),
+        ("elastos-server/src/init.rs", "rustup"),
+        ("elastos-server/src/publish.rs", "bash"),
+        ("elastos-server/src/publish.rs", "python3"),
+    ]);
+    assert_eq!(named, expected);
 }

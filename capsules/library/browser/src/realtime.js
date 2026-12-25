@@ -1,9 +1,14 @@
 export function createLibraryRealtime({
+  applyFolderChanges,
   loadCurrentFolder,
   parentUri,
   showError,
   state,
 }) {
+  // A change that came before this connection, or between two, was not told.
+  // So the first change that is told after one lists the folder.
+  let toldAll = false;
+
   async function startLibraryEventStream() {
     if (state.eventSource || !state.homeToken) {
       return;
@@ -12,6 +17,7 @@ export function createLibraryRealtime({
     const controller = new AbortController();
     const source = { close: () => controller.abort() };
     state.eventSource = source;
+    toldAll = false;
     try {
       const response = await fetch("/api/provider/object/events/stream", {
         headers: { "x-elastos-home-token": state.homeToken },
@@ -77,6 +83,7 @@ export function createLibraryRealtime({
     }
     window.clearTimeout(state.eventReconnectTimer);
     window.clearTimeout(state.eventRefreshTimer);
+    state.eventRefreshTimer = null;
   }
 
   function handleLibraryEventsPayload(payload) {
@@ -84,16 +91,44 @@ export function createLibraryRealtime({
       return;
     }
     const events = Array.isArray(payload.events) ? payload.events : [];
-    if (events.some(eventTouchesCurrentFolder)) {
-      scheduleLibraryEventRefresh();
-    }
+    if (!events.some(eventTouchesCurrentFolder)) return;
+    if (toldAll && !state.eventRefreshTimer && applyFolderChanges(events)) return;
+    toldAll = true;
+    scheduleLibraryEventRefresh();
   }
+
+  // One listing at a time: what changes meanwhile is listed once, afterwards.
+  let refreshing = false;
+  let refreshAgain = false;
 
   function scheduleLibraryEventRefresh() {
     window.clearTimeout(state.eventRefreshTimer);
-    state.eventRefreshTimer = window.setTimeout(() => {
-      loadCurrentFolder().catch(showError);
-    }, 180);
+    state.eventRefreshTimer = window.setTimeout(refreshAfterEvent, 180);
+  }
+
+  async function refreshAfterEvent() {
+    state.eventRefreshTimer = null;
+    // The folder that is being opened now is read again after it is open.
+    if (state.loading) {
+      scheduleLibraryEventRefresh();
+      return;
+    }
+    if (refreshing) {
+      refreshAgain = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      await loadCurrentFolder({ quiet: true });
+    } catch (error) {
+      showError(error);
+    } finally {
+      refreshing = false;
+      if (refreshAgain) {
+        refreshAgain = false;
+        scheduleLibraryEventRefresh();
+      }
+    }
   }
 
   function eventTouchesCurrentFolder(event) {
@@ -121,6 +156,7 @@ export function createLibraryRealtime({
   }
 
   return {
+    scheduleLibraryEventRefresh,
     startLibraryEventStream,
     stopLibraryEventStream,
   };

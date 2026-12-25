@@ -42,7 +42,7 @@
    "binary": "elastos-component-worker",
    "started_by": {
     "file": "elastos/crates/elastos-server/src/worker_load_home.rs",
-    "fn": "spawn"
+    "fn": "confined"
    }
   },
   {

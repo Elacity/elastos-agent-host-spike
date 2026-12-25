@@ -6,7 +6,7 @@
   <title>Chat</title>
   <script src="./elastos-theme.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css" />
-  <link rel="stylesheet" href="./style.css?v=chat-room-20261224a" />
+  <link rel="stylesheet" href="./style.css?v=chat-room-20261224u" />
 </head>
 <body data-room-session-active="false">
   <script src="./chat-access.js"></script>
@@ -15,12 +15,33 @@
     <aside class="chat-sidebar" aria-label="Conversations">
       <div class="conversation-list-head">
         <h2>Chats</h2>
+        <button id="chat-invite" type="button" class="secondary chat-invite" aria-label="Invite someone" title="Invite someone">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
       </div>
       <nav id="conversation-selector" class="conversation-selector" aria-label="Conversations" hidden></nav>
+      <details class="chat-keeps">
+        <summary>How long messages stay</summary>
+        <p class="detail direct-keeps">Your Home keeps up to 4,096 direct messages (24 MB) for you. When that is full, the oldest in long conversations go first. Chat shows the newest 200 of a conversation, and earlier ones when you ask.</p>
+      </details>
     </aside>
+
+    <section id="chat-start" class="chat-start" aria-labelledby="chat-start-title" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12Z" /></svg>
+      <h2 id="chat-start-title">Your chats will be here</h2>
+      <p>Invite someone, and write to each other.</p>
+      <button id="chat-start-invite" type="button" class="secondary">Invite someone</button>
+    </section>
 
     <main class="chat-thread">
       <header class="conversation-head">
+        <button id="conversation-back" type="button" class="secondary conversation-back" aria-label="Back to Chats">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 5l-7 7 7 7" />
+          </svg>
+        </button>
         <div class="active-conversation">
           <span id="conversation-avatar" class="conversation-avatar" aria-hidden="true">#</span>
           <div class="active-conversation-copy">
@@ -28,7 +49,6 @@
             <p id="conversation-detail">Opening Community</p>
           </div>
         </div>
-        <span id="community-presence-hidden" class="detail community-presence-hidden" title="Change it in System → Security, under Community" hidden>Hidden from members</span>
         <button id="participant-toggle" type="button" class="secondary participant-toggle" aria-expanded="false">People</button>
       </header>
       <section class="conversation-surface">
@@ -44,11 +64,14 @@
           <a id="chat-open-home" href="/home/" target="_self">Open Home</a>
         </section>
         <p id="community-status" class="detail" role="status" hidden>Community unreachable</p>
-        <p id="error-text" class="error" hidden></p>
+        <p id="error-text" class="error" role="alert" hidden></p>
         <button id="reconnect-button" type="button" class="secondary reconnect" hidden>Reconnect</button>
-        <button id="community-presence-request" type="button" class="secondary community-presence-request" hidden>Show me in Community</button>
-        <p class="detail direct-keeps">Your Home keeps up to 4,096 direct messages (24 MB) for you. When that is full, the oldest in long conversations go first. Chat shows the newest 200 of a conversation.</p>
+        <p id="community-presence-hidden" class="community-presence-hidden" title="Change it in System → Security, under Community" hidden>
+          <span class="detail">Nobody sees that you are here.</span>
+          <button id="community-presence-request" type="button" class="secondary community-presence-request" hidden>Join</button>
+        </p>
         <ol id="message-list" class="messages"></ol>
+        <p id="newest-message" class="newest-message" role="status"></p>
         <section id="library-post" class="library-post" role="region" aria-labelledby="library-post-title" aria-live="polite" hidden>
           <h2 id="library-post-title"></h2>
           <div id="library-post-lines"></div>
@@ -60,6 +83,7 @@
             <button id="library-post-close" type="button" class="secondary" hidden>Close</button>
           </div>
         </section>
+        <p class="detail community-public">Everybody in Community can read this. It cannot be taken back.</p>
         <form id="composer-form" class="composer">
           <button id="attach-button" type="button" class="composer-icon" aria-label="Attach" title="Attach" hidden disabled>
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -70,7 +94,7 @@
             <button id="emoji-toggle" type="button" class="composer-icon composer-emoji-toggle" aria-label="Emoji" aria-expanded="false" aria-controls="emoji-popover" title="Emoji">
               <span aria-hidden="true">😊</span>
             </button>
-            <textarea id="message-input" rows="1" maxlength="2000" autocomplete="off" placeholder="Say something" disabled></textarea>
+            <textarea id="message-input" dir="auto" rows="1" maxlength="2000" autocomplete="off" placeholder="Say something" disabled></textarea>
             <div id="emoji-popover" class="emoji-popover" hidden role="dialog" aria-label="Quick emoji">
               <button id="emoji-wave" type="button" class="emoji-chip" aria-label="Wave" disabled>👋</button>
               <button id="emoji-thumbsup" type="button" class="emoji-chip" aria-label="Thumbs up" disabled>👍</button>
@@ -119,7 +143,7 @@
           <h3 class="room-access-title">Access</h3>
         </div>
         <div id="room-policy-list" class="room-policy-list"></div>
-        <section class="join-link-card">
+        <section class="join-link-card" hidden>
           <div class="join-link-copy">
             <h4>Invite another person</h4>
             <p>Create a short-lived link that lets another ElastOS profile join this conversation.</p>
@@ -137,5 +161,6 @@
   <script type="module" src="./chat-room.js"></script>
   <script src="./chat-emoji.js"></script>
   <script src="./chat-chrome.js"></script>
+  <script src="./chat-view.js"></script>
 </body>
 </html>

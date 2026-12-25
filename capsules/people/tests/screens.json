@@ -6,7 +6,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add somebody"
+     "text": "Invite someone you know"
     }
    ]
   },
@@ -15,9 +15,13 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Ask them for their ID. They find it in People, under Your Profile."
+     "text": "Let them scan this, or send it to them. Then you can write to each other."
     }
    ]
+  },
+  {
+   "kind": "code",
+   "text": "Owner invites you to write to each other on Home.\nOpen People on your Home and paste this message:\ndid:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
   },
   {
    "action": "add",
@@ -26,7 +30,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Their ID"
+     "text": "Did you get an invite? Paste it here"
     }
    ]
   },
@@ -76,6 +80,15 @@
   {
    "kind": "code",
    "text": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "This is Bartholomew-Maximilian Featherst. Their ID ends in ta2doK. If that is right, send the request."
+    }
+   ]
   },
   {
    "action": "add.wanted",
@@ -197,7 +210,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Contacts (4)"
+     "text": "Contacts (1)"
     }
    ]
   },
@@ -284,7 +297,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add somebody"
+     "text": "Invite someone"
     }
    ]
   },
@@ -361,6 +374,62 @@
     {
      "style": "plain",
      "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "invite": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Invite someone you know"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Let them scan this, or send it to them. Then you can write to each other."
+    }
+   ]
+  },
+  {
+   "kind": "code",
+   "text": "Bartholomew-Maximilian Featherst invites you to write to each other on Home.\nOpen People on your Home and paste this message:\ndid:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+  },
+  {
+   "action": "add",
+   "disabled": false,
+   "kind": "composer",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Did you get an invite? Paste it here"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Only people with your invite can find you."
+    }
+   ]
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Your contacts"
     }
    ]
   }
@@ -513,7 +582,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add somebody"
+     "text": "Invite someone"
     }
    ]
   },

@@ -221,10 +221,10 @@ async function run() {
         if(message?.delivery_issue!=='peer_unreachable' || await detail(blockedText)!=='Unconfirmed') return false;
         // Until the page reads its messages again, it shows the reason of the try before.
         explanation=await row.innerText();
-        return /Check that both Homes and their networks are on/.test(explanation) && message;
+        return /Check that both Homes are on and connected/.test(explanation) && message;
       },85000);
-      assert.match(explanation,/Check that both Homes and their networks are on/);
-      assert.match(explanation,/Your Home keeps trying while it is on, for up to 24 hours/);
+      assert.match(explanation,/Check that both Homes are on and connected/);
+      assert.match(explanation,/Your Home keeps trying while you are signed in, for up to 24 hours/);
       assert.equal(explanation.match(/\btrying\b/g)?.length,1,'one retry claim');
       await direct.screenshot({path:join(evidence,'direct-unconfirmed-desktop.png'),fullPage:true});
       await direct.setViewportSize({width:375,height:812});

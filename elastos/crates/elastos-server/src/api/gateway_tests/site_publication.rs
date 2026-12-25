@@ -1183,6 +1183,102 @@ async fn test_refused_publication_is_not_rescanned_for_same_receipt() {
     );
 }
 
+/// Home has no free file descriptor for a moment. The request of that moment
+/// is refused and the next one is served. Files that stay unreadable are not
+/// read again for every request, a file that differs stays refused, and the
+/// log names each cause once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_release_is_served_again_after_a_read_that_failed() {
+    use super::super::gateway_site::ReleaseReadGate;
+    use crate::release_publication::few_descriptors;
+    use std::sync::atomic::Ordering;
+    const REFUSED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    if let Some(printed) = few_descriptors::in_own_process(concat!(
+        "api::gateway::gateway_tests::site_publication::",
+        "a_release_is_served_again_after_a_read_that_failed"
+    )) {
+        let causes = printed
+            .lines()
+            .filter_map(|line| line.split_once("Release page refused a request: "))
+            .map(|(_, cause)| cause)
+            .collect::<Vec<_>>();
+        assert_eq!(causes.len(), 4, "{causes:?}");
+        for cause in &causes[..3] {
+            assert!(cause.contains("Too many open files"), "{causes:?}");
+        }
+        assert!(causes[3].contains("hash differs"), "{causes:?}");
+        return;
+    }
+    tracing_subscriber::fmt().with_ansi(false).init();
+    let fixture = SignedGatewayPublication::new();
+    let status = |app: &Router, path: &'static str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request);
+        async move { answer.await.unwrap().status() }
+    };
+    let head = "/release-head.json";
+    let artifact = "/artifacts/home.tar.gz";
+
+    // The first check of a release: enough descriptors to find it, too few to
+    // check all of it.
+    let gate = ReleaseReadGate::new();
+    let admissions = |gate: &ReleaseReadGate| gate.admissions.load(Ordering::Relaxed);
+    let app = publication_test_router(&fixture, gate.clone());
+    let held = few_descriptors::hold_all_but(6);
+    assert_eq!(status(&app, head).await, REFUSED);
+    assert_eq!(admissions(&gate), 1);
+    drop(held);
+    assert_eq!(status(&app, head).await, StatusCode::OK);
+    assert_eq!(admissions(&gate), 2);
+
+    let gate = ReleaseReadGate::new();
+    let app = publication_test_router(&fixture, gate.clone());
+    let held = few_descriptors::hold_all_but(6);
+    for _ in 0..4 {
+        assert_eq!(status(&app, head).await, REFUSED);
+    }
+    assert_eq!(admissions(&gate), 2, "one more check at once, then a pause");
+    drop(held);
+    gate.expire_content_check();
+    assert_eq!(status(&app, head).await, StatusCode::OK);
+    assert_eq!(admissions(&gate), 3);
+
+    // A release that is served already, with and without its full check.
+    for full_check in [false, true] {
+        let buffer = gate.hold_artifact_buffer();
+        let waiting = tokio::spawn(status(&app, artifact));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gate.artifact_waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if full_check {
+            gate.expire_content_check();
+        }
+        let held = few_descriptors::hold_all_but(0);
+        drop(buffer);
+        assert_eq!(waiting.await.unwrap(), REFUSED);
+        drop(held);
+        for path in [artifact, head] {
+            assert_eq!(status(&app, path).await, StatusCode::OK, "{path}");
+        }
+    }
+
+    // One hidden edit, found by a full check. The later requests are due none:
+    // only the lasting refusal keeps the release from them.
+    let name = "artifacts/home.tar.gz";
+    edit_publication_with_restored_mtime(&fixture, name);
+    gate.model_coarse_ctime(name);
+    gate.expire_content_check();
+    for _ in 0..3 {
+        assert_eq!(status(&app, head).await, REFUSED);
+    }
+    assert_eq!(admissions(&gate), 3);
+}
+
 #[tokio::test]
 async fn test_wrong_public_pin_receipt_cid_version_and_mixed_receipt_503() {
     for field in [
@@ -1503,6 +1599,65 @@ async fn test_site_head_document_and_headers() {
     assert!(text.contains(&format!("\"bundle_cid\":\"{}\"", TEST_CIDV1)));
     assert!(text.contains("\"release_name\":\"v1\""));
     assert!(text.contains("\"channel_name\":\"live\""));
+}
+
+/// The file that names the published version is there and names none: visitors
+/// get neither the page nor any other file of the working folder.
+#[tokio::test]
+async fn a_site_whose_published_version_is_unreadable_shows_nothing_of_the_working_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let site_root = elastos_common::localhost::my_website_root_path(dir.path());
+    std::fs::create_dir_all(&site_root).unwrap();
+    std::fs::write(site_root.join("index.html"), "<html>working page</html>").unwrap();
+    std::fs::write(site_root.join("draft.html"), "working draft").unwrap();
+    let (state, _holder) = verified_store_state(
+        dir.path(),
+        &[(TEST_CIDV1, "index.html", b"<html>published page</html>")],
+    )
+    .await;
+    let app = gateway_router(state);
+    let paths = ["/", "/draft.html", "/.well-known/elastos/site-head.json"];
+
+    // Never published: the folder is the site.
+    let (status, body) = gateway_get(&app, "/draft.html").await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &b"working draft"[..]));
+
+    write_bundle_site_head(dir.path());
+    let head = edge_site_head_path(dir.path(), MY_WEBSITE_URI);
+    let whole = std::fs::read(&head).unwrap();
+    let published = [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::OK];
+    for (path, expected) in paths.into_iter().zip(published) {
+        assert_eq!(gateway_get(&app, path).await.0, expected, "{path}");
+    }
+
+    let refused = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            for path in paths {
+                let (status, body) = gateway_get(&app, path).await;
+                let text = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{name} {path}: {text}"
+                );
+                assert!(!text.contains("working"), "{name} {path}: {text}");
+            }
+        }
+    };
+    std::fs::write(&head, &whole[..whole.len() / 2]).unwrap();
+    refused("half").await;
+    std::fs::write(&head, b"").unwrap();
+    refused("empty").await;
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    refused("not a file").await;
+
+    std::fs::remove_dir(&head).unwrap();
+    std::fs::write(&head, &whole).unwrap();
+    let (status, body) = gateway_get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<html>published page</html>");
 }
 
 #[tokio::test]

@@ -126,8 +126,9 @@ def contact(alice, bob, name):
     mine, his = People(alice), People(bob)
     refused_ids(mine, mine.own_id())
     # A press of nobody: an ID from a link is shown, and sent only when the person says so.
-    link = People(alice, did=his.own_id())
-    link.see("Send a contact request to this person?")
+    link_id = his.own_id()
+    link = People(alice, did=link_id)
+    link.see("Send a contact request to this person?", f"Their ID ends in {link_id[-6:]}.")
     assert not rows(alice), "People sent a request before the person said so"
     link.press("add.wanted", "Request sent.")
     waiting = [row["relationship"] for row in rows(alice)]

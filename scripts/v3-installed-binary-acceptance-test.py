@@ -44,6 +44,7 @@ CHECK = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven:\n  '
 RAN = CHECK + 'install(c).run("version")\n  '
 # A stand-in for the installed program: a Home that answers, and an update controller that runs it for a person.
 # The files "alone" and "beside" in the Home's folder make it do without the controller, or without this Home's port.
+# "crashes" makes it write down a crash, "leaves" makes it leave a program behind, and "stubborn" makes it go on when told to stop.
 PROGRAM = """#!{python}
 import http.server, os, signal, socket, subprocess, sys
 from pathlib import Path
@@ -64,6 +65,9 @@ class Answer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"fine")
     log_message = lambda *_: None
+if Path("crashes").exists(): print("thread 'main' panicked at src/main.rs:1:1:\\nit went wrong", flush=True)
+if Path("leaves").exists(): subprocess.Popen(["/bin/sleep", "61"], start_new_session=True)
+if Path("stubborn").exists(): signal.signal(signal.SIGTERM, signal.SIG_IGN)
 port = int(words[2].rsplit(":", 1)[1]) if words[0] == "gateway" else int(Path(os.environ["HOME"], "port").read_text())
 Server(("127.0.0.1", port), Answer).serve_forever()
 """
@@ -97,6 +101,81 @@ class PortTest(unittest.TestCase):
                 self.assertFalse(v3home.port_is_free(port))
         with mock.patch.object(socket, "socket", only_ipv4):
             self.assertTrue(v3home.port_is_free(port))
+
+
+class MarketTest(unittest.TestCase):
+    """The chain that path 22 buys on. It has to be as strict as a real one, or a wrong payment would pass there."""
+    PRICE = 10**16
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("local_market", SOURCE / "local_market.py")
+        self.of = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.of)
+
+        class Chain:
+            def __init__(self):
+                self.holders, self.wrong, self.height = set(), [], 1
+                self.new_block()
+
+            def new_block(self):
+                self.height += 1
+                self.block = {"number": hex(self.height), "hash": f"0x{self.height:064x}"}
+
+            def answer(self, query):
+                self.wrong.append(query)
+                return {"error": {"code": -32601, "message": "not here"}}
+
+        self.chain = self.of.market({"LocalChain": Chain, "GATEWAY": "0x" + "01" * 20, "CONTRACT": "0x" + "ab" * 20}, 7, self.PRICE)
+        self.buyer = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"  # the address of key number 1
+
+    def signed(self, nonce=0, to="01" * 20, value=PRICE, data=None, chain=8453):
+        """What Wallet signs for key number 1."""
+        of, once = self.of, 12345
+        parts = [nonce, of.GAS_PRICE, of.GAS, bytes.fromhex(to), value, bytes.fromhex((data or self.chain.buy)[2:])]
+        digest = int.from_bytes(of.keccak256(of.rlp([*parts, chain, 0, 0])), "big")
+        r, y = of.times(of.G, once)
+        s = pow(once, -1, of.N) * (digest + r) % of.N
+        return "0x" + of.rlp([*parts, 35 + 2 * chain + y % 2, r, s]).hex()
+
+    def ask(self, method, *params):
+        return self.chain.answer({"id": 1, "method": method, "params": list(params)})
+
+    def test_it_reads_the_example_of_the_standard(self):
+        # The one signed payment that EIP-155 prints in full.
+        raw = bytes.fromhex("f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025"
+                            "a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"
+                            "a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")
+        self.assertEqual(self.of.signer(raw), ("0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f", 1))
+        self.assertNotEqual(self.of.signer(raw[:20] + b"\x36" + raw[21:])[0], "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
+
+    def test_a_payment_counts_once_and_only_in_a_block(self):
+        chain, fee = self.chain, self.of.FEE
+        self.assertIn("insufficient funds", self.ask("eth_sendRawTransaction", self.signed())["error"]["message"])
+        self.assertEqual((chain.payments(), chain.wrong), (0, []))
+        chain.money[self.buyer] = 3 * self.PRICE
+        paid = self.ask("eth_sendRawTransaction", self.signed())["result"]
+        self.assertEqual((chain.payments(), chain.holders, chain.money[self.buyer]), (1, set(), 3 * self.PRICE))
+        self.assertIsNone(self.ask("eth_getTransactionReceipt", paid)["result"])
+        self.assertEqual(self.ask("eth_getTransactionCount", self.buyer, "pending")["result"], "0x1")
+        chain.new_block()
+        self.assertEqual(self.ask("eth_getTransactionReceipt", paid)["result"]["status"], "0x1")
+        self.assertEqual((chain.holders, chain.money[self.buyer]), ({(self.buyer, 7)}, 2 * self.PRICE - fee))
+        # The same signed bytes again are refused, and seen by the test.
+        self.assertIn("error", self.ask("eth_sendRawTransaction", self.signed()))
+        self.assertEqual((chain.payments(), len(chain.wrong)), (1, 1))
+
+    def test_a_wrong_payment_buys_nothing(self):
+        for name, wrong in {"another price": {"value": 1}, "another contract": {"to": "02" * 20},
+                            "another item": {"data": "0xf7580ad9" + "00" * 160}}.items():
+            with self.subTest(name):
+                self.setUp()
+                self.chain.money[self.buyer] = 3 * self.PRICE
+                paid = self.ask("eth_sendRawTransaction", self.signed(**wrong))["result"]
+                self.chain.new_block()
+                self.assertEqual(self.ask("eth_getTransactionReceipt", paid)["result"]["status"], "0x0")
+                self.assertEqual((self.chain.holders, self.chain.money[self.buyer]), (set(), 3 * self.PRICE - self.of.FEE))
+        self.assertIn("error", self.ask("eth_sendRawTransaction", self.signed(nonce=1, chain=1)))
+        self.assertEqual(len(self.chain.wrong), 1)
 
 
 class TableTest(unittest.TestCase):
@@ -163,8 +242,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual(rows.pop("PERF-1")["state"], "NO RESULT")
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
-        self.assertLessEqual({"E2E-1", "E2E-2", "E2E-3", "E2E-4"}, set(rows))
-        self.assertIn("E2E-5 (the update, by path 10)", done.stdout)
+        self.assertLessEqual({"E2E-1", "E2E-2", "E2E-3", "E2E-4", "E2E-5"}, set(rows))
+        self.assertIn("v3 checks without a row: DEMO-RONG", done.stdout)
         self.assertEqual(result["passed"], [])
         self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
@@ -186,6 +265,75 @@ class TableTest(unittest.TestCase):
             self.assertNotIn(seen, public)
             self.assertIn(seen, self.private.read_text())
         self.assertEqual(self.private.stat().st_mode & 0o077, 0)
+
+    def test_a_pass_says_what_it_does_not_show(self):
+        """"SEC-AUD passes" must not read as "the audit is done", neither on one system nor when all three are put together."""
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        limit, review = run.LIMITS["SEC-AUD"], HERE.parent / "docs/security-audit/SEC-AUD-record.sig.json"
+        self.assertIn("no audit from outside", limit)
+        self.assertIn("on a Mac the test does not try a connection", run.LIMITS["CORE-3"])
+        self.assertEqual("no signed review" in limit, not review.exists())
+        self.assertLessEqual(set(run.LIMITS), {check for _, checks in run.PATHS.values() for check in checks})
+        self.assertNotRegex(" ".join((*run.LIMITS.values(), run.NO_PACKAGE)), r"(?i)internet|network|carrier|\bdid\b")
+        # No path is an exception, path 10 neither: v3home.py's install() makes the Homes of all of them.
+        self.assertTrue(run.NO_PACKAGE.startswith("Every Home is put together from the built programs"), run.NO_PACKAGE)
+        for ending, state in (('proven("fine")', "PASS"), ('assert False, "wrong"', "FAIL"),
+                              ('raise NotConnected("no")', "NOT CONNECTED")):
+            with self.subTest(state):
+                done, rows, _ = self.table({"path-12-a.py": (RAN + ending + "\n").replace("CC-4", "SEC-AUD")}, "--path", "12")
+                self.assertEqual(rows["SEC-AUD"]["state"], state, self.private.read_text())
+                self.assertEqual(f"; limit: {limit}" in rows["SEC-AUD"]["reason"], state == "PASS")
+                self.assertEqual(done.stdout.count("limit: "), int(state == "PASS"))
+                self.assertIn(run.NO_PACKAGE, done.stdout.splitlines())
+                told = [(system, {"SEC-AUD": state}, {}) for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")]
+                for results in (told, told[:1], [(*told[0][:2], {"build": "quick"})]):
+                    done = self.combine(*results)[0]
+                    self.assertEqual(f"\nSEC-AUD, limit: {limit}.\n" in done.stdout, state == "PASS", done.stderr)
+                    self.assertEqual(done.stdout.count(", limit: "), int(state == "PASS"))
+                    self.assertIn(run.NO_PACKAGE, done.stdout.splitlines())
+                    row, = [row for row in json.loads((self.root / "both.json").read_text())["rows"] if row["check"] == "SEC-AUD"]
+                    self.assertEqual(row["limit"], limit)
+
+    def test_five_checks_promise_the_same_in_every_place(self):
+        """One sentence for each, in the table, in the files of the tests and in the documents, and nowhere a longer one."""
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        places = {"CORE-2": "path-01-browser-front.py", "BUS-1": "app_interfaces.py", "BUS-2": "path-09-messages-and-web.py",
+                  "CC-1": "path-11-developer-tools.py", "CC-3": "path-13-published-apps.py"}
+        self.assertEqual(set(run.PROMISES), set(places))
+        docs = HERE.parent / "docs"
+        matrix, listed = (" ".join((docs / name).read_text().split()) for name in ("V3_TRUTH_IN_LABELING.md", "V3_WIRING_STATUS.md"))
+        for check, name in places.items():
+            with self.subTest(check):
+                sentence = run.PROMISES[check] + "."
+                self.assertIn(f"- **{check}:** {sentence} **Later:** ", matrix)
+                self.assertIn(f"- {check}: {sentence}", listed)
+                self.assertTrue(run.LIMITS[check].startswith(run.PROMISES[check]), run.LIMITS[check])
+                title = ast.get_docstring(ast.parse((HERE / "v3-acceptance" / name).read_text()))
+                self.assertIn(sentence, " ".join(title.split()))
+        # The interfaces that BUS-1 counts are the ones that an app can name.
+        packages = {path.name.rsplit("-", 1)[0] for path in (HERE.parent / "elastos/wit/packages").iterdir()}
+        self.assertEqual(packages, {"core", "ui", "modules", "messaging"}, "read the sentence of BUS-1 again")
+
+    def test_a_program_that_was_not_built_is_no_result(self):
+        """A Home that is to close a check has every program of the release list; it is never left out without a word."""
+        lay_out = "import v3home\n" + CHECK + """v3home.PAGES, home = (), c.home()
+  (home.data / "bin").mkdir(parents=True)
+  home.lay_out(Path(os.environ["V3_BIN"]))
+  home.run("version"); proven("every program is there")
+"""
+        for rows, build, state in (({}, "shipped", "PASS"), ({"a-script": {"source": "a.sh"}}, "shipped", "PASS"),
+                                   ({"not-built": {}}, "shipped", "NO RESULT"), ({"not-built": {}}, "quick", "PASS")):
+            with self.subTest(rows=rows, build=build):
+                (self.root / "tree/components.json").write_text(json.dumps({"external": {
+                    name: {"install_path": f"bin/{name}", "platforms": dict.fromkeys(
+                        ("darwin-arm64", "linux-arm64", "linux-amd64"), row)} for name, row in {"other": {}, **rows}.items()}}))
+                got, private, _, _ = self.one(lay_out, extra={"V3_BUILD": build})
+                self.assertEqual(got, state, private)
+                self.assertEqual("the build made no not-built" in private, state == "NO RESULT", private)
 
     def test_a_broken_test_is_no_result(self):
         def printed(line):
@@ -566,12 +714,18 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             if command[0] == "openssl":  # path 9 reads the test's own key
                 return mock.Mock(stdout=b"key")
             raise Started(command[0])
+
+        def ends(command, stderr=None, **_):
+            words = "BROWSER DID NOT START Error: signal=SIGTRAP"
+            if hasattr(stderr, "write"):  # a journey reads this from a file
+                print(words, file=stderr, flush=True)
+            return mock.MagicMock(stdout=b"key" if command[0] == "openssl" else "", stderr=words, returncode=3)
         for number, (name, step, words) in steps.items():
             code = ast.parse((SOURCE / name).read_text())
             code.body = [part for part in ast.walk(code) if isinstance(part, ast.FunctionDef) and part.name == step]
             self.assertEqual(len(code.body), 1, name)
             space = dict(vars(v3home), v3home=v3home, base64=base64, APP="app", FILES={}, PHRASE=b"words", Preview=mock.MagicMock(),
-                         json=mock.Mock(), subprocess=mock.Mock(run=start, Popen=start))
+                         json=mock.Mock(), sys=sys, threading=threading, subprocess=mock.Mock(run=start, Popen=start))
             exec(compile(code, name, "exec"), space)  # noqa: S102 - this repository's own file
             given = [mock.MagicMock(folder=self.root / f"files-{number}", env={}, **{"passkey.count": 0, "passkey.id": b"id"}),
                      *[mock.MagicMock() for _ in range(words - 1)]]
@@ -586,6 +740,16 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                     if node and module:
                         with self.assertRaisesRegex(Started, "^/the/node$"):
                             space[step](*given)
+                        # A browser that ends while it starts has seen no page, so it says nothing about Home either.
+                        given[0].folder = self.root / f"files-{number}-broken"
+                        given[0].folder.mkdir()
+                        with mock.patch.object(space["subprocess"], "run", ends), \
+                                mock.patch.object(space["subprocess"], "Popen", ends):
+                            if number == 11:
+                                self.assertIs(space[step](*given), False)
+                            else:
+                                with self.assertRaisesRegex(v3home.NoResult, "did not start|no browser starts"):
+                                    space[step](*given)
                     elif number == 11:  # path-11 makes a NO RESULT of it
                         self.assertIs(space[step](*given), False)
                     else:
@@ -641,6 +805,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         test = ("--path", "10", "--out", str(self.root / "out"), "--private", str(self.private))
         own, both = ("3.0.0", "tree"), [("3.0.1", "tree"), ("3.0.1", "never-ready-source")]
         self.assertEqual(run("--build-only", "--path", "4")[0], [own])  # another path needs none
+        self.assertEqual(run("--build-only", "--perf")[0], [own])  # nor does a measurement
         self.assertEqual(run("--build-only")[0], [*both, own])
         self.assertEqual((target / "v3-later-quick/commit").read_text().strip(), commit)
         built, seen = run(*test)
@@ -663,8 +828,52 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
                 (self.root / "elastos").write_text(f"#!/bin/sh\necho elastos {version}\n")
                 done, rows, _ = self.table({"path-10-updates.py": text}, "--path", "10",
                                            extra={"V3_TREE": str(HERE.parent), "V3_COMMIT": "", "V3_LATER": ""})
-                self.assertEqual(rows["UPG-1"]["state"], "NO RESULT", done.stderr)
+                self.assertEqual((rows["UPG-1"]["state"], rows["E2E-5"]["state"]), ("NO RESULT", "NO RESULT"), done.stderr)
                 self.assertIn(why, self.private.read_text())
+                self.assertIn("there was no update to look at", self.private.read_text())
+
+    def test_the_update_as_the_person_sees_it_has_a_row_of_its_own(self):
+        """Path 10 judges the looks of its browser part: each at a desk and with a phone, whatever becomes of UPG-1."""
+        text, _, _ = (SOURCE / "path-10-updates.py").read_text().partition('\nwith Case("UPG-1", "E2E-5")')
+        text = text.replace('HOP = script("update-hop-compare")', "")  # the update itself does not run here
+        both = {"desk": True, "phone": True}
+        looks = {"offer": both, "done": both, "photo": both, "screens": both}
+
+        def row(looks, program="V3_BIN", update="proven('it did')"):
+            text_now = text + f"""
+with Case("UPG-1", "E2E-5") as case:
+    made = {{"new": Path(os.environ["V3_BIN"]) / "elastos"}}
+    (RESULTS / "home-system").mkdir(parents=True)
+    (RESULTS / "result.json").write_text(json.dumps({{"build": {{"new": {{"sha256": sha(made["new"]) if {program!r} == "V3_BIN" else "0"}}}}}}))
+    (RESULTS / "home-system/seen-photo-phone.png").write_bytes(b"a picture")
+    if {looks!r} is not None:
+        (RESULTS / "home-system/looks.json").write_text(json.dumps({looks!r}))
+    with case.check("UPG-1") as proven:
+        used(case, made)
+        {update}
+    with case.check("E2E-5") as proven:
+        seen(case, made).end(proven, "all of it")
+"""
+            done, rows, result = self.table({"path-10-updates.py": text_now}, "--path", "10")
+            return rows["UPG-1"]["state"], rows["E2E-5"], done.stdout
+        update, told, _ = row(looks)
+        self.assertEqual((update, told["state"], set(told["steps"].values())), ("PASS", "PASS", {"PASS"}), self.private.read_text())
+        self.assertEqual((self.private.parent / "screens-10/seen-photo-phone.png").read_bytes(), b"a picture")
+        # A fault elsewhere in the update does not hide what the person saw, nor the other way round.
+        update, told, _ = row(looks, update="assert False, 'a crash lost something'")
+        self.assertEqual((update, told["state"]), ("FAIL", "PASS"))
+        update, told, shown = row(dict(looks, photo={"desk": True, "phone": "the photo has another size"}))
+        self.assertEqual((update, told["state"], list(told["steps"].values())), ("PASS", "FAIL", ["PASS", "PASS", "FAIL", "PASS"]))
+        self.assertNotIn("another size", shown)
+        self.assertIn("another size", self.private.read_text())
+        self.assertEqual(row(dict(looks, screens={"desk": True}))[1]["state"], "NO RESULT")
+        self.assertEqual(row({name: both for name in ("offer", "done")})[1]["state"], "NO RESULT")
+        self.assertEqual(row(None)[1]["state"], "NO RESULT")
+        self.assertEqual(row(looks, program="another")[1]["state"], "NO RESULT")
+        # What was outside Home for the one was so for the other: a later run may then set both aside.
+        for found in (None, {"offer": both}, dict(looks, photo={"desk": True, "phone": "another program's page"})):
+            update, told, _ = row(found, update="raise Outside('port', 'another program had it')")
+            self.assertEqual((update, told["state"], told.get("outside")), ("NO RESULT", "NO RESULT", ["port"]), found)
 
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")
@@ -739,7 +948,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-aarch64", arm, {}), ("Linux-x86_64", intel, {}))
         self.assertEqual([rows[check] for check in checks],
                          ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
-        self.assertIn("0 of 31 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", done.stdout)
+        self.assertIn("0 of 32 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", done.stdout)
         self.assertRegex(done.stdout, r"(?m)^KIT-2 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run$")
         self.assertRegex(done.stdout, r"(?m)^CC-1 .*Mac ARM64: not run; Linux ARM64: not run$")
         self.assertRegex(done.stdout, r"(?m)^CC-2 +NOT CONNECTED +not run +not run +not run$")
@@ -917,9 +1126,16 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         told, shown = row(*every[:1], missing, *every[2:])
         self.assertEqual(told["state"], "NOT CONNECTED")
         self.assertEqual(list(told["steps"].values()).count("PASS"), len(steps) - 1)
-        self.assertIn(f"NOT CONNECTED  {steps[1]}: {run.JOURNEYS['E2E-3'][steps[1]]}", shown)
+        self.assertIn(f"NOT CONNECTED  {steps[1]}", shown)
         self.assertNotIn("a secret detail", shown)
         self.assertIn("a secret detail", self.private.read_text())
+        # Every step that the program is known not to offer has its words in the table.
+        known = [at for at, step in enumerate(steps) if run.JOURNEYS["E2E-3"][step]]
+        self.assertTrue(known)
+        for at in known:
+            shown = row(*every[:at], missing, *every[at + 1:])[1]
+            self.assertIn(f"NOT CONNECTED  {steps[at]}: {run.JOURNEYS['E2E-3'][steps[at]]}", shown)
+            self.assertNotIn("a secret detail", shown)
         # One that breaks ends the journey, and what comes after it was not tried.
         told, _ = row(*every[:2], 'assert False, "wrong"', *every[3:])
         self.assertEqual((told["state"], list(told["steps"].values())[2:4]), ("FAIL", ["FAIL", "NO RESULT"]))
@@ -959,15 +1175,76 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         kinds = subprocess.run([sys.executable, "-c", "import v3home; print(*v3home.Outside.KINDS)"], capture_output=True,
                                text=True, cwd=self.run_py.parent).stdout.split()
         self.assertEqual(sorted(run.OUTSIDE), sorted(kinds))
-        for kind in run.OUTSIDE:
+        for kind, words in run.OUTSIDE.items():
             told = row(f'raise v3home.Outside("{kind}", "not here")')
             self.assertEqual((told["state"], told["outside"]), ("NO RESULT", [kind]))
+            # The table says it in plain words, and never what the test itself wrote.
+            self.assertEqual(told["reason"], f"the test could not find out: {words}")
         for ending in ('raise NoResult("[port] taken")', 'raise TimeoutError("[tool] none")', 'assert False, "[service] down"',
                        'raise v3home.Outside("slow", "busy")', 'proven("fine")'):
             with self.subTest(ending):
-                self.assertNotIn("outside", row(ending))
+                told = row(ending)
+                self.assertNotIn("outside", told)
+                if told["state"] == "NO RESULT":  # nobody is told that the machine was at fault, or that it was busy
+                    self.assertEqual(told["reason"], run.NEUTRAL["NO RESULT"])
+                    self.assertIn("names no reason outside Home", told["reason"])
+                    self.assertNotIn("busy", told["reason"])
         # The test goes wrong afterwards as well: then nobody knows what happened to Home.
         self.assertNotIn("outside", row('raise v3home.Outside("tool", "not here")', "import os\nos._exit(3)\n"))
+
+    def test_the_table_says_which_check_has_no_test_yet(self):
+        """SEC-CON-2 on a commit whose path 1 asks for CORE-2 only: nobody shall take that for a machine's fault."""
+        text = RAN.replace("CC-4", "CORE-2")
+        rows = self.table({"path-01-a.py": text + 'proven("fine")\n'}, "--path", "1")[1]
+        self.assertEqual((rows["CORE-2"]["state"], rows["SEC-CON-2"]["state"]), ("PASS", "NO RESULT"))
+        self.assertEqual(rows["SEC-CON-2"]["reason"], "no test of this commit says anything about this check yet")
+        self.assertNotIn("outside", rows["SEC-CON-2"])
+        rows = self.table({"path-01-a.py": text + "import os\n  os._exit(3)\n"}, "--path", "1")[1]
+        self.assertNotIn("no test", rows["SEC-CON-2"]["reason"])
+
+    def test_a_journey_says_why_a_step_could_not_be_tried(self):
+        told = self.table({"path-22-a.py": "import v3home\n" + RAN.replace("CC-4", "E2E-2")
+                           + 'raise v3home.Outside("service", "down at 10.0.0.1")\n'}, "--path", "22")[1]["E2E-2"]
+        self.assertEqual((told["state"], told["outside"]), ("NO RESULT", ["service"]))
+        self.assertTrue(told["reason"].endswith("not all could be tried: a public service could not be reached"), told["reason"])
+
+    def test_a_machine_without_kvm_or_without_the_builder_says_so(self):
+        """CORE-1's last question, and the pinned builder of KIT-1 and CC-2: the reasons of GitHub's ARM machines."""
+        home, bare = self.helper("v3home"), self.root / "no-programs"
+        code = ast.parse((SOURCE / "path-02-app-install.py").read_text())
+        raised = [ast.unparse(node.exc) for node in ast.walk(code) if isinstance(node, ast.Raise) and "KVM" in ast.unparse(node)]
+        self.assertEqual([words.split(",")[0] for words in raised], ["Outside('kvm'", "Outside('tool'"])
+        bare.mkdir()
+        sealed = self.helper("sealed_builder")
+        with mock.patch.dict(os.environ, {"PATH": str(bare)}), self.assertRaisesRegex(Exception, r"^\[builder\] this machine needs"):
+            sealed.ask({"builder_image": "example/none"}, self.root)
+        self.assertIn("builder", home.Outside.KINDS)
+
+    def test_path_10_hands_on_every_program_that_the_harness_would_build(self):
+        """A machine that only tries programs has no crates, and `cargo build --offline` ends there. So the package step is
+        given bundle-cid as well, and the harness then starts no Cargo."""
+        text = (SOURCE / "path-10-updates.py").read_text().replace('HOP = script("update-hop-compare")', "")
+        text, _, _ = text.partition('\nwith Case("UPG-1", "E2E-5")')
+        text += """
+support = lambda case, env: WORK / "support"
+outside = lambda *_: None
+asked = []
+def answer(command, **_):
+    asked.append(command)
+    return subprocess.CompletedProcess(command, 0 if "build-ci-hop" in command else 1, "{}", "the end of this test")
+subprocess.run = answer
+with Case("UPG-1", "E2E-5") as case:
+    with case.check("UPG-1") as proven:
+        try:
+            journey(case, "3.0.0", dict.fromkeys(("new", "next", "never-ready"), WORK / "program"), {})
+        except NoResult:
+            step, = [words for words in asked if "generate-ci-hop" in words]
+            given = step[step.index("--bundle-cid") + 1]
+            assert given == str(Path(os.environ["V3_BIN"]) / "bundle-cid"), given
+            raise NoResult("bundle-cid was handed on")
+"""
+        self.table({"path-10-updates.py": text}, "--path", "10", extra={"V3_COMMIT": "a" * 40})
+        self.assertIn("bundle-cid was handed on", self.private.read_text())
 
     def test_each_path_is_in_one_part(self):
         run = self.runner()
@@ -1206,6 +1483,73 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
                 "another kind of Mac": ("Darwin-x86_64", one, {})}.items():
             with self.subTest(name):
                 self.assertIn("refused", self.combine(("Darwin-arm64", one, {}), result)[0].stderr)
+
+    def test_path_5_compares_what_wallet_shows_with_what_the_chain_gets(self):
+        """A stand-in for Home shows a payment, drawn by Wallet's own page, and sends that one or another one."""
+        helpers = (SOURCE / "path-05-paid-content.py").read_text().split("\nwith Case(")[0]
+        for name, change, state in (
+                ("the one that was shown", "", "PASS"), ("another amount", "signed[4] = 1", "FAIL"),
+                ("another address", "signed[3] += 1", "FAIL"), ("a higher price", "signed[1] *= 2", "FAIL"),
+                ("more units", "signed[2] += 1", "FAIL"), ("another number", "signed[0] += 1", "FAIL"),
+                ("an instruction", "signed[5] = 1", "FAIL"), ("twice", "times = 2", "FAIL"),
+                ("before the person confirmed", "early = True", "FAIL"),
+                ("another account shown", "account['address'] = '0x' + '7' * 40", "FAIL"),
+                ("another amount shown", "shown['value'] = '0x1'", "FAIL")):
+            with self.subTest(name):
+                found, private, _, _ = self.one(helpers + RAN + f"""home, chain, early, times = c.homes[0], PaymentChain(), False, 1
+  shutil.copytree({str(HERE.parent / 'capsules/wallet/browser')!r}, home.data / "capsules/wallet/browser")
+  account = dict(account_id="a", chain_namespace="eip155:8453", address="0x" + "6" * 40)
+  signed = [7, 1_234_567_890, 21_000, int("5e" * 20, 16), 12345678901234567, 0, 37, 1 << 255, 1 << 255]
+  shown = dict(zip(("nonce", "gas_price", "gas_limit", "to", "value"), map(hex, signed)), chain_id=8453, data="0x")
+  def raw(numbers):
+      parts = [number.to_bytes((number.bit_length() + 7) // 8, "big") for number in numbers]
+      body = b"".join(part if len(part) == 1 and part[0] < 128 else bytes([128 + len(part)]) + part for part in parts)
+      return bytes([247 + 1, len(body)]) + body
+  def app(path, body, token):
+      send = lambda: [chain.answer(dict(id=1, method="eth_sendRawTransaction", params=["0x" + raw(signed).hex()]))["result"]
+                      for _ in range(times)][0]
+      if path.endswith("/review"):
+          if early: send()
+          told = dict(address=account["address"], review=dict(kind="payment", transaction=shown), review_hash="0x" + "ab" * 32)
+          if account["address"][2] == "7": told["address"] = "0x" + "6" * 40
+      else:
+          told = dict(accounts=[account]) if path.endswith("/managed") else dict(completion_status="complete", transaction_hash=send())
+      return type("Reply", (), dict(status=200, json=told))()
+  home.app, home.step_up = app, lambda *_: "yes"
+  {change}
+  pay(home, chain, "page")
+  proven("the chain got what Wallet showed")
+""")
+                self.assertEqual(found, state, private)
+
+    def test_path_8_does_not_pass_without_the_ai_engine(self):
+        """The end of the SEC-NSU test, with nothing in place of its journeys. Without the engine or its model nobody saw the
+        lock end an answer. What went wrong elsewhere is still said first."""
+        text = (SOURCE / "path-08-lock-and-keys.py").read_text()
+        helpers, end = text.split("\nwith Case(")[0], text.split("        try:  # what was seen on disk counts")[1]
+        end = "\n".join(line[6:] for line in f"        try:  # {end}".splitlines())
+        tools = {"V3_ENGINE_ARCHIVE": self.root / "engine", "V3_ENGINE_MODEL": self.root / "model"}
+        for file in tools.values():
+            file.write_text("it")
+        journeys = ("nothing_readable", "journey", "updated", "terminal", "answering", "unfinished", "nobody_and_agents", "setup_key")
+
+        def ends(missing=None, bad=()):
+            given = {name: str(self.root / "gone" if name == missing else file) for name, file in tools.items()}
+            _, rows, _ = self.table({"path-04-a.py": helpers + RAN + f"""case, home, good, bad, unsure = c, c.homes[0], ["it locks"], {list(bad)}, []
+  Case.home = lambda *_: type("Home", (), dict(install=lambda self, *_: self, start=lambda *_: None, folder=None))()
+  disk, temporary, after_the_others, library_home = None, None, case.home, lambda home: home
+  Disk = lambda *_: type("Disk", (), dict(older=lambda *_: None))()
+  expect = lambda name, truth, *_: (good if truth else bad).append(name)
+  on_the_page = lambda _: (True, "")
+  {' = '.join(journeys)} = lambda *_: good.append("a journey")
+{end}
+"""}, "--path", "4", extra=given)
+            return rows["CC-4"]["state"], rows["CC-4"].get("outside")
+        self.assertEqual(ends(), ("PASS", None), self.private.read_text())
+        for name in tools:
+            with self.subTest(name):
+                self.assertEqual(ends(name), ("NO RESULT", ["tool"]), self.private.read_text())
+                self.assertEqual(ends(name, ["a note is readable"]), ("FAIL", None), self.private.read_text())
 
     def test_path_2_needs_the_owners_no_and_the_app_itself(self):
         """The helpers of the CORE-1 test, with a stand-in for the command and for Home."""
@@ -1671,6 +2015,21 @@ with Case(""" + checks
   assert v3home.port_is_free(one.port) and host not in v3home.table_of_processes()""")
         self.assertEqual(state, "PASS", private)
 
+    def test_a_home_that_does_not_end_in_order_takes_the_pass_back(self):
+        for start in ("gateway", "home"):
+            for name, state, words in (("stubborn", "NO RESULT", "did not stop within"), ("leaves", "NO RESULT", "/bin/sleep 61"),
+                                       ("crashes", "FAIL", "panicked at src/main.rs:1:1: it went wrong")):
+                with self.subTest(name, start=start):
+                    prepared = f"(one.folder / '{name}').touch(); v3home.STOP_LIMIT = 3; one.start()"
+                    # While the check still runs, at the end of the file, and when a reason outside Home is given too.
+                    for code in (f"{prepared}; mine = {{pid for pid, _ in one.children()}}; one.stop()\n  assert one.until("
+                                 "lambda: not mine & set(v3home.table_of_processes()), 20), 'a program was not ended'",
+                                 prepared, f"{prepared}\n  raise v3home.Outside('tool', 'not here')"):
+                        found, _, private, _ = self.start(code, start)
+                        self.assertEqual(found, state, private)
+                        self.assertIn(words, private)
+                        self.assertNotIn("[tool]", private)
+
     def test_a_worker_that_starts_during_the_last_look_is_seen(self):
         """The list of processes is as old as its beginning. Here the app's worker starts after it was made and before
         Home answers, so only a look that begins after the answer sees it. A look that breaks is no answer."""
@@ -1856,16 +2215,16 @@ with Case(""" + checks
                                    *map(str, paths)], capture_output=True, text=True)
         done = every()
         self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS +PASS", done.stderr)
-        self.assertIn("1 of 31 checks are closed", done.stdout)
+        self.assertIn("1 of 32 checks are closed", done.stdout)
         # The same, on main and with its own test, but without the third machine.
         done = every(systems=2)
         self.assertRegex(done.stdout, r"CC-4 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run", done.stderr)
-        self.assertIn("0 of 31 checks are closed. 0 pass", done.stdout)
+        self.assertIn("0 of 32 checks are closed. 0 pass", done.stdout)
         # A test that is not the one in the commit, and a main that nobody can find, close nothing.
         for changed in (every(test_sha256="a" * 64), every(test_file="scripts/v3-acceptance/path-04-other.py"),
                         every(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on all 3 +PASS +PASS +PASS", changed.stderr)
-            self.assertIn("0 of 31 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
+            self.assertIn("0 of 32 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
         # Neither does a helper file: one that is imported, also by another helper, or one that is started. The runner notes
         # them while the test runs, and the result names them.
         for name, text in (("named_words.py", 'from deeper_words import WORDS\n'), ("deeper_words.py", 'WORDS = "fine"\n')):
@@ -2064,8 +2423,57 @@ with Case(""" + checks
         with self.assertRaises(SystemExit):
             run.clear(self.root / "precious", self.root)
         self.assertTrue((self.root / "precious").is_dir() and (base / "p1-x/deep").is_dir())
+        engine = base / "p1-x/home/libexec/engine"
+        engine.mkdir(parents=True)
+        (engine / "program").write_text("installed")
+        for folder in (engine, engine.parent):
+            folder.chmod(0o500)  # as Home leaves the folders of its AI engine
         run.clear(base / "p1-x", base)
         self.assertFalse((base / "p1-x").exists())
+        # A folder that went meanwhile, or belongs to another user, does not end the run and its results.
+        (base / "p3-x/deep").mkdir(parents=True)
+        with mock.patch.object(run.os, "chmod", side_effect=PermissionError):
+            run.clear(base / "p3-x", base)
+        self.assertFalse((base / "p3-x").exists())
+
+    def test_a_machine_without_root_is_a_reason_outside_home(self):
+        """Path 3 looks into an app's worker as root, and path 10 gives a right away with it."""
+        spec = importlib.util.spec_from_file_location("v3home_root", SOURCE / "v3home.py")
+        v3home = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v3home)
+        code = ast.parse((SOURCE / "path-03-app-launch.py").read_text())
+        # Path 3 looks at a worker with this function only. By name it takes nothing else that looks into one: `Starts`
+        # sees the command of a new process, on a Mac only, and `refusals` reads there what it saw.
+        self.assertEqual({node.slice.value for node in ast.walk(code) if isinstance(node, ast.Subscript)
+                          and isinstance(node.value, ast.Name) and node.value.id == "facts"
+                          and isinstance(node.slice, ast.Constant)}, {"NotSeen", "Starts", "report"})
+        code.body = [node for node in code.body if isinstance(node, ast.FunctionDef) and node.name == "look"]
+        hidden = type("NotSeen", (Exception,), {})
+        facts = {"NotSeen": hidden, "look": lambda pid: f"seen {pid}", "refusals": mock.Mock(side_effect=hidden("busy"))}
+        updates = ast.parse((SOURCE / "path-10-updates.py").read_text())
+        code.body += [node for node in updates.body if isinstance(node, ast.FunctionDef) and node.name == "without_machines"]
+        space = dict(vars(v3home), facts=facts)
+        exec(compile(code, "paths 3 and 10", "exec"), space)  # noqa: S102 - this repository's own files
+        for system, user, sudo, answer, lacks in (("linux", 501, None, 0, True), ("linux", 501, "/sudo", 1, True),
+                                                  ("linux", 501, "/sudo", 0, False), ("linux", 0, None, 1, False),
+                                                  ("darwin", 501, None, 1, False)):
+            with self.subTest(system=system, user=user, sudo=sudo, answer=answer), \
+                    mock.patch.object(v3home.sys, "platform", system), \
+                    mock.patch.object(v3home.os, "getuid", return_value=user), \
+                    mock.patch.object(v3home.shutil, "which", return_value=sudo), \
+                    mock.patch.object(v3home.os, "access", return_value=True), \
+                    mock.patch.object(v3home.subprocess, "run", return_value=mock.Mock(returncode=answer),
+                                      side_effect=None if sudo else FileNotFoundError("sudo")):
+                self.assertIs(v3home.no_root(), lacks)
+                if lacks:
+                    with self.assertRaisesRegex(v3home.Outside, r"^\[tool\] only root"):
+                        space["look"]("look", 7)
+                    with self.assertRaisesRegex(v3home.Outside, r"^\[tool\] this user may start"):
+                        space["without_machines"]()
+                else:
+                    self.assertEqual(space["look"]("look", 7), "seen 7")
+                    with self.assertRaisesRegex(v3home.NoResult, "^not seen: busy"):
+                        space["look"]("refusals", 7)
 
     def test_paths_that_were_not_run_say_so(self):
         _, rows, _ = self.table({"path-04-a.py": RAN + 'proven("ok")\n'}, "--path", "4")

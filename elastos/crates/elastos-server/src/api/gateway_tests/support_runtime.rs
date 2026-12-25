@@ -884,6 +884,9 @@ struct FakePeerBus {
     drop_remote_message_substrings: Vec<String>,
     local_only_message_substrings: Vec<String>,
     ticket_by_peer: HashMap<String, String>,
+    /// A Home is in a topic only after it joined it itself, as on a real line.
+    /// Otherwise `gossip_join_peers` brings the named Homes in.
+    only_own_joins: bool,
 }
 
 #[derive(Clone)]
@@ -1451,6 +1454,20 @@ async fn fake_runtime_provider(
             }))
             .into_response()
         }
+        ("peer", "gossip_leave") => {
+            let topic = body["topic"].as_str().unwrap_or("");
+            let mut bus = state.bus.lock().await;
+            let was_member = bus
+                .topic_members
+                .get_mut(topic)
+                .is_some_and(|members| members.remove(&state.peer_id));
+            AxumJson(if was_member {
+                json!({"status": "ok", "data": {"topic": topic}})
+            } else {
+                json!({"status": "error", "code": "not_joined", "message": "not joined"})
+            })
+            .into_response()
+        }
         ("peer", "connect") | ("peer", "remember_peer") => {
             let ticket = body
                 .get("ticket")
@@ -1481,6 +1498,11 @@ async fn fake_runtime_provider(
                 .cloned()
                 .unwrap_or_default();
             let mut bus = state.bus.lock().await;
+            let peers = if bus.only_own_joins {
+                Vec::new()
+            } else {
+                peers
+            };
             let members = bus.topic_members.entry(topic.to_string()).or_default();
             for peer in peers {
                 if let Some(peer) = peer.as_str().map(str::trim).filter(|peer| !peer.is_empty()) {
@@ -1520,7 +1542,11 @@ async fn fake_runtime_provider(
                 .unwrap_or("");
             let mut bus = state.bus.lock().await;
             let peers = bus.topic_members.get(topic).cloned().unwrap_or_default();
-            let remote_peer_count = peers.iter().filter(|peer| *peer != &state.peer_id).count();
+            let to = body.get("to").and_then(|value| value.as_str());
+            let remote_peer_count = peers
+                .iter()
+                .filter(|peer| *peer != &state.peer_id && to.is_none_or(|to| to == *peer))
+                .count();
             let message = body
                 .get("message")
                 .and_then(|value| value.as_str())
@@ -1540,10 +1566,13 @@ async fn fake_runtime_provider(
                 )
                     .into_response();
             }
-            let local_only = bus
-                .local_only_message_substrings
-                .iter()
-                .any(|needle| message.contains(needle));
+            // The bus keeps one list for everybody, so a message for a Home that
+            // is not there yet stays out of it: that Home never gets it.
+            let local_only = (to.is_some() && remote_peer_count == 0)
+                || bus
+                    .local_only_message_substrings
+                    .iter()
+                    .any(|needle| message.contains(needle));
             let drop_index = (remote_peer_count > 0)
                 .then(|| {
                     bus.drop_remote_message_substrings

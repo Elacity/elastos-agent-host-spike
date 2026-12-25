@@ -123,6 +123,8 @@ CAPSULE_RECORD_DOMAIN = "elastos.capsule.record.v1"
 CAPSULE_RECORD_V2_DOMAIN = "elastos.capsule.record.v2"
 CAPSULE_RECORD_V1_SCHEMA = "elastos.capsule.record/v1"
 CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v2"
+AGENT_APP_DOMAIN = "elastos.capsule.agent.v1"
+AGENT_APP_SCHEMA = "elastos.capsule.agent/v1"
 # A release is one UnixFS chunk; Runtime refuses larger release metadata.
 MAX_RELEASE_METADATA = 256 * 1024
 
@@ -876,6 +878,26 @@ def capsule_record_payloads(manifest, publisher_did, release_version):
     return tuple(records[key] for key in sorted(records))
 
 
+def agent_app_payloads(manifest, records, publisher_did):
+    """What the publisher says about each component marked `agent_app`: an agent
+    may run as exactly this folder. The builders have no key, so the package
+    itself carries no signature. The mark stands in the reviewed components.json."""
+    marked = {name for name, component in manifest["external"].items() if "agent_app" in component}
+    for name in marked:
+        component = manifest["external"][name]
+        require(component["agent_app"] is True and "capsule_metadata" not in component, "agent app mark refused: " + name)
+    payloads = []
+    for record in records:
+        if record["name"] not in marked:
+            continue
+        # A row that kept its archive's CID names no folder that a Home could compare.
+        require(record["bundle_cid"] != record["cid"], "agent app has no folder CID: " + record["name"])
+        payloads.append({"schema": AGENT_APP_SCHEMA, "name": record["name"], "bundle_cid": record["bundle_cid"],
+                         "signer_did": publisher_did})
+    require({payload["name"] for payload in payloads} == marked, "agent app is not released")
+    return tuple(payloads)
+
+
 def approved_release(path, input_root=None, expected_hash=None):
     path = Path(path)
     require(path.is_absolute() and path == path.resolve(), "approval requires a canonical absolute path")
@@ -1190,6 +1212,7 @@ class Prepared:
     updated_at: int
     prev_head_cid: object
     capsule_records: tuple
+    agent_apps: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -1456,6 +1479,7 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
         refs(platform)
     # Component/capsule records must also be bound by a snapshotted JSON manifest.
     capsule_records = {}
+    agent_apps = {}
     visited = set()
     while True:
         reachable = [(name, data) for name, data in snapshot if name.endswith(".json")
@@ -1471,13 +1495,15 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
                 if isinstance(value, dict):
                     if value.get("strategy") == "browser-vm-image":
                         image = value.get("vm_image")
-                        require(type(image) is dict and set(image) == {"path", "size", "sha256", "cid", "kernel", "initrd"},
+                        # Not "cid": a released Runtime that imports or serves a release looks for a
+                        # release file behind every "cid", and this one is inside the archive.
+                        require(type(image) is dict and set(image) == {"path", "size", "sha256", "image_cid", "kernel", "initrd"},
                                 "signed VM image entry required")
                         require(image["path"] == "rootfs.ext4" and type(image["size"]) is int
                                 and 0 < image["size"] <= MAX_SIGNED_BROWSER_VM_FILE_BYTES,
                                 "signed VM image path or size refused")
                         require(type(image["sha256"]) is str and HASH.fullmatch(image["sha256"])
-                                and image["cid"] == cid_from_hash(image["sha256"]),
+                                and image["image_cid"] == cid_from_hash(image["sha256"]),
                                 "signed VM image raw CID differs from SHA-256")
                         for role, path in (("kernel", "vmlinux"), ("initrd", "initrd")):
                             file = image[role]
@@ -1507,10 +1533,13 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
                     for child in value:
                         component_refs(child)
             component_refs(component)
-            for payload in capsule_record_payloads(component, policy["publisher_did"], release["version"]):
+            payloads = capsule_record_payloads(component, policy["publisher_did"], release["version"])
+            for payload in payloads:
                 key = (payload["name"], payload["release_path"])
                 require(capsule_records.setdefault(key, payload) == payload,
                         f"platform components disagree on capsule record: {key[0]} ({key[1]})")
+            for payload in agent_app_payloads(component, payloads, policy["publisher_did"]):
+                agent_apps[payload["name"], payload["bundle_cid"]] = payload
             for field, name, subject in PINNED_RELEASE_FILES:
                 pin = component.get(field)
                 if pin is None:
@@ -1537,11 +1566,12 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
     snapshot.append(("install.sh", install_path))
     capsule_records = tuple(capsule_records[key] for key in sorted(capsule_records))
     return Prepared(policy["publisher_did"], tuple(snapshot), json_bytes(release), head["updated_at"], head["prev_head_cid"],
-                    capsule_records)
+                    capsule_records, tuple(agent_apps[key] for key in sorted(agent_apps)))
 
 
 def signature_digest(domain, payload):
-    require(domain in ("elastos.release.v1", "elastos.release.head.v1", MODEL_CATALOG_DOMAIN, CAPSULE_RECORD_DOMAIN, CAPSULE_RECORD_V2_DOMAIN),
+    require(domain in ("elastos.release.v1", "elastos.release.head.v1", MODEL_CATALOG_DOMAIN, CAPSULE_RECORD_DOMAIN, CAPSULE_RECORD_V2_DOMAIN,
+                       AGENT_APP_DOMAIN),
             "signing domain refused")
     return hashlib.sha256(domain.encode() + b"\0" + payload).digest()
 
@@ -1572,24 +1602,26 @@ def v1_capsule_record_payload(v2):
             "schema": CAPSULE_RECORD_V1_SCHEMA}
 
 
-def signed_release_bytes(release, capsule_records, publisher_did, sign):
-    """One signed release covers the paired, domain-separated record lists."""
+def signed_release_bytes(release, capsule_records, publisher_did, sign, agent_apps=()):
+    """One signed release covers the paired, domain-separated record lists. A
+    release with no agent app has no list of them."""
     records = [parse_json(envelope_bytes(CAPSULE_RECORD_DOMAIN, v1_capsule_record_payload(payload), publisher_did, sign))
                for payload in capsule_records]
     records_v2 = [parse_json(envelope_bytes(CAPSULE_RECORD_V2_DOMAIN, payload, publisher_did, sign))
                   for payload in capsule_records]
-    return envelope_bytes("elastos.release.v1", {**release, "capsule_records": records,
-                                               "capsule_records_v2": records_v2}, publisher_did, sign)
+    apps = [parse_json(envelope_bytes(AGENT_APP_DOMAIN, payload, publisher_did, sign)) for payload in agent_apps]
+    return envelope_bytes("elastos.release.v1", {**release, "capsule_records": records, "capsule_records_v2": records_v2,
+                                               **({"agent_apps": apps} if apps else {})}, publisher_did, sign)
 
 
 def sign_publication(prepared, backend):
     # Placeholder signatures have the signed length, so this bound is exact before any key use.
     placeholder = signed_release_bytes(parse_json(prepared.release), prepared.capsule_records, prepared.publisher_did,
-                                       lambda domain, payload: bytes(64))
+                                       lambda domain, payload: bytes(64), prepared.agent_apps)
     require(len(placeholder) <= MAX_RELEASE_METADATA, "single-chunk release metadata required")
     require(public_did(backend.public_key()) == prepared.publisher_did, "custodian public DID differs")
     release = signed_release_bytes(parse_json(prepared.release), prepared.capsule_records, prepared.publisher_did,
-                                   backend_signer(backend))
+                                   backend_signer(backend), prepared.agent_apps)
     head = {"schema": "elastos.release.head/v1", "channel": parse_json(prepared.release)["channel"],
             "version": parse_json(prepared.release)["version"], "latest_release_cid": unixfs_metadata_cid(release),
             "release_sha256": sha256(release), "updated_at": prepared.updated_at,
@@ -1852,6 +1884,8 @@ def main():
                   f"Approved builder: {approval['workflow']['commit']} {approval['workflow']['ref']} tree {approval['workflow']['tree']}\n"
                   f"Approved delivery: {delivery['PUBLISHER_GATEWAY']} node {delivery['PUBLISHER_NODE_ID']} IPNS {delivery['IPNS_NAME']}\n"
                   f"Independent approval SHA-256: {digest}", file=sys.stderr)
+            for app in prepared.agent_apps:
+                print(f"Agent app: {app['name']} {app['bundle_cid']}", file=sys.stderr)
             require(confirmed(prepared.publisher_did, "approved release", sys.stdin, sys.stderr), "signing cancelled")
         # Recheck canonical source authority after confirmation, before backend use.
         verify_source(policy, github_json)

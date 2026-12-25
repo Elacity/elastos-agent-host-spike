@@ -13,6 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 pub(super) const NAME: &str = "browser-vm-image";
 pub(super) const INSTALL_PATH: &str = "browser-vm/image-set";
@@ -62,7 +63,8 @@ pub(super) struct VmImageEntry {
     path: String,
     size: u64,
     sha256: String,
-    cid: String,
+    // Not "cid": released Runtimes look for a release file behind every "cid".
+    image_cid: String,
     kernel: VmImageFile,
     initrd: VmImageFile,
 }
@@ -94,7 +96,7 @@ pub(super) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImage
     );
     let Some(entry) = entry else { return Ok(None) };
     let entry: VmImageEntry = serde_json::from_value(entry.clone())?;
-    let cid = cid::Cid::try_from(entry.cid.as_str())?;
+    let cid = cid::Cid::try_from(entry.image_cid.as_str())?;
     ensure!(
         entry.path == "rootfs.ext4"
             && entry.size > 0
@@ -107,7 +109,7 @@ pub(super) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImage
             && cid.codec() == 0x55
             && cid.hash().code() == 0x12
             && cid.hash().digest() == hex::decode(&entry.sha256)?.as_slice()
-            && cid.to_string() == entry.cid
+            && cid.to_string() == entry.image_cid
             && valid_image_file(&entry.kernel, "vmlinux")
             && valid_image_file(&entry.initrd, "initrd"),
         "Browser signed VM image entry is invalid"
@@ -170,15 +172,20 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
 }
 
 // Like AuthState's verified-file cache, use inode plus nanosecond change time:
-// a same-size rewrite with restored mtime still requires verification.
+// a same-size rewrite with restored mtime still requires verification. The
+// bytes are read only after that time has settled, so a later write shows in it.
 use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
+
+/// The link and the target of each file of a set.
+type Identities = Vec<(FileIdentity, FileIdentity)>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct VerifiedSetKey {
     paths: [PathBuf; 4],
     platform: String,
     release: String,
-    identities: Vec<(FileIdentity, FileIdentity)>,
+    identities: Identities,
+    dated_ahead: Vec<bool>,
 }
 
 struct VerifiedSet {
@@ -192,6 +199,12 @@ struct ImageVerification {
     result: OnceLock<Result<[String; 3], (bool, String)>>,
     changed: Mutex<()>,
     ready: Condvar,
+}
+
+impl VerifiedSetKey {
+    fn unchanged(&self, clock: fn() -> SystemTime) -> anyhow::Result<bool> {
+        unchanged(&self.paths, (&self.identities, &self.dated_ahead), clock)
+    }
 }
 
 impl ImageVerification {
@@ -318,9 +331,9 @@ fn verified_launch_image_in(
             Some((e.key.clone(), hashes.clone()))
         })
         .collect::<Vec<_>>();
-    let mut current = keys.into_iter().filter_map(|(key, hashes)| {
-        (image_identities(&key.paths).ok()? == key.identities).then_some(hashes)
-    });
+    let mut current = keys
+        .into_iter()
+        .filter_map(|(key, hashes)| key.unchanged(SystemTime::now).ok()?.then_some(hashes));
     let hashes = current
         .next()
         .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
@@ -329,7 +342,7 @@ fn verified_launch_image_in(
     Ok((identity, [kernel, initrd]))
 }
 
-fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, FileIdentity)>> {
+fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Identities> {
     paths
         .iter()
         .map(|path| {
@@ -346,6 +359,62 @@ fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, F
         .collect()
 }
 
+/// The longest `settles_in` of a file written just now.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Each link and each target of a set: is it dated ahead of `now`?
+fn dated_ahead(identities: &[(FileIdentity, FileIdentity)], now: SystemTime) -> Vec<bool> {
+    identities
+        .iter()
+        .flat_map(|(link, target)| [link, target])
+        .map(|file| file.settles_in(now) > SETTLE_LIMIT)
+        .collect()
+}
+
+/// Whether a set is still the one that was read. When the clock has come to the
+/// date of a file since then, the set is read anew.
+fn unchanged(
+    paths: &[PathBuf; 4],
+    (identities, were_ahead): (&[(FileIdentity, FileIdentity)], &[bool]),
+    clock: fn() -> SystemTime,
+) -> anyhow::Result<bool> {
+    let same = image_identities(paths)? == identities;
+    let ahead = dated_ahead(identities, clock());
+    let reached = were_ahead.iter().zip(ahead).any(|(was, is)| *was && !is);
+    Ok(same && !reached)
+}
+
+/// The identities of a set once a later write must change them, and which of
+/// its files are dated ahead of `clock`: waiting does not settle those, so what
+/// is read then serves one admission and no later one.
+fn settled_identities(
+    paths: &[PathBuf; 4],
+    clock: fn() -> SystemTime,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<(Identities, Vec<bool>)> {
+    let started = std::time::Instant::now();
+    loop {
+        check_cancelled(cancelled)?;
+        let now = clock();
+        let identities = image_identities(paths)?;
+        let left = identities
+            .iter()
+            .flat_map(|(link, target)| [link.settles_in(now), target.settles_in(now)])
+            .filter(|left| *left <= SETTLE_LIMIT)
+            .max()
+            .unwrap_or_default();
+        if left.is_zero() {
+            let ahead = dated_ahead(&identities, now);
+            return Ok((identities, ahead));
+        }
+        ensure!(
+            started.elapsed() < SETTLE_LIMIT * 2,
+            "Browser image set is still being written; retry preparation"
+        );
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
 fn verify_cached_payload(
     paths: &[PathBuf; 4],
     platform: &str,
@@ -358,6 +427,7 @@ fn verify_cached_payload(
         paths,
         platform,
         release,
+        SystemTime::now,
         cancelled,
         verify,
     )
@@ -371,7 +441,8 @@ fn verify_cached_payload_in(
     release: &str,
     verify: impl FnOnce() -> anyhow::Result<[String; 3]>,
 ) -> anyhow::Result<[String; 3]> {
-    verify_cached_payload_in_with_cancel(cache, paths, platform, release, None, verify)
+    let clock = SystemTime::now;
+    verify_cached_payload_in_with_cancel(cache, paths, platform, release, clock, None, verify)
 }
 
 fn verify_cached_payload_in_with_cancel(
@@ -379,6 +450,7 @@ fn verify_cached_payload_in_with_cancel(
     paths: &[PathBuf; 4],
     platform: &str,
     release: &str,
+    clock: fn() -> SystemTime,
     cancelled: Option<&AtomicBool>,
     verify: impl FnOnce() -> anyhow::Result<[String; 3]>,
 ) -> anyhow::Result<[String; 3]> {
@@ -386,17 +458,22 @@ fn verify_cached_payload_in_with_cancel(
     let image_set = paths[0]
         .parent()
         .context("Browser image set directory required")?;
+    let (identities, dated_ahead) = settled_identities(paths, clock, cancelled)?;
     let key = VerifiedSetKey {
         paths: paths.clone(),
         platform: platform.to_owned(),
         release: release.to_owned(),
-        identities: image_identities(paths)?,
+        identities,
+        dated_ahead,
     };
     // Only a caller for this exact set waits for its hash. The process cache
     // lock protects memory operations; hashing and filesystem reads run outside it.
     let (verification, owner) = {
         let mut cache = cache.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(entry) = cache.iter().find(|entry| entry.key == key) {
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry.key == key
+                && !(key.dated_ahead.contains(&true) && entry.verification.result.get().is_some())
+        }) {
             (entry.verification.clone(), false)
         } else {
             cache.retain(|entry| {
@@ -417,7 +494,7 @@ fn verify_cached_payload_in_with_cancel(
     if !owner {
         let digests = verification.wait(cancelled)?;
         ensure!(
-            image_identities(paths)? == key.identities,
+            key.unchanged(clock)?,
             "Browser image set changed during verification; retry preparation"
         );
         return Ok(digests);
@@ -433,7 +510,7 @@ fn verify_cached_payload_in_with_cancel(
         // Replacement during verification fails this admission and invalidates
         // any earlier successful entry before another caller can use it.
         ensure!(
-            image_identities(paths)? == key.identities,
+            key.unchanged(clock)?,
             "Browser image set changed during verification; retry preparation"
         );
         Ok(digests)
@@ -1025,7 +1102,7 @@ pub(super) async fn install_via_carrier(
     let platform = platform.to_owned();
     let cancelled = cancellation.0.clone();
     tokio::task::spawn_blocking(move || {
-        install_archive_reader(&data, file, &info, &platform, &cancelled)
+        install_archive_reader(&data, file, &info, &platform, SystemTime::now, &cancelled)
     })
     .await?
     .map_err(|error| BrowserVmImageInvalid::new(error).into())
@@ -1050,6 +1127,7 @@ fn install_archive(
         std::io::Cursor::new(bytes),
         info,
         platform,
+        SystemTime::now,
         &AtomicBool::new(false),
     )
 }
@@ -1059,6 +1137,7 @@ fn install_archive_reader(
     mut reader: impl Read + Seek,
     info: &PlatformInfo,
     platform: &str,
+    clock: fn() -> SystemTime,
     cancelled: &AtomicBool,
 ) -> anyhow::Result<()> {
     let dest = data.join(INSTALL_PATH);
@@ -1138,7 +1217,8 @@ fn install_archive_reader(
         found.len() == FILES.len(),
         "Browser image archive is missing a required image-set file"
     );
-    let identities = image_identities(&FILES.map(|name| bundle.join(name)))?;
+    let staged = FILES.map(|name| bundle.join(name));
+    let (identities, were_ahead) = settled_identities(&staged, clock, Some(cancelled))?;
     let digests = verify_payload_with_cancel(&bundle, platform, Some(cancelled))?;
     let signed = signed_image_for_home(data, info)?;
     verify_signed_image(&bundle, signed.as_ref(), &digests)?;
@@ -1194,7 +1274,7 @@ fn install_archive_reader(
         None,
         || {
             ensure!(
-                image_identities(&paths)? == identities,
+                unchanged(&paths, (&identities, &were_ahead), clock)?,
                 "Browser image set changed during installation; retry preparation"
             );
             Ok(digests)
@@ -1810,7 +1890,7 @@ JSON
             "vm_image".into(),
             json!({"path":"rootfs.ext4", "size":12,
                 "sha256":sha(b"signed-image"),
-                "cid":super::super::catalog_head_cid(b"signed-image").unwrap(),
+                "image_cid":super::super::catalog_head_cid(b"signed-image").unwrap(),
                 "kernel":{"path":"vmlinux","size":6,"sha256":sha(b"kernel")},
                 "initrd":{"path":"initrd","size":6,"sha256":sha(b"initrd")}}),
         );
@@ -1832,7 +1912,7 @@ JSON
         let vm_image = changed.extra.get_mut("vm_image").unwrap();
         vm_image["size"] = json!(b"changed-image".len());
         vm_image["sha256"] = json!(sha(b"changed-image"));
-        vm_image["cid"] = json!(super::super::catalog_head_cid(b"changed-image").unwrap());
+        vm_image["image_cid"] = json!(super::super::catalog_head_cid(b"changed-image").unwrap());
         assert!(verify_installed(temp.path(), &changed, "darwin-arm64").is_err());
         assert!(!receipts_match(temp.path(), &changed));
         install_archive(temp.path(), &replacement, &changed, "darwin-arm64").unwrap();
@@ -1966,7 +2046,7 @@ JSON
             "vm_image".into(),
             json!({"path":"rootfs.ext4", "size":12,
             "sha256":sha(b"signed-image"),
-            "cid":super::super::catalog_head_cid(b"signed-image").unwrap(),
+            "image_cid":super::super::catalog_head_cid(b"signed-image").unwrap(),
             "kernel":{"path":"vmlinux","size":6,"sha256":sha(b"kernel")},
             "initrd":{"path":"initrd","size":6,"sha256":sha(b"initrd")}}),
         );
@@ -1977,12 +2057,12 @@ JSON
             .unwrap()
             .as_object_mut()
             .unwrap()
-            .retain(|key, _| key != "cid");
+            .retain(|key, _| key != "image_cid");
         assert!(
             install_archive(temp.path(), &original, &cidless, "darwin-arm64")
                 .unwrap_err()
                 .to_string()
-                .contains("cid")
+                .contains("image_cid")
         );
         install_archive(temp.path(), &original, &info, "darwin-arm64").unwrap();
         verify_installed(temp.path(), &info, "darwin-arm64").unwrap();
@@ -2109,7 +2189,6 @@ JSON
             for path in &paths {
                 // Even identical bytes rewritten after admission change the
                 // file identity; receipt and sibling mutations also revoke it.
-                wait_for_later_ctime(std::slice::from_ref(path));
                 fs::write(path, fs::read(path).unwrap()).unwrap();
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
@@ -2202,6 +2281,7 @@ JSON
             &mut file,
             &info,
             "darwin-arm64",
+            SystemTime::now,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -2235,9 +2315,15 @@ JSON
             cancelled: &cancelled,
             rewinds: 0,
         };
-        let error =
-            install_archive_reader(temp.path(), reader, &next_info, "darwin-arm64", &cancelled)
-                .unwrap_err();
+        let error = install_archive_reader(
+            temp.path(),
+            reader,
+            &next_info,
+            "darwin-arm64",
+            SystemTime::now,
+            &cancelled,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("cancelled"));
         verify_installed(temp.path(), &info, "darwin-arm64").unwrap();
         assert_eq!(
@@ -2249,7 +2335,15 @@ JSON
         let owner = PreparationCancellation::default();
         let flag = owner.0.clone();
         drop(owner);
-        assert!(install_archive_reader(temp.path(), file, &info, "darwin-arm64", &flag).is_err());
+        assert!(install_archive_reader(
+            temp.path(),
+            file,
+            &info,
+            "darwin-arm64",
+            SystemTime::now,
+            &flag
+        )
+        .is_err());
         verify_installed(temp.path(), &info, "darwin-arm64").unwrap();
     }
 
@@ -2503,6 +2597,48 @@ JSON
             error.downcast_ref::<BrowserVmImageInvalid>().is_some(),
             "a corrupt re-download must reach the engine gate as an invalid image: {error:#}"
         );
+    }
+
+    /// An update holds the installation writer while it downloads. An installed
+    /// image is still admitted; a damaged one waits for the writer, and nothing
+    /// is admitted while an update has files to finish.
+    #[tokio::test]
+    async fn an_installed_image_is_admitted_while_an_update_holds_the_installation() {
+        use crate::install_transaction::{acquire_installed_writer, InstallTransaction};
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        install_signed_browser_vm_image_fixture(data);
+        let ensure = || super::super::ensure_browser_vm_image_for_local_engine(data);
+        let update = acquire_installed_writer(data).unwrap().unwrap();
+        ensure()
+            .await
+            .expect("Browser opens while an update downloads");
+
+        let rootfs = data.join(INSTALL_PATH).join("rootfs.ext4");
+        let image = fs::read(&rootfs).unwrap();
+        fs::write(&rootfs, b"damaged-image").unwrap();
+        let busy = ensure().await.unwrap_err();
+        assert!(
+            format!("{busy:#}").contains("another writer owns the installation lock"),
+            "{busy:#}"
+        );
+        fs::write(&rootfs, image).unwrap();
+        ensure().await.unwrap();
+        drop(update);
+
+        let binary = super::super::installed_release_source(data)
+            .unwrap()
+            .unwrap()
+            .install_path;
+        let journal = InstallTransaction::pending_recovery_path(Path::new(&binary)).unwrap();
+        fs::write(&journal, b"pending").unwrap();
+        let pending = ensure().await.unwrap_err();
+        assert!(
+            format!("{pending:#}").contains("requires recovery"),
+            "{pending:#}"
+        );
+        fs::remove_file(journal).unwrap();
+        ensure().await.unwrap();
     }
 
     /// A fetch-phase failure keeps its raw error so the gateway reports
@@ -3020,11 +3156,136 @@ JSON
         for (name, bytes) in arm64_fixture(b"working-image") {
             fs::write(path.join(name), bytes).unwrap();
         }
-        let paths = FILES.map(|name| path.join(name));
-        // The image identity detects a same-size, mtime-restored rewrite by
-        // ctime; each test mutation must land in a later ctime tick.
-        wait_for_later_ctime(&paths);
-        paths
+        FILES.map(|name| path.join(name))
+    }
+
+    #[test]
+    fn browser_image_bytes_are_read_only_after_their_change_time_has_settled() {
+        let settled = |paths: &[PathBuf; 4], now| {
+            image_identities(paths)
+                .unwrap()
+                .iter()
+                .all(|(link, target)| {
+                    link.settles_in(now).is_zero() && target.settles_in(now).is_zero()
+                })
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
+            let now = SystemTime::now();
+            assert!(
+                settled(&paths, now),
+                "the bytes are read before their identity has settled"
+            );
+            verify_payload_paths(&paths, "darwin-arm64")
+        })
+        .unwrap();
+
+        // The installer reads the bytes in its staging folder. A change made as
+        // it first looks at the clock is in the bytes that it reads.
+        thread_local!(static HOME: std::cell::RefCell<PathBuf> = Default::default());
+        fn clock_with_a_late_write() -> SystemTime {
+            let parent = HOME.take().join(INSTALL_PATH);
+            for entry in fs::read_dir(parent.parent().unwrap()).into_iter().flatten() {
+                let image = entry.unwrap().path().join(NAME).join(FILES[1]);
+                if let Ok(mut bytes) = fs::read(&image) {
+                    bytes[0] ^= 1;
+                    fs::write(image, bytes).unwrap();
+                }
+            }
+            SystemTime::now()
+        }
+        let data = temp.path().join("home");
+        fs::create_dir(&data).unwrap();
+        mark_dev_home(&data);
+        let (bytes, info) = archive(&arm64_fixture(b"working-image"));
+        HOME.set(data.clone());
+        let error = install_archive_reader(
+            &data,
+            std::io::Cursor::new(&bytes),
+            &info,
+            "darwin-arm64",
+            clock_with_a_late_write,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rootfs.ext4 checksum mismatch"),
+            "{error:#}"
+        );
+        assert!(!data.join(INSTALL_PATH).exists());
+
+        // The files keep their change times through the rename, the folder
+        // does not.
+        install_archive(&data, &bytes, &info, "darwin-arm64").unwrap();
+        let installed = FILES.map(|name| data.join(INSTALL_PATH).join(name));
+        assert!(settled(&installed, SystemTime::now()));
+    }
+
+    #[test]
+    fn browser_image_dated_ahead_of_the_clock_is_read_at_every_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        let count = std::cell::Cell::new(0);
+        let check = |clock: fn() -> SystemTime| {
+            verify_cached_payload_in_with_cancel(
+                &cache,
+                &paths,
+                "darwin-arm64",
+                "legacy",
+                clock,
+                None,
+                || {
+                    count.set(count.get() + 1);
+                    verify_payload_paths(&paths, "darwin-arm64")
+                },
+            )
+        };
+        let set_back = || SystemTime::now() - Duration::from_secs(3600);
+        check(set_back).unwrap();
+        check(set_back).unwrap();
+        assert_eq!(count.get(), 2, "an unsettled identity proves nothing later");
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        check(SystemTime::now).unwrap();
+        assert_eq!(count.get(), 3, "nor does it once the clock has caught up");
+        check(SystemTime::now).unwrap();
+        assert_eq!(count.get(), 3, "a settled identity is used again");
+
+        // The clock comes to the date while the bytes are read.
+        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn clock_that_catches_up() -> SystemTime {
+            let first = LOOKS.replace(1) == 0;
+            SystemTime::now() - Duration::from_secs(if first { 3600 } else { 0 })
+        }
+        let error = check(clock_that_catches_up).unwrap_err().to_string();
+        assert!(error.contains("changed during verification"), "{error}");
+        // The same between the unpacked set and the installed one.
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        mark_dev_home(&home);
+        let (bytes, info) = archive(&arm64_fixture(b"working-image"));
+        LOOKS.set(0);
+        let error = install_archive_reader(
+            &home,
+            std::io::Cursor::new(&bytes),
+            &info,
+            "darwin-arm64",
+            clock_that_catches_up,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("changed during installation"),
+            "{error:#}"
+        );
+        // It comes to it between the look and the launch.
+        let launch = || verified_seed_identity_in(&cache, &paths[1], "darwin-arm64");
+        check(set_back).unwrap();
+        assert!(launch().is_err());
+        check(SystemTime::now).unwrap();
+        launch().unwrap();
     }
 
     #[test]
@@ -3050,6 +3311,26 @@ JSON
         }
     }
 
+    /// Waits `limit` for `work` on a thread of its own. Work that hangs stays
+    /// behind there; a thread scope or a runtime would wait for it at its end.
+    fn ends_within<T: Send + 'static>(
+        limit: std::time::Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work()));
+        finished.recv_timeout(limit)
+    }
+
+    #[test]
+    fn a_wait_for_work_that_hangs_ends_at_its_limit() {
+        use std::time::Duration;
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let work = move || held.recv_timeout(Duration::from_secs(60)).is_err();
+        assert!(ends_within(Duration::from_millis(100), work).is_err());
+        drop(hold);
+    }
+
     #[test]
     fn browser_image_verification_keeps_other_homes_and_missing_opens_independent() {
         use std::sync::mpsc;
@@ -3058,10 +3339,9 @@ JSON
         let first = cache_fixture(&temp.path().join("first"));
         let second = cache_fixture(&temp.path().join("second"));
         let missing = FILES.map(|name| temp.path().join("missing").join(name));
-        let cache = Mutex::new(VecDeque::new());
+        let cache = Arc::new(Mutex::new(VecDeque::new()));
         let (entered, started) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let (done, finished) = mpsc::channel();
         std::thread::scope(|scope| {
             let (cache, first) = (&cache, &first);
             let hashing = scope.spawn(move || {
@@ -3072,33 +3352,32 @@ JSON
                 })
             });
             started.recv_timeout(Duration::from_secs(5)).unwrap();
-            let other = scope.spawn(move || {
+            let cache = cache.clone();
+            // The first Home hashes until this test lets it go, or for the five
+            // seconds above. A second Home that waited for it is done after that.
+            let independent = ends_within(Duration::from_secs(5), move || {
                 let digests =
-                    verify_cached_payload_in(cache, &second, "darwin-arm64", "legacy", || {
+                    verify_cached_payload_in(&cache, &second, "darwin-arm64", "legacy", || {
                         verify_payload_paths(&second, "darwin-arm64")
                     })
                     .unwrap();
-                verified_seed_identity_in(cache, &second[1], "darwin-arm64").unwrap();
+                verified_seed_identity_in(&cache, &second[1], "darwin-arm64").unwrap();
                 assert!(verify_cached_payload_in(
-                    cache,
+                    &cache,
                     &missing,
                     "darwin-arm64",
                     "legacy",
                     || { panic!("an absent image returns before hashing") }
                 )
                 .is_err());
-                done.send(digests).unwrap();
+                digests
             });
-            // The first Home hashes until this test lets it go, or for the five
-            // seconds above. A second Home that waited for it is done after that.
-            let independent = finished.recv();
             let still_hashing = release.send(()).is_ok();
             assert!(
                 independent.is_ok() && still_hashing,
                 "one Home held another Home's admission: {independent:?}"
             );
             hashing.join().unwrap().unwrap();
-            other.join().unwrap();
         });
     }
 
@@ -3264,6 +3543,7 @@ JSON
                         &background_paths,
                         "darwin-arm64",
                         "legacy",
+                        SystemTime::now,
                         Some(cancelled),
                         || {
                             entered.send(()).unwrap();
@@ -3310,8 +3590,8 @@ JSON
         }
     }
 
-    #[tokio::test]
-    async fn browser_image_cancelled_background_waiter_leaves_foreground_hash_running() {
+    #[test]
+    fn browser_image_cancelled_background_waiter_leaves_foreground_hash_running() {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
         let temp = tempfile::tempdir().unwrap();
@@ -3341,6 +3621,7 @@ JSON
                 &paths,
                 "darwin-arm64",
                 "legacy",
+                SystemTime::now,
                 Some(cancelled),
                 || panic!("background startup joins the foreground hash"),
             )
@@ -3355,12 +3636,16 @@ JSON
             );
             std::thread::yield_now();
         }
-        worker.shutdown().await;
+        let stopped = ends_within(Duration::from_secs(5), move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(worker.shutdown());
+        });
         // A shutdown that waited for the foreground hash is back only when that
         // one gave up after its five seconds, and nobody is there to let go.
+        let still_hashing = release.send(()).is_ok();
         assert!(
-            release.send(()).is_ok(),
-            "shutdown waited for another worker's hash"
+            stopped.is_ok() && still_hashing,
+            "shutdown waited for another worker's hash: {stopped:?}"
         );
         foreground.join().unwrap().unwrap();
     }

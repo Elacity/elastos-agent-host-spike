@@ -8,7 +8,7 @@ const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
 let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized, submit, change, picker, copy) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, change, picker, copy, draw) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -27,6 +27,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     typeof picker === "function",
     typeof change === "function",
     typeof copy === "function",
+    typeof draw === "function",
   ]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
@@ -37,6 +38,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     const submitChanged = last.submit !== submit;
     const changeChanged = last.change !== change;
     last.revision = revision;
+    if (revisionChanged) last.turned = false;
     last.press = press;
     last.submit = submit;
     last.change = change;
@@ -87,6 +89,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
       last.target === target &&
       last.readImage === readImage &&
       last.copy === copy &&
+      last.draw === draw &&
       Array.isArray(last.items),
   );
   const reused = new Set();
@@ -107,6 +110,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     drafts,
     press: typeof press === "function" ? press : null,
     copy: typeof copy === "function" ? copy : null,
+    draw: typeof draw === "function" ? draw : null,
     previousTabs,
     activeElement: activeEl,
     restoreTabFocus: null,
@@ -170,6 +174,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     authorized,
     readImage,
     copy,
+    draw,
     target,
     items: nextItems,
     urls,
@@ -226,6 +231,9 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
+  // A button that brought another beginning, such as the next page of a text,
+  // was at the end of the old one. The new one is read from its beginning.
+  if (canReuse && last.turned && nextItems[0]?.key !== last.items[0]?.key) root.scrollTop = 0;
   if (activeAction !== null) {
     const nowActive = doc && doc.activeElement ? doc.activeElement : null;
     const stillFocused =
@@ -433,7 +441,7 @@ function paintBlock(doc, block, read, depth = 1) {
     const code = box(doc.createElement("code"));
     code.textContent = String(block.text == null ? "" : block.text);
     pre.appendChild(code);
-    return read.copy ? paintCopy(doc, pre, code.textContent, read.copy) : pre;
+    return read.copy ? paintCopy(doc, pre, code.textContent, read) : pre;
   }
   if (kind === "quote") {
     const quote = box(doc.createElement("blockquote"));
@@ -472,6 +480,7 @@ function paintBlock(doc, block, read, depth = 1) {
       // A second click before the answer must not send another press.
       button.disabled = true;
       pressed = state.revision;
+      state.turned = true;
       if (button.pressStatus) button.pressStatus.textContent = "";
       try {
         const result = await state.press({
@@ -520,8 +529,9 @@ function paintBlock(doc, block, read, depth = 1) {
 }
 
 // Home copies the text that it shows itself. The app neither asks for that nor
-// hears of it, so the button is not one of the app's controls.
-function paintCopy(doc, shown, text, copy) {
+// hears of it, so the button is not one of the app's controls. Home may draw
+// such a text itself; until it has, and when it cannot, the text stands there.
+function paintCopy(doc, shown, text, { copy, draw }) {
   const wrap = box(doc.createElement("div"));
   const button = box(doc.createElement("button"));
   const status = statusLine(doc);
@@ -538,6 +548,7 @@ function paintCopy(doc, shown, text, copy) {
     button.disabled = false;
   };
   for (const node of [shown, button, status]) wrap.appendChild(node);
+  if (draw) draw({ wrap, shown, button, status, text });
   return wrap;
 }
 
@@ -846,6 +857,7 @@ function paintPicker(doc, block, read) {
   const cancel = button("Cancel");
   const back = button("Up one folder");
   const retry = button("Reload folder");
+  const earlier = button("Previous files");
   const more = button("More files");
   title.id = "home-frame-picker-" + ++nextWidgetId;
   dialog.setAttribute("aria-labelledby", title.id);
@@ -854,7 +866,7 @@ function paintPicker(doc, block, read) {
   title.textContent = "Choose one file";
   opener.type = "button";
   opener.setAttribute("aria-haspopup", "dialog");
-  for (const node of [title, cancel, back, retry, status, files, more]) dialog.appendChild(node);
+  for (const node of [title, cancel, back, retry, status, files, earlier, more]) dialog.appendChild(node);
   for (const node of [opener, dialog, feedback]) wrap.appendChild(node);
   let directory = "";
   let offset = 0;
@@ -918,17 +930,19 @@ function paintPicker(doc, block, read) {
     directory = folder;
     offset = start;
     back.disabled = !directory;
-    retry.hidden = more.hidden = true;
+    retry.hidden = earlier.hidden = more.hidden = true;
     files.replaceChildren();
     status.textContent = "Loading files…";
     try {
       const choice = { kind: "browse" };
       if (directory) choice.directory = directory;
       if (start) choice.start = start;
-      const { entries, next } = await send(state, choice);
+      const { entries, next, previous } = await send(state, choice);
       if (turn !== view || !dialog.open || !current() || answering) return;
       more.hidden = !Number.isSafeInteger(next);
       more.onclick = () => browse(directory, next);
+      earlier.hidden = !Number.isSafeInteger(previous);
+      earlier.onclick = () => browse(directory, previous);
       status.textContent = entries.length ? "" : "This page has no files.";
       for (const entry of entries) {
         const row = doc.createElement("div");
@@ -936,6 +950,14 @@ function paintPicker(doc, block, read) {
         item.onclick = () => turn === view && (entry.directory
           ? browse(entry.uri) : answer({ kind: "selected", uri: entry.uri }));
         row.appendChild(item);
+        if (typeof entry.uri !== "string") {
+          item.disabled = true;
+          const why = doc.createElement("span");
+          why.textContent = /[#?*]/.test(entry.name)
+            ? " Home cannot share a name with #, ? or *. Rename it in Library first."
+            : " Home cannot share this name. Rename it in Library first.";
+          row.appendChild(why);
+        }
         files.appendChild(row);
       }
     } catch {
@@ -1210,7 +1232,7 @@ function paintStatusBadge(doc, block) {
 function paintImage(doc, block, read) {
   const resource = String(block.resource == null ? "" : block.resource);
   const alt = String(block.alt == null ? "" : block.alt).trim();
-  const name = alt !== "" ? alt : resource;
+  const name = alt !== "" ? alt : "Picture"; // never where the file is
   // No app means the read cannot be bound to that app's grant book.
   const shown =
     block.empty === true || read.app === "" || typeof read.readImage !== "function"
@@ -1409,6 +1431,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   // is shown, and Home then says whether the right to it still stands.
   let bare = null;
   let hides = 0;
+  // An app that ended with an error. Home tells the reason for a minute; here it
+  // stands where the screen was until the person closes it or opens something.
+  let ended = null;
   const conceal = () => {
     hides += 1;
     watch = null;
@@ -1435,12 +1460,13 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const here = () => !dropped && showing() === asked;
     const allowed = () => typeof authorized !== "function" || authorized();
     const copy = typeof options.copyFrom === "function" ? options.copyFrom(String(root.dataset?.app || "")) : undefined;
+    const draw = typeof options.drawFrom === "function" ? options.drawFrom(String(root.dataset?.app || "")) : undefined;
     const paint = (frame) => {
       if (!hidden()) cover(false);
-      paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change, picker, copy);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change, picker, copy, draw);
     };
     try {
-      const frame = await Promise.race([
+      let frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
         new Promise((_, reject) => {
           reading = { drop() {
@@ -1458,10 +1484,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       if (!here()) return;
       if (!allowed()) {
         if (after !== undefined) paintFrame(root, unavailableFrame);
-        bare = null;
+        bare = ended = null;
         watch = null;
         return;
       }
+      if (frame?.ended) {
+        const spans = [{ style: "plain", text: String(frame.ended) }];
+        ended = { shown: asked, nodes: [{ kind: "paragraph", spans }] };
+      }
+      if (ended?.shown === asked && !frame?.nodes?.length) frame = { revision: 0, nodes: ended.nodes };
       const picture = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes);
       const without = () => paint({ ...frame, nodes: frame.nodes.map((node) =>
         node?.kind === "media-surface" ? { ...node, mime: null, bytes: null, size: null } : node) });
@@ -1482,6 +1513,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       if (dropped) return;
       failures += 1;
       const refused = error?.status === 401 || error?.status === 403;
+      if (refused) ended = null;
       if ((refused || failures >= 2) && here()) {
         paint(unavailableFrame);
         bare = null;

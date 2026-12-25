@@ -10,6 +10,7 @@ const CONVERSATION: &str = "community";
 const CONTACT_REQUEST_PATH: &str = "/api/apps/chat-room/contacts/request";
 const PROFILE_ID_PATH: &str = "/api/apps/chat-room/contacts/profile-id";
 const PEOPLE_REQUEST_PATH: &str = "/api/apps/people/contacts/request";
+const PEOPLE_LOOK_PATH: &str = "/api/apps/people/contacts/look";
 const NOT_LISTED: &str = "This person is no longer listed in Community.";
 
 /// A Home with a Profile, a Discovery service and configured Chat, in whose
@@ -109,8 +110,79 @@ impl RemotePerson {
     }
 }
 
+/// A Community node from before requests by DID: it answers the Discovery
+/// mailbox and refuses the rest. It counts what this Home asks it.
+#[derive(Default)]
+struct OlderCommunityNode(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl elastos_runtime::provider::ProviderCarrierInvoker for OlderCommunityNode {
+    async fn remember_peer_ticket(
+        &self,
+        _peer_did: &str,
+        _ticket: &str,
+    ) -> Result<(), elastos_runtime::provider::ProviderError> {
+        Ok(())
+    }
+
+    async fn invoke_carrier_provider(
+        &self,
+        _route: &elastos_runtime::provider::ProviderCarrierRoute,
+        invocation: &elastos_runtime::provider::ProviderInvocation,
+        _request: serde_json::Value,
+    ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if invocation.op == "poll_requests" {
+            return Ok(serde_json::json!({
+                "status": "ok",
+                "data": { "requests": [], "decisions": [] }
+            }));
+        }
+        Err(elastos_runtime::provider::ProviderError::Provider(
+            "unsupported operation".to_string(),
+        ))
+    }
+}
+
 impl ContactRequestHome {
     async fn new() -> Self {
+        let (trusted_key, _) = generate_keypair();
+        Self::on(
+            configured_discovery_network_profile_for_test(&trusted_key, NETWORK),
+            elastos_runtime::provider::ProviderRegistry::new(),
+        )
+        .await
+    }
+
+    /// A Home that has just started, behind an `OlderCommunityNode`.
+    #[cfg(unix)]
+    async fn behind_an_older_node() -> (Self, Arc<OlderCommunityNode>) {
+        let node = Arc::new(OlderCommunityNode::default());
+        let registry = elastos_runtime::provider::ProviderRegistry::new();
+        registry.set_carrier_invoker(node.clone()).await;
+        let (node_key, _) = generate_keypair();
+        let id = iroh::SecretKey::from_bytes(&node_key.to_bytes()).public();
+        let ticket =
+            serde_json::json!({ "endpoints": [iroh::EndpointAddr::from(id)], "topic": null });
+        let peer = crate::collaboration_network::CollaborationBootstrapPeer {
+            node_id: id.to_string(),
+            connect_ticket: data_encoding::BASE32_NOPAD
+                .encode(ticket.to_string().as_bytes())
+                .to_ascii_lowercase(),
+        };
+        let (trusted_key, _) = generate_keypair();
+        let network = crate::collaboration_discovery_runtime::tests::signed_profile(
+            NETWORK,
+            &SigningKey::from_bytes(&trusted_key.to_bytes()),
+            vec![peer],
+        );
+        (Self::on(network, registry).await, node)
+    }
+
+    async fn on(
+        network_profile: crate::collaboration_network::VerifiedCollaborationNetworkProfile,
+        registry: elastos_runtime::provider::ProviderRegistry,
+    ) -> Self {
         let now = crate::auth::now_ts();
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -121,15 +193,13 @@ impl ContactRequestHome {
         let authority = passkey_authority_with_name(dir.path(), Some("Local"));
         crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
 
-        let (trusted_key, _) = generate_keypair();
-        let network_profile = configured_discovery_network_profile_for_test(&trusted_key, NETWORK);
         // Production keys Discovery with the runtime device identity, which is
         // the device the local Profile authorizes.
         let (runtime_device_key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
         let service = crate::collaboration_discovery_runtime::CollaborationDiscoveryService::new(
             SigningKey::from_bytes(&runtime_device_key.to_bytes()),
             network_profile.clone(),
-            Arc::new(elastos_runtime::provider::ProviderRegistry::new()),
+            Arc::new(registry),
         )
         .await
         .unwrap();
@@ -443,6 +513,26 @@ async fn the_people_app_gets_from_home_what_the_people_page_got() {
     );
     assert_eq!(home.outgoing_requests().len(), 1);
     let unknown = RemotePerson::new("Unknown", home.now);
+    // Who it is comes first, in Home's words, and sends nothing.
+    let look = |id: &str| ask("look", serde_json::json!({ "id": id }));
+    let who = look(unknown.did()).await;
+    let told = format!(
+        "Your Home does not know this person yet. Their ID ends in {}. If that is right, send the request.",
+        &unknown.did()[unknown.did().len() - 6..]
+    );
+    assert_eq!(
+        who["data"],
+        serde_json::json!({ "message": told, "new": true }),
+        "{who}"
+    );
+    let known = look(home.remote.did()).await;
+    assert_eq!(
+        known["data"],
+        serde_json::json!({ "message": "You already sent Remote a request.", "new": false }),
+        "{known}"
+    );
+    assert_eq!(look("somebody").await["message"], odd["message"]);
+    assert_eq!(home.outgoing_requests().len(), 1);
     assert_eq!(add(unknown.did()).await["status"], "ok");
     assert_eq!(home.outgoing_requests().len(), 2);
 
@@ -454,6 +544,9 @@ async fn the_people_app_gets_from_home_what_the_people_page_got() {
         (contacts["all"].as_u64(), contacts["found"].as_u64())
     };
     assert_eq!(counts(&all), (Some(2), Some(2)), "{all}");
+    // A request is not a contact yet, and one without a name stands last.
+    assert_eq!(all["data"]["contacts"]["connected"], 0, "{all}");
+    assert_eq!(all["data"]["contacts"]["rows"][0]["name"], "Remote");
     assert_eq!(counts(&some), (Some(2), Some(1)), "{some}");
     assert_eq!(counts(&nobody), (Some(2), Some(0)), "{nobody}");
     assert_eq!(some["data"]["find"], "REM");
@@ -502,10 +595,15 @@ fn the_people_app_cannot_say_more_than_the_list() {
     // An app that names no picture gets the one of now.
     assert!(read("summary", r#"{"seen":null,"find":""}"#));
     assert!(read("remove", r#"{"contact":"contact:a"}"#));
+    assert!(read("look", r#"{"id":"did:key:z6MkBo"}"#));
     for (op, params) in [
         ("opened", "{}"),
         ("delete_all", "{}"),
         ("remove", "{}"),
+        (
+            "look",
+            r#"{"id":"did:key:z6MkBo","principal_id":"person:b"}"#,
+        ),
         (
             "remove",
             r#"{"contact":"contact:a","principal_id":"person:b"}"#,
@@ -602,9 +700,10 @@ async fn test_chat_contact_request_queues_a_request_by_did_with_discovery_off() 
 async fn test_chat_contact_request_binds_to_the_listing_of_a_person_visible_in_discovery() {
     let home = ContactRequestHome::new().await;
     home.show(vec![home.remote.advertisement.clone()]);
+    home.service.set_profile_relay_unsupported_for_test();
     let participant_ref = home.remote.participant_ref();
 
-    // The v1 request an alpha.25 Home can still receive.
+    // The v1 request, which a Community node older than 0.8.0 still carries.
     let (status, body) = home.request(Some(&home.chat_token), &participant_ref).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -623,6 +722,69 @@ async fn test_chat_contact_request_binds_to_the_listing_of_a_person_visible_in_d
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json(&body)["status"], "already_requested");
     assert_eq!(home.outgoing_requests().len(), 1);
+}
+
+/// A listing lasts ten minutes and is replaced before that. A request to a
+/// person chosen from Public goes to their DID and outlives it, from People
+/// and from their Chat card alike.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_person_chosen_from_public_is_asked_by_did() {
+    for from_people in [true, false] {
+        let home = ContactRequestHome::new().await;
+        // Chat lists people of this Community; Public also lists others.
+        let elsewhere = RemotePerson::new("From Public", home.now);
+        let person = if from_people {
+            &elsewhere
+        } else {
+            &home.remote
+        };
+        home.show(vec![person.advertisement.clone()]);
+        let (status, body) = if from_people {
+            let advertisement_id =
+                elastos_common::collaboration_protocol::collaboration_message_envelope_sha256(
+                    &person.advertisement,
+                );
+            home.post(
+                "/api/apps/people/discovery/requests",
+                Some(&home.authority.people_token),
+                serde_json::json!({ "advertisement_id": advertisement_id }),
+            )
+            .await
+        } else {
+            home.request(Some(&home.chat_token), &person.participant_ref())
+                .await
+        };
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let outgoing = home.outgoing_requests();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].recipient_profile_did, person.did());
+        assert!(outgoing[0].addressed_by_did);
+        assert_eq!(
+            outgoing[0].expires_at - outgoing[0].created_at,
+            crate::collaboration_discovery::COLLABORATION_PROFILE_CONTACT_REQUEST_TTL_SECS
+        );
+
+        let (status, people) = home_test_get_json(
+            &home.app,
+            "/api/apps/people/summary",
+            &home.authority.people_token,
+            "null",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{people}");
+        let row = &people["people"]["contacts"][0];
+        assert_eq!(row["relationship"], "requested", "{people}");
+        assert_eq!(
+            row["display_name"],
+            person.profile.document().display_name,
+            "{people}"
+        );
+        assert_eq!(
+            people["discovery"]["discovered_peers"][0]["status"],
+            "requested"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -800,6 +962,217 @@ async fn test_people_contact_request_by_did_answers_each_status_without_echoing_
 
 #[cfg(unix)]
 #[tokio::test]
+async fn test_people_says_who_an_id_belongs_to_before_anything_is_sent() {
+    let home = ContactRequestHome::new().await;
+    let token = home.authority.people_token.clone();
+    let post = |path: &'static str, token: Option<String>, profile_id: String| {
+        let home = &home;
+        async move {
+            let body = serde_json::json!({ "profile_id": profile_id });
+            home.post(path, token.as_deref(), body).await
+        }
+    };
+    let look = |profile_id: &str| post(PEOPLE_LOOK_PATH, Some(token.clone()), profile_id.into());
+    let end = |did: &str| did[did.len() - 6..].to_string();
+    // Every file that People keeps for this person.
+    let kept = || {
+        let uri = format!("{}/.AppData/ElastOS/People", home.store.localhost_root());
+        let folder =
+            elastos_common::localhost::rooted_localhost_fs_path(home.dir.path(), &uri).unwrap();
+        let files = std::fs::read_dir(folder).map(|files| {
+            let paths = files.map(|file| file.unwrap().path());
+            paths
+                .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        files.unwrap_or_default()
+    };
+    let before = kept();
+
+    // Only People may ask.
+    for other in [None, Some(home.chat_token.clone())] {
+        let (status, body) = post(PEOPLE_LOOK_PATH, other, home.remote.did().into()).await;
+        assert!(status.is_client_error(), "{status} {body}");
+    }
+
+    // Somebody whose signed name this Home holds, and somebody it never met.
+    let known = home.remote.did().to_string();
+    let stranger = RemotePerson::new("Stranger", home.now);
+    for (did, who) in [
+        (known.as_str(), "This is Remote."),
+        (stranger.did(), "Your Home does not know this person yet."),
+    ] {
+        let (status, body) = look(&format!(" {did} ")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("did:key:"), "{body}");
+        let message = format!(
+            "{who} Their ID ends in {}. If that is right, send the request.",
+            end(did)
+        );
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "status": "new", "message": message })
+        );
+    }
+    let own = home.local_profile.document().profile_did.clone();
+    let (status, body) = look(&own).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({ "status": "own_profile", "message": "That's your own ID." })
+    );
+
+    // What is no person's ID meets the words of a request, one for one.
+    let own_device =
+        crate::collaboration_profile_authority::load_existing_device_did(home.dir.path())
+            .unwrap()
+            .unwrap();
+    let their_device = home.remote.chat.test_core().test_local_device_did();
+    let mut answers = std::collections::BTreeSet::new();
+    for refused in [
+        "",
+        "https://example.com/menu",
+        "did:key:z6Mk",
+        &format!("{known}/path"),
+        &format!("{known}{known}"),
+        &own_device,
+        &their_device,
+    ] {
+        let looked = look(refused).await;
+        assert_eq!(looked.0, StatusCode::BAD_REQUEST, "{refused}: {}", looked.1);
+        let asked = post(PEOPLE_REQUEST_PATH, Some(token.clone()), refused.into()).await;
+        assert_eq!(looked, asked, "{refused}");
+        answers.insert(looked.1);
+    }
+    assert_eq!(answers.len(), 3, "{answers:?}");
+
+    // Looking wrote nothing down. The request is a step of its own.
+    assert!(home.outgoing_requests().is_empty());
+    assert_eq!(kept(), before);
+    for did in [known.as_str(), stranger.did()] {
+        let (status, body) = post(PEOPLE_REQUEST_PATH, Some(token.clone()), did.into()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(home.outgoing_requests().len(), 2);
+    assert_ne!(kept(), before);
+    for (did, whom) in [(known.as_str(), "Remote"), (stranger.did(), "them")] {
+        let (status, body) = look(did).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let message = format!("You already sent {whom} a request.");
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "status": "already_requested", "message": message })
+        );
+    }
+
+    // A request that could not go out is refused here already.
+    home.service.set_profile_relay_unsupported_for_test();
+    let (status, body) = look(RemotePerson::new("Late", home.now).did()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        crate::collaboration_discovery_runtime::PROFILE_CONTACT_UNDELIVERABLE_DETAIL
+    );
+}
+
+/// The first look since this Home started already knows whether its Community
+/// node can deliver a request, and answers as sending would.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_invites_no_request_that_the_community_node_cannot_deliver() {
+    let (home, node) = ContactRequestHome::behind_an_older_node().await;
+    let token = home.authority.people_token.clone();
+    let post = |path: &'static str, did: &str| {
+        let body = serde_json::json!({ "profile_id": did });
+        let (home, token) = (&home, token.clone());
+        async move { home.post(path, Some(&token), body).await }
+    };
+    let asked = || node.0.load(std::sync::atomic::Ordering::SeqCst);
+
+    // What needs no request is answered by this Home alone.
+    let own = home.local_profile.document().profile_did.clone();
+    for (did, expected) in [
+        (own.as_str(), StatusCode::OK),
+        ("did:key:z6Mk", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body) = post(PEOPLE_LOOK_PATH, did).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(asked(), 0);
+
+    assert!(!home.service.profile_contact_delivery_unavailable());
+    let looked = post(PEOPLE_LOOK_PATH, home.remote.did()).await;
+    assert_eq!(
+        looked,
+        (
+            StatusCode::CONFLICT,
+            crate::collaboration_discovery_runtime::PROFILE_CONTACT_UNDELIVERABLE_DETAIL
+                .to_string()
+        )
+    );
+    assert_eq!(
+        looked,
+        post(PEOPLE_REQUEST_PATH, home.remote.did()).await,
+        "looking and sending give one answer"
+    );
+    assert!(asked() > 0);
+    assert!(home.outgoing_requests().is_empty());
+}
+
+/// With every place for waiting requests taken, looking and sending still give
+/// one answer: that the Community node cannot deliver a request comes before
+/// the advice to wait for answers, also on the first look since Home started.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_says_what_sending_says_while_all_requests_wait() {
+    use crate::collaboration_discovery_runtime as discovery;
+    let full = "You have 16 requests waiting. Wait for answers before sending more.";
+    let (older, node) = ContactRequestHome::behind_an_older_node().await;
+    for (home, expected) in [
+        (older, discovery::PROFILE_CONTACT_UNDELIVERABLE_DETAIL),
+        // This node cannot be reached, so nothing is known of it.
+        (ContactRequestHome::new().await, full),
+    ] {
+        // Asked earlier: this Home has not heard from its node since it started.
+        let mut waiting = Vec::new();
+        for _ in 0..crate::collaboration_contact_store::MAX_WAITING_OUTGOING_PROFILE_REQUESTS {
+            let did = crate::crypto::encode_signing_key_did(&generate_keypair().0);
+            let sent = home
+                .service
+                .send_profile_contact_request(&home.store, &did, &[], &home.local_profile, home.now)
+                .await
+                .unwrap();
+            assert_eq!(sent, discovery::ProfileContactRequestOutcome::Requested);
+            waiting.push(did);
+        }
+        assert!(!home.service.profile_contact_delivery_unavailable());
+        let post = |path: &'static str, did: &str| {
+            let body = serde_json::json!({ "profile_id": did });
+            let home = &home;
+            async move {
+                home.post(path, Some(&home.authority.people_token), body)
+                    .await
+            }
+        };
+
+        // Somebody who was asked already is known without the node.
+        let asked = || node.0.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
+        let (status, body) = post(PEOPLE_LOOK_PATH, &waiting[0]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["status"], "already_requested");
+        assert_eq!(asked(), before);
+
+        let looked = post(PEOPLE_LOOK_PATH, home.remote.did()).await;
+        assert_eq!(looked, (StatusCode::CONFLICT, expected.to_string()));
+        let sent = post(PEOPLE_REQUEST_PATH, home.remote.did()).await;
+        assert_eq!(looked, sent, "looking and sending give one answer");
+        assert_eq!(home.outgoing_requests().len(), waiting.len());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_people_refuses_the_device_did_of_someone_who_posted_in_community() {
     // Not a contact and no presence: only their signed Community post names
     // the device their Home signs with, which System > About shows them.
@@ -909,7 +1282,13 @@ async fn left_home_refuses_new_contact_intent_and_both_inbox_decisions_without_m
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body, expected);
         assert_eq!(home.contact_bytes(), before);
-        assert_eq!(home.store.pending_incoming_requests().unwrap().len(), 1);
+        assert_eq!(
+            home.store
+                .pending_incoming_requests(home.now)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(home
             .store
             .stored_contact_decision_receipt(&incoming)
@@ -928,7 +1307,11 @@ async fn left_home_refuses_new_contact_intent_and_both_inbox_decisions_without_m
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(home.store.pending_incoming_requests().unwrap().is_empty());
+    assert!(home
+        .store
+        .pending_incoming_requests(home.now)
+        .unwrap()
+        .is_empty());
     assert!(home
         .store
         .stored_contact_decision_receipt(&incoming)
@@ -951,7 +1334,7 @@ async fn community_presence_choice_is_the_callers_own_and_separate_from_discover
         .unwrap()
         .with_presence_authority(crate::collaboration_presence_grant::test_authority()),
     );
-    home.app = gateway_router(state);
+    home.app = gateway_router(state.clone());
     const CHAT_PATH: &str = "/api/apps/chat-room/community-presence/request";
     const SYSTEM_PATH: &str = "/api/apps/system/community/presence";
     let contact_file = elastos_common::localhost::rooted_localhost_fs_path(
@@ -988,6 +1371,44 @@ async fn community_presence_choice_is_the_callers_own_and_separate_from_discover
         .await;
     assert!(status.is_client_error(), "{status}");
 
+    // Somebody writes in Community before this person has ever looked there.
+    let profile_did = home.store.local_profile_did().to_string();
+    let written = crate::notifications::sync_community_message_notification(
+        home.dir.path(),
+        &profile_did,
+        ("test", "community"),
+        1,
+        None,
+        crate::auth::now_ts(),
+    );
+    assert!(written.unwrap());
+    let inbox = app_token_for_authority(home.dir.path(), INBOX_CAPSULE_ID, &home.authority);
+    let app = home.app.clone();
+    let news = async || {
+        let path = "/api/apps/inbox/summary";
+        let (_, body) = home_system::home_test_get_json(&app, path, &inbox, "null").await;
+        let notifications = &body["notifications"];
+        let entries = notifications["entries"].as_array().unwrap();
+        let ours = entries.iter().filter(|e| e["kind"] == "community_message");
+        (ours.count(), notifications["attention_count"].clone())
+    };
+    assert_eq!(news().await, (0, 0.into()), "Inbox starts empty");
+    let people = require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    let shown_in_people = async || {
+        use crate::api::people_app::{answer, PeopleCall};
+        let call = PeopleCall::read("summary", serde_json::json!({})).unwrap();
+        let since = std::time::Instant::now();
+        let answered = answer(&state, &people, &call, since, || false, || true).await;
+        answered["data"]["in_community"].as_bool().unwrap()
+    };
+    assert!(!shown_in_people().await);
+
     // Chat only asks; the answer stays the person's.
     let (status, body) = home
         .post(CHAT_PATH, Some(&home.chat_token), serde_json::json!({}))
@@ -996,6 +1417,11 @@ async fn community_presence_choice_is_the_callers_own_and_separate_from_discover
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["community_presence"], "requested");
     assert_eq!(body["joined"], true);
+    assert_eq!(
+        news().await,
+        (0, 0.into()),
+        "the question waits in Community"
+    );
 
     // System's row is the caller's own choice and leaves Discovery and the
     // contact store exactly as they were.
@@ -1017,9 +1443,89 @@ async fn community_presence_choice_is_the_callers_own_and_separate_from_discover
             "{body}"
         );
         assert!(!body.contains("token"), "{body}");
+        assert_eq!(
+            news().await,
+            (1, 1.into()),
+            "{mode}: any answer brings its news"
+        );
+        assert_eq!(
+            shown_in_people().await,
+            mode != "hidden",
+            "{mode}: People says whether others can see this person"
+        );
     }
     assert_eq!(home.store.discovery_enabled().unwrap(), discovery_before);
     assert_eq!(std::fs::read(&contact_file).ok(), contacts_before);
+}
+
+/// Home and Inbox open while a file with their alerts cannot be read. The
+/// file stays as it is, and what Home keeps elsewhere is still shown.
+#[cfg(unix)]
+#[tokio::test]
+async fn home_and_inbox_open_when_an_alert_file_cannot_be_read() {
+    for damaged in [
+        "localhost://Local/Shared/System/Notifications/notifications.json",
+        "localhost://Local/Shared/AppCapsules/chat-room/room/objects.json",
+    ] {
+        let home = ContactRequestHome::new().await;
+        home.show(Vec::new());
+        let waiting = home.incoming_request();
+        crate::notifications::upsert_direct_message_notification(
+            home.dir.path(),
+            home.store.local_profile_did(),
+            "direct:earlier",
+            "Remote",
+            home.now,
+        )
+        .unwrap();
+        let file =
+            elastos_common::localhost::rooted_localhost_fs_path(home.dir.path(), damaged).unwrap();
+        assert!(file.is_file(), "{damaged}");
+        std::fs::write(&file, b"not what Home wrote").unwrap();
+
+        let inbox_token = issue_home_projection_launch_token_with_context(
+            home.dir.path(),
+            INBOX_CAPSULE_ID,
+            INBOX_CAPSULE_ID,
+            &home.chat_context,
+        )
+        .unwrap();
+        for (path, token, page) in [
+            (
+                "/api/apps/home/summary",
+                home.authority.home_token.as_str(),
+                "http://localhost:61180",
+            ),
+            ("/api/apps/inbox/summary", inbox_token.as_str(), "null"),
+        ] {
+            let (status, opened) = home_test_get_json(&home.app, path, token, page).await;
+            assert_eq!(status, StatusCode::OK, "{damaged} {path}: {opened}");
+            let kinds = opened["notifications"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["kind"].as_str().unwrap(),
+                        entry["id"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                kinds.contains(&(
+                    "contact_request",
+                    format!("contact-request:{waiting}").as_str()
+                )),
+                "{damaged} {path}: {opened}"
+            );
+            assert_eq!(
+                kinds.iter().any(|(kind, _)| *kind == "direct_message"),
+                damaged.ends_with("objects.json"),
+                "{damaged} {path}: {opened}"
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"not what Home wrote");
+    }
 }
 
 #[cfg(unix)]

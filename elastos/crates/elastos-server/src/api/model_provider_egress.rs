@@ -26,14 +26,12 @@ use super::model_provider_config::{
     read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
     write_hosted_job_bindings,
 };
-#[cfg(any(test, target_os = "macos"))]
 use super::model_provider_egress_decision::configuration_id_with_fixture_ca;
 use super::model_provider_egress_decision::{
     self, chat_url_for_offer, configuration_identity, offer_run_matches, ActiveDecision,
     ConnectionScope, EgressScope,
 };
 
-#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(crate) enum ValidationEndpoint {
     OpenRouterKey,
@@ -42,7 +40,6 @@ pub(crate) enum ValidationEndpoint {
     VeniceModels,
 }
 
-#[cfg(any(test, target_os = "macos"))]
 impl ValidationEndpoint {
     fn grant_binding(self) -> (&'static str, &'static str) {
         match self {
@@ -187,7 +184,7 @@ pub(crate) async fn fetch_validation(
     .await?
 }
 
-#[cfg(all(not(test), target_os = "macos"))]
+#[cfg(not(test))]
 pub(crate) async fn fetch_validation_for_connection(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -208,7 +205,6 @@ pub(crate) async fn fetch_validation_for_connection(
     .await?
 }
 
-#[cfg(any(test, target_os = "macos"))]
 async fn fetch_validation_inner(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -874,7 +870,6 @@ fn connection_scope(
     })
 }
 
-#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn saved_connection_state(
     data_dir: &Path,
     offer_id: &str,
@@ -1792,7 +1787,6 @@ fn public_destination_allowed(url: &Url, grant_url: &str) -> bool {
         )
 }
 
-#[cfg(any(test, target_os = "macos"))]
 fn public_validation_destination_allowed(
     endpoint: ValidationEndpoint,
     destination: &Destination,
@@ -1988,6 +1982,7 @@ pub(crate) mod hosted_forward;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::gateway::gateway_tests::timeout_on_a_still_clock;
     use serde_json::json;
 
     use std::fs::{self, OpenOptions};
@@ -3530,7 +3525,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn carrier_www_handle_refuses_before_inbox_and_after_waiting() -> anyhow::Result<()> {
         let f = undecided_text_fixture((), 8080);
         let home = f.dir.path();
@@ -3555,7 +3550,7 @@ mod tests {
                 drop(lock);
             }
             // With www already off, refusal must not wait for the Inbox lock.
-            tokio::time::timeout(Duration::from_secs(1), handle).await??;
+            timeout_on_a_still_clock(Duration::from_secs(1), handle).await??;
             let mut reply = String::new();
             peer.read_to_string(&mut reply).await?;
             assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
@@ -3612,7 +3607,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn carrier_www_waits_for_end_before_lookup() -> anyhow::Result<()> {
         let f = text_fixture((), 8080);
         let home = f.dir.path();
@@ -3629,7 +3624,7 @@ mod tests {
                 .is_err());
             model_provider_egress_decision::end_offer(home, &f.request.offer_id)?;
             drop(end);
-            tokio::time::timeout(Duration::from_secs(1), send).await??;
+            timeout_on_a_still_clock(Duration::from_secs(1), send).await??;
         }
         drop(broker);
         let mut reply = String::new();
@@ -3638,7 +3633,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn carrier_www_end_can_drain_during_lookup() -> anyhow::Result<()> {
         let f = text_fixture((), 8080);
         let home = f.dir.path();
@@ -3649,8 +3644,8 @@ mod tests {
         assert!(futures_util::poll!(&mut lookup).is_pending());
         // End must take the write lock without another poll of the resolver.
         let end = begin_hosted_end(home, &f.request.offer_id);
-        let _guard = tokio::time::timeout(Duration::from_millis(100), end).await?;
-        tokio::time::timeout(Duration::from_millis(100), lookup).await??;
+        let _guard = timeout_on_a_still_clock(Duration::from_millis(100), end).await?;
+        timeout_on_a_still_clock(Duration::from_millis(100), lookup).await??;
         Ok(())
     }
 
@@ -3714,7 +3709,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn carrier_www_notices_downstream_close() -> anyhow::Result<()> {
         let (mut broker, peer) = UnixStream::pair()?;
         use tokio::time::timeout;
@@ -3728,7 +3723,7 @@ mod tests {
             "a byte is not EOF"
         );
         drop(peer);
-        timeout(Duration::from_millis(500), disconnected(&mut broker)).await?;
+        timeout_on_a_still_clock(Duration::from_millis(500), disconnected(&mut broker)).await?;
         Ok(())
     }
 
@@ -4813,6 +4808,21 @@ Connection: close\r\n\
         confined_broker_text_fixture(BrokerCase::TextV1).await;
     }
 
+    /// The probe in the box of this system, started as Home starts the model provider.
+    async fn start_probe(
+        script: &Path,
+        config: elastos_runtime::provider::bridge::ProviderConfig,
+    ) -> elastos_runtime::provider::bridge::ConfinedModel {
+        let program = crate::test_support::fixture_executable(script);
+        #[cfg(target_os = "macos")]
+        let started = ProviderBridge::spawn_confined_model(&program, config);
+        #[cfg(target_os = "linux")]
+        let started = ProviderBridge::spawn_confined_model_linux(&program, config);
+        crate::test_support::on_provider_runtime(started)
+            .await
+            .unwrap()
+    }
+
     async fn confined_broker_text_fixture(case: BrokerCase) {
         let v2 = matches!(case, BrokerCase::TextV2);
         let heavy = crate::test_support::enter_heavy_test().await;
@@ -4928,28 +4938,10 @@ Connection: close\r\n\
                 "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
-        #[cfg(target_os = "macos")]
-        let (bridge, _, _, confined_config, hosted_listener) =
-            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
-                &crate::test_support::fixture_executable(&script),
-                config,
-            ))
-            .await
+        let (bridge, _, _, confined_config, hosted_listener) = start_probe(&script, config).await;
+        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
+            .as_str()
             .unwrap();
-        #[cfg(target_os = "linux")]
-        let (bridge, hosted_listener, hosted_socket) = {
-            let (bridge, _, _, _) = crate::test_support::on_provider_runtime(
-                ProviderBridge::spawn_confined_model_linux(
-                    &crate::test_support::fixture_executable(&script),
-                    config,
-                ),
-            )
-            .await
-            .unwrap();
-            let path = base.join("hosted.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            (bridge, listener, path.to_str().unwrap().to_owned())
-        };
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         let dir_hold = dir.clone();
@@ -4960,7 +4952,7 @@ Connection: close\r\n\
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();
-            let _client = UnixStream::connect(&hosted_socket).await.unwrap();
+            let _client = UnixStream::connect(hosted_socket).await.unwrap();
             let (stream, _) = hosted_listener.accept().await.unwrap();
             assert_eq!(peer_pid(&stream).unwrap(), std::process::id());
             assert_ne!(identity.0, std::process::id());
@@ -4975,6 +4967,11 @@ Connection: close\r\n\
             assert_eq!(error.to_string(), "wrong model client");
             return;
         }
+        // Shutdown removes the socket's folder. A second name still shows whether anybody listens.
+        #[cfg(target_os = "linux")]
+        let kept_socket = base.join("kept.sock");
+        #[cfg(target_os = "linux")]
+        fs::hard_link(hosted_socket, &kept_socket).unwrap();
         #[cfg(target_os = "linux")]
         let owners_before_start = Arc::strong_count(&bridge);
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
@@ -5015,10 +5012,6 @@ Connection: close\r\n\
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
             }
         });
-        #[cfg(target_os = "macos")]
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap();
         let probe = |kind: &str| {
             let mut probe_messages = messages.clone();
             let array = probe_messages.as_array_mut().unwrap();
@@ -5137,18 +5130,20 @@ Connection: close\r\n\
             .await
             .expect("broker still holds the bridge after shutdown");
             assert_eq!(
-                UnixStream::connect(hosted_socket).await.unwrap_err().kind(),
+                UnixStream::connect(kept_socket).await.unwrap_err().kind(),
                 io::ErrorKind::ConnectionRefused
+            );
+            assert_eq!(
+                UnixStream::connect(hosted_socket).await.unwrap_err().kind(),
+                io::ErrorKind::NotFound
             );
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn grant_count(data_dir: &Path) -> usize {
         grant_file(data_dir).unwrap().grants.len()
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn hosted_request_grants_end_with_their_request_and_never_fill_up() {
         let heavy = crate::test_support::enter_heavy_test_blocking();
@@ -5160,7 +5155,6 @@ Connection: close\r\n\
         runtime.block_on(hosted_request_grants_journey(heavy));
     }
 
-    #[cfg(target_os = "macos")]
     async fn hosted_request_grants_journey(heavy: crate::test_support::HeavyTestPermit) {
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
@@ -5239,7 +5233,7 @@ Connection: close\r\n\
         )
         .unwrap();
         let script = base.join("hosted-effect-probe");
-        assert!(std::process::Command::new("/usr/bin/clang")
+        assert!(std::process::Command::new("cc")
             .args(["-O2", "-Wall", "-Wextra", "-o"])
             .arg(&script)
             .arg(&source)
@@ -5252,13 +5246,7 @@ Connection: close\r\n\
                 "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
-        let (bridge, _, _, confined_config, hosted_listener) =
-            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
-                &crate::test_support::fixture_executable(&script),
-                config,
-            ))
-            .await
-            .unwrap();
+        let (bridge, _, _, confined_config, hosted_listener) = start_probe(&script, config).await;
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         let dir_hold = dir.clone();

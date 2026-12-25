@@ -2,7 +2,6 @@ import {
   createHomeClipboardClient,
   MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
-import { renderToString as renderMathToString } from "./vendor/katex/katex.mjs";
 import { catalogModels, selectedModelOffer, readyModelChoices } from "./model-selection.js";
 import { applyRunEventsPage, parseCursor, newModelRequestId, isExpiredInvocationRefusal } from "./model-contract.js";
 
@@ -1230,7 +1229,7 @@ export function createAssistantApp({
       })) {
         pendingRun.status = "not_sent";
         pendingRun.terminal = true;
-        state.statusMessage = "This request is no longer valid. Check your device's clock, then try again.";
+        state.statusMessage = "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.";
         const currentSession = session && findSession(state.sessions, session.id);
         if (currentSession) {
           currentSession.messages = currentSession.messages.filter(message => message !== pendingUserMessage);
@@ -1432,7 +1431,33 @@ function unescapeForMath(text) {
     .replaceAll("&amp;", "&");
 }
 
+// KaTeX is half of all bytes of this page, so the first formula fetches it.
+// Until then a formula shows its own text; then it is typeset in its place.
+let renderMathToString = null;
+let mathOnItsWay = null;
+const waitingMath = new Map();
+function fetchMath() {
+  mathOnItsWay ||= import("./vendor/katex/katex.mjs").then((math) => {
+    renderMathToString = math.renderToString;
+    for (const node of globalThis.document?.querySelectorAll("[data-assistant-math-waiting]") ?? []) {
+      const { text, displayMode } = waitingMath.get(node.dataset.assistantMathWaiting);
+      node.outerHTML = renderMath(text, displayMode);
+    }
+    waitingMath.clear();
+  }).catch((error) => {
+    mathOnItsWay = null; // the next formula tries again
+    console.warn("assistant: formulas stay plain text", error);
+  });
+  return mathOnItsWay;
+}
+
 function renderMath(text, displayMode) {
+  if (!renderMathToString) {
+    const number = String(waitingMath.size);
+    waitingMath.set(number, { text, displayMode });
+    void fetchMath();
+    return `<code class="assistant-md-math-raw" data-assistant-math-waiting="${number}">${escapeHtml(unescapeForMath(text))}</code>`;
+  }
   try {
     return (
       `<span class="assistant-md-math${displayMode ? " assistant-md-math-display" : ""}">` +

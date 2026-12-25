@@ -176,6 +176,17 @@ impl ModelRuns {
         }
     }
 
+    /// Asks once that one run ends. One that does not say so stays open here,
+    /// and the end of the program asks again.
+    pub(crate) async fn end_one(&self, run_id: &str) {
+        let open = self.state().open.get(run_id).cloned();
+        if let Some((request, cancel)) = open {
+            if let Ok(Some(answer)) = tokio::time::timeout(END, cancel(request)).await {
+                self.note(run_id, &answer);
+            }
+        }
+    }
+
     /// Ends every open run. `false` when one may still go on.
     pub(crate) async fn end(&self) -> bool {
         self.state().ended = true;

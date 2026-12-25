@@ -57,7 +57,8 @@ pub struct InstalledAppRecord {
     /// The update the owner declined. Refresh does not offer this bundle again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_cid: Option<String>,
-    /// Where the publisher answered at the last install. A refresh asks there.
+    /// The device that answered for the publisher last, with the addresses Home
+    /// then used for it, if there were any. A refresh asks there.
     /// It says nothing about trust and is never used for Home's own releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_ticket: Option<String>,
@@ -85,6 +86,14 @@ impl InstalledAppRecord {
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// The publisher withdrew the update that waits, so nobody is asked about
+    /// it. The list keeps it until the publisher has a newer one.
+    pub(crate) fn update_withdrawn(&self, set: &crate::bundle_revocation::RevocationSet) -> bool {
+        self.pending_update
+            .as_ref()
+            .is_some_and(|p| set.contains_key(&(self.publisher_did.clone(), p.cid.clone())))
     }
 
     fn widens(&self, asks: &[ManifestAsk]) -> bool {
@@ -316,8 +325,29 @@ pub(crate) fn active_app(
         .map(|app| (app.active_cid, app.install_number)))
 }
 
-/// Keep the address an app was installed from with every app of its publisher.
+/// Keep the device an app came from with every app of its publisher. A ticket
+/// that has addresses of that device stays until there are newer ones. A device
+/// that a source of the owner names for this publisher is kept there already.
 pub(crate) fn remember_publisher(dir: &Path, publisher_did: &str, ticket: String) -> Result<()> {
+    let device = |ticket: &str| crate::carrier::decode_ticket_endpoints(ticket).pop();
+    let Some(new) = device(&ticket) else {
+        return Ok(());
+    };
+    let known = publisher_source(dir, publisher_did)?;
+    if let Some(known) = known.and_then(|source| device(&source.connect_ticket)) {
+        let listed = |source: &crate::sources::TrustedSource| {
+            source.publisher_dids.iter().any(|did| did == publisher_did)
+                && device(&source.connect_ticket).is_some_and(|its| its.id == new.id)
+        };
+        let sources = crate::sources::load_trusted_sources(dir)?.sources;
+        let stays = match new.id == known.id {
+            true => new.addrs.is_empty(),
+            false => sources.iter().any(listed),
+        };
+        if stays {
+            return Ok(());
+        }
+    }
     edit_ledger(dir, |ledger| {
         for app in &mut ledger.apps {
             if app.publisher_did == publisher_did {
@@ -496,6 +526,9 @@ pub(crate) enum Request {
     /// The owner asks for this bundle, even one declined before. An approval
     /// from a terminal names the list it was given for.
     Owner(Option<u64>),
+    /// The owner updates the installation with this number. Loading the update
+    /// takes a while, and an app that was removed meanwhile stays removed.
+    Update(u64),
     /// A catalog refresh offers it. A bundle the owner declined stays declined.
     Refresh,
     /// The owner approves the permissions of the pending bundle.
@@ -508,6 +541,16 @@ pub async fn install_or_update_staged_app(
     cid: &str,
 ) -> Result<InstalledAppRecord> {
     install(runtime, data_dir, cid, Request::Owner(None)).await
+}
+
+/// An update the owner asked for while the app had this installation number.
+pub(crate) async fn update_installed_app(
+    runtime: &Runtime,
+    data_dir: &Path,
+    cid: &str,
+    number: u64,
+) -> Result<InstalledAppRecord> {
+    install(runtime, data_dir, cid, Request::Update(number)).await
 }
 
 /// An install the owner approved while the list had this number.
@@ -671,6 +714,9 @@ fn commit(
         if request == Request::Refresh && old.declined_cid.as_ref() == Some(&app.active_cid) {
             return Ok(old.clone());
         }
+        if let Request::Update(number) = request {
+            ensure!(old.install_number == number, APPS_CHANGED);
+        }
         fits?;
         if approve {
             ensure!(
@@ -699,6 +745,7 @@ fn commit(
         }
     } else {
         ensure!(!approve, "This app has no pending update");
+        ensure!(!matches!(request, Request::Update(_)), REMOVED_MEANWHILE);
         // The owner removed the app while this refresh was downloading.
         if request == Request::Refresh {
             return Ok(app);
@@ -780,11 +827,16 @@ pub(crate) const PAID_UPDATE: &str =
     "A paid app has a new version. Whoever holds its pass can update it in Marketplace.";
 const BUSY: &str = "Home is busy with other files. Try again.";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
+pub(crate) const REMOVED_MEANWHILE: &str =
+    "You removed this app while its update was loading. It stays removed.";
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
 pub(crate) const HOME_NAME: &str =
-    "One of Home's own apps has this name. Ask the publisher for this app under another name.";
+    "One of Home's own apps has this name, or it starts with \"home\" or \"wallet\". Ask the publisher for this app under another name.";
+/// The same for the person who makes the app.
+pub(crate) const CHOOSE_ANOTHER_NAME: &str =
+    "Home keeps this name for its own apps, like every name that starts with \"home\" or \"wallet\". No Home would install your app. Choose another name.";
 pub(crate) const NAME_TAKEN: &str =
     "An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.";
 
@@ -813,7 +865,7 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     Some(match text.as_str() {
         DOWNGRADE => "You have a newer version of this app. It stays.".into(),
         SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
-        SAME_NAME | NAME_TAKEN | HOME_NAME | NEEDS_HELPER | BUSY => text,
+        SAME_NAME | NAME_TAKEN | HOME_NAME | NEEDS_HELPER | BUSY | REMOVED_MEANWHILE => text,
         NOT_INSTALLED => "This app is not installed.".into(),
         APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
         _ => return None,
@@ -910,7 +962,7 @@ fn commit(
     request: Request,
 ) -> Result<InstalledAppRecord> {
     match request {
-        Request::Owner(_) | Request::Refresh | Request::Approve => {}
+        Request::Owner(_) | Request::Update(_) | Request::Refresh | Request::Approve => {}
     }
     anyhow::bail!("Installed app storage unsupported")
 }

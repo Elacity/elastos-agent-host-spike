@@ -602,6 +602,27 @@ async fn the_capability_must_name_the_invoked_op() {
     assert!(provider.send_raw(&request).await.is_err());
 }
 
+/// A pass failed while the clock was half an hour ahead. With the clock right
+/// again the next pass delivers.
+#[tokio::test]
+async fn a_queued_message_goes_out_after_the_clock_was_put_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let fx = custody_pair(temp.path(), true).await;
+    let now = crate::auth::now_ts();
+    fx.use_carrier(Some(Arc::new(UnreachableCarrier))).await;
+    let message = fx.request(1, now, now + 3_600);
+    fx.owner
+        .enqueue("request:1", &fx.owner_profile_did, message, now)
+        .unwrap();
+    assert!(fx.owner.deliver_pending(now + 1_800).await.is_err());
+    fx.use_carrier(None).await;
+    fx.owner.deliver_pending(now).await.unwrap();
+    assert_eq!(
+        fx.owner.outbox_state("request:1", now),
+        Some(CustodyOutboxState::Delivered)
+    );
+}
+
 #[tokio::test]
 async fn an_offline_recipient_is_retried_until_it_takes_the_message_or_it_expires() {
     let temp = tempfile::tempdir().unwrap();

@@ -157,7 +157,7 @@ impl PreparationMemoryRefusal {
     pub(in crate::api) fn public_message(self) -> &'static str {
         match self {
             Self::Insufficient => {
-                "This device has less memory than this model requires. Choose a smaller model."
+                "The computer that runs Home has less memory than this model requires. Choose a smaller model."
             }
             Self::Unavailable => {
                 elastos_model_contract::MODEL_MEMORY_OBSERVATION_UNAVAILABLE_MESSAGE
@@ -192,6 +192,24 @@ impl std::fmt::Display for PreparationRequestExpired {
 }
 
 impl std::error::Error for PreparationRequestExpired {}
+
+/// A model stays on the device while another person of this Home keeps it.
+#[derive(Debug)]
+pub(in crate::api) struct ModelKeptByOthers;
+
+impl ModelKeptByOthers {
+    pub(in crate::api) const CODE: &'static str = "kept_by_another_person";
+    pub(in crate::api) const MESSAGE: &'static str =
+        "Another person on this Home keeps this model, so its files stay.";
+}
+
+impl std::fmt::Display for ModelKeptByOthers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("retirement owner is protected by another keep")
+    }
+}
+
+impl std::error::Error for ModelKeptByOthers {}
 
 type MemoryReader = fn() -> std::io::Result<elastos_common::host_memory::HostMemory>;
 fn device_memory() -> std::io::Result<elastos_common::host_memory::HostMemory> {
@@ -1280,7 +1298,8 @@ fn budget_charge(state: &PreparationInventory, charge: u64) -> u64 {
 pub(in crate::api) type Revalidate = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
 
 /// The invocation route retains this single inventory worker. Status/cancel
-/// use short snapshot locks while the task retains exclusive worker ownership.
+/// use short snapshot locks while the task retains exclusive ownership of the
+/// stage, and of the worker lock whenever it changes what Home offers.
 pub(in crate::api) struct PreparationOwner {
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
@@ -1418,6 +1437,7 @@ impl PreparationOwner {
         let registry = registry.context("preparation backend unavailable")?;
         let inventory = Inventory::open(data_dir, false)?;
         let worker_lock = inventory.worker_lock()?;
+        let transfer_lock = inventory.transfer_lock()?;
         let mut snapshot = inventory.load()?;
         self.activation_retry_after
             .lock()
@@ -1556,9 +1576,13 @@ impl PreparationOwner {
             } else {
                 starting
             };
+            let mut worker_lock = Some(worker_lock);
             let result = if activation_retry {
                 Ok(())
             } else if starting {
+                // Arriving bytes change no model that Home offers. Meanwhile the
+                // owner can save or end an online connection or remove a model.
+                drop(worker_lock.take());
                 prepare_resuming(&data, &registry, &operation, &stopping, &revalidate).await
             } else {
                 reconcile(&data, &registry, &operation, &stopping, &revalidate).await
@@ -1610,8 +1634,19 @@ impl PreparationOwner {
                     io_error_kind = ?error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
                     recorded, drained, settled, "private model preparation stopped");
             }
-            // Admission and activation share this exact inventory worker guard.
+            // Activation changes what Home offers, so it holds the worker guard.
             // Short snapshot locks remain available during provider I/O.
+            let worker_lock = match worker_lock {
+                Some(held) => held,
+                None => match wait_for_worker(&data).await {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        tracing::warn!(operation_id = %operation, ?error,
+                            "private model activation waits for the next status read");
+                        return;
+                    }
+                },
+            };
             let mut verified = verified_packages.lock().await;
             let activation = activate_admitted_model_cached(
                 &data,
@@ -1651,9 +1686,16 @@ impl PreparationOwner {
                     "private model activation pending");
             }
             drop(worker_lock);
+            drop(transfer_lock);
         }));
         Ok(project(&current))
     }
+}
+
+/// Waits behind whoever changes the offered models at this moment.
+async fn wait_for_worker(data_dir: &Path) -> anyhow::Result<FileLock> {
+    let file = Inventory::open(data_dir, false)?.worker_file()?;
+    Ok(tokio::task::spawn_blocking(move || FileLock::exclusive(file)).await??)
 }
 
 #[cfg(test)]
@@ -1840,15 +1882,44 @@ fn cache_budget_fits(
     Ok(total <= grant.max_cache_bytes)
 }
 
+/// Whether somebody other than `except` keeps this model. A keep ends with its
+/// account, when every passkey of it was removed. The keep of an account that
+/// Home does not know, or cannot read now, still counts.
+fn kept_by_others(
+    data_dir: &Path,
+    state: &PreparationInventory,
+    owner: &PreparationRecord,
+    except: Option<&str>,
+) -> bool {
+    let removed = |principal: &str| {
+        let Ok(accounts) = crate::auth::load_auth_state(data_dir) else {
+            return false;
+        };
+        let mut passkeys = accounts
+            .principals
+            .iter()
+            .filter(|record| record.principal_id == principal)
+            .peekable();
+        passkeys.peek().is_some()
+            && passkeys.all(|p| crate::auth::ensure_proof_binding_not_revoked(p).is_err())
+    };
+    state.retention_claims.iter().any(|claim| {
+        claim.cid == owner.package_cid
+            && Some(claim.principal.as_str()) != except
+            && !removed(&claim.principal)
+    })
+}
+
 fn retirement_protected(
     data_dir: &Path,
     state: &PreparationInventory,
     owner: &PreparationRecord,
     reclaim_principal: Option<&str>,
 ) -> anyhow::Result<bool> {
-    if state.retention_claims.iter().any(|claim| {
-        claim.cid == owner.package_cid && Some(claim.principal.as_str()) != reclaim_principal
-    }) || state.records.iter().any(|record| {
+    if kept_by_others(data_dir, state, owner, reclaim_principal) {
+        return Ok(true);
+    }
+    if state.records.iter().any(|record| {
         record.admission_id == owner.operation_id
             && record.operation_id != owner.operation_id
             && (record.pre_dispatch() || record.active())
@@ -2096,6 +2167,11 @@ async fn start_owner_reclaim(
             return Ok(load_operation(data_dir, &owner.operation_id)?.projection());
         }
     }
+    let me = Some(caller.context.principal_id());
+    ensure!(
+        !kept_by_others(data_dir, &state, &owner, me),
+        ModelKeptByOthers
+    );
     ensure!(
         !retirement_protected(
             data_dir,
@@ -3838,7 +3914,7 @@ pub(in crate::api) async fn model_runtime_projection(
 
 /// Startup removes a kept stage once it is older than `KEPT_STAGE_SECONDS`
 /// or its model is no longer offered by the current trusted catalogue. The
-/// caller holds the worker lock, so no preparation is taking it over.
+/// caller holds both locks, so no preparation is taking it over.
 fn expire_kept_stage(data_dir: &Path, now: u64) -> anyhow::Result<()> {
     let inventory = Inventory::open(data_dir, false)?;
     let mut state = inventory.load()?;
@@ -3891,10 +3967,17 @@ pub async fn append_admitted_model_startup_offers(
         Err(err) => return Err(err.into()),
         Ok(_) => {}
     }
-    let worker = Inventory::open(data_dir, false)?.worker_lock()?;
-    if let Err(error) = expire_kept_stage(data_dir, now()?) {
-        tracing::warn!(?error, "kept model preparation stage was not expired");
+    let (worker, idle) = {
+        let inventory = Inventory::open(data_dir, false)?;
+        (inventory.worker_lock()?, inventory.transfer_lock())
+    };
+    // The stage belongs to a preparation that runs; then nothing is left over.
+    if idle.is_ok() {
+        if let Err(error) = expire_kept_stage(data_dir, now()?) {
+            tracing::warn!(?error, "kept model preparation stage was not expired");
+        }
     }
+    drop(idle);
     let retirement = Inventory::open(data_dir, false)?.load()?.retirement;
     if retirement
         .as_ref()
@@ -4143,6 +4226,16 @@ async fn append_admitted_model_offers_locked(
     append_admitted_model_offers_cached(data_dir, registry, config, worker, None).await
 }
 
+/// The records that decide which models Home offers. A model that arrives
+/// meanwhile changes only its own record, and that one is not admitted yet.
+fn admitted_records(state: &PreparationInventory) -> Vec<&PreparationRecord> {
+    state
+        .records
+        .iter()
+        .filter(|record| record.state == PreparationState::Admitted)
+        .collect()
+}
+
 async fn append_admitted_model_offers_cached(
     data_dir: &Path,
     registry: &elastos_runtime::provider::ProviderRegistry,
@@ -4239,7 +4332,7 @@ async fn append_admitted_model_offers_cached(
         );
         let current = Inventory::open(data_dir, false)?.load()?;
         ensure!(
-            current.records == snapshot.records,
+            admitted_records(&current) == admitted_records(&snapshot),
             "model admission changed during startup"
         );
         let weights = closure
@@ -4299,7 +4392,7 @@ async fn append_admitted_model_offers_cached(
         let inventory = Inventory::open(data_dir, false)?;
         let mut durable = inventory.load()?;
         ensure!(
-            durable.records == snapshot.records,
+            admitted_records(&durable) == admitted_records(&snapshot),
             "model admission changed before Init"
         );
         for (owner_id, activation) in pending {
@@ -7187,9 +7280,76 @@ done
             .await
             .unwrap_err();
             assert!(error.to_string().contains("retirement owner is protected"));
+            assert!(error.is::<ModelKeptByOthers>());
             assert_eq!(f.model.calls.lock().unwrap().len(), calls);
             assert_eq!(std::fs::read(&state_path).unwrap(), before);
             assert!(admitted_weights(f.root.path(), &f.old.operation_id).is_file());
+        }
+
+        #[tokio::test]
+        async fn model_owner_reclaim_passes_over_the_keep_of_a_removed_account() {
+            let f = retirement_fixture().await;
+            let home = f.root.path();
+            let cid = &f.old.package_cid;
+            let passkey = |credential: &str| {
+                let now = crate::auth::now_ts();
+                crate::auth::upsert_principal_for_binding_as(
+                    home,
+                    elastos_runtime::auth::ProofBinding::passkey_webauthn(
+                        elastos_runtime::auth::PasskeyWebAuthnBinding {
+                            credential_id: credential.into(),
+                            public_key: "fixture-public-key".into(),
+                            sign_count: 0,
+                            user_verified: true,
+                            origin: "https://localhost".into(),
+                            rp_id: "localhost".into(),
+                            created_at: now,
+                            last_used_at: now,
+                            revoked_at: None,
+                        },
+                    ),
+                    "person:guest-keeper".into(),
+                    now,
+                )
+                .unwrap()
+                .proof_binding_id
+            };
+            let passkeys = [passkey("guest-phone"), passkey("guest-laptop")];
+            let guest = context_for("person:guest-keeper");
+            let inventory = Inventory::open(home, false).unwrap();
+            let mut state = inventory.load().unwrap();
+            let alias = state
+                .records
+                .iter_mut()
+                .find(|r| r.admission_id == f.old.operation_id && r.operation_id != r.admission_id)
+                .unwrap();
+            alias.request_binding.principal = guest.principal_id().to_string();
+            alias.operation_id = operation_id(alias).unwrap();
+            inventory.save(&state).unwrap();
+            drop(inventory);
+            retention_intent(home, &guest, cid, true).unwrap();
+            retention_intent(home, &context(), cid, false).unwrap();
+            let check: Revalidate = Arc::new(|| Ok(()));
+            let (owner, reclaim) = (context(), method("reclaim"));
+            let owner = caller(&owner, &reclaim);
+            let remove = || start_owner_reclaim(home, &f.registry, &owner, cid, &check);
+            let candidate = || {
+                let state = Inventory::open(home, false).unwrap().load().unwrap();
+                retirement_candidate(home, &state).unwrap()
+            };
+
+            // With one passkey left the guest still has the account and the keep.
+            crate::auth::revoke_passkey_binding(home, &passkeys[0], 1).unwrap();
+            assert!(remove().await.unwrap_err().is::<ModelKeptByOthers>());
+            assert_eq!(candidate(), None);
+            assert!(admitted_weights(home, &f.old.operation_id).is_file());
+
+            crate::auth::revoke_passkey_binding(home, &passkeys[1], 2).unwrap();
+            assert_eq!(candidate(), Some(f.old.operation_id.clone()));
+            assert_eq!(remove().await.unwrap()["state"], "reclaimed");
+            assert!(!admitted_weights(home, &f.old.operation_id).exists());
+            let state = Inventory::open(home, false).unwrap().load().unwrap();
+            assert!(!state.kept(guest.principal_id(), cid));
         }
 
         #[tokio::test]
@@ -7987,6 +8147,211 @@ done
                 .await["dispatch_ready"],
                 true
             );
+        }
+
+        /// A Home with one installed model and a second one in its catalogue.
+        struct TwoModels {
+            _engine: EngineFixture,
+            root: tempfile::TempDir,
+            registry: Arc<elastos_runtime::provider::ProviderRegistry>,
+            backend: Arc<PreparationBackend>,
+            owner: PreparationOwner,
+            first: PreparationRecord,
+            second_cid: String,
+        }
+
+        impl TwoModels {
+            async fn new() -> Self {
+                let root = tempfile::tempdir().unwrap();
+                let second_cid = cid::Cid::new_v1(
+                    0x70,
+                    cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(b"arriving model"))
+                        .unwrap(),
+                )
+                .to_string();
+                let (mut payload, primary) = package_fixture(b"GGUF\x03\0\0\0fixture".to_vec());
+                let (second, files) = package_fixture_named(
+                    b"GGUF\x03\0\0\0second".to_vec(),
+                    b"second provenance",
+                    "arriving-model-fixture",
+                    &second_cid,
+                );
+                payload["entries"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(second["entries"][0].clone());
+                write_preparation_catalog(root.path(), &payload);
+                let first_cid = payload["entries"][0]["cid"].as_str().unwrap();
+                let mut backend = PreparationBackend::new(primary, first_cid.into());
+                backend.extra_packages.insert(second_cid.clone(), files);
+                let backend = Arc::new(backend);
+                let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+                registry
+                    .register_sub_provider("ipfs", backend.clone())
+                    .await
+                    .unwrap();
+                register_content(&registry, root.path()).await;
+                let engine = install_engine(root.path());
+                registry
+                    .register_sub_provider("model", Arc::new(ModelActivationFixture::default()))
+                    .await
+                    .unwrap();
+                let owner = test_owner();
+                let first = owner
+                    .invoke_fixture(
+                        root.path(),
+                        Some(registry.clone()),
+                        caller(&context(), &method("use")),
+                        "installed-model",
+                        &serde_json::json!({"cid":first_cid}),
+                        Arc::new(|| Ok(())),
+                    )
+                    .unwrap();
+                join_worker(&owner).await;
+                let first =
+                    load_operation(root.path(), first["operation_id"].as_str().unwrap()).unwrap();
+                assert_eq!(first.state, PreparationState::Admitted);
+                assert!(!first.activation_pending);
+                Self {
+                    _engine: engine,
+                    root,
+                    registry,
+                    backend,
+                    owner,
+                    first,
+                    second_cid,
+                }
+            }
+
+            async fn save_connection(&self) -> anyhow::Result<()> {
+                use crate::api::model_provider_config as connections;
+                connections::save_hosted_offer(
+                    self.root.path(),
+                    Some(&self.registry),
+                    connections::HostedOfferSave {
+                        provider: connections::HostedAiProvider::OpenRouter,
+                        api_key: "fixture-key",
+                        model: "fixture/model",
+                        expected_response_model: None,
+                        privacy: None,
+                        name: "Fixture",
+                        instance_id: Some(CONNECTION),
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+
+            fn connections(&self) -> Vec<serde_json::Value> {
+                crate::api::model_provider_config::load_model_provider_operator_offers(
+                    self.root.path(),
+                )
+                .unwrap()
+            }
+        }
+
+        const CONNECTION: &str = "model:hosted-00000000000000000000000000000001";
+
+        /// The bytes of a model can arrive for hours. Meanwhile the owner saves
+        /// and ends an online connection and removes another model.
+        #[tokio::test]
+        async fn a_model_on_its_way_leaves_connections_and_other_models_to_the_owner() {
+            let home = TwoModels::new().await;
+            home.backend.hold_read.store(true, Ordering::Release);
+            let input = serde_json::json!({"cid":home.second_cid});
+            let second = home
+                .owner
+                .invoke_fixture(
+                    home.root.path(),
+                    Some(home.registry.clone()),
+                    caller(&context(), &method("use")),
+                    "arriving-model",
+                    &input,
+                    Arc::new(|| Ok(())),
+                )
+                .unwrap();
+            let second = second["operation_id"].as_str().unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                home.backend.entered.notified(),
+            )
+            .await
+            .unwrap();
+
+            home.save_connection()
+                .await
+                .expect("a connection is saved while a model arrives");
+            assert_eq!(home.connections()[0]["id"], CONNECTION);
+            crate::api::model_provider_config::remove_hosted_offer(
+                home.root.path(),
+                Some(&home.registry),
+                CONNECTION,
+            )
+            .await
+            .expect("a connection ends while a model arrives");
+            assert!(home.connections().is_empty());
+            let removed = start_owner_reclaim(
+                home.root.path(),
+                &home.registry,
+                &caller(&context(), &method("reclaim")),
+                &home.first.package_cid,
+                &(Arc::new(|| Ok(())) as Revalidate),
+            )
+            .await
+            .expect("another model is removed while a model arrives");
+            assert_eq!(removed["state"], "reclaimed");
+
+            // The bytes are still on their way, and no second preparation joins.
+            let running = load_operation(home.root.path(), second).unwrap();
+            assert_eq!(running.state, PreparationState::Preparing);
+            let competing = test_owner()
+                .invoke_fixture(
+                    home.root.path(),
+                    Some(home.registry.clone()),
+                    caller(&context(), &method("status")),
+                    "competing",
+                    &serde_json::json!({"operation_id":second}),
+                    Arc::new(|| Ok(())),
+                )
+                .unwrap_err();
+            assert_eq!(competing.to_string(), "preparation worker busy");
+
+            home.backend.release.notify_one();
+            join_worker(&home.owner).await;
+            let ready = load_operation(home.root.path(), second).unwrap();
+            assert_eq!(ready.state, PreparationState::Admitted);
+            assert!(!ready.activation_pending);
+        }
+
+        /// The progress of a download is not a change of the offered models.
+        #[tokio::test]
+        async fn a_connection_is_saved_while_the_progress_of_a_download_moves() {
+            let home = TwoModels::new().await;
+            let second = reserve(
+                home.root.path(),
+                &caller(&context(), &method("use")),
+                "arriving-model",
+                &home.second_cid,
+            )
+            .unwrap()
+            .operation_id;
+            let progress = |bytes: u64| {
+                update_operation(home.root.path(), &second, |record| {
+                    record.state = PreparationState::Preparing;
+                    record.index_bytes = 1;
+                    record.completed_bytes = bytes;
+                })
+                .unwrap()
+            };
+            progress(1);
+            home.backend.hold_hash.store(true, Ordering::Release);
+            let (saved, ()) = tokio::join!(home.save_connection(), async {
+                home.backend.entered.notified().await;
+                progress(2);
+                home.backend.release.notify_one();
+            });
+            saved.expect("a connection is saved while a download goes on");
+            assert_eq!(home.connections()[0]["id"], CONNECTION);
         }
 
         #[tokio::test]
@@ -11227,7 +11592,7 @@ server.serve_forever()
             };
             fs::write(data.join("ipfs-coords.json"), serde_json::to_vec(&serde_json::json!({
                 "kubo_pid":daemon.0.id(),"api_port":port,"gateway_port":0,"started_at":now().unwrap(),
-                "last_used":now().unwrap(),"offline":true
+                "last_used":now().unwrap(),"offline":true,"synced":true
             })).unwrap()).unwrap();
             let bridge = Arc::new(
                 crate::test_support::on_provider_runtime(ProviderBridge::spawn(

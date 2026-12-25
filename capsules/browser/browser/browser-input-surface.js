@@ -14,6 +14,18 @@ export function plainTextFromClipboardEvent(event) {
   return typeof text === "string" ? text : "";
 }
 
+// A word that is being composed stands in the hidden field until it is
+// finished. Emptying the field would end the word, so it keeps its text then.
+const composingFields = new WeakSet();
+
+export function focusKeyboardField(field) {
+  field.focus({ preventScroll: true });
+  if (typeof field.value === "string" && !composingFields.has(field)) {
+    field.value = "";
+    field.setSelectionRange?.(0, 0);
+  }
+}
+
 export function bindBrowserInputSurface({
   copyRemoteClipboardToHost,
   friendlyOpenError,
@@ -23,6 +35,7 @@ export function bindBrowserInputSurface({
   getCurrentView,
   inputBlocked = () => false,
   keyboardCapture,
+  leavePage = () => {},
   pasteHostClipboardIntoRemote,
   readHostClipboardText,
   remoteVideo,
@@ -34,24 +47,41 @@ export function bindBrowserInputSurface({
   unlockRemoteAudioFromGesture,
   requestAnimationFrameFn = globalThis.requestAnimationFrame?.bind(globalThis),
   cancelAnimationFrameFn = globalThis.cancelAnimationFrame?.bind(globalThis),
+  // On a Mac, Option writes characters: "@" is Option+L on a German keyboard.
+  optionWritesText = /^(Mac|iP)/.test(globalThis.navigator?.platform || ""),
 }) {
   let wheelTimer = 0;
   let wheelDelta = { x: 0, y: 0 };
   let touchPanState = null;
   let mouseDragState = null;
   let suppressSyntheticClickUntil = 0;
+  let afterDeadKey = false;
   const hostModifierState = {
     control: false,
     meta: false,
   };
 
   function focusKeyboardCapture() {
-    const target = keyboardCapture || renderPanel;
-    target.focus({ preventScroll: true });
-    if (keyboardCapture) {
-      keyboardCapture.value = "";
-      keyboardCapture.setSelectionRange?.(0, 0);
+    focusKeyboardField(keyboardCapture || renderPanel);
+  }
+
+  // The character that a key press writes, or "" for a shortcut.
+  function writtenCharacter(event) {
+    if (typeof event.key !== "string" || [...event.key].length !== 1 || event.metaKey) {
+      return "";
     }
+    if (optionWritesText) return event.ctrlKey ? "" : event.key;
+    if ((!event.ctrlKey && !event.altKey) || event.getModifierState?.("AltGraph")) {
+      return event.key;
+    }
+    // Windows can report AltGr as Control with Alt. A shortcut has a letter or a digit.
+    return event.ctrlKey && event.altKey && !/^[a-z0-9 ]$/i.test(event.key) ? event.key : "";
+  }
+
+  function sendText(text) {
+    sendBrowserInput({ type: "paste_text", text }, { history: "replace" }).catch((error) => {
+      showStatus(friendlyOpenError(error), { sticky: true });
+    });
   }
 
   function isAddressInputTarget(target) {
@@ -59,6 +89,7 @@ export function bindBrowserInputSurface({
       target &&
         (target.closest?.("#browser-form") ||
           target.closest?.("#browser-settings-panel") ||
+          target.closest?.("#browser-page-question") ||
           target.id === "browser-settings" ||
           target.id === "browser-exit" ||
           target.classList?.contains("browser-exit-select") ||
@@ -518,11 +549,21 @@ export function bindBrowserInputSurface({
   );
 
   renderPanel.addEventListener("keydown", (event) => {
+    // The page never gets this key, so the keyboard can always leave it.
+    if (event.key === "F6") {
+      event.preventDefault();
+      leavePage();
+      return;
+    }
     if (!getCurrentPage()) {
       return;
     }
     unlockRemoteAudioFromGesture();
     updateHostModifierState(event, true);
+    // This key belongs to a word that is being composed. The field gets it.
+    if (event.isComposing || event.keyCode === 229) {
+      return;
+    }
     if (handlePasteChord(event)) {
       return;
     }
@@ -551,17 +592,18 @@ export function bindBrowserInputSurface({
       });
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey) {
+    const character = writtenCharacter(event);
+    // An accent key writes nothing by itself. The field joins it to the next key.
+    if (event.key === "Dead" || (afterDeadKey && character && keyboardCapture)) {
+      afterDeadKey = event.key === "Dead";
       return;
     }
-    if (typeof event.key === "string" && [...event.key].length === 1) {
+    if (character) {
       event.preventDefault();
-      sendBrowserInput(
-        { type: "paste_text", text: event.key },
-        { history: "replace" },
-      ).catch((error) => {
-        showStatus(friendlyOpenError(error), { sticky: true });
-      });
+      sendText(character);
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
     const allowed =
@@ -583,7 +625,9 @@ export function bindBrowserInputSurface({
     }
     event.preventDefault();
     sendBrowserInput(
-      { type: "key", key: event.key },
+      event.key === "Tab" && event.shiftKey
+        ? { type: "key_combo", keysyms: [65505, 65289] }
+        : { type: "key", key: event.key },
       { history: event.key === "Enter" ? "push" : "replace" },
     ).catch((error) => {
       showStatus(friendlyOpenError(error), { sticky: true });
@@ -602,8 +646,23 @@ export function bindBrowserInputSurface({
     });
   });
 
-  keyboardCapture?.addEventListener("input", () => {
+  keyboardCapture?.addEventListener("compositionstart", () => {
+    composingFields.add(keyboardCapture);
+  });
+  keyboardCapture?.addEventListener("compositionend", (event) => {
+    composingFields.delete(keyboardCapture);
+    afterDeadKey = false;
     keyboardCapture.value = "";
+    if (event.data && getCurrentPage()) sendText(event.data);
+  });
+  // Text that no key press sent: an accented letter, or one from a picker.
+  keyboardCapture?.addEventListener("input", (event) => {
+    if (composingFields.has(keyboardCapture)) return;
+    const text = keyboardCapture.value;
+    keyboardCapture.value = "";
+    // The end of a composed word has sent this text already.
+    if (/Composition/.test(event.inputType || "")) return;
+    if (text && getCurrentPage()) sendText(text);
   });
 
   document.addEventListener(

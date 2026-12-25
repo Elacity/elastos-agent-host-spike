@@ -2,9 +2,10 @@
 
 A real paid app, a real signed Home, and a chain that exists only in this process: two local servers
 that answer who holds the item. The wallets are made by Home for this test and are deleted with it.
-A second Home, with the settings that Home itself has for Base, only reads the real chain there: it asks about its
-own new wallet and is told no. No money, no transaction, no key of a person. The shared runner builds the shipped
-program and gives this file its Home.
+Another Home then sends one payment from Wallet to such a chain, which must get what Wallet showed.
+A last Home, with the settings that Home itself has for Base, only reads the real chain there: it asks about its
+own new wallet and is told no. No money, no payment on a real chain, no key of a person. The shared runner builds the
+shipped program and gives this file its Home.
 --tree names the checkout to test, so run it from any checkout that has the runner:
   scripts/v3-installed-binary-acceptance.sh --tree THIS_CHECKOUT --path 5 --require-all
 """
@@ -22,8 +23,9 @@ from pathlib import Path
 import v3home
 from app_workers import Watch, settled, workers
 from two_homes import fixed_home, join_homes, publish
-from v3home import LIMIT, ROOT, Case, NoResult, Outside, said, script
+from v3home import LIMIT, ROOT, Case, NoResult, Outside, one_line, said, script
 
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
 CONTRACT = "0x" + "ab" * 20
 GATEWAY = "0x" + "01" * 20
@@ -687,17 +689,155 @@ def paid_path(case, chain):
     return program
 
 
+def keccak(data):
+    """Keccak-256, the hash that names a payment on the chain. Python has only its successor, SHA3-256."""
+    state, whole = [0] * 25, (1 << 64) - 1
+    turn = lambda number, by: (number << by | number >> 64 - by) & whole
+    data += b"\1"  # SHA3 has a 6 here, and nothing else is different
+    data = bytearray(data.ljust(-(-len(data) // 136) * 136, b"\0"))
+    data[-1] |= 128
+    for block in range(0, len(data), 136):
+        for at in range(17):
+            state[at] ^= int.from_bytes(data[block + 8 * at:block + 8 * at + 8], "little")
+        register = 1
+        for _ in range(24):
+            odd = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20] for x in range(5)]
+            state = [lane ^ odd[(at + 4) % 5] ^ turn(odd[(at + 1) % 5], 1) for at, lane in enumerate(state)]
+            x, y, lane = 1, 0, state[1]
+            for step in range(24):
+                x, y = y, (2 * x + 3 * y) % 5
+                lane, state[x + 5 * y] = state[x + 5 * y], turn(lane, (step + 1) * (step + 2) // 2 % 64)
+            state = [state[at] ^ ~state[at - at % 5 + (at + 1) % 5] & state[at - at % 5 + (at + 2) % 5] for at in range(25)]
+            for bit in range(7):
+                state[0] ^= (register & 1) << (1 << bit) - 1
+                register = register << 1 ^ (register >> 7) * 0x171
+    return b"".join(lane.to_bytes(8, "little") for lane in state[:4])
+
+
+def fields(raw):
+    """What a signed payment says to the chain: number, price of a unit, units, to, amount, instruction, signature."""
+    def size(at, short):
+        """Where the content that begins at `at` starts and ends."""
+        if raw[at] < short + 56:
+            return at + 1, at + 1 + raw[at] - short
+        start = at + 1 + raw[at] - short - 55
+        return start, start + int.from_bytes(raw[at + 1:start], "big")
+    at, end = size(0, 192)
+    assert end == len(raw), f"the chain cannot read this payment: {raw.hex()}"
+    found = []
+    while at < end:
+        start, at = (at, at + 1) if raw[at] < 128 else size(at, 128)
+        found.append(raw[start:at])
+    return found
+
+
+class PaymentChain(LocalChain):
+    """The same two servers as the chain on which Wallet pays. Signed payments that arrive are kept in `paid`."""
+    ANSWERS = {"eth_chainId": hex(8453), "eth_getTransactionCount": hex(7), "eth_gasPrice": hex(1_234_567_890),
+               "eth_estimateGas": hex(21_000), "eth_getBalance": hex(10 ** 18)}
+    # Home asks Base's own contract for the most that its extra charge can be (getL1FeeUpperBound), before it says
+    # whether the address can pay.
+    EXTRA_CHARGE = "0x420000000000000000000000000000000000000f", "0xf1c7a58b"
+
+    def __init__(self):
+        self.paid = []
+        super().__init__()
+
+    def answer(self, query, _which=None):
+        result = self.ANSWERS.get(query["method"])
+        if query["method"] == "eth_sendRawTransaction":
+            self.paid.append(bytes.fromhex(query["params"][0][2:]))
+            result = "0x" + keccak(self.paid[-1]).hex()
+        elif query["method"] == "eth_call":
+            asked = query["params"][0]
+            if (asked["to"].lower(), asked["data"][:10]) == self.EXTRA_CHARGE:
+                result = f"0x{10 ** 12:064x}"
+        if result is None:
+            self.wrong.append(query)
+        return {"jsonrpc": "2.0", "id": query["id"], "result": result}
+
+
+# Wallet's own page code draws the review, on a page that only keeps the text. It prints [kind of element, text].
+DRAW = """import { readFileSync } from "node:fs";
+class Element { children = []; textContent = ""; constructor(tag) { this.tag = tag; } append(...nodes) { this.children.push(...nodes); } }
+globalThis.document = { createElement: (tag) => new Element(tag) };
+const { signingReview } = await import(process.argv[1]);
+const all = (node) => [node, ...node.children.flatMap(all)];
+const drawn = signingReview(JSON.parse(readFileSync(0, "utf8")));
+console.log(JSON.stringify(drawn ? all(drawn).map((node) => [node.tag, node.textContent]) : []));"""
+
+
+def on_screen(home, shown):
+    """What Wallet shows the person before they sign: {label: value}, drawn by the page of the installed Wallet."""
+    real = os.environ.get("V3_REAL_HOME", os.environ["HOME"])
+    node = shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin")
+    if not node:
+        raise Outside("tool", "this machine has no node, so nobody saw what Wallet shows before a payment")
+    page = home.folder / "wallet-page"
+    shutil.copytree(home.data / "capsules/wallet/browser", page)
+    (page / "package.json").write_text('{"type": "module"}')
+    drawn = subprocess.run([node, "--input-type=module", "-e", DRAW, str(page / "wallet-signing-review.js")],
+                           input=json.dumps(shown), capture_output=True, text=True, timeout=LIMIT)
+    if drawn.returncode:
+        raise NoResult(f"Wallet's page did not draw the payment: {one_line(drawn.stderr)}")
+    rows = json.loads(drawn.stdout)
+    return {label: value for (kind, label), (_, value) in zip(rows, rows[1:]) if kind == "dt"}
+
+
+def one_payment(home, chain):
+    """The person sends money from Wallet once. The chain gets one payment: the one that Wallet showed."""
+    home.install()
+    home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,  # by itself this is Base
+             "--rpc-url", chain.urls[0], *[part for url in chain.urls for part in ("--evidence-rpc-url", url)],
+             "--mint-ledger", CONTRACT, "--mint-pay-token", "0x" + "02" * 20, "--mint-asset-created-emitter", "0x" + "03" * 20)
+    home.start()
+    home.enrol()
+    allow_chain(home)
+    pay(home, chain, home.open_app("wallet"))
+
+
+def pay(home, chain, page):
+    wallet, coins = "/api/apps/wallet/wallet/", lambda units: f"{units // 10 ** 18}.{units % 10 ** 18:018}".rstrip("0") + " ETH"
+    made = home.app(wallet + "managed", {"chain_namespace": "eip155:8453", "create_new": True}, token=page)
+    assert made.status == 200, f"Wallet makes no account: {made}"
+    account, = [row for row in made.json["accounts"] if row["chain_namespace"] == "eip155:8453"]
+    asked = {"account_id": account["account_id"], "chain_namespace": "eip155:8453", "to": "0x" + "5e" * 20,
+             "amount": "0.012345678901234567"}
+    shown = home.app(wallet + "send/review", asked, token=page)
+    assert shown.status == 200, f"Wallet does not show the payment: {shown}"
+    screen = on_screen(home, shown.json)
+    assert screen.get("To") == asked["to"] and screen.get("Amount") == f"{asked['amount']} ETH", \
+        f"Wallet shows another payment than the person typed: {screen}"
+    assert not chain.paid, "the payment left before the person confirmed it"
+    asked["review_hash"] = shown.json["review_hash"]
+    sent = home.app(wallet + "send", dict(asked, step_up_token=home.step_up("wallet.send", asked, page)), token=page)
+    assert sent.status == 200 and sent.json["completion_status"] == "complete", f"the payment did not leave: {sent}"
+    assert len(chain.paid) == 1, f"the chain got {len(chain.paid)} payments for one confirmation"
+    number, price, units, to, amount, instruction = (int.from_bytes(field, "big") for field in fields(chain.paid[0])[:6])
+    got = {"To": f"0x{to:040x}", "Amount": coins(amount),
+           "Highest fee, without Base's extra charge": f"{coins(units * price)} ({units} units at {price} wei)",
+           "From": account["address"], "Payment number": f"{number} (counted by Home for this address)"}
+    other = {label: (screen.get(label), value) for label, value in got.items() if screen.get(label) != value}
+    assert not other, f"Wallet showed another payment than the chain got, as (shown, got): {other}"
+    assert not instruction, "the payment carries an instruction that Wallet did not show"
+    assert sent.json["transaction_hash"] == "0x" + keccak(chain.paid[0]).hex(), "Wallet names another payment"
+    assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
+
+
 with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
         program = paid_path(case, LocalChain())
         case.homes[0].stop()
         without_rights(case.home("bare"), program)
         case.homes[-1].stop()
+        one_payment(case.home("payer"), PaymentChain())
+        case.homes[-1].stop()  # the person's start has one port
         real_chain(case.home("real"), program)
         proven("a person finds a paid app in Marketplace, installs it only with the pass and opens it; "
                "a holder opens the paid app by CID and by icon, and the app verifies the proof; others are refused and "
                "get no app; two chain servers that disagree are no yes; an ordinary person with the item opens it by "
                "icon; old, foreign and expired proofs and a sold item lock it; a slow check does not; "
                "a Home without a rights check runs free apps and refuses the paid one; "
+               "a payment from Wallet reaches the chain once, with the address, amount and highest fee that Wallet showed; "
                "a Home with its own settings for Base gets a clear no from the real chain. "
                "A real purchase is not tried: the test's chain says who holds the pass")

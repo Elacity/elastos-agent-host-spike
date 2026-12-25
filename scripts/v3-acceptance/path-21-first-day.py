@@ -5,12 +5,35 @@ This file looks at the computer beside her: what is on the disk after her setup,
 """
 import base64
 import json
+import subprocess
 
 import journey
 import people_app
 import v3home
-from path_parts import of_path
-from v3home import Case
+from v3home import ROOT, Case, NoResult
+
+
+def manifest(name):
+    return json.loads((ROOT / "capsules" / name / "capsule.json").read_text())
+
+
+# Every app, game and view of the release, so that her desktop shows all the icons that a person's desktop shows. People
+# is laid out by people_app.
+RELEASE = [name for name in json.loads((ROOT / "components.json").read_text())["external"]
+           if (ROOT / "capsules" / name / "capsule.json").is_file() and manifest(name)["role"] in ("app", "viewer", "content")
+           and name != people_app.NAME]
+PROGRAMS = [name for name in RELEASE if manifest(name).get("execution") == "component"]
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, *RELEASE)))
+
+
+def build_programs(home):
+    """The apps that are programs, built from this source the way setup builds them."""
+    for name in PROGRAMS:
+        built = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"), str(ROOT / "capsules" / name)], cwd=ROOT,
+                               env=dict(home.env, COMPONENT_CAPSULE_OUT_DIR=str(home.data / "capsules" / name)),
+                               capture_output=True, text=True, timeout=900)
+        if built.returncode:
+            raise NoResult(f"{name} could not be built for this test: {built.stderr[-300:]}")
 
 
 def not_on_disk(home, key):
@@ -42,13 +65,11 @@ def closed_kit(kit):
 
 with Case("E2E-1") as case:
     with case.check("E2E-1") as proven:
-        three = of_path(3)  # Documents and People are programs, so they are built and recorded as setup does it
-        v3home.PAGES += ("documents",)
         maya = journey.Journey(case, "E2E-1", sizes=("desk", "phone"))
         for size in maya.sizes:  # one new Home after the other: a person's start has one port
-            home = case.home(size).install(lambda home: (three["build_documents"](home), people_app.lay_out(home)))
-            three["record_documents"](home)
-            people_app.record(home)
+            home = case.home(size).install(lambda home: (build_programs(home), people_app.lay_out(home)))
+            for name in (*PROGRAMS, people_app.NAME):
+                people_app.record(home, name)
             home.start()
             maya.browser("journey-first-day.mjs", home.origin, size=size,
                          setup_key=lambda key: not_on_disk(home, key), kit=closed_kit)

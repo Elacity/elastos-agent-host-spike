@@ -26,6 +26,7 @@ let liveRegion = null;
 let stageRecency = [];
 let focusWindowFn = null;
 let persistSessionFn = null;
+let refreshWindowUiFn = null;
 
 /** Generation-safe motion timers — flick must not cancel close-FS teardown. */
 let spaceSlideTimer = 0;
@@ -43,9 +44,12 @@ let lastSpacePeekPointerX = 0;
 const SPACE_EDGE_REVEAL_PX = 22;
 const SPACE_PEEK_CLOSE_MS = 120;
 
-export function bindStageWindowHooks({ focusWindow, persistSession } = {}) {
+export function bindStageWindowHooks({ focusWindow, persistSession, refreshWindowUi } = {}) {
   if (typeof focusWindow === "function") {
     focusWindowFn = focusWindow;
+  }
+  if (typeof refreshWindowUi === "function") {
+    refreshWindowUiFn = refreshWindowUi;
   }
   if (typeof persistSession === "function") {
     persistSessionFn = persistSession;
@@ -512,6 +516,18 @@ function playSpaceSlide(fromId, toId, { announce = true, focus = true } = {}) {
   return true;
 }
 
+/* The bar, Close Window and the Dock act on the active window. A window that
+   does not stand on this Desktop is not active here. */
+function releaseWindowOfOtherSpace() {
+  const entry = stageEntry(shellState.activeWindowId);
+  if (!entry || !isDesktopSpace(getActiveStageId()) || windowVisibleOnActiveSpace(entry)) {
+    return;
+  }
+  entry.node.classList.remove("window-active");
+  shellState.activeWindowId = null;
+  refreshWindowUiFn?.();
+}
+
 export function setActiveStage(
   stageId,
   { announce = true, focus = true, animate = true, syncAgentSpace = true } = {},
@@ -546,6 +562,7 @@ export function setActiveStage(
     !isAgentSpace(next) &&
     playSpaceSlide(prev, next, { announce, focus });
   if (canSlide) {
+    releaseWindowOfOtherSpace();
     return next;
   }
   shellState.activeStageId = next;
@@ -553,6 +570,7 @@ export function setActiveStage(
     touchRecency(next);
   }
   syncStagePresentation();
+  releaseWindowOfOtherSpace();
   /* The face may already own the dance (Dock button) — no second morph. */
   if (syncAgentSpace) {
     syncAgentSpaceToActiveStage(next);

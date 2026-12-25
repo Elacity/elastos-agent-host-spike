@@ -174,8 +174,9 @@ fn chain_restart_requires_a_member_even_with_a_signed_host_binary() {
         .recheck_chain_restart(&home.data, &manifest.authority.unwrap())
         .unwrap_err();
     assert!(
-        error.contains("requires a signed chain-provider capsule member"),
-        "{error}"
+        matches!(&error, elastos_runtime::provider::RestartFailure::Final(reason)
+            if reason.contains("requires a signed chain-provider capsule member")),
+        "{error:?}"
     );
     assert!(!marker.exists());
 }
@@ -1380,6 +1381,7 @@ fn installed_component_start_refuses_changed_manifest_before_exec() {
         "{error}"
     );
     assert!(error.contains(REPAIR), "{error}");
+    assert!(error.contains("run `elastos setup`"), "{error}");
     assert!(!marker.exists());
 }
 

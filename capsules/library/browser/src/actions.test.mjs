@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createLibraryActions } from "./actions.js";
+import { createLibraryRuntime } from "./api.js";
 import { decimalIntegerToHexQuantity, isSharingBroken } from "./model.js";
 
 function makeActions(overrides = {}) {
@@ -12,6 +13,7 @@ function makeActions(overrides = {}) {
     confirmPublish: async () => true,
     currentFolderReadOnly: () => false,
     deliverToTarget: () => false,
+    documentsApi: async () => ({}),
     downloadObjectRaw: async () => ({ blob: new Blob([]), filename: "item.bin" }),
     loadCurrentFolder: async () => {},
     loadRoots: async () => {},
@@ -73,13 +75,35 @@ test("Library routes identifiers and resource URIs through distinct closed write
     "localhost://Users/smoke/Documents/Guide.md",
   ]);
   assert.deepEqual(statuses, [
-    "Copied content CID.",
-    "Copied object URI.",
+    "Copied.",
+    "Copied.",
   ]);
   await assert.rejects(
     actions.copyText("arbitrary text", "value", "browser.text"),
     /purpose is denied/,
   );
+});
+
+test("Unpublish takes back the document that an earlier Documents published", async () => {
+  const asked = [];
+  const statuses = [];
+  const refusal = new Error("Publishing is unavailable on this device.");
+  let refuse = false;
+  const actions = makeActions({
+    async documentsApi(op, payload) {
+      asked.push([op, payload]);
+      if (refuse) throw refusal;
+    },
+    setStatus: (status) => statuses.push(status),
+  });
+  const file = { name: "notes.md", published_document: "did:key:notes" };
+  await actions.unpublishDocument(file);
+  assert.deepEqual(asked, [["unpublish", { doc_did: "did:key:notes" }]]);
+  assert.equal(statuses.at(-1), "Unpublished notes.md. Copies others downloaded stay with them.");
+  refuse = true;
+  statuses.length = 0;
+  await assert.rejects(actions.unpublishDocument(file), refusal);
+  assert.deepEqual(statuses, ["Unpublishing notes.md..."]);
 });
 
 test("Library opens each protected item in the viewer for its kind with mint_id only", async () => {
@@ -182,6 +206,29 @@ test("Library keeps ordinary video preview behavior", async () => {
 
   assert.deepEqual(launches, []);
   assert.deepEqual(previews, ["localhost://Library/movie.mp4"]);
+});
+
+test("Library shows a text that is too long for Documents itself", async () => {
+  const opened = [];
+  const actions = makeActions({
+    openTarget(target) {
+      opened.push(target);
+      return true;
+    },
+    async previewObject(object) {
+      opened.push(`preview ${object.name}`);
+    },
+  });
+  for (const [name, size] of [["short.txt", 16 * 1024], ["long.txt", 16 * 1024 + 1]]) {
+    await actions.openObject({
+      uri: `localhost://Users/test/Documents/${name}`,
+      name,
+      size,
+      mime: "text/plain",
+      viewers: [{ id: "documents", name: "Documents" }],
+    });
+  }
+  assert.deepEqual(opened, ["documents", "preview long.txt"]);
 });
 
 test("Library fails closed on a malformed protected content mint_id", async () => {
@@ -815,6 +862,40 @@ test("Library gives Chat the file's address and revision, and Browser the file's
   assert.equal(browser.payload.revision, undefined);
 });
 
+test("Library saves a download under the name it shows", async (t) => {
+  const saved = [];
+  let disposition = "";
+  const put = (name, value) => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    t.after(() => (before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name]));
+  };
+  put("window", { location: { search: "", origin: "https://home.test" } });
+  put("document", {
+    body: { appendChild() {} },
+    createElement: () => ({ click() { saved.push(this.download); }, remove() {} }),
+  });
+  put("fetch", async () => new Response("bytes", { headers: { "content-disposition": disposition } }));
+  const { downloadObjectRaw } = createLibraryRuntime({ getHomeToken: () => "test" });
+  const actions = makeActions({ downloadObjectRaw });
+
+  for (const name of ["Rechnung März.pdf", "Отчёт 2026.pdf", "写真.jpg", "🌅 sea.jpg"]) {
+    // Also when the answer has only the plain name.
+    disposition = 'attachment; filename="_____ 2026.pdf"';
+    await actions.downloadObject(file(name));
+    assert.equal(saved.at(-1), name);
+    disposition = `attachment; filename="____.tar.gz"; filename*=UTF-8''${encodeURIComponent(`${name}.tar.gz`)}`;
+    await actions.downloadObject(file(name, { kind: "directory" }));
+    assert.equal(saved.at(-1), `${name}.tar.gz`);
+    disposition = disposition.replaceAll("tar.gz", "zip");
+    await actions.downloadObjectAsZip(file(name, { kind: "directory" }));
+    assert.equal(saved.at(-1), `${name}.zip`);
+  }
+  disposition = `attachment; filename="Letter.zip"; filename*=UTF-8''%E0%A4%A`;
+  await actions.downloadObjectAsZip(file("Letter", { kind: "directory" }));
+  assert.equal(saved.at(-1), "Letter.zip");
+});
+
 test("Library treats only a failed last repair as broken sharing", () => {
   const shared = (availability) => file("Guide.md", { published: true, published_cid: "bafkreirecorded", availability });
   assert.equal(isSharingBroken(shared("local_pinned")), false);
@@ -950,6 +1031,31 @@ test("Unpublish distinguishes confirmed mixed results from an unknown result", a
   }
 });
 
+test("Unpublish says when an older copy of a file stays, for one file and for several", async () => {
+  const older = "An older copy of this file stays on this computer.";
+  const deleted = "Home deleted the stored copy.";
+  const kept = "Home kept the stored copy because another item uses it.";
+  const several = "An older copy of at least one of these files stays on this computer.";
+  const unknown = "Home could not confirm deletion for every item.";
+  for (const [notes, said] of [
+    [[older], older], [[older, older], several], [[older, deleted], several], [[deleted, older], several],
+    [[kept, older, deleted], several], [[older, ""], unknown], [["", older], unknown],
+  ]) {
+    let status;
+    const file = (i) => ({ name: "photo", uri: `localhost://Documents/${i}`, published: true, capabilities: ["unpublish"] });
+    const actions = makeActions({
+      selectedObjects: () => notes.map((_, i) => file(i)),
+      setStatus: text => { status = text; },
+      providerApi: async (_, { uri }) => ({ availability: { note: notes[uri.split("/").at(-1)] } }),
+    });
+    await actions.unpublishSelectedObjects();
+    assert.equal(status, `Stopped sharing ${notes.length} item${notes.length === 1 ? "" : "s"}. ${said} Copies others downloaded stay with them.`);
+    if (notes.length > 1) continue;
+    await actions.unpublishObject(file(0));
+    assert.equal(status, `Stopped sharing photo. ${older} Copies others downloaded stay with them.`);
+  }
+});
+
 test("A link is shown and deleted, and a copy says how many links it left out", async () => {
   const statuses = [];
   const calls = [];
@@ -1011,4 +1117,18 @@ test("A restore says that an item without a known place is in Documents", async 
   selected = [quiet];
   await actions.restoreSelectedObjects();
   assert.equal(shown.at(-1), "Restored 1 item.");
+});
+
+test("Extract Here says when the names of a ZIP may look wrong", async () => {
+  const note = "This ZIP writes its names in an older way, so some letters may look wrong.";
+  for (const [answer, last] of [[{ note }, `Extracted Old.zip. ${note}`], [{ note: null }, "Extracted Old.zip."], [{}, "Extracted Old.zip."]]) {
+    const statuses = [];
+    const actions = makeActions({
+      providerApi: async () => answer,
+      loadCurrentFolder: async () => { statuses.push("Ready."); },
+      setStatus: (status) => statuses.push(status),
+    });
+    await actions.extractArchiveObject({ uri: "localhost://Users/test/Documents/Old.zip", name: "Old.zip", revision: "1" });
+    assert.equal(statuses.at(-1), last);
+  }
 });

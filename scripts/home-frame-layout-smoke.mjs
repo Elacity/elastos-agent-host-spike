@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { lowestContrast } from "./lib/lowest-contrast.mjs";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const read = (name) => readFileSync(new URL(`../capsules/home/browser/${name}`, import.meta.url), "utf8");
@@ -18,6 +19,7 @@ const PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAA
 const nodes = [
   { kind: "heading", level: 1, spans: text("A heading with quite a few words in it") },
   { kind: "paragraph", spans: text(long + "averyveryverylongwordwithoutanyspace".repeat(4)) },
+  { kind: "paragraph", spans: [...text("Milk\nEggs\n"), ...text("Bread")] },
   { kind: "code", text: "let answer = 42; // " + "x".repeat(200) },
   { kind: "quote", paragraphs: [text("A quote.")] },
   { kind: "list", ordered: false, items: [{ spans: text("One") }, { spans: text(long) }] },
@@ -35,7 +37,11 @@ const nodes = [
   ] },
   { kind: "modal-confirm", action: "remove", spans: text("Remove"), prompt: text("Remove this note? " + long), disabled: false },
   { kind: "composer", action: "note", spans: text("Write a note"), disabled: false },
+  { kind: "file-picker-intent", action: "file", spans: text("Choose a file"), disabled: false },
 ];
+// Three pages of files, as Home answers. The first name cannot be shared.
+const files = ["Invoice #12.pdf", ...Array.from({ length: 37 }, (_, at) => `Page ${at + 1}.txt`)]
+  .map((name, at) => ({ name, uri: at ? name : null, directory: false }));
 
 /** What a person meets in the panel, measured in the page. */
 function measure() {
@@ -85,7 +91,9 @@ async function check(engine, engineName, { label, width, height, phone }) {
     await page.addScriptTag({ type: "module", content: `${renderer}
       const picture = URL.createObjectURL(await (await fetch("${PIXEL}")).blob());
       paintFrame(document.querySelector("#home-v2-frame"), { revision: 1, nodes: ${JSON.stringify(nodes)} },
-        () => picture, async () => ({ handled: true }), () => true, async () => {}, async () => {});
+        () => picture, async () => ({ handled: true }), () => true, async () => {}, async () => {},
+        async ({ choice: { start = 0 } }) => ({ entries: ${JSON.stringify(files)}.slice(start, start + 16),
+          next: start < 32 ? start + 16 : null, previous: start ? start - 16 : null }));
       window.ready = true;` });
     await page.waitForFunction(() => window.ready);
     if (process.env.HOME_FRAME_LAYOUT_SHOTS) {
@@ -99,8 +107,18 @@ async function check(engine, engineName, { label, width, height, phone }) {
     assert.deepEqual(seen.kinds, [], `${at}: kinds that were not drawn`);
     assert.ok(seen.page <= 0 && seen.panel.scroll <= seen.panel.client, `${at}: the panel is wider than its screen`);
     assert.ok(seen.panel.left >= 0 && seen.panel.right <= width && seen.panel.bottom <= height, `${at}: the panel leaves the screen`);
+    const [short, list] = await page.evaluate(() => ["strong", "p:nth-of-type(2)"].map((kind) => (
+      document.querySelector(`#home-v2-frame ${kind}`).getBoundingClientRect().height)));
+    assert.ok(list > 2.5 * short, `${at}: three lines of a text are ${list}px high`);
     for (const [name, size] of seen.texts) assert.ok(size >= 12, `${at}: ${name} has ${size}px text`);
     assert.ok(seen.heading.right <= seen.close.left || seen.heading.top >= seen.close.bottom, `${at}: Close lies on the heading`);
+    // The chosen entry and every other text can be read: 4.5 : 1, as on Home's pages.
+    for (const [what, selector] of [["the chosen entry", '#home-v2-frame [role="tab"][aria-selected="true"]'],
+      ["a text", "#home-v2-frame :is(h2, h3, p, li, th, td, pre, strong, span, label, button)"]]) {
+      const { count, lowest, worst } = await page.evaluate(lowestContrast, selector);
+      assert.ok(count > 0, `${at}: the panel shows ${what}`);
+      assert.ok(lowest >= 4.5, `${at}: ${what} "${worst}" has ${lowest.toFixed(2)} : 1`);
+    }
     if (phone) {
       for (const [name, { width: w, height: h }] of seen.controls) {
         assert.ok(w >= 44 && h >= 44, `${at}: ${name} is ${w.toFixed(1)} by ${h.toFixed(1)}`);
@@ -115,7 +133,7 @@ async function check(engine, engineName, { label, width, height, phone }) {
 
     // The question of a confirmation fits, in Home's dark colours.
     await page.getByRole("button", { name: "Remove" }).click();
-    const dialog = await page.locator("#home-v2-frame dialog").evaluate((element) => {
+    const dialog = await page.locator("#home-v2-frame dialog[open]").evaluate((element) => {
       const { left, top, right, bottom } = element.getBoundingClientRect();
       const [red, green, blue] = getComputedStyle(element).backgroundColor.match(/[\d.]+/g).map(Number);
       return { left, top, right, bottom, light: Math.max(red, green, blue) };
@@ -123,6 +141,23 @@ async function check(engine, engineName, { label, width, height, phone }) {
     assert.ok(dialog.left >= 0 && dialog.top >= 0 && dialog.right <= width && dialog.bottom <= height, `${at}: the question leaves the screen`);
     assert.ok(dialog.light < 80, `${at}: the question is not dark`);
     await page.getByRole("button", { name: "Cancel" }).click();
+
+    // The list of files offers a way on and a way back only where there is one, and all of it fits the width.
+    await page.getByRole("button", { name: "Choose a file" }).click();
+    const chooser = page.locator("#home-v2-frame dialog[open]");
+    for (const [press, first, ways] of [[null, "Invoice #12.pdf", ["More files"]], ["More files", "Page 16.txt", ["Previous files", "More files"]],
+      ["More files", "Page 32.txt", ["Previous files"]], ["Previous files", "Page 16.txt", ["Previous files", "More files"]]]) {
+      if (press) await chooser.getByRole("button", { name: press }).click();
+      await chooser.getByRole("button", { name: first, exact: true }).waitFor();
+      const offered = (await chooser.locator("button").evaluateAll((all) => all.filter((button) => button.checkVisibility())
+        .map((button) => button.textContent))).filter((name) => /files$|^Reload/.test(name));
+      assert.deepEqual(offered, ways, `${at}: the list that begins with ${first}`);
+      const across = await chooser.evaluate((element) => [element.scrollWidth, element.clientWidth]);
+      assert.ok(across[0] <= across[1], `${at}: the list is wider than its window: ${across}`);
+      if (!press) await chooser.getByText("Home cannot share a name with #, ? or *. Rename it in Library first.").waitFor();
+    }
+    await page.keyboard.press("Escape");
+    await chooser.waitFor({ state: "detached" });
 
     // The keyboard takes the lower part of the screen; the field stays above it.
     const keyboard = Math.round(height * 0.45);

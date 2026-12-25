@@ -109,6 +109,14 @@ ci-test-elastos:
         ELASTOS_TEST_CUSTODY_PROVIDER_BIN=/w/capsules/custody-provider/target/release/custody-provider \
         cargo test --workspace --no-fail-fast"'
 
+# Measure what an installed release Home costs while nobody uses it (V3_BIN names its programs)
+measure-idle *args:
+    python3 scripts/idle-measure.py {{args}}
+
+# Measure an installed release Home that holds many files and messages (V3_BIN names its programs)
+measure-large-home *args:
+    python3 scripts/perf-large-home.py {{args}}
+
 # Cold Debian container check for test-capsules when Docker is available.
 ci-test-capsules:
     tar --no-xattrs --no-mac-metadata --no-fflags --exclude='.git' --exclude='target' --exclude='target-capsules' --exclude='target-build' --exclude='*/target' --exclude='capsules/*/target' -cf - . | \
@@ -172,9 +180,16 @@ verify:
     node scripts/run-node-tests.mjs scripts/browser-window-close-handshake.test.mjs
     node scripts/run-node-tests.mjs scripts/home-assistant-mark.test.mjs
     node scripts/run-node-tests.mjs scripts/assistant-markdown.test.mjs
+    node scripts/run-node-tests.mjs scripts/assistant-any-language.test.mjs
+    node scripts/run-node-tests.mjs scripts/letter-forms.test.mjs
+    node scripts/run-node-tests.mjs scripts/wallet-amounts.test.mjs
+    node scripts/run-node-tests.mjs scripts/assistant-long-conversation.test.mjs
+    node scripts/run-node-tests.mjs scripts/library-large-folder.test.mjs
     node scripts/run-node-tests.mjs scripts/home-two-runtime-acceptance.test.mjs
     node scripts/run-node-tests.mjs scripts/system-hosted-save.test.mjs
     node scripts/run-node-tests.mjs scripts/system-connection.test.mjs
+    node scripts/run-node-tests.mjs scripts/app-rights.test.mjs
+    node scripts/run-node-tests.mjs scripts/app-rights-browser.test.mjs
     node scripts/run-node-tests.mjs scripts/home-form-factor.test.mjs
     node scripts/run-node-tests.mjs scripts/home-keyboard-inset.test.mjs
     node scripts/run-node-tests.mjs scripts/home-capsule-layout.test.mjs
@@ -223,28 +238,8 @@ product-ui-source:
     node scripts/chat-room-product-behavior-smoke.mjs
     node scripts/run-node-tests.mjs scripts/chat-room-reconnect.test.mjs
 
-product-ui-browser:
-    node scripts/assistant-reply-layout-browser-smoke.mjs
-    node scripts/people-product-layout-smoke.mjs
-    node scripts/inbox-product-layout-smoke.mjs
-    node scripts/marketplace-product-layout-smoke.mjs
-    node scripts/marketplace-card-states-dom-smoke.mjs
-    node scripts/marketplace-third-party-install-smoke.mjs
-    node scripts/isolation-ui-truth-browser-smoke.mjs
-    node scripts/library-product-layout-smoke.mjs
-    node scripts/library-menu-smoke.mjs
-    node scripts/library-shared-cid-smoke.mjs
-    node scripts/home-library-open-headless-smoke.mjs
-    node scripts/browser-product-layout-smoke.mjs
-    node scripts/system-uiux-layout-smoke.mjs
-    node scripts/system-window-policy-browser-smoke.mjs
-    node scripts/chat-room-configured-layout-smoke.mjs
-    node scripts/home-phone-layout-smoke.mjs
-    node scripts/home-frame-layout-smoke.mjs
-    node scripts/wallet-product-layout-smoke.mjs
-    node scripts/wallet-signin-browser-smoke.mjs
-    node scripts/walletconnect-storage-smoke.mjs
-    node scripts/elacity-reader-smoke.mjs
+product-ui-browser part="all":
+    bash scripts/product-ui-browser.sh {{part}}
 
 # Real source Home headers and app scripts in Chromium and WebKit.
 # On the Mac, run under the shared lease: elastos-heavy just product-ui-capsule-browser.

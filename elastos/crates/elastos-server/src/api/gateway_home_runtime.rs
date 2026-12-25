@@ -237,6 +237,16 @@ async fn launch_home_app(
         None
     };
 
+    // Every check of the installed release comes after this.
+    #[cfg(unix)]
+    if let Err(error) = crate::runtime_control::wait_for_own_update(&state.data_dir).await {
+        return Err(launch_json((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "home_update_finishing",
+            error.to_string(),
+        )));
+    }
+
     // An app that runs in the app Runtime needs the running program checked
     // first, every byte of it. That goes on beside the reading of the list and
     // the package check. The manifest here decides only whether to begin early.
@@ -387,13 +397,19 @@ async fn launch_home_app(
         )
         .map_err(gateway_internal_error)?
         {
-            super::gateway_home_system::register_configured_contact_sync_for_context(
-                service,
-                &context,
-                &authority,
-                now_ts(),
-            )
-            .map_err(gateway_internal_error)?;
+            // The app opens also when this Home has no place left for this
+            // person's messages. A send or an answer registers again itself,
+            // and says so when it cannot.
+            if let Err(error) =
+                super::gateway_home_system::register_configured_contact_sync_for_context(
+                    service,
+                    &context,
+                    &authority,
+                    now_ts(),
+                )
+            {
+                tracing::warn!("Home opens this app without contact sync: {error:#}");
+            }
         }
     }
 
@@ -510,9 +526,9 @@ async fn launch_home_app(
         }
     });
 
-    if capsule_id.is_some() {
+    if let Some(opened) = launch.as_ref().and_then(|app| app.capsule_id.as_deref()) {
         // An app that was updated, or opened too early, is ready next time.
-        prepare_home_apps(&state.data_dir, &context);
+        prepare_home_apps(&state.data_dir, &context, opened);
     }
 
     Ok(Json(HomeLaunchResponse {
@@ -715,9 +731,11 @@ fn home_launch_target_for_platform(
     target: &str,
     platform: &str,
 ) -> Option<HomeTargetSummary> {
-    home_launch_targets_for_platform(data_dir, platform)
-        .into_iter()
-        .find(|candidate| candidate.target == target)
+    use crate::api::browser_capsules::{launchable_browser_capsule_for, viewer_bound_capsule_for};
+    // The rows that the whole list has for this name, made without the others.
+    let app = launchable_browser_capsule_for(data_dir, target, platform);
+    app.and_then(|app| browser_target(app, false))
+        .or_else(|| viewer_bound_capsule_for(data_dir, target).map(viewer_target))
 }
 
 fn home_browser_targets(
@@ -728,63 +746,72 @@ fn home_browser_targets(
     let mut targets: Vec<_> =
         crate::api::browser_capsules::list_launchable_browser_capsules_for(data_dir, platform)
             .into_iter()
-            .filter(|app| app.name != HOME_CAPSULE_ID && app.name != "home-agent")
-            .filter(|app| {
-                !visible_only
-                    || (app.role != CapsuleRole::Shell && is_home_visible_target(&app.name))
-            })
-            .map(|app| HomeTargetSummary {
-                window_policy: app.window_policy,
-                route: if app.typed_frame {
-                    String::new()
-                } else {
-                    format!("/apps/{}/", app.name)
-                },
-                title: app_shell_title(&app.name),
-                description: app_shell_description(&app.name, app.description),
-                icon: capsule_icon_variants(&app.name, &app.entrypoint, app.icon.as_deref()),
-                target: app.name,
-                attach_kind: home_attach_kind(app.typed_frame),
-                role: app.role,
-                target_kind: HomeTargetKind::App,
-                viewer: None,
-                viewer_title: None,
-            })
+            .filter_map(|app| browser_target(app, visible_only))
             .collect();
     targets.sort_by(|left, right| left.title.cmp(&right.title));
     targets
 }
 
+fn browser_target(
+    app: crate::api::browser_capsules::LaunchableBrowserCapsule,
+    visible_only: bool,
+) -> Option<HomeTargetSummary> {
+    if app.name == HOME_CAPSULE_ID || app.name == "home-agent" {
+        return None;
+    }
+    if visible_only && (app.role == CapsuleRole::Shell || !is_home_visible_target(&app.name)) {
+        return None;
+    }
+    Some(HomeTargetSummary {
+        window_policy: app.window_policy,
+        route: if app.typed_frame {
+            String::new()
+        } else {
+            format!("/apps/{}/", app.name)
+        },
+        title: app_shell_title(&app.name),
+        description: app_shell_description(&app.name, app.description),
+        icon: capsule_icon_variants(&app.name, &app.entrypoint, app.icon.as_deref()),
+        target: app.name,
+        attach_kind: home_attach_kind(app.typed_frame),
+        role: app.role,
+        target_kind: HomeTargetKind::App,
+        viewer: None,
+        viewer_title: None,
+    })
+}
+
 fn home_viewer_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
     let mut targets = crate::api::browser_capsules::list_all_viewer_bound_capsules(data_dir)
         .into_iter()
-        .map(|capsule| {
-            let viewer_title = app_shell_title(&capsule.viewer);
-            let icon =
-                capsule_icon_variants(&capsule.name, &capsule.entrypoint, capsule.icon.as_deref());
-            HomeTargetSummary {
-                window_policy: capsule.window_policy,
-                route: format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name),
-                title: viewer_object_shell_title(&capsule.name, capsule.description.as_deref()),
-                description: viewer_object_shell_description(
-                    &capsule.viewer,
-                    capsule.description.as_deref(),
-                ),
-                target: capsule.name,
-                attach_kind: "iframe".to_string(),
-                role: CapsuleRole::Content,
-                target_kind: HomeTargetKind::Object,
-                // A content capsule may ship its own icon; when it does not,
-                // the shell draws the object glyph rather than borrowing the
-                // viewer app's identity for a document.
-                icon,
-                viewer: Some(capsule.viewer),
-                viewer_title: Some(viewer_title),
-            }
-        })
+        .map(viewer_target)
         .collect::<Vec<_>>();
     targets.sort_by(|left, right| left.title.cmp(&right.title));
     targets
+}
+
+fn viewer_target(capsule: crate::api::browser_capsules::ViewerBoundCapsule) -> HomeTargetSummary {
+    let viewer_title = app_shell_title(&capsule.viewer);
+    let icon = capsule_icon_variants(&capsule.name, &capsule.entrypoint, capsule.icon.as_deref());
+    HomeTargetSummary {
+        window_policy: capsule.window_policy,
+        route: format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name),
+        title: viewer_object_shell_title(&capsule.name, capsule.description.as_deref()),
+        description: viewer_object_shell_description(
+            &capsule.viewer,
+            capsule.description.as_deref(),
+        ),
+        target: capsule.name,
+        attach_kind: "iframe".to_string(),
+        role: CapsuleRole::Content,
+        target_kind: HomeTargetKind::Object,
+        // A content capsule may ship its own icon; when it does not, the shell
+        // draws the object glyph rather than borrowing the viewer app's
+        // identity for a document.
+        icon,
+        viewer: Some(capsule.viewer),
+        viewer_title: Some(viewer_title),
+    }
 }
 
 /// Targets Home shows in its launcher and on its desktop. Wallet connectors
@@ -965,6 +992,34 @@ pub(super) fn runtime_owns_local_frame(
             .is_some_and(|local| local.0 == target.target)
 }
 
+/// Why an installed app did not start, for Home's page, which has a sentence
+/// for each of these causes. Any other stays in the log: it can name a path of
+/// this computer.
+fn told_start_failure(error: &str) -> &'static str {
+    const TOLD: [&str; 7] = [
+        "runtime_launch_deadline",
+        "runtime_unavailable",
+        "runtime_attach_failed",
+        "app_worker_unavailable:",
+        "app_not_prepared:",
+        "app_too_large:",
+        "v2 resident cap",
+    ];
+    let known = TOLD.into_iter().find(|cause| error.contains(cause));
+    known.unwrap_or("Runtime could not start this app.")
+}
+
+/// The outcome if Home got no Runtime for the app. One that goes on without an
+/// answer has a sentence of its own, and Home's page knows it by this status.
+fn no_runtime(error: &anyhow::Error, otherwise: &str) -> GatewayRuntimeLaunchOutcome {
+    let left = error.downcast_ref::<crate::runtime_control::RuntimeLeftRunning>();
+    GatewayRuntimeLaunchOutcome {
+        status: left.map_or("failed", |_| "runtime_left_running").into(),
+        capsule_id: None,
+        detail: Some(left.map_or_else(|| otherwise.into(), ToString::to_string)),
+    }
+}
+
 pub(super) async fn launch_runtime_backed_home_target<'a>(
     data_dir: &FsPath,
     target: &str,
@@ -1008,14 +1063,8 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
             tracing::warn!(app = target, %error, "Runtime could not start the installed app");
             // Home's page has its own words for a refused pass.
             let pass = crate::access_gate::AccessDenial::from_code(&error.to_string());
-            GatewayRuntimeLaunchOutcome {
-                status: "failed".into(),
-                capsule_id: None,
-                detail: Some(
-                    pass.map_or("Runtime could not start this app.", |it| it.code())
-                        .into(),
-                ),
-            }
+            let why = pass.map_or_else(|| told_start_failure(&error.to_string()), |it| it.code());
+            no_runtime(&error, why)
         })));
     }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
@@ -1098,11 +1147,7 @@ async fn launch_runtime_home_target<'a>(
     let started = std::time::Instant::now();
     if let Err(err) = crate::runtime_control::ensure_runtime_for_home_after(data_dir, early).await {
         tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = ?err, "Home Runtime startup failed");
-        return Some(GatewayRuntimeLaunchOutcome {
-            status: "failed".to_string(),
-            capsule_id: None,
-            detail: Some("managed local runtime could not start".into()),
-        });
+        return Some(no_runtime(&err, "managed local runtime could not start"));
     }
 
     Some(
@@ -1196,7 +1241,7 @@ where
 /// person's own bar, then the ones they opened last, then the rest. It runs
 /// beside the request, and a failure only means that an app compiles when it
 /// is opened.
-pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenContext) {
+pub(super) fn prepare_home_apps_now(data_dir: &FsPath, context: &HomeLaunchTokenContext) {
     let (data_dir, context) = (data_dir.to_path_buf(), context.clone());
     tokio::spawn(async move {
         let folders = data_dir.clone();
@@ -1205,6 +1250,81 @@ pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenCont
         if let Err(err) = sent.await {
             tracing::debug!(%err, "apps were not prepared");
         }
+    });
+}
+
+/// Each preparing after an opening, and whether it began with a picture.
+#[cfg(test)]
+static PREPARED: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn prepared_after_openings(data_dir: &FsPath) -> Vec<bool> {
+    let all = PREPARED.lock().unwrap();
+    let mine = all.iter().filter(|(home, _)| home == data_dir);
+    mine.map(|(_, picture)| *picture).collect()
+}
+
+#[cfg(test)]
+pub(super) fn waits_for_a_picture(data_dir: &FsPath, app: &str) -> bool {
+    opened().iter().any(|one| one.is(data_dir, app))
+}
+
+/// The longest that preparing waits for the picture of the app just opened.
+const PICTURE_WAIT: Duration = Duration::from_secs(2);
+
+/// An app that was opened in a Home and has no picture yet.
+struct Opened {
+    home: PathBuf,
+    app: String,
+    picture: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Opened {
+    fn is(&self, home: &FsPath, app: &str) -> bool {
+        self.home == home && self.app == app
+    }
+}
+
+static OPENED: std::sync::Mutex<Vec<Opened>> = std::sync::Mutex::new(Vec::new());
+
+fn opened() -> std::sync::MutexGuard<'static, Vec<Opened>> {
+    OPENED.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// This Home has a picture of this app for its page, which can still ask about
+/// the app it showed before.
+pub(super) fn picture_ready(data_dir: &FsPath, app: &str) {
+    for one in opened().iter().filter(|one| one.is(data_dir, app)) {
+        one.picture.notify_one();
+    }
+}
+
+/// Prepares this Home's apps after one was opened, as soon as that one has its
+/// picture. Preparing checks every app, and what it takes of a small computer
+/// the opened app would miss. One that shows nothing holds it up briefly.
+/// Several openings at once need it once, after the last of them: it reads the
+/// apps after the wait. `app` is the name by which the page asks for pictures.
+pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenContext, app: &str) {
+    let picture = std::sync::Arc::new(tokio::sync::Notify::new());
+    opened().push(Opened {
+        home: data_dir.to_path_buf(),
+        app: app.to_owned(),
+        picture: picture.clone(),
+    });
+    let (data_dir, context) = (data_dir.to_path_buf(), context.clone());
+    tokio::spawn(async move {
+        let shown = tokio::time::timeout(PICTURE_WAIT, picture.notified()).await;
+        let mut waiting = opened();
+        waiting.retain(|one| !std::sync::Arc::ptr_eq(&one.picture, &picture));
+        if waiting.iter().any(|one| one.home == data_dir) {
+            return;
+        }
+        drop(waiting);
+        let picture = shown.is_ok();
+        tracing::debug!(picture, "an app was opened, now the others are prepared");
+        #[cfg(test)]
+        PREPARED.lock().unwrap().push((data_dir.clone(), picture));
+        prepare_home_apps_now(&data_dir, &context);
     });
 }
 
@@ -1222,11 +1342,13 @@ fn app_folders(data_dir: &FsPath, context: &HomeLaunchTokenContext) -> Vec<PathB
         .map(|app| app.target);
     let mut seen = std::collections::HashSet::new();
     let ordered = bar.chain(state.recent_targets.iter().cloned()).chain(apps);
+    let Some(installed) = crate::api::capsule_inventory::InstalledApps::read(data_dir) else {
+        return Vec::new();
+    };
     ordered
         .filter(|target| seen.insert(target.clone()))
         .filter_map(|target| {
-            let folder = resolve_capsule_dir(data_dir, &target)?;
-            let manifest = crate::api::capsule_inventory::load_capsule_manifest(&folder, &target)?;
+            let (folder, manifest) = installed.app(&target)?;
             let app = manifest.is_component_capsule() && manifest.role.is_shell_launchable();
             app.then_some(folder)
         })
@@ -1270,7 +1392,7 @@ async fn send_runtime_capsule_launch(
 }
 
 pub(in crate::api) fn home_launch_client() -> reqwest::Result<reqwest::Client> {
-    crate::tls_provider::reqwest_client_builder()
+    crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(RUNTIME_ATTACH_LIMIT)
         .connect_timeout(RUNTIME_ATTACH_LIMIT)
         .redirect(reqwest::redirect::Policy::none())
@@ -1451,7 +1573,7 @@ pub(super) async fn launch_runtime_agent(
             return Err(error);
         }
     };
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let shell =
@@ -1737,7 +1859,8 @@ async fn stop_runtime_agent_rows(
         }
         Err(error) => return Err(error),
     };
-    let builder = crate::tls_provider::reqwest_client_builder().timeout(Duration::from_secs(60));
+    let builder =
+        crate::tls_provider::reqwest_loopback_client_builder().timeout(Duration::from_secs(60));
     // The race fixture dispatches on a fresh connection, so an idle attach
     // connection cannot keep serving after the listener exits.
     #[cfg(test)]
@@ -1928,7 +2051,7 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
         };
     };
 
-    let client = match crate::tls_provider::reqwest_client_builder()
+    let client = match crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2236,7 +2359,7 @@ fn app_shell_description(name: &str, manifest_description: Option<String>) -> St
         INBOX_CAPSULE_ID => "Review messages, requests, and approvals.".to_string(),
         SHARING_APP => "See and change what you share with your contacts.".to_string(),
         SYSTEM_CAPSULE_ID => "Manage passkeys, appearance, and Home settings.".to_string(),
-        BROWSER_CAPSULE_ID => "Browse websites from this device.".to_string(),
+        BROWSER_CAPSULE_ID => "Browse websites from this Home.".to_string(),
         WALLET_CAPSULE_ID => {
             "View accounts, balances, approvals, and approval methods.".to_string()
         }
@@ -3100,7 +3223,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         };
     };
 
-    let client = match crate::tls_provider::reqwest_client_builder()
+    let client = match crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -3124,7 +3247,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         api_url: Some(coords.api_url.clone()),
         pid: Some(coords.pid),
         running_capsules: Vec::new(),
-        note: None,
+        ..HomeRuntimeSummary::default()
     };
 
     let home_token = match home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await
@@ -3300,7 +3423,7 @@ async fn post_enforce_revocations(
     attach_secret: &str,
     what: HomeStop<'_>,
 ) -> anyhow::Result<Vec<String>> {
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let token = home_attach_shell(&client, api_url, attach_secret).await?;
@@ -3624,6 +3747,74 @@ mod tests {
             _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
             result = launch() => assert_eq!(result.unwrap_err().to_string(), "runtime_attach_failed"),
         }
+    }
+
+    /// The Runtime of the open apps answers when Home finds it, and then no more.
+    /// The page gets the sentence for that, for an app of this Home and for one
+    /// that a person installed. Home has not started another Runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_says_that_a_silent_runtime_was_left_running() {
+        use super::super::gateway_tests::{r8d_passkey_rows::passkey_person, test_state};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut told = Vec::new();
+        for active_cid in [None, Some("test-cid")] {
+            let person = passkey_person(HOME_CAPSULE_ID);
+            let dir = person.parent.path();
+            let _home = test_state(dir);
+            // 0: not found yet, 1: found, 2: silent.
+            let state = std::sync::Arc::new(AtomicUsize::new(0));
+            let found = state.clone();
+            let health = move || {
+                let before = state.load(Ordering::SeqCst);
+                if before == 1 {
+                    // No answer comes any more, so the clock may run ahead.
+                    state.store(2, Ordering::SeqCst);
+                    tokio::time::pause();
+                }
+                async move {
+                    if before > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    StatusCode::OK
+                }
+            };
+            let attach = move || {
+                found.store(1, Ordering::SeqCst);
+                async { Json(serde_json::json!({"token":"fixture"})) }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let coords = serde_json::json!({
+                "api_url": format!("http://{}", listener.local_addr().unwrap()),
+                "pid": std::process::id(), "attach_secret": "fixture",
+                "runtime_kind": crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
+            })
+            .to_string();
+            let path = crate::runtime_control::home_runtime_coord_path(dir);
+            std::fs::write(&path, &coords).unwrap();
+            let app = Router::new()
+                .route("/api/health", get(health))
+                .route("/api/auth/attach", post(attach));
+            let launch = launch_runtime_backed_home_target(
+                dir,
+                "system",
+                &person.ctx,
+                None,
+                active_cid,
+                None,
+            );
+            let outcome = tokio::select! {
+                _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
+                outcome = launch => outcome.unwrap().unwrap(),
+            };
+            tokio::time::resume();
+            assert!(outcome.capsule_id.is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), coords);
+            told.push((outcome.status, outcome.detail.unwrap()));
+        }
+        let sentence = "Runtime gave no answer for 120 seconds. It was left running, and so were the open apps. Try again in a moment. If this goes on, save your work and restart Home.";
+        let expected = ("runtime_left_running".to_string(), sentence.to_string());
+        assert_eq!(told, [expected.clone(), expected]);
     }
 
     #[test]
@@ -3959,6 +4150,48 @@ mod tests {
                 .name,
             target
         );
+    }
+
+    /// Preparing checks every app. It begins when the opened app is on the
+    /// screen, so that the two do not share a small computer, and once for
+    /// several openings.
+    #[tokio::test(start_paused = true)]
+    async fn other_apps_are_prepared_once_after_the_picture_of_the_opened_one() {
+        let home = tempfile::tempdir().unwrap();
+        let kind = crate::auth::PrincipalKind::Human;
+        let context = HomeLaunchTokenContext::for_test("one", "one", None, "one", kind);
+        let prepared = || prepared_after_openings(home.path());
+        // The clock of this test moves only when nothing else can happen.
+        let asked = tokio::time::Instant::now();
+        for _together in 0..5 {
+            prepare_home_apps(home.path(), &context, "notes");
+        }
+        prepare_home_apps(home.path(), &context, "photos");
+        tokio::time::sleep(PICTURE_WAIT / 2).await;
+        let shown = |home: PathBuf, app| async move {
+            picture_ready(&home, app);
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+        };
+        for app in ["notes", "photos"] {
+            shown(home.path().join("another"), app).await;
+        }
+        assert!(prepared().is_empty(), "the opened app has no picture yet");
+        // The page still asks about the app that was on the screen before.
+        shown(home.path().to_path_buf(), "documents").await;
+        assert!(prepared().is_empty(), "that is not the opened app");
+        shown(home.path().to_path_buf(), "notes").await;
+        assert!(prepared().is_empty(), "the other opened one has none yet");
+        shown(home.path().to_path_buf(), "photos").await;
+        assert_eq!(prepared(), [true]);
+        assert_eq!(asked.elapsed(), PICTURE_WAIT / 2);
+
+        // An app that never shows anything does not hold it up for long.
+        prepare_home_apps(home.path(), &context, "notes");
+        tokio::time::sleep(PICTURE_WAIT + Duration::from_secs(1)).await;
+        assert_eq!(prepared(), [true, false]);
+        assert!(!waits_for_a_picture(home.path(), "notes"));
     }
 
     /// Home can read the pin, but the signed store lacks the viewer.

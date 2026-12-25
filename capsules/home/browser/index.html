@@ -10,7 +10,7 @@
     <meta name="apple-mobile-web-app-title" content="ElastOS Home" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>Home · ElastOS</title>
-    <script src="./home-boot-hint.js?v=home-20260805a"></script>
+    <script src="./home-boot-hint.js?v=home-20261224a"></script>
     <link rel="manifest" href="./manifest.webmanifest?v=home-20260805a" />
     <link rel="icon" href="./elastos-home-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
@@ -23,6 +23,17 @@
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
     <div class="home-host-shell">
       <div id="home-shell-boot-mask" class="home-shell-boot-mask" aria-hidden="true"></div>
+
+      <section id="home-arrival" role="status" hidden>
+        <span class="home-unlock-avatar" aria-hidden="true"><span id="home-arrival-letter"></span></span>
+        <svg class="home-arrival-check" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13" cy="13" r="13" fill="#34d399" stroke="none"/><path d="m8 13.4 3.4 3.4L18 10"/></svg>
+        <h1>Welcome home<span id="home-arrival-name">, <bdi></bdi></span></h1>
+        <p id="home-arrival-kit">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24"/></svg>
+          <span class="home-arrival-desk">Your Recovery Kit is in your downloads</span><span class="home-arrival-phone">Your Recovery Kit is saved</span>
+        </p>
+        <span id="home-arrival-end" class="home-arrival-bar" aria-hidden="true"></span>
+      </section>
 
       <section id="active-shell-root" class="active-shell-root" aria-live="polite" hidden>
         <!-- Opaque sandboxing isolates the shell without DNS or ambient Home authority. -->
@@ -89,13 +100,15 @@
                 </span>
                 <span class="home-unlock-passkey-label">Sign in</span>
               </button>
-              <p id="home-unlock-person-name" class="home-unlock-account-name" hidden></p>
+              <p id="home-unlock-greeting" class="home-unlock-account-name" hidden><span id="home-unlock-daytime"></span>, <bdi id="home-unlock-person-name"></bdi></p>
+              <div id="home-unlock-keys"></div>
               <p id="home-unlock-face-status" class="home-unlock-face-status" data-tone="muted" role="status" aria-live="polite" hidden></p>
               <button id="home-unlock-create" class="home-unlock-create" type="button" hidden>Create account</button>
               <button id="home-recover-owner" class="home-unlock-recover" type="button" aria-label="Recover this Home with your Recovery Kit">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24"/></svg>
                 <span>Recover</span>
               </button>
+              <button id="home-unlock-not-me" class="home-unlock-recover" type="button" hidden>Not me</button>
             </div>
           </div>
         </div>
@@ -103,11 +116,6 @@
           <img class="home-unlock-logo" src="./elastos-logo.svg" alt="ElastOS" draggable="false" />
           <h1 id="home-unlock-title">Sign in</h1>
           <p id="home-unlock-copy">Use your passkey to sign in to your apps and desktop.</p>
-          <fieldset id="home-enrollment-choice" hidden>
-            <legend>Set up your identity</legend>
-            <label for="home-enrollment-create"><input id="home-enrollment-create" type="radio" name="home-enrollment-purpose" value="create" aria-label="Create account" checked /> Create account</label>
-            <label for="home-enrollment-recover"><input id="home-enrollment-recover" type="radio" name="home-enrollment-purpose" value="recover" aria-label="Recover account" /> Recover account</label>
-          </fieldset>
           <div id="home-recovery-kit" hidden>
             <p class="home-unlock-copy">Recovery removes this account’s other passkeys and wallet sign-in methods.</p>
             <p id="home-recovery-locked" class="home-unlock-copy" role="status" hidden></p>
@@ -116,18 +124,17 @@
             <label id="home-recovery-password-label" for="home-recovery-password" hidden>Recovery Kit password</label>
             <input id="home-recovery-password" aria-label="Recovery Kit password" class="home-unlock-input" type="password" maxlength="1024" autocomplete="off" spellcheck="false" hidden />
           </div>
-          <label id="home-unlock-name-label" for="home-unlock-name" hidden>Your display name</label>
           <input
             id="home-unlock-name"
             class="home-unlock-input"
             type="text"
             maxlength="64"
             autocomplete="name"
-            aria-describedby="home-unlock-name-hint"
+            aria-labelledby="home-unlock-copy"
+            aria-describedby="home-unlock-next"
             placeholder="Your name"
             hidden
           />
-          <p id="home-unlock-name-hint" hidden>The name people will see. Public starts off.</p>
           <label id="home-owner-token-label" for="home-owner-token" hidden>Operator enrollment token</label>
           <input id="home-owner-token" class="home-unlock-input" type="password" maxlength="64" autocomplete="off" spellcheck="false" hidden />
           <label id="home-owner-recovery-code-label" for="home-owner-recovery-code" hidden>Code from the terminal</label>
@@ -138,6 +145,11 @@
             <button id="home-enrollment-dismiss" class="home-unlock-button home-unlock-button-secondary" type="button" hidden>Dismiss expired or invalid setup</button>
           </div>
           <p id="home-unlock-status" class="home-unlock-status" data-tone="muted" role="status">One moment.</p>
+          <p id="home-unlock-next" class="home-unlock-next" hidden>
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
+            <span>Then your fingerprint, face or PIN. That is your key from now on.</span>
+          </p>
+          <button id="home-enrollment-switch" class="home-unlock-switch" type="button" hidden>I already have a Home</button>
         </div>
       </section>
 
@@ -149,7 +161,7 @@
           <p class="home-prompt-eyebrow">Publisher trust</p>
           <h1 id="home-publisher-trust-title">Approve a publisher</h1>
           <p id="home-publisher-trust-copy">A publisher requests your approval. Check its key before you approve.</p>
-          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the fingerprint with your terminal. You can undo approval here.</p>
+          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the publisher key with the one the publisher gave you. Cancel installs nothing. You can undo approval here.</p>
           <div id="home-publisher-trust-rows"></div>
           <p id="home-publisher-trust-status" role="status" hidden></p>
           <div class="home-prompt-actions">
@@ -214,15 +226,54 @@
         </div>
       </section>
 
-      <dialog id="home-keys" class="home-prompt-card" aria-labelledby="keys-title">
+      <dialog id="home-keys" class="home-prompt-card" aria-labelledby="keys-title" aria-describedby="keys-why">
         <form method="dialog">
           <h1 id="keys-title">Home keys</h1>
-          <label>Home passphrase <input type="password" required autocomplete="off"></label>
-          <label hidden>Repeat passphrase <input type="password" required disabled autocomplete="off"></label>
-          <p role="status"></p>
-          <label hidden><input type="checkbox" required disabled> I go on without a Recovery Kit for them</label>
+          <p id="keys-why" hidden>After a restart or power cut, start Home on its computer and unlock it. This passphrase opens your files and your Wallet.</p>
+          <div class="keys-part" hidden>
+            <div class="keys-label"><label for="keys-phrase">Home passphrase</label><button id="keys-swap" type="button" hidden>Write my own</button></div>
+            <div class="keys-field">
+              <span id="keys-ready" hidden></span>
+              <input id="keys-phrase" type="password" required disabled autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" />
+              <button id="keys-eye" type="button" aria-label="Show the passphrase" aria-pressed="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="keys-shut" d="M4 20 20 4"/></svg></button>
+            </div>
+          </div>
+          <div id="keys-count" hidden>
+            <div class="keys-bar" aria-hidden="true"><i></i></div>
+            <p id="keys-letters" aria-live="polite"><b></b> <span></span></p>
+            <p>Three or four words are stronger than one.</p>
+          </div>
+          <div id="keys-written" hidden>
+            <p id="keys-note">Home made this strong one for you. Write it down now.</p>
+            <div class="keys-part">
+              <label for="keys-proof">Written down? Type the last word</label>
+              <div class="keys-field">
+                <input id="keys-proof" type="text" disabled autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="keys-ready keys-note" />
+                <span id="keys-right" role="status"></span>
+              </div>
+            </div>
+          </div>
+          <div class="keys-part" hidden>
+            <label for="keys-again">Type it again</label>
+            <div class="keys-field"><input id="keys-again" type="password" required disabled autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+          </div>
+          <div id="keys-kit" hidden>
+            <span class="keys-kit-mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24"/></svg></span>
+            <p><strong>Your Recovery Kit comes with it</strong> One file. It brings back your name, your people and your Wallet. Not your files. <button id="keys-lock-kit" type="button">Give it a password</button></p>
+          </div>
+          <div class="keys-part" hidden>
+            <label for="keys-kit-password">Password for the kit</label>
+            <div class="keys-field"><input id="keys-kit-password" type="text" disabled maxlength="1024" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="keys-kit-note" /></div>
+            <p id="keys-kit-note">Write it down too. The kit opens only with it.</p>
+          </div>
+          <p id="keys-said" role="status"></p>
+          <p id="keys-reason" aria-live="polite" hidden></p>
+          <label class="keys-accept" hidden><input id="keys-accept" type="checkbox" required disabled> I go on without a Recovery Kit for them</label>
           <button class="home-prompt-button" disabled>Continue</button>
-          <button type="button" class="home-prompt-button home-prompt-button-secondary">Cancel</button>
+          <button id="keys-later" type="button" class="home-prompt-button home-prompt-button-secondary">Cancel</button>
+          <button id="keys-forgot" class="keys-quiet" type="button" aria-expanded="false" aria-controls="keys-lost" hidden>Forgot the passphrase?</button>
+          <p id="keys-lost" hidden>Nobody can reset it, not even us. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit. Keep the old folder: it opens again if you find the passphrase.</p>
+          <p id="keys-end" hidden>Nobody can reset this passphrase, not even us.<span id="keys-away" hidden> Keep the kit away from your computer.</span></p>
         </form>
       </dialog>
       <dialog id="home-lock" class="home-prompt-card" aria-labelledby="home-lock-title" aria-describedby="home-lock-copy">
@@ -289,8 +340,9 @@
         </div>
       </section>
 
-      <!-- After an update this page and every open window keep the code they
-           loaded; Reload loads the new code. Never over a Home sheet (style.css). -->
+      <!-- While an update is on its way this bar says that Home restarts soon.
+           After it this page and every open window keep the code they loaded;
+           Reload loads the new code. Never over a Home sheet (style.css). -->
       <section id="home-update-bar" class="home-update-bar" role="status" hidden>
         <p>Home was updated. Reload to finish.</p>
         <button id="home-update-reload" class="home-prompt-button" type="button">Reload</button>

@@ -1,4 +1,6 @@
-"""Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1)."""
+"""Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1).
+
+BUS-2: An app reaches other people through messages only. There is no general call to another computer yet."""
 import base64
 import calendar
 import contextlib
@@ -23,11 +25,12 @@ from app_interfaces import WHOLE_APP, whole_interface
 import connection_modules
 import people_app
 import v3home
-from v3home import ROOT, Case, NoResult, NotConnected, Outside, edit_manifest, script, sha
+from v3home import ROOT, Case, NoResult, Outside, edit_manifest, script, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
 WALLET_NEEDS = "/api/apps/wallet/web-access"
 ITEM = "Mountain film"
+MODEL_ANSWER = "An answer from the online model."
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 APPROVE_ITEMS = "marketplace-directory-http-approve:onchain-graphql"
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
@@ -72,6 +75,15 @@ class WebServer:
                         "metadata": {"kid": key, "media": media},
                         "operative": {"address": "0x1aa4dd2cb9c9b784eaccedf5c679fd267cab1033", "opType": 2,
                                       "contentId": key, "access": {"listings": []}}}]}}}
+                elif self.path == "/chat":  # an online model: its answer comes as a stream of events
+                    parts = [{"choices": [{"delta": {"content": MODEL_ANSWER}, "finish_reason": None}]},
+                             {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write("".join(f"data: {json.dumps(part)}\n\n" for part in parts).encode() + b"data: [DONE]\n\n")
+                    return
                 elif self.command == "POST":
                     reply = {"jsonrpc": "2.0", "id": json.loads(body)["id"], "result": "0x2a"}
                 elif "address" in self.path:
@@ -202,7 +214,7 @@ def base_address(home, allowed):
 def web_home(case, allowed, other):
     """A new Home whose Base address is `allowed` and, where start_web() can set it, whose Bitcoin address is `other`."""
     stop_earlier(case)
-    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace")))
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet", "marketplace", "assistant")))
     home = case.home("web").install()
     sources = home.data / "sources.json"
     trusted = json.loads(sources.read_text())
@@ -217,6 +229,7 @@ def web_home(case, allowed, other):
     os.chmod(helper, 0o700)
     (helper / "validate-fixtures.json").write_text(json.dumps({
         "openrouter_key_url": f"{home.models.url}/key", "openrouter_models_url": f"{home.models.url}/models",
+        "openrouter_chat_url": f"{home.models.url}/chat",
         "loopback_ca_pem": authority,
         "venice_rate_limits_url": f"{other.url}/limits", "venice_models_url": f"{other.url}/models"}))
     os.chmod(helper / "validate-fixtures.json", 0o600)
@@ -350,7 +363,7 @@ def in_a_browser(home, item, hosts, gone=False):
     home.passkey.count += 1000
     home.record(home.running, "Marketplace in a browser")
     if "BROWSER DID NOT START" in done.stderr:
-        raise NoResult(f"the browser for tests did not start: {done.stderr[-400:]}")
+        raise Outside("tool", f"the browser for tests did not start: {done.stderr[-400:]}")
     return done
 
 
@@ -703,17 +716,13 @@ def own_servers(case):
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
-    mac = sys.platform == "darwin"  # System sets up an online model on macOS only
-    if mac:
-        hosted_model(home, home.models, other)
+    hosted_model(home, home.models, other)
     updated_home_says_so_once(home)
     allow_from_marketplace(home, allowed)
-    if not mac:  # everything else was tried first, so a failure there is told and not hidden behind this
-        raise NotConnected("on Linux Home does not connect an online model yet, so nobody can show that the owner's list "
-                           "holds for it; all other steps of this half passed")
     return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and in a real browser the owner presses Allow in Marketplace, confirms with the passkey, and the item appears; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
-            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance and an encrypted online model connection")
+            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance, an encrypted online model "
+            "connection and the answers of that model in Assistant")
 
 
 def ends_at_once(home, server, ask):
@@ -869,6 +878,54 @@ def hosted_model(home, allowed, other):
     assert not other.asked, f"model setup followed a redirect: {other.asked}"
     allowed.redirect = None
     ends_at_once(home, allowed, lambda: connect("openrouter"))
+    answers_of_online_model(home, allowed, seen["openrouter"])
+
+
+def answers_of_online_model(home, service, offer):
+    """The owner saves the connection in System and writes to the model in Assistant. Here the confined model helper asks,
+    and Home sends the request for it: each prompt is held against the owner's list again, also while it is answered."""
+    def ask():
+        """Assistant's answer from the model: the ended run as its page reads it."""
+        def model(call, **body):
+            number = f"model-v1:{int(time.time() * 1000)}:{os.urandom(8).hex()}"
+            return home.app(f"/api/provider/model/{call}", dict(body, request_id=number), token=assistant)
+
+        begun = model("runs_create", offer_id=offer, operation="text.generate", input={
+            "schema": "elastos.model.input.text/v1", "prompt": "Say something."})
+        assert begun.status == 200 and begun.json["status"] == "ok", f"Assistant's prompt was not taken: {begun}"
+        told = []
+
+        def finished():
+            told[:] = [model("runs_get", run_id=begun.json["data"]["run_id"])]
+            return told[0].status == 200 and told[0].json["data"].get("terminal")
+        assert home.until(finished, v3home.LIMIT), f"the run of the online model does not end: {told}"
+        return told[0]
+
+    def shown():
+        """What System says about this connection, and whether it offers online models at all."""
+        told = home.app("/api/apps/system/ai-provider", token=home.system).json
+        assert told["hosted_external_https"] == "consent_required", f"System offers no online models: {told}"
+        return [row["egress_state"] for row in told["connections"] if row["id"] == offer]
+
+    save_list(home, True, ["127.0.0.1"])
+    saved = home.app("/api/apps/system/ai-provider", {"provider": "openrouter", "api_key": "test-key", "model": "test/model",
+                                                      "id": offer}, token=home.system)
+    assert saved.status == 200, f"the owner cannot save the checked connection: {saved}"
+    assistant = home.open_app("assistant")
+    service.asked.clear()
+    reply = ask()
+    # System names the service's public address, and this test's server stands in for it.
+    assert shown() == ["web_access_required"], f"System does not ask for the address of the saved connection: {shown()}"
+    assert MODEL_ANSWER in reply.text and service.asked == ["/chat"], f"the online model does not answer: {reply.json['data']['terminal']} {service.asked}"
+    save_list(home, True, ["openrouter.ai"])
+    assert shown() == ["ready"], f"System does not say that the connection can be used: {shown()}"
+    service.asked.clear()
+    reply = ask()
+    assert refused(reply) and not service.asked, f"a prompt left Home without permission: {reply} {service.asked}"
+    save_list(home, True, ["127.0.0.1"])
+    ends_at_once(home, service, ask)
+    service.asked.clear()
+    assert refused(ask()) and not service.asked, f"prompts leave Home after the permission was removed: {service.asked}"
 
 
 # An app that sends a message to a person and waits for the next one. The test types one command at a time into it.
@@ -882,6 +939,7 @@ use elastos::core::types::{BusError, Event};
 use elastos::ui::ui::{present, Block, Button, Span};
 use elastos::messaging::inbox::{next_event, send};
 use elastos::messaging::types::{InboxEvent, MessagingError};
+static OBJECT_GRANT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 struct Capsule;
 fn refusal(error: MessagingError) -> String {
     let (kind, text) = match error {
@@ -905,7 +963,21 @@ async fn answer(command: &str) -> String {
         }
         (Some("ask to read"), Some(object), _) => {
             let asked = elastos::core::capabilities::request(object.to_string(), vec!["read".to_string()], "attachments".to_string()).await;
-            match asked { Ok(_) => "granted".to_string(), Err(error) => format!("ask refused|{error:?}") }
+            match asked {
+                Ok(held) => { *OBJECT_GRANT.lock().unwrap() = held.id; "granted".to_string() }
+                Err(error) => format!("ask refused|{error:?}"),
+            }
+        }
+        // Read the object itself, with the grant that the app got for it.
+        (Some("read"), Some(object), _) => {
+            let grant = OBJECT_GRANT.lock().unwrap().clone();
+            let call = elastos::core::types::InvokeRequest {
+                resource: object.to_string(), operation: "read".to_string(), grant: Some(grant), params: br#"{"max_bytes":1024}"#.to_vec() };
+            match elastos::core::providers::invoke(call, None).await {
+                Ok((_, bytes, _)) => format!("read|{}", String::from_utf8_lossy(&bytes.collect().await)),
+                Err(BusError::Denied(why)) => format!("read refused|{why}"),
+                Err(error) => format!("read failed|{error:?}"),
+            }
         }
         (Some("crash"), _, _) => panic!("the test asked for it"),
         (Some("send"), Some(to), Some(body)) => match send(to.to_string(), body.to_string(), Vec::new()).await {
@@ -969,6 +1041,7 @@ impl exports::elastos::core::lifecycle::Guest for Capsule {
 export!(Capsule);
 '''
 INBOX = "elastos://messaging/inbox/"
+NOTE = "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt"  # and a file of the Home
 PHOTO = "localhost://WebSpaces/Photos/holiday.png"  # an object that the message app asks to read
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
 BUS_V1_END = "2027-03-31"  # the first day on which apps for the first app interface, elastos:bus@v1, are refused
@@ -1090,7 +1163,7 @@ def contacts_of(home):
 
 def become_contacts(alice, bob):
     """Alice adds Bob in People and Bob accepts in Inbox."""
-    people_app.People(alice).add(person(bob), "Request sent.")
+    people_app.People(alice).ask(person(bob))
     people_app.accept(bob)
     for home in (alice, bob):
         if not home.until(lambda: contacts_of(home)):
@@ -1123,7 +1196,7 @@ def message_app(home, name="people-chat"):
         name = package.replace("@", "-")
         pins[f"elastos:{package}"] = sha(project / "wit" / name / "package.wit")
     edit_manifest(project, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
-                  + [{"resource": PHOTO, "actions": ["read"]}])
+                  + [{"resource": object, "actions": ["read"]} for object in (PHOTO, NOTE)])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -1248,7 +1321,7 @@ def the_first_interface_has_an_end(home):
             f"docs/{page} does not name {BUS_V1_END} as the end of elastos:bus@v1"
     notice = f"elastos:bus@v1 is deprecated and will be removed on {BUS_V1_END}. Use elastos:bus@2.0.0."
     ended = f"elastos:bus@v1 was removed on {BUS_V1_END}. Use elastos:bus@2.0.0."
-    assert notice in home.run("init", "first-today"), "a developer who begins such an app is not told when it ends"
+    assert notice in home.run("init", "--type", "wasm", "first-today"), "a developer who begins such an app is not told when it ends"
     bundle = home.folder / "first-app/bundle"
     shutil.copytree(ROOT / "elastos/tests/fixtures/components/asks-nothing/bundle", bundle)
     accepted, cid = home.install_app(bundle, "asks-nothing")
@@ -1261,7 +1334,7 @@ def the_first_interface_has_an_end(home):
     signed, signature = home.sign(bundle)
     steps = {"an installed app runs": ("run", "--bundle", cid),
              "an app is installed": ("stage-bundle", bundle, "--signature", signature),
-             "an app is begun": ("init", "first-other-day")}
+             "an app is begun": ("init", "--type", "wasm", "first-other-day")}
     for what, words in steps.items():
         code, out, err = on("2027-03-30 23:00", *words)
         assert code == 0 and notice in out + err, \
@@ -1277,6 +1350,29 @@ def the_first_interface_has_an_end(home):
     code, out, err = on(f"{BUS_V1_END} 00:00", "capsule", "init", "next-interface")
     assert code == 0 and BUS_V1_END not in out + err, \
         f"the next app interface ended with the first one: {v3home.said(err or out)}"
+
+
+def read_of(object):
+    """The words of System for the right to read this object."""
+    return f'read "{object}"'
+
+
+def take_right_back(home, app, does):
+    """What "Take back" in System does: one right less, and the app and its other rights stay."""
+    path, system = "/api/apps/system/app-rights", home.open_app("system")
+    listed = home.app(path, token=system)
+    assert listed.status == 200, f"System does not show what the running apps may do: {listed}"
+    rows = [row for row in listed.json["apps"] if row["launch"] == app]
+    rights = [right["id"] for row in rows for right in row["rights"] if right["does"] == does]
+    assert len(rights) == 1, f"System does not show this right once, in plain words: {listed.json}"
+    change = {"launch": app, "right": rights[0]}
+    other = home.app(path + "/withdraw", change, token=home.open_app("inbox"))
+    assert other.status in (401, 403), f"another app than System could take a right back: {other}"
+    done = home.app(path + "/withdraw", change, token=system)
+    assert done.status == 200 and "still" not in done.json, f"the person cannot take the right back: {done}"
+    kept = [right["id"] for row in listed.json["apps"] for right in row["rights"] if right["id"] != rights[0]]
+    left = [right["id"] for row in done.json["apps"] for right in row["rights"]]
+    assert left == kept, f"not just this one right is gone: {done.json}"
 
 
 def messages_to_people(case):
@@ -1418,6 +1514,70 @@ def messages_to_people(case):
     assert set(answers.values()) == {"refused|rejected|this person is not one of your verified contacts"}, \
         f"not every unknown name gets the one same refusal: {answers}"
 
+    # Alice takes sending back from the running app. It can ask again, and she is asked again.
+    take_right_back(alice, sender.app, "send messages to your contacts as you")
+    reply = sender.type(f"send|{bob_did}|after the withdrawal")
+    assert reply == "refused|no-capability|missing message capability for send", f"an app still sent after its right was withdrawn: {reply}"
+    approvals = len(alice.approved)
+    assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
+    assert len(alice.approved) == approvals + 1, "a withdrawn right came back without a new request in Inbox"
+    again = "after a new approval " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{again}")
+    assert reply.startswith("sent|"), f"a message after a new approval was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{again}", f"Bob's app got something else than the message after the new approval: {got}"
+
+    held = reply[5:]
+    drained = {sender.type("next") for _ in range(3)}
+    assert f"delivered|{held}" in drained and f"read|{held}" not in drained, \
+        f"Alice's app did not hear that the message arrived, or heard that it was read: {drained}"
+
+    # Bob takes reading back while his app holds that message. The app hears it. When he allows it once more, the app goes
+    # on after the message it had: that is when Alice's app hears `read`, and the next message comes once.
+    reads = "read messages that your contacts send to your apps"
+    take_right_back(bob, receiver.app, reads)
+    reply = receiver.type("next")
+    assert reply == "refused|no-capability|missing message capability for next_event", \
+        f"an app still read messages after its right was withdrawn: {reply}"
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+    receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{held}", f"Alice's app was not told that Bob's app is finished with the message it held: {reply}"
+    following = "the one after it " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{following}")
+    assert reply.startswith("sent|"), f"the next message was not sent: {reply}"
+    got = receiver.finish()
+    assert got == f"received|{reply[5:]}|{alice_did}|{following}", f"Bob's app got something else than the next message: {got}"
+
+    # He takes it back again while the app waits. Alice's app hears `read` for the last message only once Bob's app has
+    # asked for another, so then it does wait. The wait ends at once, not after its 25 seconds, and says why.
+    receiver.start("next")
+    heard = [sender.type("next"), sender.type("next")]
+    assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+    began = time.monotonic()
+    take_right_back(bob, receiver.app, reads)
+    reply = receiver.finish()
+    assert reply == "refused|no-capability|this right was taken back", f"a wait went on after the withdrawal: {reply}"
+    took = time.monotonic() - began
+    assert took < 10, f"the wait ended {took:.0f} s after the withdrawal"
+    assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
+
+    # The same button takes back a file that has nothing to do with messages, and what the app may attach.
+    note = "a note of this Home " + os.urandom(8).hex()
+    apps_home = alice.data / "managed-runtimes/home/home" / alice.data.relative_to(alice.folder)  # of the process that runs apps
+    file = apps_home / NOTE.removeprefix("localhost://")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(note)
+    assert sender.type(f"ask to read|{NOTE}") == "granted", "the owner allowed the file, but the app did not get it"
+    before = sender.type(f"read|{NOTE}")
+    assert before == f"read|{note}", f"the app may read the file, and did not get its text: {before}"
+    take_right_back(alice, sender.app, read_of(NOTE))
+    after = sender.type(f"read|{NOTE}")
+    assert after == "read refused|the grant is closed", f"an app still read a file after its right was withdrawn: {after}"
+    take_right_back(alice, sender.app, read_of(PHOTO))
+    reply = sender.type(f"attach|{bob_did}|{PHOTO}")
+    assert reply == "refused|no-capability|this app may not read an attachment", f"an app attached an object it may not read any more: {reply}"
+
     # A message has a size limit, and an app attaches only what it may read itself.
     reply = sender.type(f"send large|{bob_did}")
     assert reply.startswith("refused|payload-too-large|"), f"a message over 32 KiB was not refused for its size: {reply}"
@@ -1470,7 +1630,8 @@ def messages_to_people(case):
     return ("an app that a person opened from Home's launcher sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; a computer that is off is unreachable, and the first message after it is on again arrives; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
-            "large, and an attachment the app may not read; a general call to another computer, elastos:carrier/call, does not "
+            "large, and an attachment the app may not read; a person takes sending, reading and an object back from a running "
+            "app in System, one by one, and the app must ask again; a general call to another computer, elastos:carrier/call, does not "
             f"exist in this version and is refused by name; Home names {BUS_V1_END} as the end of elastos:bus@v1, such an app "
             "runs until the day before, and from that day on it is neither begun, installed nor run")
 

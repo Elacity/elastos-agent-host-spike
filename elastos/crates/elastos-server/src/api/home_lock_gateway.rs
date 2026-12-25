@@ -50,7 +50,7 @@ impl KeyTasks {
 
 const STOPPING: &str = "The Home gateway is shutting down";
 const STOP_FAILED: &str = "Home locked, but Runtime could not confirm that all apps stopped.";
-const LOCK_GOES_ON: &str = "Home is locked and gives out no keys, but an app or the wallet may still be running. Home keeps trying to stop it. To be sure, stop Home.";
+pub(super) const LOCK_GOES_ON: &str = "Home is locked and gives out no keys, but an app or the wallet may still be running. Home keeps trying to stop it. To be sure, stop Home.";
 const APPS_UNREADY: &str = "Home could not open its files for apps. Try again.";
 
 /// The Home whose keys this process uses. The managed Runtime has its own data
@@ -113,9 +113,7 @@ async fn ask_managed(
     );
     // The child waits up to 40 s for an activation. The HTTP deadline is
     // 45 s. The CLI gives the complete lock request 60 s.
-    let client = crate::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(45))
         .build()?;
     let (url, secret) = (&coords.api_url, &coords.attach_secret);
@@ -228,11 +226,11 @@ pub(crate) async fn stop_apps(dir: &Path) -> Result<()> {
     };
     let browser = gateway::browser_closed_with_home(dir);
     let answers = crate::model_runs::pages_end_with_home(dir);
-    let (local, managed, browser, answers) = tokio::join!(local, managed, browser, answers);
-    anyhow::ensure!(
-        local.into_iter().all(|ok| ok) && matches!(managed, Ok(true)) && browser && answers,
-        STOP_FAILED
-    );
+    let services = crate::provider_install::stop_with_home(dir);
+    let (local, managed, browser, answers, services) =
+        tokio::join!(local, managed, browser, answers, services);
+    let here = local.into_iter().all(|ok| ok) && browser && answers && services;
+    anyhow::ensure!(here && matches!(managed, Ok(true)), STOP_FAILED);
     Ok(())
 }
 const UNAVAILABLE: &str = "Home unlock is unavailable";
@@ -241,10 +239,10 @@ const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
 const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
 const LENGTH: &str = custody::PASSPHRASE_LENGTH;
 pub(crate) const NO_PASSPHRASE: &str = "Set a Home passphrase first";
-const FAILED: &str = "Home unlock failed. If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit.";
+pub(crate) const FAILED: &str = "Home unlock failed. If the passphrase is lost, Home cannot reset it. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
 const CHECK_FAILED: &str = "Home could not finish the key check";
 const KIT_MADE: &str = "Check that these people have their Recovery Kit file: ";
-const KIT_FIRST: &str = "No current Recovery Kit was made for: ";
+const KIT_FIRST: &str = "No current Recovery Kit is saved for: ";
 const KIT_LOSS: &str = ". If the passphrase is lost and somebody has no kit, their private files and built-in Wallet accounts are lost for good.";
 
 /// The CLI may show these gateway messages. Keep unexpected response data
@@ -538,7 +536,7 @@ fn change_keys(
         auth::archive_custody::KEY_LOST
     );
     // The local command route also takes the exact text, spaces included.
-    anyhow::ensure!((12..=128).contains(&passphrase.chars().count()), LENGTH);
+    anyhow::ensure!(custody::passphrase_fits(passphrase, wrap), LENGTH);
     let key = Zeroizing::new(passphrase.to_owned());
     let go_on = || {
         anyhow::ensure!(!cancelled(), CHECK_FAILED);
@@ -672,7 +670,7 @@ pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
     let stopped = kek_backend == "passphrase-argon2id"
         && auth::reads::protection_waits_for_unlock(dir).unwrap_or(false);
     Ok(HomeLockStatus {
-        protection_stopped: stopped.then(|| auth::reads::FINISHES_ON_UNLOCK.to_owned()),
+        protection_stopped: stopped.then(|| auth::reads::what_unlock_protects(dir).to_owned()),
         // A malformed or linked envelope cannot authorize reads, even if
         // the vault still holds a key from a previously valid envelope.
         locked: kek_backend == "unsupported" || auth::reads::archive_key_state(dir)?.locked,

@@ -210,11 +210,12 @@ export function validateContracts(manifests) {
   same(manifests["gba-nonogram"].viewer, "gba-emulator", "Nonogram viewer");
   // These are the published contracts. Installed manifests may still use old names.
   for (const manifest of Object.values(manifests)) {
-    const { name, provides, capabilities, permissions, authority, interfaces } = manifest;
+    const { name, provides, capabilities, permissions, authority, interfaces, asks } = manifest;
     const names = [
       ...(provides === undefined ? [] : [provides]), ...(capabilities ?? []), ...(permissions?.storage ?? []),
       ...(authority?.capabilities ?? []).map(c => c.resource),
       ...(interfaces ?? []).flatMap(i => i.methods.map(method => method.resource)),
+      ...(asks ?? []).map(ask => ask.resource),
     ];
     for (const uri of names) {
       assert(resource(uri), `${name}: invalid resource URI`);
@@ -307,6 +308,8 @@ export function validateComponents(components, manifests) {
   const localAi = home.filter((name) => name === "llama-server" || (name.startsWith("model-") && name !== "model-provider"));
   assert(localAi.length === 0, `Home: local AI installs on demand, found ${localAi.join(", ")}`);
   for (const [name, component] of Object.entries(components.external)) {
+    // The signer of a release reads this mark, and System offers only a marked app for agents.
+    same(component.agent_app, manifests[name]?.agent === undefined ? undefined : true, `${name}: the mark of an app for agents`);
     // A capsule record is keyed by (name, release_path) and names one platform,
     // so one file cannot serve two platform rows.
     const rowsByPath = new Map();
@@ -409,6 +412,38 @@ export function validateConnectionDisclosures(repoRoot = root) {
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
+// An app calls what its manifest names, so its own source uses the same names. A line that takes both spellings is fine:
+// it reads what an older manifest says. Services answer to both, and are not looked at.
+export function validateLocalNames(manifests, repoRoot = root) {
+  const table = readFileSync(resolve(repoRoot, "elastos/crates/elastos-common/src/localhost.rs"), "utf8")
+    .match(/pub const LOCAL_SERVICE_NAMES: &\[&str\] = &\[([^\]]*)\];/)?.[1];
+  const names = new Set([...(table ?? "").matchAll(/"([^"]+)"/g)].map((found) => found[1]));
+  assert(names.size > 0, "the product's list of local services is missing");
+  for (const [, name] of JSON.stringify(manifests).matchAll(/"localhost:\/\/([^/"*]+)/g)) names.add(name);
+  const findings = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(resolve(repoRoot, directory), { withFileTypes: true })) {
+      if (["vendor", "target", "node_modules", "tests"].includes(entry.name) || /(?:^|[._])tests?\.\w+$/.test(entry.name)) continue;
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:rs|[cm]?js|html)$/.test(entry.name)) {
+        readFileSync(resolve(repoRoot, path), "utf8").split("\n").forEach((line, index) => {
+          for (const [, name] of line.matchAll(/["'`]elastos:\/\/([a-z-]+)/g)) {
+            if (names.has(name) && !line.includes(`localhost://${name}`)) findings.push(`${path}:${index + 1}: use localhost:// for ${name}`);
+          }
+        });
+      }
+    }
+  };
+  for (const entry of readdirSync(resolve(repoRoot, "capsules"), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifest = resolve(repoRoot, "capsules", entry.name, "capsule.json");
+    if (existsSync(manifest) && JSON.parse(readFileSync(manifest, "utf8")).role === "provider") continue;
+    walk(`capsules/${entry.name}`);
+  }
+  assert.equal(findings.length, 0, findings.join("\n"));
+}
+
 export function checkProductData(repoRoot = root) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
@@ -442,6 +477,7 @@ export function checkProductData(repoRoot = root) {
     }
   }
   validateContracts(manifests);
+  validateLocalNames(manifests, repoRoot);
   validateWalletViewAssets(repoRoot);
   const components = json("components.json");
   validateComponents(components, manifests);

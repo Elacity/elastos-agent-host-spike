@@ -1506,7 +1506,8 @@ def cli_admit_home_support(root, manifest):
 
 
 CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library", "chat-room",
-                    "people", "inbox", "browser", "wallet", "wallet-walletconnect")  # contacts, and what apps may do
+                    "people", "inbox", "browser", "wallet", "wallet-walletconnect",  # contacts, and what apps may do
+                    "wallet-metamask", "assistant")  # a linked wallet of another program, and a talk
 # Of these, what this source has as an app of its own, without a page.
 CLI_SEALED_CAPSULES = ("people",)
 # Home-profile providers whose status must match the running Runtime; the update
@@ -2104,6 +2105,17 @@ CLI_OLDEST_PIN = Path(__file__).with_name("update-hop-oldest-release.json")
 CLI_INSTALLED_KINDS = (None, "prebuilt", "source-build", "local-copy")
 
 
+# An installed AI engine is a folder without write permission. The first release whose
+# updater can replace one is this. While an older one still updates in System, a release
+# ships the engine packages of 2.0.2 byte for byte, which every updater leaves alone.
+CLI_ENGINE_REPLACED_FROM = "3.0.0"
+CLI_ENGINE_PACKAGES = {
+    "darwin-arm64": "sha256:a3ba8ae214c761a6f96b34e2c3ee6a87fde4716063a130df07bb906ba05c2876",
+    "linux-amd64": "sha256:c8243b7ec654e1a0e9fa4588dbbe0631d44bdb3bddabd8fd482ef715e4790e2d",
+    "linux-arm64": "sha256:cea0e983ea8e5f0e685623a784a14843234967560ec9074ef720dceaa644343c",
+}
+
+
 def cli_oldest_pin(path=None):
     pin = cli_release_pin_fields(cli_json(path or CLI_OLDEST_PIN), "elastos.update-hop.oldest-release/v1",
                                  ("components_schema", "component_kinds"), "oldest release")
@@ -2144,7 +2156,7 @@ def cli_pin_oldest_release(path=None, previous_path=None):
     return oldest
 
 
-def cli_check_oldest_start(manifest_path=None, oldest_path=None, previous_path=None):
+def cli_check_oldest_start(manifest_path=None, oldest_path=None, previous_path=None, recipes_path=None):
     """The update journey from the oldest release that updates in System, as its admission
     subset: this checkout's components must be readable by that release's updater and use only
     kinds it installs. The full journey starts from the previous pin, so when both pins name one
@@ -2162,6 +2174,12 @@ def cli_check_oldest_start(manifest_path=None, oldest_path=None, previous_path=N
          "this release's components schema " + repr(manifest.get("schema")) + " is unreadable by " + oldest["version"] + "'s updater." + remedy)
     unknown = sorted(cli_component_kinds(manifest) - set(CLI_INSTALLED_KINDS) - set(oldest["component_kinds"]))
     need(not unknown, oldest["version"] + "'s updater refuses the whole release for component kind(s) " + ", ".join(unknown) + "." + remedy)
+    if cli_version_order(oldest["version"]) < cli_version_order(CLI_ENGINE_REPLACED_FROM):
+        recipes = cli_json(recipes_path or Path(__file__).with_name("release-upstream-recipes.json"))["recipes"]
+        engines = {recipe["platform"]: recipe.get("published", {}).get("checksum")
+                   for recipe in recipes if recipe["component"] == "llama-server"}
+        need(engines == CLI_ENGINE_PACKAGES, "Homes before " + CLI_ENGINE_REPLACED_FROM + " cannot replace an installed AI engine:"
+             " this release must ship the engine packages of 2.0.2 byte for byte on every platform." + remedy)
     return {"status": "passed", "oldest": oldest["version"], "previous": previous["version"], "full_journey": same}
 
 
@@ -2478,9 +2496,10 @@ def cli_release_connector(support, published, scratch):
 
 
 def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt, support_home, previous,
-                     local_rehearsal=None, localhost_metadata=None, target_version=None, never_ready_runtime=None):
+                     local_rehearsal=None, localhost_metadata=None, target_version=None, never_ready_runtime=None, bundle_cid=None):
     """Generate a disposable signed hop from the pinned published release to this source
-    and its refusal set for the admitted scope."""
+    and its refusal set for the admitted scope. `bundle_cid` is that program when it is built already: a machine that only
+    tries programs has no crates to build it from."""
     local_source = cli_local_rehearsal(local_rehearsal) if local_rehearsal is not None else None
     if local_source is None:
         need(os.environ.get("CI") == "true" and os.environ.get("GITHUB_ACTIONS") == "true"
@@ -2545,7 +2564,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     old_did_manifest = previous / "support/capsules/did-provider/capsule.json" if CLI_DID_SETUP else None
     sets["old"] = qualify(previous / "support", previous_metadata if previous_metadata.exists() else None, old_did_manifest, old=True)
     for path in (runtime, next_runtime, system_runtime, build_receipt, previous / "install.sh", previous / "components.json",
-                 *([never_ready_runtime] if never_ready_runtime else [])):
+                 *filter(None, (never_ready_runtime, bundle_cid))):
         need(path.is_file() and not path.is_symlink(), "built refusal input is unavailable")
     need(release_platform in published["platforms"]
          and digest(runtime) == published["platforms"][release_platform]["binary"]["sha256"]
@@ -2766,7 +2785,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         opener = add("home-opener", Path("/usr/bin/true"), 0o700)
         content(opener)
         fixture_records = fixture_records_module()
-        helper = fixture_records.bundle_helper()
+        helper = fixture_records.stage_bundle_helper(bundle_cid) if bundle_cid else fixture_records.bundle_helper()
         sets["new"]["connector"] = cli_release_connector(sets["new"]["support"], sets["old"]["support"], scratch)
         new = package_support("", sets["new"], catalogue)
         old = package_support("previous/", sets["old"], catalogue)
@@ -4140,6 +4159,8 @@ def cli_check_user_data(proof, stages):
     need(len({proof[name]["wallet_account_sha256"] for name in required}) == 1, "Home wallet account changed")
     need(len({proof[name]["messages_sha256"] for name in required}) == 1, "the person's messages changed")
     need(len({proof[name]["contact_sha256"] for name in required}) == 1, "the person's contact changed")
+    for key, what in CLI_MADE.items():
+        need(len({proof[name][key] for name in required}) == 1, what + " changed")
     revision = proof["before"]["revision"]
     written = stages.get("post-update-item")
     need(all(proof[key]["revision"] == revision for key in required - {"undo"})
@@ -4157,16 +4178,26 @@ def cli_passphrase_undo_refusal(installed, version):
 
 # What the person answered the apps on the published release (update-hop-kept.mjs).
 CLI_APP_ANSWERS = ("app_yes_works", "app_no_refuses", "apps_ask_nothing_again")
+# What the person made there (update-hop-made.mjs), by the names that the description of a good run uses.
+CLI_MADE = {"talk_sha256": "the talk with Assistant", "published_sha256": "the published document",
+            "large_file_sha256": "the file over 16 MiB", "photo_sha256": "the photo", "linked_wallet_sha256": "the linked wallet"}
+# What the person sees of the update at a desk and with a phone (update-hop-seen.mjs): the offer, that it is done, the
+# photo in Library, and the screens of Assistant, People and Wallet.
+CLI_SEEN = ("offer", "done", "photo", "screens")
+# What the card of this source's System says of every offer, also after one of the same version that did not work.
+CLI_OFFERED = "An update is available. Home will restart after your approval."
+CLI_DATA_ROW = 2048  # the most bytes that the page test writes about one step
 # Where Home has Browser (browser_available in setup/browser_config.rs). There Browser's yes is one of these answers;
 # elsewhere the journey demands that Home refuses to open Browser.
 CLI_BROWSER_MACHINES = ("darwin-arm64", "linux-arm64")
 
 
 def cli_check_data_row(name, row):
-    flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS}
-    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "wallet_account_sha256", "messages_sha256", "contact_sha256", "theme", "revision", "browser_offered"}
+    flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS, "linked_wallet_signs_in"}
+    need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "wallet_account_sha256", "messages_sha256", "contact_sha256", "theme", "revision", "browser_offered", *CLI_MADE}
          and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
          and CLI_SHA256.test(row["wallet_account_sha256"]) and CLI_SHA256.test(row["messages_sha256"]) and CLI_SHA256.test(row["contact_sha256"])
+         and all(CLI_SHA256.test(row[key]) for key in CLI_MADE)
          and row["theme"] == ("light" if name == "undo" else "auto")
          and type(row["revision"]) is int and row["revision"] > 0 and type(row["browser_offered"]) is bool,
          "Home user data changed at " + name)
@@ -4694,7 +4725,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         if name in ("cutover", "next", "undo"):
             cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"],
                               cutover=name == "cutover")
-        row = cli_private_json(stages / ("data-" + name + ".json"), limit=1024)
+        row = cli_private_json(stages / ("data-" + name + ".json"), limit=CLI_DATA_ROW)
         checked = {**row, "sentinels_match": True}
         cli_check_data_row(name, checked)
         if name in CLI_CRASH_CASES:
@@ -4741,8 +4772,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              "automatic rollback proof differs")
         cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
         write(stages / "restart-crash.json", {"generation": ready["generation"]})
-        need(browser.wait(timeout=420) == 0 and cli_private_json(stages / "data-crash.json", 1024)
-             == cli_private_json(stages / "data-undo.json", 1024), "Home lost account data during automatic rollback")
+        need(browser.wait(timeout=420) == 0 and cli_private_json(stages / "data-crash.json", CLI_DATA_ROW)
+             == cli_private_json(stages / "data-undo.json", CLI_DATA_ROW), "Home lost account data during automatic rollback")
         return {"event": receipt["event"], "from": receipt["from"], "to": receipt["to"], "elapsed_ms": elapsed,
                 "authenticated_health": ready["authenticated_health"], "preserved": True,
                 "v3_paths": v3_data()}
@@ -4791,7 +4822,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         data = stages / ("data-" + name + ".json")
         while browser.poll() is None and not data.exists() and time.monotonic() < wait:
             time.sleep(.2)
-        need(data.exists() and cli_private_json(data, 1024) == cli_private_json(stages / ("data-" + same_as + ".json"), 1024),
+        need(data.exists() and cli_private_json(data, CLI_DATA_ROW) == cli_private_json(stages / ("data-" + same_as + ".json"), CLI_DATA_ROW),
              "Home lost account data when it returned by itself" + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         return {"from": plan["candidate_version"], "to": plan["previous_version"], "elapsed_ms": elapsed,
                 "authenticated_health": ready["authenticated_health"], "preserved": True,
@@ -4911,6 +4942,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 proof["never_ready"] = never_ready(browser, "new", CLI_NEVER_READY, "undo")
             proof["post_update_rollback"] = post_update_rollback(browser)
             proof["contact_message"] = cli_json(stages / "contact-message.json")
+            proof["seen_by_person"] = cli_json(stages / "looks.json")
             user_data["localhost_file_sha256_matches"] = all(
                 row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256 for row in user_data.values())
             cli_check_user_data(user_data, proof["system"]["stages"])
@@ -5057,6 +5089,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
             ("updated", manifest["new"]["version"]))
     reached("data-cutover", 300, "Home lost user data after cutover")
     observe_data("cutover")
+    reached("looked-cutover", 300, "the person did not see their things on the screens of the updated Home")
     published = cli_private_json(status_path)
     published_host = cli_process_identity(published["host_pid"]) if published.get("host_pid") else None
     need(published["phase"] == "updated" and published["current_version"] == manifest["new"]["version"]
@@ -5140,6 +5173,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
          and installed(CLI_SYSTEM_PHASE) and host is not None
          and cli_executable_matches(host["pid"], binary, binaries[CLI_SYSTEM_PHASE]), "controller did not restart Home on the next release")
     processes.observe_providers(host["pid"])
+    reached("looked-next", 300, "the person did not see their things on the screens after the next update")
     stages = ("up-to-date", "new-offer", "updated", "updater-offer", "updater-from-before", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
     stages += ("retry-offer",)
@@ -5833,6 +5867,8 @@ def cli_ties(result):
                                    for name in ("before", "rollback", "cutover", "next", "undo")]),
         ("the person's contact", ["~.user_data_zero_loss." + name + ".contact_sha256"
                                   for name in ("before", "rollback", "cutover", "next", "undo")]),
+        *((what, ["~.user_data_zero_loss." + name + "." + key for name in ("before", "rollback", "cutover", "next", "undo")])
+          for key, what in CLI_MADE.items()),
         ("the pinned release that Undo was given", ["~.undo.refused_pre_records.head_cid", "~.undo.refused_closed_home.head_cid"]),
         ("the preference after the update", [after, "~.undo.account.written.revision", "~.undo.account.after_undo.revision",
                                              "~.user_data_zero_loss.undo.revision"]),
@@ -5939,7 +5975,8 @@ def cli_good_result(result, target, next_version):
     install = cli_rule("the install command", lambda value: value.endswith(CLI_INSTALL_COMMAND) and "not valid" not in value)
     system = home["system"]
     revision = cli_rule("a saved revision", lambda value: value > 0, int)
-    data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS), True),
+    data = {name: {**dict.fromkeys(("same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "guests_allowed", "sentinels_match", *CLI_APP_ANSWERS, "linked_wallet_signs_in"), True),
+                   **dict.fromkeys(CLI_MADE, CLI_SHA256),
                    "localhost_file_sha256": CLI_DOCUMENT_SHA256, "wallet_account_sha256": CLI_SHA256, "messages_sha256": CLI_SHA256, "contact_sha256": CLI_SHA256, "theme": "light" if name == "undo" else "auto", "revision": revision,
                    "browser_offered": cli_component_platform(result["platform"]) in CLI_BROWSER_MACHINES}
             for name in ("before", "rollback", "cutover", "next", "undo")}
@@ -6047,15 +6084,15 @@ def cli_good_result(result, target, next_version):
                 "stages": {
                     "up-to-date": stage(old, status="Home is up to date."), "new-offer": stage(old, target, "Fixture new"),
                     "retry-offer": stage(old, target, "Fixture new"), "updated": updated("updated", target),
-                    "updater-offer": stage(target, next_version, "Fixture tampered-binary"),
+                    "updater-offer": stage(target, next_version, "Fixture tampered-binary", CLI_OFFERED),
                     "updater-from-before": stage(target, next_version, "Fixture tampered-binary", cli_rule(
                         "the way to a fresh start", lambda value: value.endswith("Stop Home and start it again, then select Update.")), True),
-                    "tampered-offer": stage(target, next_version, "Fixture tampered-binary"),
+                    "tampered-offer": stage(target, next_version, "Fixture tampered-binary", CLI_OFFERED),
                     "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
                                      value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),
-                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, same_window=True),
+                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, CLI_OFFERED, True),
                     "installer-required": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, install, True),
-                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, same_window=True),
+                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, CLI_OFFERED, True),
                     "next-updated": updated("next-updated", next_version), "post-update-item": later}},
             "undo": {
                 "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
@@ -6074,7 +6111,8 @@ def cli_good_result(result, target, next_version):
                                          "within the time for a crash", lambda value: 0 <= value <= CLI_CRASH_RETURN_SECONDS * 1000, int)},
             **({"never_ready_first": gave_up(old), "never_ready": {**gave_up(target), "event": "update.rollback.automatic",
                                                                    "v3_paths": list(CLI_V3_DATA)}} if never_ready else {}),
-            "contact_message": {"delivered": True, "answered": True},
+            "contact_message": {"delivered": True, "answered": True, "document_received": True},
+            "seen_by_person": {step: {"desk": True, "phone": True} for step in CLI_SEEN},
             "user_data_zero_loss": {**data, "localhost_file_sha256_matches": True},
             "v3_migration": {
                 "admission": {"cid": CLI_CID, "accepted": True, "kept_after_rollback": True, "changed_refused": CLI_CHANGED_REFUSAL,
@@ -6216,6 +6254,7 @@ def main():
     parser.add_argument("--local-rehearsal", metavar="REFERENCE", help="approved local-rehearsal:<source-commit>:<fixture-name> selector")
     parser.add_argument("--never-ready", action="store_true", help="also build the release whose Home never becomes ready")
     parser.add_argument("--never-ready-runtime", type=Path, help="that release's program")
+    parser.add_argument("--bundle-cid", type=Path, help="generate-ci-hop: the built bundle-cid program; without it Cargo builds one")
     parser.add_argument("--shipped", action="store_true", help="build-ci-hop with built programs: they are for a release's target")
     args = parser.parse_args()
     os.umask(0o077)
@@ -6229,6 +6268,7 @@ def main():
             os.environ[CLI_TARGET_ENV] = args.target_version
         need(args.localhost_metadata is None or args.operation == "generate-ci-hop",
              "localhost metadata input applies only to fixture generation")
+        need(args.bundle_cid is None or args.operation == "generate-ci-hop", "bundle-cid applies only to fixture generation")
         if args.local_rehearsal is not None:
             need(args.operation in ("build-ci-hop", "generate-ci-hop", "inspect", "run"),
                  "local rehearsal applies only to CLI fixture build, generation, inspect and run")
@@ -6269,7 +6309,7 @@ def main():
                  "hop generation requires the three Runtimes, build receipt, support-home and previous release inputs")
             print(json.dumps(cli_generate_hop(args.input, args.runtime, args.next_runtime, args.system_runtime, args.build_receipt, args.support_home,
                                              args.previous, args.local_rehearsal, args.localhost_metadata, args.target_version,
-                                             never_ready_runtime=args.never_ready_runtime)))
+                                             never_ready_runtime=args.never_ready_runtime, bundle_cid=args.bundle_cid)))
             return 0
         value = read(args.input)
         if args.target_version is not None:

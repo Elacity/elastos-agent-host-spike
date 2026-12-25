@@ -1300,16 +1300,21 @@ function requireExactRuntimeCleanupRecord(
   }
 }
 
-function requireExactDurableCleanupRecord(store, binding) {
+function requireExactDurableCleanupRecord(store, binding, earlierService = false) {
   const record = store.records.get(
     launchReconciliationKey(binding.generation, binding.stream_id),
   );
+  // The identity of an earlier service at this place can be gone together with
+  // the computer's temporary files.
+  const isOurs = (identity) =>
+    controlServiceIdentityMatches(identity, store.control_service) ||
+    (earlierService && controlServiceIdentityIsSafe(identity, store.control_service.control_socket_path));
   if (
     !record ||
     !record.cleanup_binding ||
     !record.control_service ||
-    !controlServiceIdentityMatches(record.control_service, store.control_service) ||
-    !controlServiceIdentityMatches(binding.control_service, store.control_service) ||
+    !isOurs(record.control_service) ||
+    !isOurs(binding.control_service) ||
     !launchIdentityMatchesCleanupBinding(record.launch, binding) ||
     !isDeepStrictEqual(record.cleanup_binding, binding) ||
     ![
@@ -3120,6 +3125,16 @@ function launchedStderrFromFailure(launcher, error) {
   );
 }
 
+// The folder of the launcher program: the common name, or one with the user's
+// number when the common name belongs to another account of this computer.
+function launchRootOfUser(configured, common) {
+  if (configured && configured !== common) return configured;
+  const uid = process.getuid();
+  const owner = (folder) => fs.lstatSync(folder, { throwIfNoEntry: false })?.uid;
+  const numbered = `${common}-${uid}`;
+  return owner(numbered) === uid || (owner(common) ?? uid) !== uid ? numbered : common;
+}
+
 function vzTransportLaunchPaths(authority) {
   const digest = String(authority?.binding_hash || "")
     .replace(/^sha256:/, "")
@@ -3128,8 +3143,8 @@ function vzTransportLaunchPaths(authority) {
     return null;
   }
   const segment = digest.slice(0, 32);
-  const sessionRoot = process.env.ELASTOS_BROWSER_VM_ROOT || "/tmp/evzs";
-  const socketRoot = process.env.ELASTOS_BROWSER_VM_SOCKET_ROOT || "/tmp/evzrc";
+  const sessionRoot = launchRootOfUser(process.env.ELASTOS_BROWSER_VM_ROOT, "/tmp/evzs");
+  const socketRoot = launchRootOfUser(process.env.ELASTOS_BROWSER_VM_SOCKET_ROOT, "/tmp/evzrc");
   const socketDir = path.join(socketRoot, segment);
   return {
     session_dir: path.join(sessionRoot, `vz-${segment}`),
@@ -3570,8 +3585,8 @@ function recordPersistentNativeSettlement(store, launch, child) {
 }
 
 // Asks the launcher program to settle a launch whose launcher ended without a
-// complete receipt. Only its own terminal receipt for exactly this launch
-// counts; without it the launch stays pending.
+// complete receipt, while opening or with an open page. Only its own terminal
+// receipt for exactly this launch counts; without it the launch stays pending.
 async function settleEndedNativeLaunch(config, store, launch, profile) {
   if (!launch.transport_authority || !profile) return false;
   const env = { ...process.env };
@@ -3596,7 +3611,8 @@ async function settleEndedNativeLaunch(config, store, launch, profile) {
       native_owner_reaped: true, vz_launch_settlement: receipt,
     });
     logEvent("ended_launch_settled", { stream_id: launch.stream_id, state: durable?.state });
-    return durable?.state === LAUNCH_SETTLEMENT_TERMINAL ? receipt : false;
+    // An open page stays pending until its own close reads this proof.
+    return durable?.launch_settlement_result?.state === LAUNCH_SETTLEMENT_TERMINAL ? receipt : false;
   } catch (error) {
     logEvent("ended_launch_not_settled", {
       stream_id: launch.stream_id,
@@ -4340,9 +4356,32 @@ async function shutdownPage(
   if (body?.force_retire_vm !== true) {
     throw new Error("Browser VM cleanup requires force_retire_vm=true");
   }
-  const durableRecord = requireExactDurableCleanupRecord(
+  // A page of an earlier service instance ends by the launcher program's proof,
+  // which needs the person's profile. After a restart of the computer the
+  // journal can be gone; then Home's own record names the launch.
+  const profile = !activePages.has(pageId) && runtimeCleanup.transport_authority
+    ? body.profile || null : null;
+  const journalKey = launchReconciliationKey(runtimeCleanup.generation, runtimeCleanup.stream_id);
+  const onlyHomeKnows = profile !== null && !launchReconciliations.records.has(journalKey);
+  if (onlyHomeKnows) {
+    launchReconciliations.records.set(journalKey, {
+      schema: "elastos.browser.vm-control-service.launch-reconciliation/v1",
+      state: LAUNCH_SETTLEMENT_PENDING,
+      launch: launchReconciliationIdentity({
+        ...runtimeCleanup,
+        lifecycle_generation: runtimeCleanup.generation,
+        vm_id: runtimeCleanup.transport_authority.vm_id,
+      }),
+      control_service: runtimeCleanup.control_service,
+      updated_at: new Date().toISOString(),
+      effects: { page_acquired: true, vm_acquired: true },
+      cleanup_binding: runtimeCleanup,
+    });
+  }
+  let durableRecord = requireExactDurableCleanupRecord(
     launchReconciliations,
     runtimeCleanup,
+    profile !== null,
   );
   const record = activePages.get(pageId);
   if (record) {
@@ -4400,10 +4439,18 @@ async function shutdownPage(
   };
 
   if (!record && !vmRecord) {
+    let proven = false;
+    if (profile && durableRecord.state === LAUNCH_SETTLEMENT_PENDING) {
+      proven = Boolean(await settleEndedNativeLaunch(
+        config, launchReconciliations, durableRecord.launch, profile,
+      ));
+      durableRecord = launchReconciliations.records.get(journalKey);
+    }
     if (
       durableRecord.state === LAUNCH_SETTLEMENT_PENDING &&
       durableRecord.launch_settlement_result &&
-      !hostProcessIsAlive(runtimeCleanup.process)
+      // After a restart another program can have the launcher's number.
+      (proven || !hostProcessIsAlive(runtimeCleanup.process))
     ) {
       const delayedEffects = await exactTransportCleanupEffects(
         runtimeCleanup,
@@ -4448,6 +4495,7 @@ async function shutdownPage(
       }
     }
     if (durableRecord.state !== LAUNCH_SETTLEMENT_TERMINAL) {
+      if (onlyHomeKnows) launchReconciliations.records.delete(journalKey);
       throw new Error(
         "Browser VM cleanup remains indeterminate after service restart: exact owned launcher unavailable",
       );
@@ -4693,14 +4741,14 @@ function activePageGuestControl(activePages, activeVms, pageId) {
   return { record, controlSocketPath };
 }
 
-async function proxyGuestPageRead(config, activePages, activeVms, pageId, op) {
+async function proxyGuestPageRead(config, activePages, activeVms, pageId, op, fast = false) {
   if (op !== "status" && op !== "diagnostics" && op !== "logs") {
     throw new Error("unsupported browser page read operation");
   }
   const { controlSocketPath } = activePageGuestControl(activePages, activeVms, pageId);
   const guestPath = op === "logs"
     ? "/logs"
-    : `/pages/${encodeURIComponent(pageId)}/${op}`;
+    : `/pages/${encodeURIComponent(pageId)}/${op}${op === "status" && fast ? "?fast=1" : ""}`;
   return getJsonOverUnix(
     controlSocketPath,
     guestPath,
@@ -4943,6 +4991,7 @@ function main() {
               activeVms,
               decodeURIComponent(pageReadMatch[1]),
               pageReadMatch[2],
+              url.searchParams.get("fast") === "1",
             ),
           );
         } catch (error) {

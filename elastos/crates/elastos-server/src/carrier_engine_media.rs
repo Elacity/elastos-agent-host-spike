@@ -93,8 +93,8 @@ pub(crate) async fn serve(
     source: iroh::PublicKey,
     request: &Value,
     send: &mut iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
-    buffered: Vec<u8>,
+    (recv, buffered): (iroh::endpoint::RecvStream, Vec<u8>),
+    place: Option<super::peer_receive::SenderPlace>,
 ) -> Result<()> {
     let admitted = async {
         ensure!(
@@ -152,6 +152,8 @@ pub(crate) async fn serve(
         "Engine media retired during connect"
     );
     super::write_json_line(send, &json!({"ok":true})).await?;
+    // The slot limits this stream from here on.
+    drop(place);
     target.write_all(&buffered).await?;
     let (read, mut write) = target.into_split();
     let activity = super::RelayActivity::new();

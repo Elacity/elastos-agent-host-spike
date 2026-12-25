@@ -346,7 +346,7 @@ function continuationHarness({ continuation = 'approved', cleanupPending = false
     requestRuntimeOpen: async url => opens.push(url),
     sendBrowserInput: async input => { navigations.push({page: h.state.currentPage.page_id, ...input}); return {accepted: true}; },
     isAuthoritySessionError: () => false, friendlyOpenError: error => error.message,
-    showInternetRequest() {},
+    askForWebsites() {}, showInternetDecision() {},
     renderInternetConsent(consent) {
       h.state.currentInternetConsent = consent;
       h.state.browserInternetAllowed = consent.status === 'granted';

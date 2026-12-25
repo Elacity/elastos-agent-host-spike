@@ -65,15 +65,25 @@ function decodeSegment(segment) {
   }
 }
 
+// A Mac's disks and ZIPs write "ä" as an "a" and a mark; both spellings are one name.
+export function nameKey(name) {
+  return String(name || "").normalize("NFC").toLowerCase();
+}
+
 export function nextObjectName(objects, base, extension = "") {
-  const existing = new Set(objects.map((object) => String(object.name || "").toLowerCase()));
+  const existing = new Set(objects.map((object) => nameKey(object.name)));
   const initial = `${base}${extension}`;
-  if (!existing.has(initial.toLowerCase())) return initial;
+  if (!existing.has(nameKey(initial))) return initial;
   for (let index = 2; index < 1000; index += 1) {
     const candidate = `${base} ${index}${extension}`;
-    if (!existing.has(candidate.toLowerCase())) return candidate;
+    if (!existing.has(nameKey(candidate))) return candidate;
   }
   return `${base} ${Date.now()}${extension}`;
+}
+
+// The end of a file name that says what kind of file it is, or "".
+export function nameEnding(name) {
+  return String(name || "").match(/(?<=.)(?:\.tar)?\.(?=[^.]*[a-z])[a-z0-9]{1,10}$/i)?.[0] || "";
 }
 
 export function isDirectory(object) {
@@ -169,6 +179,22 @@ export function publishedLink(object) {
   return cid ? `elastos://${cid}` : "";
 }
 
+// Names on each file the document of it that an earlier release published.
+// That publication is apart from what Library shares. True when one changed.
+export function markPublishedDocuments(objects, documents) {
+  const published = new Map((documents || [])
+    .filter((document) => document.latest_published_cid)
+    .map((document) => [document.working_copy_uri, document.doc_did]));
+  let changed = false;
+  for (const object of objects) {
+    const docDid = published.get(object.uri) || "";
+    if (docDid === (object.published_document || "")) continue;
+    object.published_document = docDid;
+    changed = true;
+  }
+  return changed;
+}
+
 export const PUBLISH_CONFIRM_BODY = "Your contacts can get it while your Home is open.";
 
 // A shared file whose last repair could not pin it again. Library's record
@@ -202,6 +228,7 @@ const LIBRARY_ERROR_TEXT = {
   copy_record_failed: "Home could not save the previous stored copy record.",
   copy_record_unreadable: "Home could not read the previous publication. Save a copy under a new name to share it.",
   published_withdraw_first: "Stop sharing this file before deleting it.",
+  document_published: "This document is still published. In the Documents folder, choose Unpublish in its menu. Then you can rename, move or delete it.",
 };
 
 // Why the provider refused with `unsupported`, in plain words.
@@ -219,6 +246,17 @@ export function libraryErrorText(error) {
     return UNSUPPORTED_REASON_TEXT[String(error?.reason || "")] || LIBRARY_ERROR_TEXT.unsupported;
   }
   return LIBRARY_ERROR_TEXT[code] || "";
+}
+
+const TECHNICAL_TEXT = /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|objects?|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i;
+
+// What a person reads when Home refused: known codes and Home's plain sentences
+// as they are, a technical text as one general sentence. Home names the file
+// that is in the way, and a name says nothing about the text around it.
+export function homeErrorText(error, fallback = "Library action failed.") {
+  const message = libraryErrorText(error) || String(error?.message || "").trim() || fallback;
+  const judged = message.replace(/^(Home cannot open ).*(, so nothing )/s, "$1$2");
+  return TECHNICAL_TEXT.test(judged) ? "Library action could not be completed." : message;
 }
 
 export function publishFailureText(error, name) {
@@ -363,6 +401,42 @@ function isArchiveName(name) {
     ".lz4",
     ".gz",
   ].some((extension) => name.endsWith(extension));
+}
+
+const KIND_WORDS = [
+  ["PDF", /\/pdf$/, /\.pdf$/],
+  ["Photo", /^image\//, /\.(jpe?g|png|gif|webp|heic|heif|avif|tiff?|bmp|svg)$/],
+  ["Video", /^video\//, /\.(mp4|m4v|mov|mkv|webm|avi)$/],
+  ["Music", /^audio\//, /\.(mp3|m4a|aac|flac|ogg|opus|wav)$/],
+  ["Table", /spreadsheet|ms-excel|\/csv$/, /\.(xlsx?|ods|csv|numbers)$/],
+  ["Slides", /presentation|ms-powerpoint/, /\.(pptx?|odp|key)$/],
+  ["Document", /wordprocessing|msword|opendocument\.text|\/rtf$/, /\.(docx?|odt|rtf|pages)$/],
+];
+
+/** What a file is, in a word a person uses. Its exact type stands under Properties. */
+export function kindWord(object) {
+  if (isDirectory(object)) return "Folder";
+  if (isLink(object)) return "Link";
+  const mime = String(object?.mime || "").toLowerCase();
+  const name = String(object?.name || "").toLowerCase();
+  if (isArchiveName(name) || /\/(zip|gzip|x-tar|x-7z-compressed)$/.test(mime)) return "Packed files";
+  const known = KIND_WORDS.find(([, type]) => type.test(mime)) || KIND_WORDS.find(([, , ending]) => ending.test(name));
+  if (known) return known[0];
+  return mime.startsWith("text/") ? "Text" : "File";
+}
+
+/** The day something was changed, as a person says it. The exact time stands under Properties. */
+export function dayWord(timestamp, now = new Date()) {
+  const value = Number(timestamp || 0);
+  if (!value) return "-";
+  const then = new Date(value * 1000);
+  const midnight = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const days = (midnight(now) - midnight(then)) / 86_400_000;
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days > 1 && days < 7) return then.toLocaleDateString("en-GB", { weekday: "long" });
+  return then.toLocaleDateString("en-GB", { day: "numeric", month: "long",
+    ...(then.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
 }
 
 export function formatTime(timestamp) {

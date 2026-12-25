@@ -188,7 +188,7 @@ code {
 }
 
 .settings-sidebar-item.active {
-  color: var(--el-accent, var(--brand));
+  color: var(--el-text);
   background: var(--el-lift-strong);
   font-weight: 600;
 }
@@ -396,6 +396,10 @@ code {
   gap: 12px;
 }
 
+#app-rights-list .pc2-card-row {
+  margin-top: 8px;
+}
+
 .pc2-card-row-stack {
   align-items: flex-start;
 }
@@ -564,6 +568,8 @@ code {
 .models-row > p:empty { display: none; }
 .ai-provider-form h3 { font-weight: 600; }
 .agent-files { display: grid; justify-items: start; gap: 8px; padding: 8px 0; }
+.agent-task { display: grid; justify-items: start; gap: 8px; padding: 8px 0; }
+.agent-task textarea { width: 100%; resize: vertical; }
 .agent-file-text { margin: 0; font-size: 12px; color: var(--el-text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .ai-provider-form .pc2-card-row > .pc2-input { flex: 0 1 320px; min-width: 0; }
 .ai-provider-instances:empty { display: none; }

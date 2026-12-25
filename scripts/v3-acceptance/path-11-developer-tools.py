@@ -1,8 +1,10 @@
 """Path 11: developer tools (CC-1, CC-2). The shared runner of the installed-program table starts this file and brings
 `v3home`, the installed Home; app_journey.py beside it runs on its own.
 
-CC-1 goes twice through the developer's commands: beside an installed Home, where the new app is also installed and used,
-and on a clean machine (clean_machine.py), where the ten minutes count from an empty crate cache."""
+CC-1: A script takes a developer's steps from a new app to its preview in less than 10 minutes. The app library comes with
+each project and is not published yet.
+The script goes twice through the developer's commands: beside an installed Home, where the new app is also installed and
+used, and on a clean machine (clean_machine.py), where the ten minutes count from an empty crate cache."""
 import json
 import os
 import subprocess
@@ -99,12 +101,12 @@ with Case("CC-1", "CC-2") as case:
         tried = app_journey.record_refusal(program, project, home.data)
         alone, seen_alone = on_a_clean_machine(home)
         if not (seen and seen_alone):
-            raise NoResult("this machine has no browser for tests, so nobody looked at the preview's page")
+            raise Outside("tool", "this machine has no browser for tests, so nobody looked at the preview's page")
         if not tried:
             raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
                                "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
-        proven(f"on a clean machine, with only an installed release and Rust, a new app was created, built "
-               f"from an empty crate cache, signed, previewed, seen in a browser and changed in {alone:.0f} s; beside an "
+        proven("a script took a developer's steps: on a clean machine, with only an installed release and Rust, a new app "
+               f"was created, built from an empty crate cache, signed, previewed, seen in a browser and changed in {alone:.0f} s; beside an "
                f"installed Home the same, installed and used, took {took:.0f} s; the preview refused an unsigned app, a changed app, another "
                "person's app and an app with a changed record")
 

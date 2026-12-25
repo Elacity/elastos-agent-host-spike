@@ -3,8 +3,8 @@
   "schema": "elastos.test.wallet-connector-v2-messages/v1",
   "contractCommit": "27683ace20d8431c181a42ff74f3cd8653318f80",
   "contracts": {
-    "docs/HOME_SHELL_HOST_CONTRACT.md": "74465ee356bbae6fa77efbe69ad669bde86e847ab4f70f209c05f17bb5d2c315",
-    "docs/WALLET_PROVIDER.md": "292fdc5ed51a98844df6e9cbd77a156d094ecf960a1b791fb57747d871d759f8"
+    "docs/HOME_SHELL_HOST_CONTRACT.md": "ea71596c5cd5934d92bcb5f6f5210e9f4eb290f474ec9c3abb3be48268bede8e",
+    "docs/WALLET_PROVIDER.md": "b4537af7e454ba8c87a54d05c13a579f326d9a50088cb7d3c10266c635cbe803"
   },
   "messages": [
     {

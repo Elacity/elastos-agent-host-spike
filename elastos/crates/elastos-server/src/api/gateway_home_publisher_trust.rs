@@ -63,9 +63,15 @@ pub(super) async fn uninstall(
     // The task owns settlement even when the requesting connection closes.
     reply(
         tokio::spawn(async move {
-            gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-            crate::provider_install::uninstall_provider_bundle(&state.data_dir, &input.cid).await?;
-            Ok(json!({"uninstalled": input.cid}))
+            let cid = input.cid;
+            let change = AppChange::RemoveService { cid: cid.clone() };
+            AppChange::owner(Some(&change), &state.data_dir, &headers)?;
+            // Home's own page may also clear a request, or ask twice.
+            let terminal = gateway_home_token::from_terminal(&headers);
+            crate::provider_install::remove_service(&state.data_dir, &cid, terminal).await?;
+            let message = "The service is removed. Its saved data stays on this computer.";
+            let message = terminal.then_some(message);
+            Ok(json!({"uninstalled": cid, "message": message}))
         })
         .await
         .unwrap_or_else(|error| Err(error.into())),
@@ -91,6 +97,17 @@ impl std::fmt::Display for ConfigFailure {
     }
 }
 impl std::error::Error for ConfigFailure {}
+/// Home adds a publisher only while no update has the installation.
+#[derive(Debug)]
+struct UpdateNotFinished;
+impl std::fmt::Display for UpdateNotFinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "An update of Home has not finished yet. Trust this publisher when it has finished.",
+        )
+    }
+}
+impl std::error::Error for UpdateNotFinished {}
 /// The approval is gone, and one Runtime did not answer when it was told.
 #[derive(Debug)]
 struct NotEveryAppStopped;
@@ -124,7 +141,7 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
-            if error.is::<ConfigFailure>() {
+            if error.is::<ConfigFailure>() || error.is::<UpdateNotFinished>() {
                 StatusCode::INTERNAL_SERVER_ERROR
             } else if error.is::<NotEveryAppStopped>() {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -225,21 +242,54 @@ pub(super) fn waiting_publishers(data_dir: &Path) -> anyhow::Result<HashSet<Stri
         .map(|record| record.did.clone());
     Ok(dids.collect())
 }
+fn is_waiting(record: &PublisherRequest) -> bool {
+    record.expires_at > now_ts() && record.state == "waiting"
+}
+
+/// The ids that `waiting` shows now, for the event stream of an admin.
+pub(super) fn waiting_ids(data_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let home = table(data_dir)?;
+    let records = home
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+    let waiting = records.values().filter(|record| is_waiting(record));
+    Ok(waiting.map(|record| record.request_id.clone()).collect())
+}
+
 pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     blocking(move || {
-        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+        if !gateway_home_cli_mint::owner_reads_questions(&state.data_dir, &headers)? {
+            let waits = !waiting_publishers(&state.data_dir)?.is_empty();
+            let sign_in = waits.then_some(SIGN_IN_WITH_PASSKEY);
+            return Ok(json!({"requests": [], "trusted_publishers": [], "sign_in": sign_in}));
+        }
         let home = table(&state.data_dir)?;
-        let records = home.lock().map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
-        let requests: Vec<_> = records.values()
-            .filter(|record| record.expires_at > now_ts() && record.state == "waiting")
+        let records = home
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+        let requests: Vec<_> = records
+            .values()
+            .filter(|record| is_waiting(record))
             .cloned()
             .collect();
         drop(records);
         let config = read_config(&state.data_dir).map_err(|e| e.context(ConfigFailure))?;
-        Ok(
-            json!({"requests": requests, "trusted_publishers": config.get("trusted_publishers").cloned().unwrap_or_else(|| toml::Value::Array(vec![]))}),
-        )
-    }).await
+        let mut trusted = config
+            .get("trusted_publishers")
+            .map_or(json!([]), |rows| json!(rows));
+        // What stops when the owner takes the approval back.
+        let installed =
+            crate::app_install::list_installed_apps(&state.data_dir).unwrap_or_default();
+        for row in trusted.as_array_mut().into_iter().flatten() {
+            let theirs = installed
+                .iter()
+                .filter(|app| row["did"] == app.publisher_did);
+            let names: Vec<_> = theirs.map(|app| app.app_name.clone()).collect();
+            row["apps"] = json!(names);
+        }
+        Ok(json!({"requests": requests, "trusted_publishers": trusted}))
+    })
+    .await
 }
 pub(super) async fn claim(
     State(state): State<GatewayState>,
@@ -288,17 +338,37 @@ fn approve_request(
         record.expires_at > now_ts() && record.state == "waiting",
         "publisher request is not waiting"
     );
-    consume_passkey_step_up_token(
-        data_dir,
-        &input.step_up_token,
-        &launch,
-        60,
-        OPERATION,
-        &approval_intent(record),
-    )?;
-    write_trust(data_dir, &record.did, true)?;
-    record.state = "approved".into();
+    let intent = approval_intent(record);
+    save_approval(data_dir, record, || {
+        consume_passkey_step_up_token(
+            data_dir,
+            &input.step_up_token,
+            &launch,
+            60,
+            OPERATION,
+            &intent,
+        )
+    })?;
     Ok(json!({"approved": true, "did": record.did}))
+}
+/// Home has all that saving needs before it uses up the passkey approval, and
+/// keeps it until the publisher is saved. An update starts before or after that.
+fn save_approval(
+    data_dir: &Path,
+    record: &mut PublisherRequest,
+    use_passkey_approval: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let writer = crate::config_file::Writer::adding(data_dir).map_err(|error| {
+        if error.is::<crate::install_transaction::WriterUnavailable>() {
+            error.context(UpdateNotFinished)
+        } else {
+            error.context(ConfigFailure)
+        }
+    })?;
+    use_passkey_approval()?;
+    write_trust(writer, &record.did, true)?;
+    record.state = "approved".into();
+    Ok(())
 }
 fn approval_intent(record: &PublisherRequest) -> serde_json::Value {
     json!({"request_id": record.request_id, "did": record.did, "fingerprint": record.fingerprint})
@@ -343,7 +413,9 @@ pub(super) async fn revoke(
                 let mut records = home
                     .lock()
                     .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
-                write_trust(&state.data_dir, &input.did, false)?;
+                let writer = crate::config_file::Writer::withdrawing(&state.data_dir)
+                    .map_err(|error| error.context(ConfigFailure))?;
+                write_trust(writer, &input.did, false)?;
                 for record in records
                     .values_mut()
                     .filter(|record| record.did == input.did)
@@ -398,9 +470,9 @@ async fn blocking(
         Err(error) => reply(Err(error.into())),
     }
 }
-fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> {
+fn write_trust(writer: crate::config_file::Writer, did: &str, approve: bool) -> anyhow::Result<()> {
     let fingerprint = fingerprint(did)?;
-    crate::config_file::update(data_dir, |config| {
+    let change = |config: &mut toml::Table| -> anyhow::Result<()> {
         let rows = config
             .entry("trusted_publishers")
             .or_insert_with(|| toml::Value::Array(vec![]))
@@ -425,8 +497,8 @@ fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> 
             rows.push(toml::Value::Table(row));
         }
         Ok(())
-    })
-    .map_err(|e| e.context(ConfigFailure))
+    };
+    writer.change(change).map_err(|e| e.context(ConfigFailure))
 }
 
 #[cfg(all(test, unix))]
@@ -473,6 +545,55 @@ mod tests {
             reply(Err(error)).status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// An update asks for the installation while Home checks the passkey.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_starts_beside_an_approval_does_not_use_up_the_passkey() {
+        use crate::install_transaction::InstallationGuard;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let bin = std::fs::canonicalize(bin).unwrap();
+        std::fs::write(
+            home.path().join("sources.json"),
+            serde_json::to_vec(&json!({
+                "schema": "elastos.trusted-sources/v1", "default_source": "fixture",
+                "sources": [{"name": "fixture", "install_path": bin.join("elastos")}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key();
+        let did = crate::crypto::encode_did_key(&key).unwrap();
+        add_request(home.path(), did, "My first capsule".into(), [0; 32]).unwrap();
+        let table = table(home.path()).unwrap();
+        let mut records = table.lock().unwrap();
+        let record = records.values_mut().next().unwrap();
+
+        let mut update = None;
+        save_approval(home.path(), record, || {
+            update = InstallationGuard::acquire(&bin).ok();
+            Ok(())
+        })
+        .unwrap();
+        assert!(update.is_none(), "the update waits until Home has saved");
+        assert_eq!(record.state, "approved");
+        let saved = read_config(home.path()).unwrap();
+        assert_eq!(saved["trusted_publishers"].as_array().unwrap().len(), 1);
+
+        // An update that came first keeps the passkey approval whole. So does
+        // another writer of the settings.
+        let update = InstallationGuard::acquire(&bin).unwrap();
+        let unused = || -> anyhow::Result<()> { panic!("the passkey approval is used up") };
+        let error = save_approval(home.path(), record, unused).unwrap_err();
+        assert!(error.is::<UpdateNotFinished>(), "{error:#}");
+        drop(update);
+        let settings = crate::config_file::Writer::withdrawing(home.path()).unwrap();
+        let error = save_approval(home.path(), record, unused).unwrap_err();
+        assert!(error.is::<ConfigFailure>(), "{error:#}");
+        drop(settings);
     }
 
     #[test]

@@ -905,6 +905,66 @@ impl SignedSetupMetadata {
     }
 }
 
+/// What a signed release says about its components for this computer, with
+/// their CID and size.
+fn signed_components(
+    release: &serde_json::Value,
+) -> anyhow::Result<(&serde_json::Value, &str, usize)> {
+    let descriptor =
+        &release["payload"]["platforms"][crate::update::detect_release_platform()]["components"];
+    let size = descriptor["size"]
+        .as_u64()
+        .filter(|size| (1..=4 * 1024 * 1024).contains(size))
+        .ok_or_else(|| anyhow::anyhow!("signed components size is missing or exceeds its bound"))?;
+    let cid = descriptor["cid"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("signed components CID is missing"))?;
+    Ok((descriptor, cid, size as usize))
+}
+
+/// install.sh replaces the program of a Home, and setup then fetches the
+/// components of the same release: between the two, Home cannot start. So a
+/// Home with the components of another release keeps its program until the
+/// source has handed the new ones over once. A Home that has them already, or
+/// none yet, does not wait for the source.
+pub async fn ask_source_before_replacing(
+    data_dir: &Path,
+    sources: &Path,
+    release: &Path,
+) -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    let Ok(installed) = fs::read(data_dir.join("components.json")) else {
+        return Ok(());
+    };
+    let release: serde_json::Value = serde_json::from_slice(&fs::read(release)?)?;
+    let (descriptor, cid, size) = signed_components(&release)?;
+    let is_signed = |bytes: &[u8]| {
+        let hash = hex::encode(sha2::Sha256::digest(bytes));
+        crate::installed_release::admit_descriptor(descriptor, &hash, bytes.len() as u64)
+    };
+    if is_signed(&installed).is_ok() {
+        return Ok(());
+    }
+    let sources: crate::sources::TrustedSourcesConfig =
+        serde_json::from_slice(&fs::read(sources)?)?;
+    let source = sources
+        .default_source()
+        .ok_or_else(missing_trusted_source_error)?;
+    println!("Asking the release source for the other parts of Home...");
+    let asked = async {
+        let client = setup_transport::CarrierClient::connect_trusted_source(source, 15).await?;
+        let components = client.fetch_content_bounded(cid, size).await;
+        client.close().await;
+        is_signed(&components?)
+    };
+    asked.await.map_err(|error| {
+        tracing::debug!("release source: {error:#}");
+        anyhow::anyhow!(
+            "The release source did not hand over the other parts of Home, so this installation was not changed. Some hotels, schools and offices block UDP port 4433, which ElastOS needs: use another connection, such as a phone hotspot, then run the installer again."
+        )
+    })
+}
+
 async fn admit_installed_setup_metadata(
     data_dir: &Path,
     guard: Option<&crate::install_transaction::InstallationGuard>,
@@ -918,20 +978,12 @@ async fn admit_installed_setup_metadata(
     let binary = fs::canonicalize(&source.install_path)?;
     let admitted = crate::installed_release::read_for_setup(data_dir, &binary, source, guard)?;
     let release: serde_json::Value = serde_json::from_slice(&admitted.release)?;
-    let descriptor =
-        &release["payload"]["platforms"][crate::update::detect_release_platform()]["components"];
-    let size = descriptor["size"]
-        .as_u64()
-        .filter(|size| (1..=4 * 1024 * 1024).contains(size))
-        .ok_or_else(|| anyhow::anyhow!("signed components size is missing or exceeds its bound"))?;
-    let cid = descriptor["cid"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("signed components CID is missing"))?;
+    let (_, cid, size) = signed_components(&release)?;
     println!("Connecting to the release source...");
     // The live source names only its newest release; a signed CID names this one.
     let client = setup_transport::CarrierClient::connect_trusted_source(source, 15).await?;
     let result = async {
-        let components = client.fetch_content_bounded(cid, size as usize).await?;
+        let components = client.fetch_content_bounded(cid, size).await?;
         // The release verifies, binds these components, and each capsule record
         // verifies and matches its row before setup writes.
         let (manifest, admission) = crate::capsule_record::admit_release(
@@ -1511,20 +1563,40 @@ fn checked_installed_component_start(
     checked_native_snapshot(data_dir, name, path).map(|(pin, _)| pin)
 }
 
+/// The release check before Home starts its chain helper again. The answer is
+/// final only where the bytes were read and are not the signed ones, or where
+/// the signed ones name another authority. Every other error may come from a
+/// file that could not be read, so a later request checks again.
 #[cfg(unix)]
 pub(crate) fn check_chain_restart(
     data: &Path,
     path: &Path,
     authority: &elastos_common::ProviderAuthority,
-) -> Result<elastos_runtime::provider::CheckedExecutable, String> {
-    let (pin, member) = checked_native_snapshot(data, "chain-provider", path)
-        .map_err(|error| format!("chain restart admission refused: {error:#}"))?;
-    let bytes = member.ok_or("chain restart requires a signed chain-provider capsule member")?;
+) -> Result<elastos_runtime::provider::CheckedExecutable, elastos_runtime::provider::RestartFailure>
+{
+    use crate::bundle_admission::BundleRefusal;
+    use elastos_runtime::provider::RestartFailure::{Final, Retry};
+    let (pin, member) = checked_native_snapshot(data, "chain-provider", path).map_err(|error| {
+        let folder = error.downcast_ref::<BundleRefusal>();
+        let read = error.to_string() == CHANGED_EXECUTABLE
+            || folder.is_some_and(|refusal| refusal.code() == "bundle_cid_mismatch");
+        let reason = format!("chain restart admission refused: {error:#}");
+        if read {
+            Final(reason)
+        } else {
+            Retry(reason)
+        }
+    })?;
+    let bytes = member.ok_or_else(|| {
+        Final("chain restart requires a signed chain-provider capsule member".into())
+    })?;
     let manifest: elastos_common::CapsuleManifest =
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    manifest.validate()?;
+        serde_json::from_slice(&bytes).map_err(|error| Final(error.to_string()))?;
+    manifest.validate().map_err(Final)?;
     if manifest.name != "chain-provider" || manifest.authority.as_ref() != Some(authority) {
-        return Err("chain restart authority differs from the original authority".into());
+        return Err(Final(
+            "chain restart authority differs from the original authority".into(),
+        ));
     }
     Ok(pin)
 }
@@ -1582,6 +1654,9 @@ pub(crate) fn checked_host_tool(
     })
 }
 
+#[cfg(unix)]
+const CHANGED_EXECUTABLE: &str = "installed executable differs from signed release digest";
+
 /// Bind both the executable and any capsule manifest to one signed release read.
 #[cfg(unix)]
 fn checked_native_snapshot(
@@ -1603,10 +1678,7 @@ fn checked_native_snapshot(
     let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
-    anyhow::ensure!(
-        file_matches_checksum(&path, &checksum)?,
-        "installed executable differs from signed release digest"
-    );
+    anyhow::ensure!(file_matches_checksum(&path, &checksum)?, CHANGED_EXECUTABLE);
     let member = admit_installed_native_component(
         data_dir,
         name,
@@ -1851,19 +1923,12 @@ async fn ensure_browser_vm_image_in_context_for_platform(
     platform: String,
 ) -> anyhow::Result<()> {
     if !source_home_dev_mode(data_dir) || installed_release_source(data_dir)?.is_some() {
-        // Read and admit the installed signed release before accepting even a
-        // cached image. Its components bytes are checked on every local launch.
-        // A pre-records release still supplies this image; capsule launch stays refused.
-        let admitted = match admit_installed_components(data_dir, context) {
-            Ok(Some(admitted)) => admitted,
-            Ok(None) => {
-                anyhow::bail!("Browser local Engine requires an installed signed release");
-            }
-            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
-                admit_pre_records_browser_image(data_dir, context)?
-            }
-            Err(error) => return Err(error),
-        };
+        if matches!(context, FirstPartyCarrierContext::Runtime)
+            && installed_browser_vm_image_is_current(data_dir, &platform)
+        {
+            return Ok(());
+        }
+        let admitted = admit_browser_vm_image_release(data_dir, context)?;
         let info = browser_vm_image::component_info(&admitted.manifest, &platform)
             .map_err(BrowserVmImageInvalid::new)?;
         match browser_vm_image::signed_image(info) {
@@ -1933,6 +1998,47 @@ async fn ensure_browser_vm_image_in_context_for_platform(
     )?;
     let dest = data_dir.join(browser_vm_image::INSTALL_PATH);
     download_component(data_dir, &row, &dest, context).await
+}
+
+/// Read and admit the installed signed release before accepting even a cached
+/// image. Its components bytes are checked on every local launch. A pre-records
+/// release still supplies this image; capsule launch stays refused.
+fn admit_browser_vm_image_release(
+    data_dir: &Path,
+    context: FirstPartyCarrierContext,
+) -> anyhow::Result<AdmittedComponents> {
+    match admit_installed_components(data_dir, context) {
+        Ok(Some(admitted)) => Ok(admitted),
+        Ok(None) => anyhow::bail!("Browser local Engine requires an installed signed release"),
+        Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+            admit_pre_records_browser_image(data_dir, context)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the installed image is the one the installed signed release names.
+/// The check only reads, so it does not ask for the installation writer, which
+/// an update holds while it downloads. Every other answer, and an update whose
+/// files are not in place yet, is left to the caller that takes the writer.
+fn installed_browser_vm_image_is_current(data_dir: &Path, platform: &str) -> bool {
+    let check = || -> anyhow::Result<bool> {
+        let binary = crate::install_transaction::installed_binary(
+            data_dir,
+            crate::update_controller::installed_writer_binary(data_dir)?,
+        )?
+        .context("no installed release")?;
+        anyhow::ensure!(
+            !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary),
+            "an update has files to finish"
+        );
+        let admitted = admit_browser_vm_image_release(data_dir, FirstPartyCarrierContext::Setup)?;
+        let info = browser_vm_image::component_info(&admitted.manifest, platform)?;
+        browser_vm_image::signed_image(info)?.context("no signed image entry")?;
+        browser_vm_image::verify_installed(data_dir, info, platform)?;
+        Ok(true)
+    };
+    check().unwrap_or(false)
 }
 
 /// The installed signed release's components after every capsule record it lists
@@ -4410,7 +4516,8 @@ fn installed_support_rows(
 
 /// True when [`repair_installed_support`] would change nothing. This makes the
 /// same checks of every installed component and only reads: pages open meanwhile,
-/// and a page is refused when a file of its app changes in any way.
+/// and a page is refused when a file of its app changes in any way. The folders of
+/// an update that was cut off are no part of it: they go with the next update.
 #[cfg(unix)]
 pub(crate) async fn installed_support_is_whole(
     data_dir: &Path,
@@ -4518,6 +4625,8 @@ pub(crate) async fn repair_installed_support(
 ) -> anyhow::Result<bool> {
     let (manifest, records) = installed_support_rows(data_dir, binary, source, repair_version)?;
     remove_replacement_leftovers(data_dir, &manifest, &detect_platform())?;
+    #[cfg(unix)]
+    remove_cut_update(data_dir, binary);
     if let Some(trust) = &manifest.model_catalog {
         let dest = data_dir.join(MODEL_CATALOG_FILE);
         if !installed_model_catalog_matches(&dest, trust) {
@@ -5742,6 +5851,40 @@ fn copy_capsule_layer(
     Ok(())
 }
 
+/// How the names of an update's own folders in the data folder start. The release
+/// check `update-hop-compare.py` finds them by `.tmp`.
+#[cfg(unix)]
+const UPDATE_FOLDER: &str = ".tmp-update-";
+
+/// A folder in which an update unpacks. It goes with its owner. One that a stop
+/// left goes when the next update has the installation lock.
+#[cfg(unix)]
+fn update_folder(data_dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(UPDATE_FOLDER)
+        .tempdir_in(data_dir)
+}
+
+/// Removes the folders and the copies of a new program that an update left when
+/// it was cut off. The caller holds the installation writer, so no update uses
+/// them. One that cannot be removed stops nothing.
+#[cfg(unix)]
+fn remove_cut_update(data_dir: &Path, binary: &Path) {
+    let parent = binary.parent().unwrap_or(data_dir);
+    for (folder, prefix) in [
+        (data_dir, UPDATE_FOLDER),
+        (parent, crate::update::CANDIDATE_CHECK),
+    ] {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                if let Err(error) = remove_path(&entry.path()) {
+                    eprintln!("Left in place: {} ({error})", entry.path().display());
+                }
+            }
+        }
+    }
+}
+
 /// Installed capsules plus the staged tree, on one volume so the links work.
 /// The staged capsule directories replace the installed ones. The archive cache
 /// is the union, and a staged digest replaces the installed file of that name.
@@ -5751,7 +5894,7 @@ fn overlay_release_capsules(
     stage: &Path,
     release: &ComponentsManifest,
 ) -> anyhow::Result<tempfile::TempDir> {
-    let overlay = tempfile::tempdir_in(data_dir)?;
+    let overlay = update_folder(data_dir)?;
     let dest = overlay.path().join("capsules");
     fs::create_dir(&dest)?;
     copy_capsule_layer(&data_dir.join("capsules"), Some(&dest), false, release)?;
@@ -5856,7 +5999,7 @@ async fn verify_kept_closures_before_refresh(
     if records.next.pins.is_none() {
         return Err(crate::capsule_record::UpdateRequired.into());
     }
-    let stage = tempfile::tempdir_in(data_dir)?;
+    let stage = SupportStage::new(data_dir)?;
     let fetch = carrier_fetch_by_cid(data_dir, records.next.pins.clone(), context);
     for item in plan {
         let (name, component, info) = (item.name, item.component, item.info);
@@ -6164,6 +6307,35 @@ impl<T: crate::update::RestartOwner + ?Sized> StageProgress for T {
 }
 impl StageProgress for () {}
 
+/// The private folder of one update's support. It can hold the sealed engine, which a
+/// plain temporary folder would leave in the data folder.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct SupportStage(tempfile::TempDir);
+
+/// Windows refuses signed update support staging, so it never holds a stage.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum SupportStage {}
+
+#[cfg(unix)]
+impl SupportStage {
+    fn new(data_dir: &Path) -> std::io::Result<Self> {
+        update_folder(data_dir).map(Self)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SupportStage {
+    fn drop(&mut self) {
+        let _ = remove_tree(self.path());
+    }
+}
+
 pub(crate) async fn stage_update_support(
     data_dir: &Path,
     old_bytes: &[u8],
@@ -6172,7 +6344,7 @@ pub(crate) async fn stage_update_support(
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
     owner: &mut (impl StageProgress + ?Sized),
-) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
+) -> anyhow::Result<(SupportStage, Vec<(PathBuf, PathBuf)>)> {
     let plan = plan_update_support_stage(data_dir, old_bytes, new_bytes, platform, records)?;
     stage_planned_update_support(data_dir, plan, platform, records, fetch, owner).await
 }
@@ -6186,8 +6358,8 @@ pub(crate) async fn stage_planned_update_support(
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
     owner: &mut (impl StageProgress + ?Sized),
-) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
-    let stage = tempfile::tempdir_in(data_dir)?;
+) -> anyhow::Result<(SupportStage, Vec<(PathBuf, PathBuf)>)> {
+    let stage = SupportStage::new(data_dir)?;
     let mut paths: std::collections::BTreeMap<_, _> = plan
         .removals
         .into_iter()
@@ -6350,7 +6522,7 @@ pub(crate) async fn stage_planned_update_support(
     _records: &crate::capsule_record::UpdateRecords,
     _fetch: &crate::update::FetchFn,
     _owner: &mut (impl StageProgress + ?Sized),
-) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
+) -> anyhow::Result<(SupportStage, Vec<(PathBuf, PathBuf)>)> {
     match plan {}
 }
 
@@ -6462,10 +6634,11 @@ fn first_party_carrier_bind_addr(
 const FIRST_PARTY_FETCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 100 } else { 5_000 });
 
-/// The bytes of one admitted release row from the trusted source over Carrier,
-/// checked against the row's signed checksum and size. Component bytes are
-/// fetched only through an admitted row. A failed transfer is retried once;
-/// bytes that fail the check are not.
+/// The bytes of one admitted release row, checked against the row's signed checksum
+/// and size: the archive that this Home keeps, else from the trusted source over
+/// Carrier. So a changed app folder is put right without a connection. Component
+/// bytes are fetched only through an admitted row. A failed transfer is retried
+/// once; bytes that fail the check are not.
 pub(crate) async fn fetch_first_party_component_via_carrier(
     data_dir: &Path,
     row: &crate::capsule_record::AdmittedRow,
@@ -6473,6 +6646,9 @@ pub(crate) async fn fetch_first_party_component_via_carrier(
 ) -> anyhow::Result<Vec<u8>> {
     let (name, info) = (row.name(), row.info());
     let release_path = required_release_path(name, info)?;
+    if let Some(bytes) = crate::release_closure::kept_archive(data_dir, row) {
+        return Ok(bytes);
+    }
     let source = crate::sources::load_trusted_sources(data_dir)?
         .default_source()
         .cloned()
@@ -8672,24 +8848,54 @@ const REPLACEMENT_SUFFIX: &str = ".elastos-replace";
 /// Beside an installed tree: its staged copy before the exchange, the previous tree
 /// after it. One fixed name per target, so any later writer finds what a crash left.
 #[cfg(unix)]
-fn replacement_scratch(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+pub(crate) fn replacement_scratch(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let mut scratch = std::ffi::OsString::from(".");
     scratch.push(name);
     scratch.push(REPLACEMENT_SUFFIX);
     parent.join(scratch)
 }
 
+/// Deletes a folder. Home seals the local AI engine: its folders have no write
+/// permission, and then nothing in them can be deleted. Such folders are opened first.
+pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        #[cfg(unix)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            open_sealed_folders(path)?;
+            fs::remove_dir_all(path)
+        }
+        removed => removed,
+    }
+}
+
+/// Gives the owner every right on `path` and the folders in it. Links are not followed.
+#[cfg(unix)]
+fn open_sealed_folders(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = fs::symlink_metadata(path)?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777 | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_sealed_folders(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes a leftover replacement only when it is a real directory owned by `owner`.
 /// Anything else under that name is left in place and reported; returns whether the
 /// name is free.
 #[cfg(unix)]
-fn remove_replacement_leftover(path: &Path, owner: u32) -> anyhow::Result<bool> {
+pub(crate) fn remove_replacement_leftover(path: &Path, owner: u32) -> anyhow::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
         Ok(metadata) if metadata.is_dir() && metadata.uid() == owner => {
-            fs::remove_dir_all(path)?;
+            remove_tree(path)?;
             Ok(true)
         }
         Ok(_) => {
@@ -8847,7 +9053,7 @@ fn remove_replacement_leftovers(
 #[cfg(unix)]
 fn remove_path(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)?,
+        Ok(metadata) if metadata.is_dir() => remove_tree(path)?,
         Ok(_) => fs::remove_file(path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -9030,6 +9236,55 @@ pub(crate) mod tests {
         fs::create_dir_all(&source).unwrap();
         assert!(atomic_copy_dir(&source, &data.join("tools/linked")).is_err());
         assert_eq!(fs::read(outside.join("keep")).unwrap(), b"owner data");
+    }
+
+    /// Home seals the local AI engine: no folder of it has write permission.
+    #[test]
+    fn a_sealed_engine_is_replaced_and_what_is_left_of_one_is_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let outside = root.path().join("owner-files");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), b"owner data").unwrap();
+        let sealed = |folder: &Path| {
+            fs::create_dir_all(folder.join("lib")).unwrap();
+            fs::write(folder.join("lib/ggml"), b"old").unwrap();
+            std::os::unix::fs::symlink(&outside, folder.join("lib/link")).unwrap();
+            for path in [folder.join("lib/ggml"), folder.join("lib"), folder.into()] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        };
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        let engine = data.join("libexec/llama.cpp/b1/host");
+        sealed(&engine);
+        let next = root.path().join("next");
+        fs::create_dir_all(&next).unwrap();
+        fs::write(next.join("llama-server"), b"new").unwrap();
+
+        atomic_copy_dir(&next, &engine).unwrap();
+        assert_eq!(fs::read(engine.join("llama-server")).unwrap(), b"new");
+        assert!(!engine.join("lib").exists());
+
+        // An earlier release can leave the replaced engine behind. A start removes it.
+        let left = engine.with_file_name(".host.elastos-replace");
+        assert!(!left.exists());
+        sealed(&left);
+        let manifest = replacement_manifest(&[("llama-server", "libexec/llama.cpp/b1/host")]);
+        remove_replacement_leftovers(&data, &manifest, &detect_platform()).unwrap();
+        assert!(!left.exists());
+
+        let stage = SupportStage::new(&data).unwrap();
+        let staged = stage.path().to_path_buf();
+        sealed(&staged.join("libexec/llama.cpp/b1/host"));
+        drop(stage);
+        assert!(!staged.exists());
+
+        // Links in these folders were removed, and never followed.
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"owner data");
+        let mode = fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

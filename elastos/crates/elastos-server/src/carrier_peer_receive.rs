@@ -2,6 +2,123 @@
 //! Hooks retain server callbacks and transport-specific acknowledgement behaviour.
 use super::*;
 
+/// How many requests of one sender this Home works on at once, over all of its
+/// connections. An admitted relay does not count: it has limits of its own.
+/// Before that it does, so all streams of a Browser grant can start together.
+pub(crate) const SENDER_MAX_REQUESTS: usize = 100;
+const _: () = assert!(SENDER_MAX_REQUESTS > EXIT_GRANT_MAX_STREAMS);
+
+/// Largest request line of a sender this Home gave no permission: 64 KiB of
+/// content as base64, with its envelope.
+pub(super) const UNKNOWN_SENDER_REQUEST_MAX_BYTES: u64 = (64 * 1024_u64).div_ceil(3) * 4 + 4 * 1024;
+
+/// The requests this Home works on, counted for each sender by its key.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SenderPlaces(Arc<std::sync::Mutex<BTreeMap<[u8; 32], usize>>>);
+
+impl SenderPlaces {
+    /// A place for one more request, or `None` when the sender has all `max`.
+    pub(crate) fn take(&self, sender: [u8; 32], max: usize) -> Option<SenderPlace> {
+        let mut counts = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let count = counts.entry(sender).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(SenderPlace(self.clone(), sender))
+    }
+}
+
+/// One request under way. The place is free again when this is dropped.
+#[derive(Debug)]
+pub(crate) struct SenderPlace(SenderPlaces, [u8; 32]);
+
+impl Drop for SenderPlace {
+    fn drop(&mut self) {
+        let mut counts = self.0 .0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = counts.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Write to a peer in pieces that each have 30 seconds to leave. A slow peer
+/// gets everything; one that takes nothing more ends the write.
+pub(crate) async fn write_in_time<S: tokio::io::AsyncWrite + Unpin>(
+    send: &mut S,
+    bytes: &[u8],
+) -> Result<()> {
+    for piece in bytes.chunks(64 * 1024) {
+        tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.write_all(piece))
+            .await
+            .context("Carrier peer stopped taking bytes")??;
+    }
+    Ok(())
+}
+
+/// Wait up to 30 seconds until a peer has a finished answer. What it does not
+/// have by then still leaves while the connection lives; nobody waits for it.
+pub(crate) async fn confirmed_in_time(stopped: impl std::future::Future) {
+    let _ = tokio::time::timeout(file_transfer::IDLE_TIMEOUT, stopped).await;
+}
+
+/// Read one request line of at most `max` bytes within `wait`. More than
+/// [`UNKNOWN_SENDER_REQUEST_MAX_BYTES`] is read only for a sender that `known`
+/// names; for any other the answer is what `known` said.
+pub(super) async fn read_request_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: u64,
+    wait: Duration,
+    known: impl std::future::Future<Output = Option<bool>>,
+) -> std::io::Result<Result<String, Option<bool>>> {
+    let mut line = Vec::new();
+    let begun = tokio::time::Instant::now();
+    read_line_part(reader, &mut line, UNKNOWN_SENDER_REQUEST_MAX_BYTES, wait).await?;
+    if line.len() as u64 > UNKNOWN_SENDER_REQUEST_MAX_BYTES {
+        // Looking up the sender takes nothing from the time it has to send.
+        let left = wait.saturating_sub(begun.elapsed());
+        let known = known.await;
+        if known != Some(true) {
+            return Ok(Err(known));
+        }
+        read_line_part(reader, &mut line, max, left).await?;
+        if line.len() as u64 > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Carrier peer line exceeds {max} bytes"),
+            ));
+        }
+    }
+    String::from_utf8(line)
+        .map(Ok)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Read on to the end of the line, or to one byte more than `max`.
+async fn read_line_part<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max: u64,
+    wait: Duration,
+) -> std::io::Result<()> {
+    if line.ends_with(b"\n") {
+        return Ok(());
+    }
+    let mut part = reader.take((max + 1).saturating_sub(line.len() as u64));
+    tokio::time::timeout(wait, part.read_until(b'\n', line))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Carrier peer did not send a complete line within {wait:?}"),
+            )
+        })??;
+    Ok(())
+}
+
 pub(super) struct CarrierPeerRequestContext<'a, H> {
     pub(super) data_dir: &'a std::path::Path,
     pub(super) provider_registry: Option<Weak<ProviderRegistry>>,
@@ -17,6 +134,15 @@ where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
     async fn finish(&self, send: &mut S, file_ack: bool) -> Result<()>;
+    /// Whether this Home knows the sender, so that it may send a long request.
+    /// `None` when this Home cannot tell now.
+    async fn knows_sender(
+        &self,
+        _data_dir: &std::path::Path,
+        _transport: &CarrierTransportObservation,
+    ) -> Option<bool> {
+        Some(false)
+    }
     async fn invoke(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -65,6 +191,14 @@ mod tests {
         async fn finish(&self, send: &mut WriteHalf<DuplexStream>, _: bool) -> Result<()> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(send.shutdown().await?)
+        }
+        // A contact: only the limit for everybody is left to refuse.
+        async fn knows_sender(
+            &self,
+            _: &std::path::Path,
+            _: &CarrierTransportObservation,
+        ) -> Option<bool> {
+            Some(true)
         }
         async fn invoke(
             &self,

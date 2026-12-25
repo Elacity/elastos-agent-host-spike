@@ -5,11 +5,18 @@ import { createLibraryDialog } from "./dialog.js";
 
 function createHarness() {
   const listeners = new Map();
+  const focused = [];
+  const place = (name) => ({ name, isConnected: true, focus() { page.activeElement = this; focused.push(name); } });
+  const page = { activeElement: place("list") };
+  const cancel = place("cancel");
   const dialog = {
     innerHTML: "",
     dataset: {},
     classList: { add() {}, remove() {} },
     addEventListener: (type, listener) => listeners.set(type, listener),
+    ownerDocument: page,
+    contains: (node) => node === cancel,
+    querySelector: (selector) => selector === "[data-dialog-close]" ? cancel : null,
   };
   const library = createLibraryDialog({
     allVisible: (uris) => uris.every(() => false),
@@ -20,7 +27,7 @@ function createHarness() {
   });
   library.bindDialogEvents();
   const press = (selector) => listeners.get("click")({ target: { closest: (asked) => asked === `[${selector}]` } });
-  return { dialog, library, press };
+  return { dialog, focused, library, page, place, press };
 }
 
 const stored = (name, extra = {}) => ({ name, uri: `localhost://Users/test/Documents/${name}`, kind: "file", capabilities: ["trash"], ...extra });
@@ -41,6 +48,17 @@ test("The question about a name that is there has three answers", async () => {
   }
 });
 
+test("Properties say that everybody on this Home sees what is in a Space", () => {
+  const said = /Seen by[^]*Everybody on this Home\. What is in a Space is not encrypted\./;
+  const { dialog, library } = createHarness();
+  for (const uri of ["localhost://WebSpaces/Team", "localhost://WebSpaces/Team/plan.txt"]) {
+    library.showProperties(stored("plan.txt", { uri }));
+    assert.match(dialog.innerHTML, said);
+  }
+  library.showProperties(stored("plan.txt"));
+  assert.doesNotMatch(dialog.innerHTML, /Everybody on this Home/);
+});
+
 test("Several names are asked about once, and Replace is offered only where Trash takes them all", () => {
   const names = ["a.txt", "b.txt"];
   const { dialog, library } = createHarness();
@@ -53,4 +71,21 @@ test("Several names are asked about once, and Replace is offered only where Tras
     assert.doesNotMatch(dialog.innerHTML, /data-dialog-other|Replace/);
     assert.match(dialog.innerHTML, /Keep both gives the new files another name\./);
   }
+});
+
+test("A question is a dialog for the keyboard: it starts on Cancel and gives the place back", async () => {
+  const { dialog, focused, library, page, place, press } = createHarness();
+  const asked = library.confirmDestructive({ title: "Empty Trash?", message: "It cannot be restored.", confirmLabel: "Empty Trash" });
+  const [, card] = dialog.innerHTML.match(/<div class="dialog-card" ([^>]*)>/);
+  assert.equal(card, 'role="dialog" aria-modal="true" aria-labelledby="library-question" aria-describedby="library-question-text"');
+  assert.match(dialog.innerHTML, /<h2 id="library-question">Empty Trash\?<\/h2>\s*<p class="subtitle" id="library-question-text">It cannot be restored\.<\/p>/);
+  assert.deepEqual(focused, ["cancel"]);
+  press("data-dialog-close");
+  assert.equal(await asked, false);
+  assert.deepEqual(focused, ["cancel", "list"]);
+  // Somebody who types elsewhere meanwhile stays there.
+  void library.confirmDestructive({ title: "Empty Trash?", message: "It cannot be restored.", confirmLabel: "Empty Trash" });
+  place("search").focus();
+  library.hideDialog();
+  assert.equal(page.activeElement.name, "search");
 });

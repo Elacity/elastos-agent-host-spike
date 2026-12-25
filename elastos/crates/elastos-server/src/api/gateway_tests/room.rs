@@ -1906,6 +1906,161 @@ async fn chat_room_moderation_and_first_ownership_need_an_admin() {
     );
 }
 
+/// Who may not be in the room is refused, not told that Home has a fault.
+#[test]
+fn a_room_that_refuses_a_person_answers_forbidden() {
+    for refusal in [
+        "member is no longer active in this room",
+        "hosted guest host is no longer active in this room",
+        "unhosted guest session is not permitted in this room",
+        "invite issuer is no longer an active member",
+    ] {
+        let answer =
+            super::super::gateway_room::room_service_error_response(anyhow::anyhow!(refusal));
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{refusal}");
+    }
+}
+
+/// The owner takes a member out of the room. From the next request on, that
+/// member's open Chat window reads nothing, sends nothing and keeps no upload.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removed_member_reads_and_sends_nothing_more_in_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let owner = passkey_authority_with_profile(dir.path(), "owner");
+    let member = passkey_authority_with_profile_role_credential(
+        dir.path(),
+        "member",
+        crate::auth::RuntimePrincipalRole::Guest,
+        "credential-room-member",
+    );
+    let owner_profile = load_profile_for_authority(dir.path(), &owner);
+    let member_did = load_profile_for_authority(dir.path(), &member)
+        .document()
+        .profile_did
+        .clone();
+    let seed = crate::room_service::RoomOwnerSeedInput {
+        title: "Local Room".to_string(),
+    };
+    crate::room_service::seed_room_owner(dir.path(), &owner_profile, seed).unwrap();
+    let invite = crate::room_service::RoomInviteInput {
+        invited_profile_did: member_did.clone(),
+        role: crate::room_service::RoomRole::Member,
+    };
+    let invite =
+        crate::room_service::invite_room_member(dir.path(), invite, &owner_profile).unwrap();
+    crate::room_service::accept_room_invite_for_test(dir.path(), &member_did, &invite.invite_id)
+        .unwrap();
+
+    let owner_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &owner);
+    let member_token = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &member);
+    let send = |method: &'static str, token: String, cookie: String, path: String, body: String| {
+        let app = app.clone();
+        async move {
+            // An app's frame shows its Home token; a page of Home has the cookies.
+            let request = if token.is_empty() {
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .header(COOKIE, cookie)
+            } else {
+                test_browser_request("localhost:61180", "null")
+                    .header("x-elastos-home-token", token)
+            }
+            .method(method)
+            .uri(format!("/api/apps/chat-room/{path}"))
+            .header(CONTENT_TYPE, "application/json");
+            let response = app
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let cookie = (status == StatusCode::OK && response.headers().contains_key(SET_COOKIE))
+                .then(|| room_cookie_header(&response));
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned(), cookie)
+        }
+    };
+    let start = |token: &String| {
+        send(
+            "POST",
+            token.clone(),
+            String::new(),
+            "session/start".into(),
+            String::new(),
+        )
+    };
+    let (status, body, owner_cookie) = start(&owner_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, cookie) = start(&member_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let home_cookie = signed_home_cookie_for_room_test(&member);
+    let cookie = format!("{home_cookie}; {}", cookie.unwrap());
+    let owner_session = owner_cookie.unwrap();
+    let owner_session = owner_session.split_once('=').unwrap().1;
+    let note = crate::room_service::append_attachment_object(
+        dir.path(),
+        owner_session,
+        "note.txt",
+        "text/plain",
+        b"for members",
+    )
+    .unwrap();
+    let attachment = format!("attachments/{}", note.attachment.unwrap().attachment_id);
+    let upload = r#"{"file_name":"a.txt","mime_type":"text/plain","size_bytes":2}"#;
+    let calls = [
+        ("GET", attachment.as_str(), ""),
+        ("POST", "poll", r#"{"since":0}"#),
+        (
+            "POST",
+            "objects/send",
+            r#"{"request_id":"0123456789abcdef0123456789abcdef","body":"hello"}"#,
+        ),
+        ("POST", "upload/start", upload),
+    ];
+    let ask = |token: &str, (method, path, body): (&'static str, &str, &str)| {
+        send(
+            method,
+            token.to_string(),
+            cookie.clone(),
+            path.to_string(),
+            body.to_string(),
+        )
+    };
+    for token in [member_token.as_str(), ""] {
+        for call in calls {
+            let (status, text, _) = ask(token, call).await;
+            assert_eq!(status, StatusCode::OK, "{}: {text}", call.1);
+        }
+    }
+
+    let removal = json!({ "member_profile_did": member_did }).to_string();
+    let (status, text, _) = send(
+        "POST",
+        owner_token.clone(),
+        String::new(),
+        "members/remove".into(),
+        removal,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    for (token, refused) in [
+        (member_token.as_str(), StatusCode::FORBIDDEN),
+        ("", StatusCode::UNAUTHORIZED),
+    ] {
+        for call in calls {
+            let (status, text, _) = ask(token, call).await;
+            assert_eq!(status, refused, "{}: {text}", call.1);
+            assert!(!text.contains("for members"), "{}: {text}", call.1);
+        }
+    }
+    let (status, text, _) = start(&member_token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    let room = crate::room_service::load_summary(dir.path()).unwrap();
+    assert_eq!(room.active_session_count, 1, "the owner's own window stays");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_chat_room_cookie_auth_prefers_home_room_session_over_browser_session() {

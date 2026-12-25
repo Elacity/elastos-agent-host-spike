@@ -11,169 +11,175 @@ function functionSource(source, name) {
   return source.slice(start, source.indexOf("\n}", start) + 2).replace(/^export /, "");
 }
 
+// Two wishes, of which one has no app on this Home, and the way past them.
 function fixture() {
-  const classes = new Set();
-  const sheet = { hidden: false, inert: false, setAttribute() {},
-    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) } };
-  const summary = { authority: { signed_in: true }, identity: {
+  const summary = { authority: { signed_in: true }, targets: ["people", "system"], identity: {
     profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" },
-    recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: "setup_required" },
+    recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: "setup_required", reason: "recovery_kit_missing" },
   } };
-  const f = { classes, sheet, summary, opened: [], saveResult: true };
-  f.card = { style: {}, attributes: {}, classList: { add() {}, remove() {} },
-    setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
-    getBoundingClientRect: () => ({ left: 900, top: 40, width: 360, height: 200 }) };
+  const f = { summary, opened: [], told: [], forgotten: 0, toasts: [], saves: 0, focused: "", saved: null, saveResult: true };
+  const wish = (target) => ({ hidden: true, dataset: { setupWish: target }, querySelector: () => ({ firstChild: true }),
+    focus() { f.focused = target; } });
+  f.wishes = [wish("people"), wish("library")];
+  f.sheet = { hidden: true, inert: true, setAttribute(name, value) { this[name] = value; } };
+  f.layout = { firstWishDue: true, setupReminderDismissed: false };
   f.context = vm.createContext({
-    PROFILE_READINESS_SCHEMA: "elastos.profile.readiness/v1",
-    RECOVERY_READINESS_SCHEMA: "elastos.recovery.readiness/v1",
-    SETUP_REMINDER_ID: "setup",
-    shellState: { currentSummary: summary, shellLayoutState: {} },
-    sheet, card: f.card, recoveryBody: { textContent: "" }, recoveryButton: { disabled: false, focus() { f.focused = "recovery"; } },
-    closeButton: { focus() { f.focused = "close"; } },
-    recoveryActBusy: false, dismissedThisSession: false, drag: null,
-    window: { innerWidth: 1400, innerHeight: 900 },
-    targetById: () => ({ id: "system" }), setTimeout, queueMicrotask,
-    renderSetupSheet() { f.context.recoveryButton.disabled = f.context.setupFinished(summary); }, forgetChromeNotification() {}, rememberChromeNotification() {}, showSetupSheet() {}, saveShellLayoutState() {},
-    openTarget: (id, options) => f.opened.push([id, options]),
-    openSystemRecoverySave: async () => {
-      assert(classes.has("is-yielded"), "System is in front while it saves");
-      if (f.saveResult) summary.identity.recovery_readiness.status = "ready";
-      return f.saveResult;
-    },
+    PROFILE_READINESS_SCHEMA: "elastos.profile.readiness/v1", RECOVERY_READINESS_SCHEMA: "elastos.recovery.readiness/v1",
+    SETUP_REMINDER_ID: "setup", SETUP_HOLD_TARGETS: new Set(["chat-room"]),
+    shellState: { currentSummary: summary, shellLayoutState: f.layout }, sheet: f.sheet, wishes: f.wishes, recoveryActBusy: false,
+    document: { querySelector: () => ({ focus() { f.focused = "menu"; } }) }, mountGlyph() {},
+    targetById: (one, id) => one.targets.includes(id) ? { id } : null,
+    forgetChromeNotification: () => { f.forgotten += 1; }, rememberChromeNotification: (entry) => f.told.push(entry),
+    showHomeReminderToast: (...toast) => f.toasts.push(toast), saveShellLayoutState: () => { f.saved = { ...f.layout }; },
+    openTarget: (id, options) => f.opened.push([id, options?.query]),
+    openSystemRecoverySave: async () => { f.saves += 1; await f.saving; return f.saveResult; },
   });
-  vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished",
-    "homeSetupNeedsAct", "setupSheetOpen", "yieldSetupSheet", "restoreSetupSheetOverlay", "openRecoveryAct",
-    "syncSetupSheet", "returnSetupSheet", "hideSetupSheet", "rememberSetupReminder", "openGoal",
-    "onSetupCardPointerDown", "onSetupCardPointerMove", "onSetupCardPointerUp"]
+  vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished", "homeSetupNeedsAct", "setupSheetOpen",
+    "holdHomeSetupAct", "syncSetupSheet", "rememberSetupReminder", "endSetupSheet", "hideSetupSheet", "showSetupSheet", "openRecoveryAct"]
     .map((name) => functionSource(setup, name)).join("\n"), f.context);
-  f.shown = () => !sheet.hidden && !classes.has("is-yielded");
   return f;
 }
 
-test("Save Recovery Kit brings the onboarding sheet back, done or for Retry", async () => {
+test("the question comes on the first desktop, with the wishes this Home can grant, and never again", () => {
   const f = fixture();
-  f.saveResult = false;
-  await f.context.openRecoveryAct();
-  assert(f.shown(), "failed save brings the sheet back for Retry");
-  assert.match(f.context.recoveryBody.textContent, /not saved/);
-  assert.equal(f.focused, "recovery", "Retry has keyboard focus");
-  f.saveResult = true;
-  await f.context.openRecoveryAct();
-  assert(f.shown(), "saved kit brings the sheet back");
-  assert.equal(f.focused, "close", "focus leaves System for the enabled sheet control");
   f.context.syncSetupSheet(null, f.summary);
-  await new Promise((resolve) => setTimeout(resolve, 1500));
-  assert(f.shown(), "step 1 done keeps the sheet open with the next steps");
-  f.focused = "next step";
+  assert.equal(f.sheet.hidden, false);
+  assert.equal(f.sheet["aria-hidden"], "false");
+  assert.deepEqual(f.wishes.map((wish) => wish.hidden), [false, true]);
+  assert.equal(f.focused, "people");
+  f.focused = "library";
   f.context.syncSetupSheet(f.summary, f.summary);
-  assert.equal(f.focused, "next step", "a routine refresh keeps focus on the chosen next step");
-  f.context.openGoal("chat-room");
-  f.context.syncSetupSheet(f.summary, f.summary);
-  assert(f.classes.has("is-yielded"), "after setup finished, a routine refresh keeps the opened app in front");
+  assert.equal(f.focused, "library", "a routine refresh keeps focus where the person is");
+  f.context.endSetupSheet();
+  assert.equal(f.sheet.hidden, true);
+  assert.equal(f.sheet.inert, true);
+  assert.equal(f.focused, "menu");
+  // An earlier Home reads the second one, so its list does not come back there either.
+  assert.deepEqual(f.saved, { firstWishDue: false, setupReminderDismissed: true });
+  for (const previous of [null, f.summary]) f.context.syncSetupSheet(previous, f.summary);
+  assert.equal(f.sheet.hidden, true, "nothing brings an answered question back");
+  assert(!read("capsules/home-gui/browser/shell-windows.js").includes("windowClosed"), "no app-close tracking");
+  assert(read("capsules/home-gui/browser/shell-core.js").includes("firstWishDue: stored ? stored.firstWishDue === true : true"),
+    "only somebody without a saved desktop is asked");
+  assert(read("capsules/home-gui/browser/shell-keyboard.js").includes('!event.target?.closest?.("#setup-sheet")'),
+    "Escape reaches the question on every Space");
+  const gui = read("capsules/home-gui/browser/home-gui.js");
+  const outside = gui.slice(gui.indexOf("assistantFaceActive() &&"), gui.indexOf("hideAssistantFace();", gui.indexOf("assistantFaceActive() &&")));
+  assert(outside.includes('!event.target.closest("#setup-sheet")'), "answering does not close the Assistant");
 });
 
-const press = (target, extra = {}) => ({ button: 0, clientX: 1000, clientY: 60, preventDefault() {},
-  target: { closest: (selector) => (selector.includes("button") && target === "button" ? {} : null) }, ...extra });
+test("an app that opens in another way answers the question, and nothing lies over it", () => {
+  const f = fixture();
+  f.context.syncSetupSheet(null, f.summary);
+  assert.equal(f.context.holdHomeSetupAct("library"), false, "the app opens");
+  assert.equal(f.sheet.hidden, true);
+  assert.equal(f.saved.firstWishDue, false);
+});
 
-test("Every goal and the settings step collapse the sheet to its card; clicking the card brings it back", async () => {
-  for (const finished of [false, true]) {
-    for (const target of ["chat-room", "assistant", "browser", "settings"]) {
-      const f = fixture();
-      if (finished) f.summary.identity.recovery_readiness.status = "ready";
-      if (target === "settings") {
-        f.summary.identity.profile_readiness.status = "setup_required";
-        await f.context.openRecoveryAct();
-      } else {
-        f.context.openGoal(target);
-      }
-      assert.deepEqual(f.opened.map(([id]) => id), [target === "settings" ? "system" : target]);
-      assert(f.classes.has("is-yielded") && !f.sheet.hidden, `${target}: the card stays visible, never hidden`);
-      assert.equal(f.card.attributes.tabindex, "0", `${target}: the card is reachable by keyboard`);
-      f.context.syncSetupSheet(f.summary, f.summary);
-      assert(f.classes.has("is-yielded"), `${target}: a routine refresh keeps the app in front`);
-      // A drag moves the card and keeps it collapsed.
-      f.context.onSetupCardPointerDown(press("card"));
-      f.context.onSetupCardPointerMove({ clientX: 700, clientY: 300 });
-      f.context.onSetupCardPointerUp({ type: "pointerup" });
-      assert(f.classes.has("is-yielded"), `${target}: dragging the card does not expand it`);
-      // Its own buttons act; they do not expand it.
-      f.context.onSetupCardPointerDown(press("button"));
-      f.context.onSetupCardPointerUp({ type: "pointerup" });
-      assert(f.classes.has("is-yielded"), `${target}: card buttons keep their own action`);
-      f.focused = "app";
-      f.context.onSetupCardPointerDown(press("card"));
-      f.context.onSetupCardPointerMove({ clientX: 1001, clientY: 61 });
-      f.context.onSetupCardPointerUp({ type: "pointerup" });
-      assert(f.shown(), `${target}: clicking the card brings the full sheet back`);
-      assert.equal(f.card.attributes.tabindex, undefined);
-      const recoveryStepReady = target === "settings" ? false : finished;
-      assert.equal(f.context.recoveryButton.disabled, recoveryStepReady, `${target}: current step state`);
-      assert.equal(f.focused, recoveryStepReady ? "close" : "recovery", `${target}: focus moves into the sheet`);
-    }
+test("the kit stays a reminder until the person has its file", async () => {
+  const f = fixture();
+  f.layout.firstWishDue = false;
+  // The browser got the file, and may still ask where to save it. System asks if it is there.
+  await f.context.openRecoveryAct();
+  assert.equal(f.forgotten, 0, "the kit does not count yet");
+  f.context.syncSetupSheet(f.summary, f.summary);
+  assert.equal(f.told.at(-1).title, "Save your Recovery Kit");
+  const before = structuredClone(f.summary);
+  f.summary.identity.recovery_readiness.status = "ready";
+  f.context.syncSetupSheet(before, f.summary);
+  assert.equal(f.forgotten, 1, "it ends when the kit counts");
+});
+
+test("no question before the passphrase, for a guest who left, or without any wish", () => {
+  for (const change of [
+    (f) => { f.summary.identity.profile_readiness.status = "unavailable"; },
+    (f) => { f.summary.authority.signed_in = false; },
+    (f) => { f.summary.targets = ["system"]; },
+  ]) {
+    const f = fixture();
+    change(f);
+    f.context.syncSetupSheet(null, f.summary);
+    assert.equal(f.sheet.hidden, true);
+    assert.equal(f.layout.firstWishDue, true, "it is still to come");
+  }
+  const f = fixture();
+  f.context.syncSetupSheet(null, f.summary);
+  f.summary.authority.signed_in = false;
+  f.context.syncSetupSheet(f.summary, f.summary);
+  assert.equal(f.sheet.hidden, true, "signing out takes it away unanswered");
+  assert.equal(f.layout.firstWishDue, true);
+});
+
+test("the Recovery Kit is a reminder, and its press saves the kit in System", async () => {
+  const f = fixture();
+  f.layout.firstWishDue = false;
+  f.context.syncSetupSheet(null, f.summary);
+  assert.equal(f.told.at(-1).title, "Save your Recovery Kit");
+  assert.equal(f.toasts.length, 1);
+  f.context.syncSetupSheet(f.summary, f.summary);
+  assert.equal(f.toasts.length, 1, "a routine refresh does not repeat it");
+  let free;
+  f.saving = new Promise((done) => { free = done; });
+  const pressed = [f.toasts[0][3](), f.context.openRecoveryAct()];
+  free();
+  await Promise.all(pressed);
+  await new Promise((next) => setImmediate(next));
+  assert.equal(f.saves, 1, "two presses are one save");
+  await f.context.openRecoveryAct();
+  assert.equal(f.saves, 2, "a kit that was not saved can be tried again");
+  f.summary.identity.recovery_readiness.status = "ready";
+  f.context.syncSetupSheet(f.summary, f.summary);
+  assert.equal(f.forgotten, 1);
+});
+
+test("without a Profile the way leads to System's setup, and Chat waits for it", async () => {
+  for (const status of ["setup_required", "unavailable"]) {
+    const f = fixture();
+    f.summary.identity.profile_readiness.status = status;
+    assert.equal(f.context.holdHomeSetupAct("chat-room"), true);
+    assert.equal(f.context.holdHomeSetupAct("library"), false);
+    assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { settings: "security" }]]));
+    assert.equal(f.saves, 0);
   }
 });
 
-test("Close or Later keeps the sheet closed, also from the card", async () => {
-  const f = fixture();
-  f.context.openGoal("browser");
-  f.context.hideSetupSheet({ restoreFocus: false });
-  assert.equal(f.sheet.hidden, true);
-  assert.equal(f.context.shellState.shellLayoutState.setupReminderDismissed, true, "the dismissal is saved");
-  f.context.syncSetupSheet(f.summary, f.summary);
-  f.context.onSetupCardPointerDown(press("card"));
-  f.context.onSetupCardPointerUp({ type: "pointerup" });
-  assert.equal(f.sheet.hidden, true, "nothing brings a closed sheet back on its own");
-  assert(!read("capsules/home-gui/browser/shell-windows.js").includes("windowClosed"), "no app-close tracking");
-  assert(read("capsules/home-gui/browser/shell-keyboard.js").includes('!event.target?.closest?.("#setup-sheet")'),
-    "Escape from the card reaches the sheet's Close on every Space");
-  // Pinned at source: no DOM library or browser is available to the behaviour suite.
-  assert(/event\.target === card\s*&& sheet\.classList\.contains\("is-yielded"\)\) \{[^}]*event\.stopPropagation\(\);\s*returnSetupSheet\(\);/
-    .test(setup), "Enter on the card opens the sheet only, not the selected desktop item");
-  const gui = read("capsules/home-gui/browser/home-gui.js");
-  const outside = gui.slice(gui.indexOf("assistantFaceActive() &&"), gui.indexOf("hideAssistantFace();", gui.indexOf("assistantFaceActive() &&")));
-  assert(outside.includes('!event.target.closest("#setup-sheet")'), "using the card does not close the Assistant");
-});
-
-test("The Updates step opens System at About, where updates are installed", () => {
-  const f = fixture();
-  const html = read("capsules/home-gui/browser/home-gui-template.html");
-  assert.match(html, /data-setup-goal="system" data-setup-settings="about"[^]*?<h3 class="setup-sheet-step-title">Updates<\/h3>/);
+test("Home looks for updates by itself, and System installs them", () => {
   assert(read("capsules/system/browser/index.html").includes('id="runtime-update"'), "System keeps the update row");
-  f.context.openGoal("system", "about");
-  assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { query: { settings: "about" } }]]));
-  assert(f.classes.has("is-yielded"), "the card stays as the way back");
+  assert.match(read("elastos/crates/elastos-server/src/api/gateway_update_notice.rs"), /background_checks: true,/, "the check is on in a new Home");
+  assert(!read("capsules/home-gui/browser/home-gui-template.html").includes("signed releases"));
 });
 
 test("the reminder names what a Recovery Kit gives back, and no other key", () => {
   const f = fixture();
-  let told;
-  f.context.rememberChromeNotification = (notice) => { told = notice.body; };
   f.context.rememberSetupReminder();
-  assert.match(told, / It restores your identity and wallet keys if you lose this device\. /);
+  assert.match(f.told.at(-1).body, / keep it off the computer that runs Home\. It restores your identity and wallet keys if you lose that computer\. /);
 });
 
 test("A kit that lacks something on this Home is called out of date, not a first setup", () => {
   const f = fixture();
-  const reminders = [];
-  const lead = { textContent: "" };
-  f.context.recoveryButton.setAttribute = () => {};
-  f.context.recoveryButton.classList = { toggle() {} };
-  Object.assign(f.context, { titleNode: null, recoveryStep: null, goalSteps: [], leadNode: lead,
-    rememberChromeNotification: (entry) => reminders.push(entry) });
-  vm.runInContext(functionSource(setup, "renderSetupSheet"), f.context);
-  const read = () => {
-    f.context.renderSetupSheet(f.summary);
-    f.context.rememberSetupReminder();
-    return [lead.textContent, reminders.at(-1).title, reminders.at(-1).body];
-  };
+  f.layout.firstWishDue = false;
   f.summary.identity.recovery_readiness.reason = "recovery_kit_missing";
-  const first = read();
-  assert.equal(first[0], "Save your Recovery Kit to finish setting up Home.");
-  assert.equal(first[1], "Save your Recovery Kit");
+  f.context.rememberSetupReminder();
+  assert.equal(f.told.at(-1).title, "Save your Recovery Kit");
   f.summary.identity.recovery_readiness.reason = "recovery_kit_outdated";
-  assert.deepEqual(read(), [
-    "Save a new Recovery Kit. Your last one does not have everything on this Home.",
+  f.context.syncSetupSheet(null, f.summary);
+  assert.deepEqual([f.told.at(-1).title, f.told.at(-1).body], [
     "Save a new Recovery Kit",
-    "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off this device.",
+    "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off the computer that runs Home.",
   ]);
+  assert.equal(f.toasts.length, 0, "an older kit still helps, so this one stays quiet");
+});
+
+test("An unfinished recovery asks for the same kit and never for a new one", async () => {
+  const f = fixture();
+  f.layout.firstWishDue = false;
+  f.summary.identity.recovery_readiness.reason = "recovery_unfinished";
+  f.context.syncSetupSheet(null, f.summary);
+  assert.equal(f.told.at(-1).title, "Recovery is not finished");
+  assert.equal(f.told.at(-1).body, "Import the same Recovery Kit again in System, and keep that file.");
+  assert.equal(f.toasts.length, 0, "nothing offers to save a new one");
+  // The press leads to the import. It saves no kit.
+  await f.context.openRecoveryAct();
+  assert.equal(f.saves, 0);
+  assert.equal(JSON.stringify(f.opened), JSON.stringify([["system", { settings: "security" }]]));
 });

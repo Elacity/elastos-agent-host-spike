@@ -549,9 +549,9 @@ pub const ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT: &str = "elastos.runtime-projec
 /// capsules. `docs/CAPSULE_AUTHORING.md` and `docs/CAPSULE_MODEL.md` state
 /// this same day, and `scripts/check-elastos-bus-wit.mjs` checks that.
 ///
-/// Removal day: 2027-03-31. `elastos init` scaffolds Bus v1 before this day
-/// and refuses that scaffold on or after it. `--type bus2` stays the Bus v2
-/// scaffold.
+/// Removal day: 2027-03-31. `elastos init --type wasm` scaffolds Bus v1 before
+/// this day and refuses that scaffold on or after it. Without `--type`, `init`
+/// makes a Bus v2 project.
 pub const BUS_V1_REMOVAL_DATE: &str = "2027-03-31";
 
 const ELASTOS_BUS_V1_WIT: &[u8] = include_bytes!("../../../wit/elastos-bus-v1.wit");
@@ -1729,9 +1729,9 @@ pub struct ProviderAuthority {
     /// Approved confinement rights (I-B3-5), in the declared-rights contract
     /// shape: an id, then the confinement rules that id grants.
     ///
-    /// For a B3 provider, absence selects the confinement rights granted by
-    /// the Runtime table for its Runtime-owned provider id. Release manifests
-    /// carry explicit rights in permissions.confinement.
+    /// The Runtime grants only declared rights: a confined provider that names
+    /// none does not start. Release manifests carry them in
+    /// permissions.confinement.
     #[serde(default)]
     pub rights: Vec<ProviderRight>,
     /// Signed engine-only rights; absence grants no engine authority.
@@ -5373,7 +5373,7 @@ mod tests {
         for (manifest_json, digest_before) in [
             (
                 include_str!("../../../../capsules/assistant/capsule.json"),
-                "07ac92945cf91dfdcae24760d7580f572b2734b8ecc3967700b64d256774aede",
+                "ddd6ecf9233d450279371eeaf1d2795181d4472328058f6d6ff4233463c5c46a",
             ),
             (
                 // As Archive was while it was a web page. Now it has asks.

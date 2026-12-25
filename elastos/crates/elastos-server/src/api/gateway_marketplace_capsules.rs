@@ -13,15 +13,14 @@ pub(super) async fn capsules(
         Ok(c) => c,
         Err(e) => return system_error_response(e),
     };
+    if !uri.path().ends_with("/capsules") {
+        if let Err(refusal) = owner_with_passkey(home, &context) {
+            return *refusal;
+        }
+    }
     let Some(ep) = &s.carrier_endpoint else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if !uri.path().ends_with("/capsules") {
-        let auth = home_launch_auth_data_dir(home);
-        if let Err(e) = gateway_home_system::require_admin_principal(&auth, &context) {
-            return system_error_response(e);
-        }
-    }
     let result: anyhow::Result<_> = async {
         if uri.path().ends_with("/remove") {
             let app: Value = serde_json::from_slice(&body)?;
@@ -42,16 +41,28 @@ pub(super) async fn capsules(
             .await??;
             return Ok((StatusCode::OK, removed_app_answer(&name, ended)));
         }
+        if uri.path().ends_with("/ask-publisher") {
+            let app: Value = serde_json::from_slice(&body)?;
+            let [did, name] = ["publisher_did", "app_name"].map(|key| app[key].as_str().unwrap_or_default());
+            let installed = crate::app_install::active_app(home, did, name)?;
+            anyhow::ensure!(installed.is_some(), crate::app_install::NOT_INSTALLED);
+            gateway_home_publisher_trust::ask_owner(home, did, name)?;
+            return Ok((StatusCode::OK, json!({"asked": name})));
+        }
         // Read before the approved publishers are, so an approval in between
         // never looks like a refusal.
         let asked = gateway_home_publisher_trust::waiting_publishers(home)?;
-        let storage = elastos_storage::providers::LocalFSProvider::new(home).await?;
-        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), app_checker(home));
-        runtime.configure_home_capsule_admission(home, &[], false).await?;
+        let runtime = installing_runtime(home).await?;
         if uri.path().ends_with("/install") {
             installs_for(&runtime, &s, &context).await;
             let notice = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid_announcement"))?;
-            return Ok(match install_discovered_capsule(&runtime, ep, home, &notice).await? {
+            // The task finishes the install even when the page closes.
+            let (app_home, ep) = (home.clone(), ep.clone());
+            let ended = tokio::spawn(async move {
+                install_discovered_capsule(&runtime, &ep, &app_home, &notice).await
+            })
+            .await??;
+            return Ok(match ended {
                 InstallOutcome::PublisherTrustRequired { publisher_did, fingerprint, human_summary } => {
                     let name = human_summary["name"].as_str().unwrap_or("An app").to_owned();
                     gateway_home_publisher_trust::ask_owner(home, &publisher_did, &name)?;
@@ -61,7 +72,9 @@ pub(super) async fn capsules(
                 InstallOutcome::Installed(app) => (StatusCode::OK, json!(app)),
             });
         }
-        let rows = carrier::market(ep).await?.0.lock().await.entries().to_vec();
+        let market = carrier::market(ep).await?;
+        let looking = market.looking().await;
+        let rows = market.0.lock().await.entries().to_vec();
         let trust = runtime.signature_verifier().await;
         let auth = home_launch_auth_data_dir(home);
         let installed = crate::app_install::list_installed_apps(home)?;
@@ -90,22 +103,57 @@ pub(super) async fn capsules(
                 view
             })
             .collect();
-        Ok((StatusCode::OK, json!({"capsules":listings})))
+        Ok((StatusCode::OK, json!({"capsules":listings, "looking":looking})))
     }.await;
     match result {
         Ok((status, v)) => (status, Json(v)).into_response(),
-        Err(e) => {
-            let code = e.to_string();
-            let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached publisher_busy transfer_failed offer_ended";
-            let safe = codes
-                .split_whitespace()
-                .find(|&c| c == code)
-                .unwrap_or("capsule_request_refused");
-            // What the owner can do, in the words of the window and the terminal.
-            let message = crate::app_install::told_to_owner(&e);
-            tracing::warn!(error = %format!("{e:#}"), "Marketplace did not do this");
-            let body = json!({"code": safe, "message": message});
-            (StatusCode::BAD_REQUEST, Json(body)).into_response()
-        }
+        Err(e) => refused(&e),
     }
+}
+
+/// Installing, removing and buying an app is for the owner. An owner who signed
+/// in with a wallet is told to use the passkey.
+pub(super) fn owner_with_passkey(
+    home: &FsPath,
+    context: &HomeLaunchTokenContext,
+) -> Result<(), Box<Response>> {
+    require_owner_passkey(home, context).map_err(|error| {
+        Box::new(match error.to_string() == SIGN_IN_WITH_PASSKEY {
+            true => {
+                let body = json!({"code": "passkey_sign_in", "message": SIGN_IN_WITH_PASSKEY});
+                (StatusCode::FORBIDDEN, Json(body)).into_response()
+            }
+            false => system_error_response(error),
+        })
+    })
+}
+
+/// A Runtime that checks apps with this Home's trust and starts none.
+pub(super) async fn installing_runtime(home: &FsPath) -> anyhow::Result<Runtime> {
+    let storage = elastos_storage::providers::LocalFSProvider::new(home).await?;
+    let runtime =
+        Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), app_checker(home));
+    runtime
+        .configure_home_capsule_admission(home, &[], false)
+        .await?;
+    Ok(runtime)
+}
+
+/// Why an offered app does not come to this Home, by a name that the page knows
+/// or in the words of the window and the terminal.
+pub(super) fn refused(e: &anyhow::Error) -> Response {
+    (StatusCode::BAD_REQUEST, Json(refusal(e))).into_response()
+}
+
+pub(super) fn refusal(e: &anyhow::Error) -> Value {
+    let code = e.to_string();
+    let codes = "announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher install_store_full app_cannot_open invalid_announcement app_requires_bus_v2 publisher_mismatch publisher_not_reached publisher_busy transfer_failed offer_ended";
+    let safe = codes
+        .split_whitespace()
+        .find(|&c| c == code)
+        .unwrap_or("capsule_request_refused");
+    // What the owner can do, in the words of the window and the terminal.
+    let message = crate::app_install::told_to_owner(e);
+    tracing::warn!(error = %format!("{e:#}"), "Marketplace did not do this");
+    json!({"code": safe, "message": message})
 }

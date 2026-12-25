@@ -267,20 +267,20 @@ export function menubarClockParts(now = new Date()) {
     weekday: "short",
     day: "numeric",
     month: "short",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
   }).formatToParts(now);
   const pick = (type) => parts.find((part) => part.type === type)?.value || "";
   const weekday = pick("weekday").replace(/\.$/, "");
   const day = pick("day");
   const month = pick("month").replace(/\.$/, "");
-  const hour = pick("hour");
-  const minute = pick("minute");
-  // Apple menubar omits AM/PM on the chip; hour is still 12-hour cycle.
+  // The hour reads as the person's language writes it, like the sign-in
+  // picture: 15:05 where a day has 24 hours, 3:05 PM where it has twice 12.
+  const time = new Intl.DateTimeFormat(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(now);
   return {
     date: `${weekday} ${day} ${month}`.replace(/\s+/g, " ").trim(),
-    time: `${hour}:${minute}`,
+    time,
   };
 }
 

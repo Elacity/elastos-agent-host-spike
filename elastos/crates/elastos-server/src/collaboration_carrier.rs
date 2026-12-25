@@ -362,7 +362,8 @@ impl JoinedCollaborationNetwork {
         })
     }
 
-    async fn restore_absent_topic(&self) -> anyhow::Result<()> {
+    /// Where the bootstrap peers are. This stays on this Home and joins nothing.
+    pub(crate) async fn remember_bootstrap_peers(&self) -> anyhow::Result<()> {
         for (ticket, node_id) in self.bootstrap_tickets.iter().zip(&self.bootstrap_node_ids) {
             let response = self
                 .carrier
@@ -375,6 +376,11 @@ impl JoinedCollaborationNetwork {
                 "Carrier returned a mismatched collaboration bootstrap"
             );
         }
+        Ok(())
+    }
+
+    async fn restore_absent_topic(&self) -> anyhow::Result<()> {
+        self.remember_bootstrap_peers().await?;
         let response = self
             .carrier
             .send_raw(&serde_json::json!({
@@ -612,6 +618,11 @@ pub(crate) trait CommunityLink {
     async fn rejoin(&self) -> anyhow::Result<()>;
     /// Replaces Carrier's gossip actor; returns how many topics joined again.
     async fn rebuild_gossip(&self) -> anyhow::Result<usize>;
+    /// Gives up this Home's place in the Community topic. The subscription
+    /// stays desired, so `rejoin` takes the place again.
+    async fn leave(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl CommunityLink for JoinedCollaborationNetwork {
@@ -713,6 +724,26 @@ impl CommunityLink for JoinedCollaborationNetwork {
             self.restore_absent_topic().await?;
         }
         Ok(rebuilt?.topics)
+    }
+
+    async fn leave(&self) -> anyhow::Result<()> {
+        self.pending_join
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let response = self
+            .carrier
+            .send_raw(&serde_json::json!({ "op": "gossip_leave", "topic": self.topic }))
+            .await
+            .context("Carrier gossip_leave failed for collaboration network")?;
+        require_bounded_response(&response)?;
+        if response["code"] == "not_joined" {
+            return Ok(());
+        }
+        let left: JoinExactData = require_ok_response(response, "gossip_leave")?;
+        anyhow::ensure!(
+            left.topic == self.topic,
+            "Carrier returned a mismatched collaboration leave"
+        );
+        Ok(())
     }
 }
 

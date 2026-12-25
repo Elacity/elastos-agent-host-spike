@@ -1,9 +1,11 @@
-//! A permission that a person gave stays theirs when the form of its saved token changes.
+//! A permission that a person gave stays theirs when the form of its saved token changes, or when
+//! the clock is put back.
 //!
-//! Home uses tokens of the current version only. Browser, WalletConnect and Community presence
-//! save one for as long as the permission lasts. When they read one of version 1, Home checks it
-//! as it checks every token and saves a current token for the same person, action and resource.
-//! A token that fails a check is not renewed.
+//! Home uses tokens of the current version only, and none from ahead of its clock. Browser,
+//! WalletConnect and Community presence save one for as long as the permission lasts. When they
+//! read one of version 1, or one that Home gave while its clock was ahead, Home checks it as it
+//! checks every token and saves a current token for the same person, action and resource.
+//! A token that fails another check is not renewed.
 
 use std::path::Path;
 
@@ -20,8 +22,8 @@ impl std::fmt::Display for UpdateFinishing {
 }
 impl std::error::Error for UpdateFinishing {}
 
-/// The current token for a valid version 1 token; the caller saves it. `None` means there is
-/// nothing to renew, and the caller's own check decides about the token it has.
+/// The current token in the place of `token`; the caller saves it and then calls `retire`. `None`
+/// means there is nothing to renew, and the caller's own check decides about the token it has.
 pub(crate) async fn renew(
     data_dir: &Path,
     manager: &CapabilityManager,
@@ -30,10 +32,10 @@ pub(crate) async fn renew(
     action: Action,
     resource: &ResourceId,
 ) -> Result<Option<CapabilityToken>, UpdateFinishing> {
-    if !is_valid_version_one(manager, token, holder, action, resource).await {
+    if !is_renewable(manager, token, holder, action, resource).await {
         return Ok(None);
     }
-    if crate::update_controller::update_can_roll_back(data_dir) {
+    if waits_for_update(data_dir, token) {
         return Err(UpdateFinishing);
     }
     Ok(Some(manager.grant(
@@ -43,6 +45,11 @@ pub(crate) async fn renew(
         token.constraints().clone(),
         token.expiry().copied(),
     )))
+}
+
+/// The version before the update reads version 1 only.
+pub(crate) fn waits_for_update(data_dir: &Path, token: &CapabilityToken) -> bool {
+    token.version() == 1 && crate::update_controller::update_can_roll_back(data_dir)
 }
 
 /// What the words say about a saved permission. It makes the checks that its use makes, saves
@@ -55,8 +62,8 @@ pub(crate) async fn check_for_words(
     action: Action,
     resource: &ResourceId,
 ) -> anyhow::Result<()> {
-    if is_valid_version_one(manager, token, holder, action, resource).await {
-        if crate::update_controller::update_can_roll_back(data_dir) {
+    if is_renewable(manager, token, holder, action, resource).await {
+        if waits_for_update(data_dir, token) {
             return Err(UpdateFinishing.into());
         }
         return Ok(());
@@ -72,20 +79,34 @@ pub(crate) async fn check_for_words(
     Ok(())
 }
 
-/// The checks of `CapabilityManager::validate` for a version 1 token.
-pub(crate) async fn is_valid_version_one(
+/// Ends a token whose renewed one is saved: a permission has one token, and Turn Off ends it.
+/// Version 1 has ended by its form.
+pub(crate) async fn retire(manager: &CapabilityManager, replaced: &CapabilityToken) {
+    if replaced.version() == 1 {
+        return;
+    }
+    if let Err(error) = manager.revoke(*replaced.id(), "permission renewed").await {
+        tracing::warn!("could not record the end of a renewed permission token: {error}");
+    }
+}
+
+/// Whether only the form of `token` or the clock is in the way. These are the checks of
+/// `CapabilityManager::validate`. A token from ahead of the clock renews only when it has no end
+/// time, so putting the clock back makes no permission longer.
+pub(crate) async fn is_renewable(
     manager: &CapabilityManager,
     token: &CapabilityToken,
     holder: &str,
     action: Action,
     resource: &ResourceId,
 ) -> bool {
-    if token.version() != 1 {
+    let ahead = token.issued_at().is_future();
+    if (token.version() != 1 && !ahead) || (ahead && token.expiry().is_some()) {
         return false;
     }
     // Runtime answers for the epoch, the revocation list and the end time of a current token
     // only. This copy asks for the same id and epoch. It is never saved and cannot be used:
-    // the signature is of version 1.
+    // its signature is of version 1, or its time is ahead.
     let same_id = serde_json::to_value(token).ok().and_then(|mut fields| {
         fields["version"] = CapabilityToken::CURRENT_VERSION.into();
         serde_json::from_value::<CapabilityToken>(fields).ok()
@@ -98,7 +119,7 @@ pub(crate) async fn is_valid_version_one(
         && token.capsule() == holder
         && token.action() == action
         && resource.matches(token.resource())
-        && !token.issued_at().is_future()
+        && token.principal_did().is_none()
         && token.constraints().max_classification().is_none()
         && token.constraints().max_uses().is_none()
         && manager.can_still_validate(&same_id).await
@@ -128,10 +149,37 @@ pub(crate) mod fixture {
         token
     }
 
+    /// The same permission as this Home gives it now, with the clock an hour ahead.
+    pub(crate) fn from_an_hour_ahead(name: &str) -> CapabilityToken {
+        let hour_ahead = elastos_common::SecureTimestamp::after_hours(1);
+        reissued(name, CapabilityToken::CURRENT_VERSION, |fields| {
+            fields["issued_at"]["unix_secs"] = hour_ahead.unix_secs.into();
+        })
+    }
+
+    /// The permission `name` with other `fields`, signed by the same Home.
+    pub(crate) fn reissued(
+        name: &str,
+        version: u8,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> CapabilityToken {
+        let mut fields = serde_json::to_value(token(name)).unwrap();
+        fields["version"] = version.into();
+        change(&mut fields);
+        let mut token: CapabilityToken = serde_json::from_value(fields).unwrap();
+        token.sign(&elastos_runtime::signature::SigningKey::from_bytes(
+            &signing_key(),
+        ));
+        token
+    }
+
     /// Gives the Home in `data` the key that signed the saved permissions.
     pub(crate) fn write_signing_key(data: &Path) {
-        let byte = u8::try_from(value("signing_key_byte").as_u64().unwrap()).unwrap();
-        std::fs::write(data.join("signing_key"), [byte; 32]).unwrap();
+        std::fs::write(data.join("signing_key"), signing_key()).unwrap();
+    }
+
+    fn signing_key() -> [u8; 32] {
+        [u8::try_from(value("signing_key_byte").as_u64().unwrap()).unwrap(); 32]
     }
 
     pub(crate) fn manager(data: &Path) -> Arc<CapabilityManager> {
@@ -156,5 +204,63 @@ pub(crate) mod fixture {
         let lock = crate::host_lock::FileLock::exclusive(lock).unwrap();
         assert!(crate::update_controller::update_can_roll_back(data));
         lock
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use elastos_common::SecureTimestamp;
+
+    /// A permission from ahead of the clock goes on. Only the clock may be in the way: every
+    /// other check still ends it, and one with an end time does not get a new one.
+    #[tokio::test]
+    async fn only_the_clock_or_the_form_of_a_permission_is_renewed() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let manager = fixture::manager(data);
+        let ahead = fixture::from_an_hour_ahead("browser");
+        let (holder, resource) = (ahead.capsule().to_string(), ahead.resource().clone());
+        let renews = |token: CapabilityToken, holder: &str, action: Action| {
+            let (manager, holder, resource) = (manager.clone(), holder.to_string(), &resource);
+            async move {
+                renew(data, &manager, &token, &holder, action, resource)
+                    .await
+                    .unwrap()
+            }
+        };
+        let hour = SecureTimestamp::after_hours(1).unix_secs;
+        let current = CapabilityToken::CURRENT_VERSION;
+        for version in [1, current] {
+            let token = fixture::reissued("browser", version, |fields| {
+                fields["issued_at"]["unix_secs"] = hour.into();
+            });
+            let renewed = renews(token, &holder, Action::Execute).await.unwrap();
+            assert_eq!(renewed.version(), current);
+            assert!(!renewed.issued_at().is_future());
+            manager
+                .validate(&renewed, &holder, Action::Execute, &resource, None)
+                .await
+                .unwrap();
+        }
+        // The present form with the present time is not renewed, and neither is one that ends.
+        let present = fixture::reissued("browser", current, |_| ());
+        assert!(renews(present, &holder, Action::Execute).await.is_none());
+        let ends = fixture::reissued("browser", current, |fields| {
+            fields["issued_at"]["unix_secs"] = hour.into();
+            fields["expiry"] = serde_json::to_value(SecureTimestamp::after_hours(2)).unwrap();
+        });
+        assert!(renews(ends, &holder, Action::Execute).await.is_none());
+        // Another person, another action, a changed token and an ended one.
+        assert!(renews(ahead.clone(), "person:local:other", Action::Execute)
+            .await
+            .is_none());
+        assert!(renews(ahead.clone(), &holder, Action::Read).await.is_none());
+        let mut changed = serde_json::to_value(&ahead).unwrap();
+        changed["issued_at"]["unix_secs"] = (hour + 60).into();
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(renews(changed, &holder, Action::Execute).await.is_none());
+        retire(&manager, &ahead).await;
+        assert!(renews(ahead, &holder, Action::Execute).await.is_none());
     }
 }

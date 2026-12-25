@@ -8,15 +8,17 @@ use crate::api::browser_engine_protocol::{
     BROWSER_ENGINE_CLEANUP_BINDING_SCHEMA, BROWSER_ENGINE_CLEANUP_RESULT_SCHEMA,
     BROWSER_ENGINE_PROTOCOL_VERSION, BROWSER_ENGINE_PROVIDER_ID,
 };
+use crate::named_addresses::MadeUpAddress;
 use crate::setup::VerifiedBrowserImage;
 pub(super) use elastos_common::browser_protocol::{
     browser_display_generation_valid, browser_display_request_id_valid,
     validate_browser_display_attach_result, validate_browser_inspection_result,
     BrowserCompatibilityError, BrowserDisplayAttachment, BrowserDisplayError, BrowserDisplayMode,
-    BrowserEngineInventory, BrowserGuaranteeLevel, BrowserInputRequest, BrowserInspectionError,
-    BrowserInspectionRequest, BrowserOpenRequest, BrowserPageCloseRequest,
-    BrowserProfileDescriptor, BrowserViewport as BrowserViewportRequest,
-    BrowserWebrtcSignalRequest, BROWSER_DISPLAY_ATTACH_REQUEST_SCHEMA,
+    BrowserEngineInventory, BrowserEngineReadinessReason, BrowserGuaranteeLevel,
+    BrowserInputRequest, BrowserInspectionError, BrowserInspectionRequest, BrowserOpenRequest,
+    BrowserPageCloseRequest, BrowserProfileDescriptor, BrowserViewer,
+    BrowserViewport as BrowserViewportRequest, BrowserWebrtcSignalRequest,
+    BROWSER_DISPLAY_ATTACH_REQUEST_SCHEMA,
 };
 use std::sync::{Mutex as StdMutex, Weak};
 use tokio::sync::{oneshot, watch, Notify};
@@ -75,6 +77,14 @@ pub(super) struct BrowserSummaryQuery {
     /// Session restore reads ownership only. Engine selection still requests live offers.
     #[serde(default)]
     pub(super) remote_services: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct BrowserPageStatusQuery {
+    /// "1" asks for the Engine's stored state. It is there also while the page
+    /// is busy or waits for an answer from the person.
+    #[serde(default)]
+    fast: Option<String>,
 }
 
 impl BrowserSummaryQuery {
@@ -173,6 +183,7 @@ enum BrowserOpenFailureCode {
     BrowserCapacityUnavailable,
     ResourcesInUse,
     ProfileRecoveryRequired,
+    RealAddressUnavailable,
 }
 
 impl BrowserOpenFailureCode {
@@ -188,6 +199,7 @@ impl BrowserOpenFailureCode {
             Self::BrowserCapacityUnavailable => "browser_capacity_unavailable",
             Self::ResourcesInUse => "resources_in_use",
             Self::ProfileRecoveryRequired => "profile_recovery_required",
+            Self::RealAddressUnavailable => MadeUpAddress::CODE,
         }
     }
 
@@ -298,14 +310,18 @@ impl BrowserOpenFailure {
         )
     }
 
+    fn update_finishing(diagnostic: anyhow::Error) -> Self {
+        Self::message(
+            StatusCode::FORBIDDEN,
+            BrowserOpenFailureCode::UpdateFinishing,
+            "Browser opens websites again when the update finishes.",
+            diagnostic,
+        )
+    }
+
     fn permission(state: &GatewayState, input: &BrowserOpenRequest, error: anyhow::Error) -> Self {
         if error.is::<crate::saved_permission::UpdateFinishing>() {
-            return Self::message(
-                StatusCode::FORBIDDEN,
-                BrowserOpenFailureCode::UpdateFinishing,
-                "Browser opens websites again when the update finishes.",
-                error,
-            );
+            return Self::update_finishing(error);
         }
         // An initial permission request still needs the grant prompt.
         if gateway_browser_internet::revoked(&state.data_dir)
@@ -370,6 +386,28 @@ impl BrowserOpenFailure {
 
     fn with_outcome(mut self, outcome: serde_json::Value) -> Self {
         self.public.outcome = outcome;
+        self
+    }
+
+    /// Names the cause that the owner can change, where `page` did not open
+    /// through this computer's own connection. When nothing was started for the
+    /// page yet, another cause came first and stays.
+    async fn or_hidden_address(mut self, data_dir: &FsPath, page: Option<&str>) -> Self {
+        let started = matches!(
+            self.public.body,
+            BrowserOpenFailureBody::Message {
+                code: BrowserOpenFailureCode::ProviderError,
+                ..
+            }
+        ) && self.public.outcome["state"] != "terminal_pre_effect_failure";
+        if let Some(page) = page.filter(|_| started) {
+            if page_address_is_made_up(data_dir, page).await {
+                self.public.body = BrowserOpenFailureBody::Message {
+                    code: BrowserOpenFailureCode::RealAddressUnavailable,
+                    message: MadeUpAddress::TEXT,
+                };
+            }
+        }
         self
     }
 
@@ -501,6 +539,61 @@ impl BrowserOpenFailure {
         value["http_status"] = serde_json::json!(status.as_u16());
         value
     }
+}
+
+/// The page's address, where it opens through this computer's own connection.
+/// Another Home looks names up itself.
+fn page_on_own_connection(input: &BrowserOpenRequest) -> Option<String> {
+    let own = matches!(
+        browser_remote_exit_id(input.remote_exit_id.clone()),
+        Ok(None)
+    );
+    own.then(|| input.url.clone())
+}
+
+#[cfg(test)]
+mod page_on_own_connection_tests {
+    #[test]
+    fn a_page_through_another_home_is_not_looked_up_here() {
+        let page = |exit: serde_json::Value| {
+            let input = serde_json::json!({
+                "url": "https://hidden.example/", "remote_exit_id": exit,
+                "display_mode": "webrtc_remote_display", "guarantee_level": "mechanism_microvm",
+            });
+            super::page_on_own_connection(&serde_json::from_value(input).unwrap())
+        };
+        for own in [serde_json::Value::Null, "".into(), " ".into()] {
+            assert_eq!(page(own).as_deref(), Some("https://hidden.example/"));
+        }
+        for other in ["exit-one", "not a safe id"] {
+            assert_eq!(page(other.into()), None);
+        }
+    }
+}
+
+/// Whether a VPN app made up every address of the page's name. Browser's way
+/// out asks none of those. One that hands names to a proxy looks none up here,
+/// and then Home does not either.
+async fn page_address_is_made_up(data_dir: &FsPath, page: &str) -> bool {
+    use reqwest::dns::Resolve as _;
+    let looked_up_here = std::env::var_os("ELASTOS_BROWSER_LOCAL_EXIT_CONFIG").is_none()
+        && std::fs::read(data_dir.join("config/browser-local-exit.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .is_some_and(|config| config["upstream_http_proxy"].is_null());
+    let page = url::Url::parse(page).ok();
+    let name = page.as_ref().and_then(url::Url::domain);
+    let Some(name) = name
+        .filter(|_| looked_up_here)
+        .and_then(|name| name.parse().ok())
+    else {
+        return false;
+    };
+    let found = crate::tls_provider::listed_names().resolve(name);
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), found).await,
+        Ok(Err(error)) if MadeUpAddress::caused(&*error)
+    )
 }
 
 pub(super) async fn browser_app_summary(
@@ -724,6 +817,7 @@ pub(super) async fn browser_app_open(
             return BrowserOpenFailure::request("invalid gateway origin", err).into_response()
         }
     };
+    let page = page_on_own_connection(&input);
     if input.async_open {
         let owner_launch_id = authority.verified_context().launch_id();
         let browser_instance = match browser_instance_id(input.browser_instance.clone()) {
@@ -766,7 +860,12 @@ pub(super) async fn browser_app_open(
                 .await
                 {
                     Ok(result) => complete_browser_open_job(&job, result).await,
-                    Err(error) => fail_browser_open_job(&job, error.status_value()).await,
+                    Err(error) => {
+                        let error = error
+                            .or_hidden_address(&state_for_task.data_dir, page.as_deref())
+                            .await;
+                        fail_browser_open_job(&job, error.status_value()).await
+                    }
                 }
             });
         }
@@ -793,7 +892,10 @@ pub(super) async fn browser_app_open(
     .await
     {
         Ok(result) => Json(result).into_response(),
-        Err(error) => error.into_response(),
+        Err(error) => error
+            .or_hidden_address(&state.data_dir, page.as_deref())
+            .await
+            .into_response(),
     }
 }
 
@@ -901,6 +1003,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         adapter_id,
         browser_instance,
         viewport,
+        viewer,
         display_mode,
         guarantee_level,
         async_open: _,
@@ -985,7 +1088,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         },
         None => None,
     };
-    let remote_choice = match gateway_browser_remote::select(
+    let (remote_choice, viewer) = match gateway_browser_remote::select(
         state,
         &context,
         requested_adapter_id.as_deref(),
@@ -994,7 +1097,8 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     )
     .await
     {
-        Ok(choice) => choice,
+        Ok(Some((choice, takes_viewer))) => (Some(choice), viewer.filter(|_| takes_viewer)),
+        Ok(None) => (None, viewer),
         Err(error) => {
             if let Some(transfer) =
                 error.downcast_ref::<gateway_browser_remote::ProfileTransferRequired>()
@@ -1014,6 +1118,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             return Err(BrowserOpenFailure::provider("browser-engine", error));
         }
     };
+    let viewer = viewer.map(|viewer| viewer.checked());
     let engine_route_provider = if let Some(choice) = &remote_choice {
         choice.2.clone()
     } else {
@@ -1045,6 +1150,14 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     };
     let (adapter_id, verified_rootfs) = match resolved_adapter {
         Ok(adapter_id) => adapter_id,
+        // The image can only be loaded once the update lets go of the installation.
+        Err(
+            error @ BrowserCompatibilityError::EngineNotReady {
+                reason: BrowserEngineReadinessReason::PreparationRequired,
+            },
+        ) if crate::update_controller::restart_is_coming(&state.data_dir, GATEWAY_VERSION) => {
+            return Err(BrowserOpenFailure::update_finishing(error.into()));
+        }
         Err(error) => {
             return Err(BrowserOpenFailure::new(
                 StatusCode::BAD_REQUEST,
@@ -1202,7 +1315,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     let mut remote_viewer = None;
     let prepared_transport = if let Some(choice) = &remote_choice {
         internet.fence.scope(gateway_browser_remote::prepare_consumer(state, choice, &launch_reservation, context.principal_id(),
-            &profile, &stream_session, &serde_json::json!({"url":url,"viewport":viewport,"display_mode":display_mode,"guarantee_level":guarantee_level,
+            &profile, &stream_session, &serde_json::json!({"url":url,"viewport":viewport,"viewer":viewer,"display_mode":display_mode,"guarantee_level":guarantee_level,
                 "owner_launch_id":authority.verified_context().launch_id(),"browser_instance":browser_instance}))).await
             .map(|(transport, viewer)| {remote_viewer = Some(viewer); Some(transport)})
     } else {
@@ -1319,6 +1432,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         "guarantee_level": guarantee_level,
         "adapter_id": adapter_id,
     });
+    if let Some(viewer) = viewer {
+        engine_launch_request["viewer"] = serde_json::json!(viewer);
+    }
     if let Some(transport) = vz_transport_launch.as_ref() {
         engine_launch_request["page_id"] = serde_json::json!(launch_reservation.page_id());
         engine_launch_request["vm_id"] = serde_json::json!(launch_reservation.vm_id());
@@ -3463,15 +3579,21 @@ async fn attempt_browser_engine_cleanup(
     cleanup: &BrowserEngineCleanup,
 ) -> Result<serde_json::Value, String> {
     require_browser_engine_provider_binding(state, cleanup).await?;
+    let mut request = serde_json::json!({
+        "page_id": cleanup.page_id,
+        "principal_id": cleanup.principal_id,
+        "runtime_cleanup": cleanup.provider_cleanup,
+    });
+    if let Some(profile) =
+        browser_profile_on_this_computer(&state.data_dir, &cleanup.principal_id, &cleanup.page_id)
+    {
+        request["profile"] = profile;
+    }
     let call = browser_provider_resource_call(
         "browser-engine",
         "close_page",
         "elastos://browser-engine/close_page".to_string(),
-        serde_json::json!({
-            "page_id": cleanup.page_id,
-            "principal_id": cleanup.principal_id,
-            "runtime_cleanup": cleanup.provider_cleanup,
-        }),
+        request,
     )
     .map_err(|(_, message)| message)?;
     let response = browser_provider_resource_response(state, call)
@@ -3488,6 +3610,30 @@ async fn attempt_browser_engine_cleanup(
         gateway_browser_remote::close_transport_listener(state, authority).await?;
     }
     Ok(receipt)
+}
+
+fn browser_page_is_on_this_computer(data_dir: &FsPath, principal_id: &str, page_id: &str) -> bool {
+    let page = serde_json::json!({"principal_id": principal_id, "page_id": page_id});
+    matches!(
+        gateway_browser_remote::consumer_binding(data_dir, &page),
+        Ok(None)
+    )
+}
+
+/// The profile of a page that this computer opens. A page that was open when
+/// the computer stopped ends once nothing writes this profile. The place of the
+/// profile goes to no other computer.
+fn browser_profile_on_this_computer(
+    data_dir: &FsPath,
+    principal_id: &str,
+    page_id: &str,
+) -> Option<serde_json::Value> {
+    if !browser_page_is_on_this_computer(data_dir, principal_id, page_id) {
+        return None;
+    }
+    let root = super::gateway_home_token::wallet_principal_root(data_dir, principal_id).ok()?;
+    let (_, profile) = browser_profile_launch_descriptor(data_dir, principal_id, &root).ok()?;
+    Some(profile)
 }
 
 async fn require_browser_engine_provider_binding(
@@ -3845,8 +3991,15 @@ fn complete_browser_page_status_flight(key: &str, outcome: BrowserPageStatusOutc
     }
 }
 
+/// The quick state never waits behind a full one.
+fn quick_browser_page_status_key(key: &str) -> String {
+    format!("{key}\nfast")
+}
+
 fn forget_browser_page_status(key: &str) {
-    complete_browser_page_status_flight(key, Err(BROWSER_PAGE_STATUS_INACTIVE.to_string()));
+    for key in [key, &quick_browser_page_status_key(key)] {
+        complete_browser_page_status_flight(key, Err(BROWSER_PAGE_STATUS_INACTIVE.to_string()));
+    }
 }
 
 fn browser_page_status_response(outcome: BrowserPageStatusOutcome) -> Response {
@@ -3916,10 +4069,33 @@ mod browser_page_status_flight_tests {
     }
 }
 
+async fn read_browser_page_status(
+    state: &GatewayState,
+    request: serde_json::Value,
+) -> BrowserPageStatusOutcome {
+    let call = browser_provider_resource_call(
+        "browser-engine",
+        "page_status",
+        "elastos://browser-engine/page/status".to_string(),
+        request,
+    )
+    .map_err(|(_status, message)| message)?;
+    let response = browser_provider_resource_response(state, call)
+        .await
+        .map_err(|(_status, message)| message)?;
+    if let Some(message) = provider_response_error_message(&response) {
+        return Err(message);
+    }
+    provider_response_data(&response).ok_or_else(|| {
+        "browser-engine provider returned an invalid page-status response".to_string()
+    })
+}
+
 pub(super) async fn browser_app_page_status(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Path(page_id): Path<String>,
+    Query(query): Query<BrowserPageStatusQuery>,
 ) -> Response {
     let authority =
         match require_runtime_wallet_authority(&state.data_dir, &headers, &[BROWSER_CAPSULE_ID]) {
@@ -3940,7 +4116,13 @@ pub(super) async fn browser_app_page_status(
         ));
         return (StatusCode::NOT_FOUND, BROWSER_PAGE_STATUS_INACTIVE).into_response();
     }
-    let status_key = browser_page_status_cache_key(&state.data_dir, &principal_id, &page_id);
+    // An Engine on another computer can be older and refuse the new word.
+    let fast = query.fast.as_deref() == Some("1")
+        && browser_page_is_on_this_computer(&state.data_dir, &principal_id, &page_id);
+    let mut status_key = browser_page_status_cache_key(&state.data_dir, &principal_id, &page_id);
+    if fast {
+        status_key = quick_browser_page_status_key(&status_key);
+    }
     let (leader, waiter) = join_browser_page_status_flight(status_key.clone());
     if !leader {
         return match waiter {
@@ -3957,29 +4139,28 @@ pub(super) async fn browser_app_page_status(
             ),
         };
     }
-    let outcome = async {
-        let call = browser_provider_resource_call(
-            "browser-engine",
-            "page_status",
-            "elastos://browser-engine/page/status".to_string(),
-            serde_json::json!({
-                "page_id": page_id,
-                "principal_id": principal_id.clone(),
-            }),
-        )
-        .map_err(|(_status, message)| message)?;
-        let response = browser_provider_resource_response(&state, call)
-            .await
-            .map_err(|(_status, message)| message)?;
-        if let Some(message) = provider_response_error_message(&response) {
-            return Err(message);
-        }
-        provider_response_data(&response).ok_or_else(|| {
-            "browser-engine provider returned an invalid page-status response".to_string()
-        })
+    let mut request = serde_json::json!({
+        "page_id": page_id,
+        "principal_id": principal_id.clone(),
+    });
+    if fast {
+        request["fast"] = serde_json::json!(true);
     }
-    .await;
-    complete_browser_page_status_flight(&status_key, outcome.clone());
+    // Other requests can wait for this answer, so it is read in its own task: a
+    // request that is cut off ends only itself.
+    let read = tokio::spawn({
+        let (state, status_key) = (state.clone(), status_key.clone());
+        async move {
+            let outcome = read_browser_page_status(&state, request).await;
+            complete_browser_page_status_flight(&status_key, outcome.clone());
+            outcome
+        }
+    });
+    let outcome = read.await.unwrap_or_else(|_| {
+        let outcome = Err("browser-engine page-status probe closed".to_string());
+        complete_browser_page_status_flight(&status_key, outcome.clone());
+        outcome
+    });
     if outcome.is_ok() {
         let _ =
             touch_browser_page(&state.data_dir, &page_id, &principal_id, &owner_launch_id).await;
@@ -4436,6 +4617,33 @@ pub(super) async fn browser_app_page_close(
     {
         return (StatusCode::NOT_FOUND, "browser session is not active").into_response();
     }
+    // The page ends in its own task. When the person closes the tab meanwhile,
+    // the page still ends, and the next open waits for nothing else.
+    tokio::spawn(close_browser_page_for_owner(
+        state,
+        page_id,
+        principal_id,
+        owner_launch_id,
+        page_cleanup,
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Browser page close did not finish",
+        )
+            .into_response()
+    })
+}
+
+async fn close_browser_page_for_owner(
+    state: GatewayState,
+    page_id: String,
+    principal_id: String,
+    owner_launch_id: String,
+    page_cleanup: BrowserPageCleanup,
+) -> Response {
+    let cleanup_owner_launch_id = page_cleanup.engine_cleanup.owner_launch_id.clone();
     if page_cleanup.active_session {
         let _ = mark_browser_page_retiring(
             &state.data_dir,

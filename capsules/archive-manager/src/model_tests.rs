@@ -283,12 +283,7 @@ fn a_folder_and_a_blocked_item_need_no_answer_from_home() {
 fn extract_asks_home_for_the_chosen_items_the_found_ones_or_all() {
     let mut blocked = row("Trip/link");
     blocked["blocked"] = json!(true);
-    let rows = vec![
-        row("Trip/a.txt"),
-        row("Trip/b.md"),
-        blocked,
-        row("work.md"),
-    ];
+    let rows = vec![row("Trip/a.txt"), row("Trip/b.md"), blocked, row("work.md")];
     let mut model = opened(list(rows));
     let entries = |model: &mut Model| {
         let question = model.event(&Event::Confirmed(EXTRACT.into())).unwrap();
@@ -358,6 +353,55 @@ fn of_a_list_that_is_not_whole_only_its_files_and_a_chosen_folder_are_copied() {
     assert_eq!(chosen, Some(json!(["Trip"])));
 }
 
+/// What the page shows as chosen is what is copied, also when one item of a
+/// chosen folder is not.
+#[test]
+fn an_item_that_is_not_chosen_is_not_copied_with_its_folder() {
+    let mut rows = Vec::from(
+        [
+            "Work",
+            "Work/notes.txt",
+            "Work/old",
+            "Work/old/plan.txt",
+            "Work/plan.txt",
+            "Work/way out",
+            "Workshop.txt",
+        ]
+        .map(row),
+    );
+    rows[0]["folder"] = json!(true);
+    rows[2]["folder"] = json!(true);
+    rows[5]["blocked"] = json!(true);
+    let mut model = opened(list(rows));
+    for (number, on, shown, copied) in [
+        ("1", true, "12345", json!(["Work"])),
+        ("4", false, "25", json!(["Work/notes.txt", "Work/plan.txt"])),
+        (
+            "4",
+            true,
+            "245",
+            json!(["Work/notes.txt", "Work/old/plan.txt", "Work/plan.txt"]),
+        ),
+        ("1", true, "12345", json!(["Work"])),
+        ("5", false, "234", json!(["Work/notes.txt", "Work/old"])),
+        ("3", false, "2", json!(["Work/notes.txt"])),
+        ("1", true, "12345", json!(["Work"])),
+        ("1", false, "", json!(["Work", "Workshop.txt"])),
+    ] {
+        look_at(&mut model, number);
+        model.event(&Event::ToggleChanged(("archive.choose".into(), on)));
+        model.event(&pressed("archive.back"));
+        let page = text(&model);
+        let chosen = page.lines().filter(|line| line.ends_with("chosen"));
+        let chosen: String = chosen.filter_map(|line| line.split('|').next()).collect();
+        assert_eq!(chosen, shown, "{number} {on}\n{page}");
+        home_takes(&model);
+        let question = model.event(&Event::Confirmed(EXTRACT.into())).unwrap();
+        model.told(&question, Err("no".into()));
+        assert_eq!(question.body["entries"], copied, "{number} {on}");
+    }
+}
+
 #[test]
 fn the_folder_and_the_rule_for_same_names_are_the_persons_choice() {
     let mut model = opened(list(vec![row("a.txt")]));
@@ -383,6 +427,21 @@ fn the_folder_and_the_rule_for_same_names_are_the_persons_choice() {
     let done = json!({"folder": "Documents", "written": 1, "skipped": 2, "blocked": 0});
     model.told(&question, Ok(done));
     assert!(text(&model).contains("1 item copied to Documents. 2 items not copied."));
+    home_takes(&model);
+}
+
+#[test]
+fn an_item_that_was_not_written_is_named_with_the_reason() {
+    let mut model = opened(list(vec![row("Holiday"), row("way")]));
+    let question = model.event(&Event::Confirmed(EXTRACT.into())).unwrap();
+    let done = json!({
+        "folder": "Documents", "written": 1, "skipped": 0, "blocked": 2,
+        "first_blocked": {"path": "Holiday", "reason": "A folder or a link has this name and stays as it is"},
+    });
+    model.told(&question, Ok(done));
+    assert!(text(&model).contains(
+        "1 item copied to Documents. 2 items blocked. First blocked: Holiday. A folder or a link has this name and stays as it is."
+    ));
     home_takes(&model);
 }
 
@@ -461,4 +520,21 @@ fn the_fullest_pages_are_taken_by_home() {
         model.told(&question, Ok(json!({"text": text, "truncated": false})));
         home_takes(&model);
     }
+}
+
+/// Home says when a ZIP writes its names in an older way. Archive shows that
+/// above the list, also after a copy, and says nothing for any other archive.
+#[test]
+fn archive_says_when_the_names_of_a_zip_may_look_wrong() {
+    let note = "This ZIP writes its names in an older way, so some letters may look wrong.";
+    let mut older = list(vec![row("a.txt")]);
+    older["note"] = json!(note);
+    let mut model = opened(older);
+    assert!(text(&model).contains(note), "{}", text(&model));
+    let question = model.event(&Event::Confirmed(EXTRACT.into())).unwrap();
+    model.told(&question, Err("no".into()));
+    assert!(text(&model).contains(note), "{}", text(&model));
+    let mut plain = list(vec![row("a.txt")]);
+    plain["note"] = Value::Null;
+    assert!(!text(&opened(plain)).contains("older way"));
 }

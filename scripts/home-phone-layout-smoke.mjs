@@ -639,6 +639,11 @@ async function handleApi(req, res, url) {
     } });
     return true;
   }
+  if (fixture.documents && url.pathname === "/api/provider/documents/summary" && req.method === "POST") {
+    await readBody(req);
+    json(res, 200, { status: "ok", data: { documents: [], files: [] } });
+    return true;
+  }
   // Stand-in for the Runtime link check (gateway_home_external_link.rs): the
   // app comes from its launch token, the address is canonical http(s).
   if (url.pathname === "/api/apps/home/external-link" && req.method === "POST") {
@@ -1013,6 +1018,9 @@ async function measureCapsuleFrame(page, target) {
 
 // The Dock tile, else the phone Home grid icon, else the launcher card.
 async function openWindow(frame, target) {
+  // On a tablet the held press on the first Dock app has opened that app
+  // already, and a press on its icon would put the window away.
+  if (await frame.locator(`.window[data-target="${target}"]:visible`).count()) return;
   const dockButton = frame.locator(`.taskbar-item[data-target="${target}"]:visible`);
   const homeButton = frame.locator(`.phone-home-app[data-target="${target}"]:visible`);
   if (await dockButton.count()) {
@@ -1198,19 +1206,17 @@ async function probePromptTouchClose(frame, target = "library") {
   return { target, guardLeftMs, closed };
 }
 
-// Welcome to Home with every step shown: on a short screen the card scrolls
+// The first question with every wish shown: on a short screen the card scrolls
 // within the viewport (the page does not), so its last action stays reachable.
 async function probeWelcomeReach(frame) {
   await frame.evaluate(() => {
     const sheet = document.querySelector("#setup-sheet");
-    window.__welcomeBefore = { sheet: sheet.hidden, yielded: sheet.classList.contains("is-yielded"),
-      goals: [...sheet.querySelectorAll("[data-setup-goal]")].map((step) => step.hidden) };
-    sheet.classList.remove("is-yielded");
-    for (const step of sheet.querySelectorAll("[data-setup-goal]")) step.hidden = false;
-    sheet.hidden = false;
+    window.__welcomeBefore = { sheet: sheet.hidden, wishes: [...sheet.querySelectorAll("[data-setup-wish]")].map((wish) => wish.hidden) };
+    for (const wish of sheet.querySelectorAll("[data-setup-wish]")) wish.hidden = false;
+    sheet.hidden = sheet.inert = false;
   });
   await sleep(SHEET_SETTLE_MS);
-  const last = frame.locator("#setup-sheet .setup-sheet-goal:last-child button");
+  const last = frame.locator("#setup-sheet .setup-sheet-card > button").last();
   const state = await last.evaluate((button) => {
     const card = button.closest(".setup-sheet-card");
     button.scrollIntoView({ block: "nearest" });
@@ -1235,9 +1241,8 @@ async function probeWelcomeReach(frame) {
     const sheet = document.querySelector("#setup-sheet");
     const before = window.__welcomeBefore;
     sheet.querySelector(".setup-sheet-card").scrollTop = 0;
-    sheet.hidden = before.sheet;
-    sheet.classList.toggle("is-yielded", before.yielded);
-    sheet.querySelectorAll("[data-setup-goal]").forEach((step, index) => { step.hidden = before.goals[index]; });
+    sheet.hidden = sheet.inert = before.sheet;
+    sheet.querySelectorAll("[data-setup-wish]").forEach((wish, index) => { wish.hidden = before.wishes[index]; });
   });
   return { ...state, clickable };
 }
@@ -1247,8 +1252,8 @@ function welcomeReachFailures(run) {
   if (!probe) {
     return [];
   }
-  const ok = probe.label === "Open Updates" && probe.cardInView && probe.buttonInView && probe.hit && probe.clickable;
-  return ok ? [] : [`${run.engine}/${run.profile}/welcome-reach: the welcome card must fit the screen and its last action (Open Updates) must be reachable and clickable. Got ${JSON.stringify(probe)}`];
+  const ok = probe.label === "Just look around" && probe.cardInView && probe.buttonInView && probe.hit && probe.clickable;
+  return ok ? [] : [`${run.engine}/${run.profile}/welcome-reach: the welcome card must fit the screen and its last action (Just look around) must be reachable and clickable. Got ${JSON.stringify(probe)}`];
 }
 
 function promptCloseFailures(run) {
@@ -2431,6 +2436,13 @@ async function bootHome(context, origin) {
   if (process.env.HOME_PHONE_FRAME_TRACE) {
     console.log("FRAME_TRACE writes", JSON.stringify(await page.evaluate(() => window.__phoneFrameWrites)));
   }
+  // The first desktop asks what the person would like to do first. The probes
+  // are about the desktop behind it, so somebody looks around here.
+  const question = frame.locator("#setup-sheet");
+  if (await question.isVisible()) {
+    await question.locator("#setup-sheet-close").click();
+    await question.waitFor({ state: "hidden" });
+  }
   await sleep(SHEET_SETTLE_MS);
   return { page, frame };
 }
@@ -2876,9 +2888,9 @@ function phoneSpotlightFailures(run) {
 const LINK_DOT_MIN_GAP_PX = 8;
 
 async function probeHomeLink(page, frame, dir) {
-  const post = (reachable) => page.evaluate((message) => {
+  const post = (reachable, stopped) => page.evaluate((message) => {
     document.getElementById("active-shell-frame").contentWindow.postMessage(message, "*");
-  }, { type: "home:link-status", reachable });
+  }, { type: "home:link-status", reachable, stopped });
   const read = () => frame.evaluate(() => {
     const banner = document.querySelector(".notification-center-link");
     const dot = document.querySelector(".toolbar-link-status-dot").getBoundingClientRect();
@@ -2886,6 +2898,7 @@ async function probeHomeLink(page, frame, dir) {
       link: document.body.dataset.homeLink || "",
       bar: document.querySelector("#toolbar-link-status-text")?.textContent || "",
       banner: banner ? getComputedStyle(banner).display : "missing",
+      barWidth: Math.round(document.querySelector("#toolbar-link-status-text").getBoundingClientRect().width),
       dotGap: Math.round(dot.left - document.querySelector("#toolbar-home").getBoundingClientRect().right),
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
@@ -2899,16 +2912,19 @@ async function probeHomeLink(page, frame, dir) {
   await sleep(KEYBOARD_SETTLE_MS);
   const down = await read();
   await screenshot(page, dir, "notifications-reconnecting");
+  await post(false, true);
+  await frame.waitForFunction(() => document.body?.dataset.homeLink === "stopped");
+  const stopped = await read();
   await post(true);
   await sleep(KEYBOARD_SETTLE_MS);
-  return { spoofed, down, up: await read() };
+  return { spoofed, down, stopped, up: await read() };
 }
 
 function phoneLinkFailures(run) {
   if (!run.link) {
     return [];
   }
-  const { spoofed, down, up } = run.link;
+  const { spoofed, down, stopped, up } = run.link;
   const label = `${run.engine}/${run.profile}/link`;
   const failures = [];
   if (spoofed.link !== "" || spoofed.bar !== "") {
@@ -2919,6 +2935,10 @@ function phoneLinkFailures(run) {
   }
   if (down.dotGap < LINK_DOT_MIN_GAP_PX) {
     failures.push(`${label}: the bar's Reconnecting dot must stand clear of the brand. Got ${JSON.stringify(down)}`);
+  }
+  // The phone bar hides its words. How to start Home must still be readable.
+  if (stopped.link !== "stopped" || !stopped.bar.endsWith("elastos home --browser") || stopped.barWidth < 200 || stopped.overflow) {
+    failures.push(`${label}: a Home that stays silent must show in full how to start it. Got ${JSON.stringify(stopped)}`);
   }
   if (up.link !== "" || up.bar !== "" || up.banner !== "none") {
     failures.push(`${label}: a reachable message must clear the bar and the explanation. Got ${JSON.stringify(up)}`);
@@ -2967,11 +2987,15 @@ function phoneHomeFailures(run) {
   const home = run.home;
   const label = `${run.engine}/${run.profile}/home`;
   const failures = [];
-  const expected = FIRST_PARTY_APPS.map(([target]) => target);
+  // Documents opens a file and has no icon to start it from.
+  const expected = FIRST_PARTY_APPS.map(([target]) => target).filter((target) => target !== "documents");
   const inDock = [...home.dockApps, ...(home.assistantTile ? ["assistant"] : [])];
   const placed = [...home.gridApps, ...inDock];
   if (!home.gridShown || expected.some((target) => !placed.includes(target))) {
     failures.push(`${label}: every app must be on the Home grid or in the Dock. Got ${JSON.stringify(home)}`);
+  }
+  if (placed.includes("documents")) {
+    failures.push(`${label}: Documents opens a file and must have no icon of its own. Got ${JSON.stringify(home)}`);
   }
   if (home.gridApps.some((target) => inDock.includes(target))) {
     failures.push(`${label}: an app in the Dock must not also be on the Home grid. Got ${JSON.stringify(home)}`);
@@ -3490,10 +3514,7 @@ async function probePhoneBack(frame) {
   // The welcome sheet in front of the room: Back takes the sheet first.
   await frame.evaluate(() => {
     const welcome = document.querySelector("#setup-sheet");
-    if (welcome) {
-      welcome.classList.remove("is-yielded");
-      welcome.hidden = false;
-    }
+    if (welcome) welcome.hidden = false;
   });
   await sleep(SHEET_SETTLE_MS);
   const welcomeBefore = await read();
@@ -3558,10 +3579,10 @@ async function probePhoneBack(frame) {
     layers.push({ id, selector, present: true, opener: true, before, after: { ...after, windows: settled.windows } });
   }
 
-  // Two layers at once: the yielded welcome card under Mission Control. Back
-  // closes Mission Control, the one on top, and leaves the card alone.
+  // Two layers at once: the first question under Mission Control. Back closes
+  // Mission Control, the one on top, and leaves the question alone.
   await openTarget(frame, "library");
-  await setWelcome(frame, { open: true, yielded: true });
+  await setWelcome(frame, { open: true });
   await callShellModule(frame, "shell-expose.js", "openExpose");
   await sleep(SHEET_SETTLE_MS);
   const overviewBefore = { overview: await readLayer(frame, "mission-control"), welcome: await readLayer(frame, "setup-sheet") };
@@ -3670,15 +3691,14 @@ async function waitLayerClosed(frame, id) {
 }
 const LAYER_CLOSE_WAIT_MS = 2500;
 
-function setWelcome(frame, { open, yielded = false }) {
-  return frame.evaluate(({ open, yielded }) => {
+function setWelcome(frame, { open }) {
+  return frame.evaluate((open) => {
     const sheet = document.querySelector("#setup-sheet");
     if (!sheet) {
       return;
     }
-    sheet.classList.toggle("is-yielded", Boolean(open && yielded));
     sheet.hidden = !open;
-  }, { open, yielded });
+  }, open);
 }
 
 async function callShellModule(frame, file, call) {
@@ -3700,6 +3720,24 @@ const LAYER_OPENERS = Object.freeze({
   "setup-sheet": { open: (frame) => setWelcome(frame, { open: true }) },
   spotlight: { open: (frame) => callShellModule(frame, "shell-spotlight.js", "showSpotlight") },
   shortcuts: { open: (frame) => callShellModule(frame, "shell-keyboard.js", "toggleShortcutsOverlay") },
+  // Both need a keyboard; a phone with one attached must still get Back right.
+  "quick-look": {
+    open: (frame) => frame.evaluate(async () => {
+      const core = await import(new URL("./shell-core.js?v=home-20261101d", location.href).href);
+      const peek = await import(new URL("./shell-quicklook.js?v=home-20261101d", location.href).href);
+      core.shellState.selectedDesktopTargetId = "system";
+      peek.showQuickLook();
+      core.shellState.selectedDesktopTargetId = null;
+    }),
+  },
+  "window-switcher": {
+    open: async (frame) => {
+      await openTarget(frame, "system");
+      await frame.evaluate(() => document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", altKey: true, bubbles: true, cancelable: true })));
+    },
+    cleanup: (frame) => closeWindow(frame, "system"),
+  },
   about: { open: (frame) => frame.evaluate(() => document.querySelector("#identity-menu-about")?.click()) },
   "identity-menu": { open: (frame) => frame.evaluate(() => document.querySelector("#toolbar-home")?.click()) },
   "mission-control": { creates: true, open: (frame) => callShellModule(frame, "shell-expose.js", "openExpose") },
@@ -3922,8 +3960,8 @@ async function probePhoneDock(frame, page, dir) {
 
 // Idle pill height on phone: --taskbar-h. The hidden launcher and Assistant
 // face stay in flow (display: flex, collapsed) so any column gap on
-// .taskbar-inner shows up as dead space above the icons.
-const DOCK_IDLE_HEIGHT_PX = 72;
+// .taskbar-inner shows up as dead space above the icons and their names.
+const DOCK_IDLE_HEIGHT_PX = 88;
 
 function phoneDockFailures(run) {
   if (!run.dock) {

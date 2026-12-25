@@ -24,10 +24,15 @@ const MAX_UPDATE_CARD_RIGHTS: usize = 8;
 const MAX_UPDATE_CARD_RULES_PER_RIGHT: usize = 4;
 const MAX_UPDATE_CARD_RULE_CHARS: usize = 160;
 const MAX_UPDATE_CARD_RIGHT_ID_CHARS: usize = 64;
+/// Counts what this process saved, so its watcher starts a new grant at once.
+static SAVED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(Default::default);
+/// How soon the watcher sees a grant that another process saved.
+const SAVED_ELSEWHERE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 const WATCHER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const LIVE_START_ATTEMPTS: u32 = 4;
 const LIVE_START_TRACKED: usize = 128;
-const LIVE_START_BACKOFF_FLOOR: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const LIVE_START_BACKOFF_FLOOR: std::time::Duration = std::time::Duration::from_secs(2);
 const LIVE_START_BACKOFF_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(unix)]
 const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
@@ -95,6 +100,7 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
     if changed {
         validate_store(&store)?;
         custody::write_secret_json_atomic(&path, &store)?;
+        SAVED.send_modify(|saves| *saves += 1);
     }
     Ok(result)
 }
@@ -539,7 +545,7 @@ pub(crate) fn ensure_scheme_free(store: &Store, request: &InstallRequest) -> any
     }
     match scheme_conflict(store, request) {
         Some(holder) => anyhow::bail!(
-            "provider_scheme_held: scheme {} is held by approved bundle {holder}; uninstall that bundle first",
+            "provider_scheme_held: scheme {} is held by approved bundle {holder}; remove that service first: elastos capsule remove-service {holder}",
             request.scheme
         ),
         None => Ok(()),
@@ -1314,6 +1320,9 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains(holder), "{error}");
+        // The refusal names the command that a person can run.
+        let way_on = format!("elastos capsule remove-service {holder}");
+        assert!(error.to_string().ends_with(&way_on), "{error}");
         assert_eq!(fs::read(path(dir.path())).unwrap(), before);
         assert!(pending(dir.path()).unwrap().is_empty());
 
@@ -1386,6 +1395,12 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .clone()
 }
 
+/// Who has this Home's lifecycle lock or waits for it, in one number.
+#[cfg(test)]
+pub(crate) fn lifecycle_users(data: &Path) -> usize {
+    Arc::strong_count(&lifecycle(data))
+}
+
 pub(crate) type ProviderLifecycle = (
     // Tuple fields drop in order: release the file before waking a mutex waiter.
     Option<crate::host_lock::FileLock>,
@@ -1424,6 +1439,34 @@ async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<(
     failure.map_or(Ok(()), Err)
 }
 
+/// Homes whose lock stopped a provider since their watcher last looked.
+fn stopped_by_lock() -> std::sync::MutexGuard<'static, BTreeSet<std::path::PathBuf>> {
+    static HOMES: std::sync::Mutex<BTreeSet<std::path::PathBuf>> =
+        std::sync::Mutex::new(BTreeSet::new());
+    HOMES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Stops every approved provider of a Home that locks, and says whether all have
+/// stopped. The vault is closed already. A start that runs holds the lifecycle,
+/// so it ends first and is stopped here; a later one finds Home locked.
+pub(crate) async fn stop_with_home(data: &Path) -> bool {
+    let hosts = lifecycle(data).lock_owned().await;
+    let mut cids = Vec::new();
+    for (running, _) in hosts.iter() {
+        if let Some(running) = running.upgrade() {
+            cids.extend(running.lock().await.values().map(|entry| entry.cid.clone()));
+        }
+    }
+    let stopped = stop_hosts(&hosts, &cids).await;
+    if !cids.is_empty() {
+        stopped_by_lock().insert(crate::auth_state_files::home_key(data));
+    }
+    if let Err(error) = &stopped {
+        tracing::warn!(%error, "an approved provider did not stop when Home locked");
+    }
+    stopped.is_ok()
+}
+
 fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
     let mut changed = false;
     for cid in cids {
@@ -1443,19 +1486,49 @@ fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
     changed
 }
 
-/// Remove an installed provider, including its approval and signed slot.
+/// The name under which Inbox showed this approved service to the owner.
+pub fn service_name(data: &Path, cid: &str) -> anyhow::Result<String> {
+    with_store(data, false, |store| {
+        let grant = store.grants.get(cid);
+        let grant = grant.context("This service is not installed.")?;
+        Ok((grant.request.scheme.clone(), false))
+    })
+}
+
+/// Remove an installed provider, including its approval and signed slot. The
+/// folder with its saved files stays.
 pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
-    let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
-    let cid = parsed.to_string();
+    remove_service(data, cid, false).await
+}
+
+/// `uninstall_provider_bundle`, which with `approved` refuses a service that has
+/// no approval at this moment. An approved update and the version it replaces
+/// are one service, so either of them removes both.
+pub(crate) async fn remove_service(data: &Path, cid: &str, approved: bool) -> anyhow::Result<()> {
+    let cid = cid.parse::<elastos_bundle_identity::LabCid>()?.to_string();
     let held = lock_lifecycle(data).await?;
     let hosts = &held.1;
-    let cids = std::slice::from_ref(&cid);
-    with_store(data, false, |store| {
-        Ok(((), remove_cids_from_store(store, cids)))
+    let cids = with_store(data, false, |store| {
+        anyhow::ensure!(
+            !approved || store.grants.contains_key(&cid),
+            "This service changed since this was asked. Nothing was removed."
+        );
+        let mut cids = vec![cid.clone()];
+        for (new, old) in &store.replacements {
+            let both = store.grants.contains_key(new) && store.grants.contains_key(old);
+            if both && (*new == cid || *old == cid) {
+                cids = vec![new.clone(), old.clone()];
+            }
+        }
+        let changed = remove_cids_from_store(store, &cids);
+        Ok((cids, changed))
     })?;
-    crate::connection_module::withdraw(data, cids).await;
-    stop_hosts(hosts, cids).await?;
-    remove_bundle_slot(data, &parsed)
+    crate::connection_module::withdraw(data, &cids).await;
+    stop_hosts(hosts, &cids).await?;
+    for cid in &cids {
+        remove_bundle_slot(data, &cid.parse()?)?;
+    }
+    Ok(())
 }
 
 fn remove_bundle_slot(data: &Path, cid: &elastos_bundle_identity::LabCid) -> anyhow::Result<()> {
@@ -1693,6 +1766,69 @@ impl ApprovedProviderStart {
     }
 }
 
+/// Where an approved provider keeps its files: one folder for each publisher
+/// and name, so an update finds what the version before it saved. The name may
+/// hold any text, so it is not part of the path.
+fn service_folder(data_dir: &Path, publisher_did: &str, name: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for part in ["elastos.provider-data/v1", publisher_did, name] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    let key = hex::encode(digest.finalize());
+    data_dir.join(format!("provider-data-{}", &key[..32]))
+}
+
+/// Earlier each version of a provider had a folder of its own, and an update
+/// started with an empty one. The files in this version's folder go on, or else
+/// those of the version staged last. A folder that is not taken stays as it is.
+fn go_on_with_saved_files(
+    data_dir: &Path,
+    service_folder: &Path,
+    cid: &str,
+    publisher_did: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    if service_folder.try_exists()? {
+        return Ok(());
+    }
+    let mut saved = None;
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let folder = entry.file_name();
+        let version = folder.to_str().and_then(|f| f.strip_prefix("provider-"));
+        let Some(version) = version else { continue };
+        let staged = version_staged_at(data_dir, version, publisher_did, name);
+        let this = version == cid;
+        if (this || staged.is_some()) && std::fs::read_dir(entry.path())?.next().is_some() {
+            saved = saved.max(Some((this, staged, entry.path())));
+        }
+    }
+    if let Some((_, _, folder)) = saved {
+        std::fs::rename(folder, service_folder)?;
+    }
+    Ok(())
+}
+
+/// When this version was staged, if it is this publisher's provider of this name.
+fn version_staged_at(
+    data_dir: &Path,
+    version: &str,
+    publisher_did: &str,
+    name: &str,
+) -> Option<std::time::SystemTime> {
+    use crate::bundle_admission::{bundle_signature_path, verified_bundle_signer};
+    let cid = version.parse().ok()?;
+    let signature = bundle_signature_path(data_dir, &cid);
+    if verified_bundle_signer(&signature, &cid).ok()? != publisher_did {
+        return None;
+    }
+    let stored = stored_provider_surface(data_dir, version).ok()??;
+    let staged = std::fs::metadata(signature).ok()?.modified().ok()?;
+    (stored.admitted.manifest.name == name).then_some(staged)
+}
+
 /// Start only the exact signed provider the Home owner approved.
 pub async fn start_approved_provider_bundle(
     runtime: &Runtime,
@@ -1724,6 +1860,10 @@ pub(crate) async fn start_approved_provider_bundle_within(
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
     let mut held = lock_lifecycle(data_dir).await?;
+    anyhow::ensure!(
+        !crate::shared_files::home_is_locked(data_dir),
+        "home_locked"
+    );
     let hosts = &mut held.1;
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
@@ -1846,7 +1986,10 @@ pub(crate) async fn start_approved_provider_bundle_within(
         name: cid.clone(),
         instance: launch_id.to_string(),
     };
-    let storage_root = data_dir.join(format!("provider-{cid}"));
+    let publisher = &signed.accepted().signer_did;
+    let name = &admitted.manifest.name;
+    let storage_root = service_folder(data_dir, publisher, name);
+    go_on_with_saved_files(data_dir, &storage_root, &cid, publisher, name)?;
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
         ..Default::default()
@@ -2546,6 +2689,10 @@ async fn reconcile_providers(
                     // counts, and leave a running provider alone.
                     attempts.note_running(&cid, approved_at);
                 } else if !started {
+                    // A locked Home starts none. The first pass after the unlock does.
+                    if crate::shared_files::home_is_locked(data_dir) {
+                        return healthy;
+                    }
                     if let Some(approved_at) = approved_at {
                         let decision = scope
                             .attempts
@@ -2587,6 +2734,10 @@ async fn reconcile_providers(
                     if let Err(error) =
                         start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
                     {
+                        // Home was locked meanwhile. That says nothing about this approval.
+                        if crate::shared_files::home_is_locked(data_dir) {
+                            return healthy;
+                        }
                         healthy = false;
                         tracing::warn!(%cid, %error, "Approved provider start refused");
                         // A concurrent start may have won after the initial snapshot.
@@ -2721,7 +2872,9 @@ pub fn watch_updates(
     let data = data.to_path_buf();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
+        let mut saved = SAVED.subscribe();
         let mut delay = std::time::Duration::from_millis(250);
+        let mut healthy = true;
         let mut attempts = StartAttempts::new();
         loop {
             if *stop_rx.borrow() {
@@ -2730,17 +2883,24 @@ pub fn watch_updates(
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => break,
+                // After a refusal the wait is a wait: a save does not shorten it.
+                _ = saved.changed(), if healthy => {}
                 _ = tokio::time::sleep(delay) => {}
             }
+            saved.mark_unchanged();
             if *stop_rx.borrow() {
                 break;
             }
             let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
                 break;
             };
+            // A provider that a lock stopped did not fail, so it has all its starts.
+            if stopped_by_lock().remove(&crate::auth_state_files::home_key(&data)) {
+                attempts = StartAttempts::new();
+            }
             // Same candidate set as Home startup: a brand-new grant starts on
             // this pass. Replacement rollback is unchanged.
-            let healthy = reconcile_providers(
+            healthy = reconcile_providers(
                 &runtime,
                 &registry,
                 &data,
@@ -2751,7 +2911,7 @@ pub fn watch_updates(
             )
             .await;
             delay = if healthy {
-                std::time::Duration::from_millis(250)
+                SAVED_ELSEWHERE_LOOK
             } else {
                 (delay * 2).clamp(
                     std::time::Duration::from_secs(2),
@@ -2775,6 +2935,23 @@ pub fn approved_providers_present(data: &Path) -> bool {
 mod lifecycle_tests {
     use super::*;
     use elastos_runtime::provider::{Provider, ProviderError};
+    #[test]
+    fn a_provider_folder_belongs_to_one_publisher_and_one_name() {
+        let home = Path::new("/home");
+        let notes = service_folder(home, "did:key:a", "notes");
+        assert_eq!(service_folder(home, "did:key:a", "notes"), notes);
+        for (publisher, name) in [
+            ("did:key:b", "notes"),
+            ("did:key:a", "Notes"),
+            ("did:key:an", "otes"),
+            ("did:key:a", "../notes"),
+        ] {
+            let other = service_folder(home, publisher, name);
+            assert_ne!(other, notes, "{publisher} {name}");
+            assert_eq!(other.parent(), Some(home));
+        }
+    }
+
     #[tokio::test]
     async fn lifecycle_file_lock_excludes_a_separate_staging_process() {
         const CHILD: &str = "ELASTOS_TEST_PROVIDER_LIFECYCLE_HOME";

@@ -22,6 +22,40 @@ pub fn system_lookup(name: &str) -> io::Result<Vec<SocketAddr>> {
     Ok((name, 0).to_socket_addrs()?.collect())
 }
 
+/// Why no address of a name was admitted when a VPN app on this computer made
+/// up every one of them. Such an app answers from 198.18.0.0/15, which is not
+/// public, and keeps the real address to itself.
+#[derive(Debug)]
+pub struct MadeUpAddress;
+
+impl MadeUpAddress {
+    /// The ending says that the same request can work later.
+    pub const CODE: &'static str = "real_address_unavailable";
+    pub const TEXT: &'static str =
+        "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+
+    fn is(at: &SocketAddr) -> bool {
+        matches!(at.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
+    }
+
+    /// Whether this is behind a failed request.
+    pub fn caused(error: &(dyn std::error::Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |at| at.source()).any(|at| {
+            at.downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<Self>())
+        })
+    }
+}
+
+impl std::fmt::Display for MadeUpAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::TEXT)
+    }
+}
+
+impl std::error::Error for MadeUpAddress {}
+
 pub struct CheckedNames {
     pub is_public: fn(IpAddr) -> bool,
     pub lookup: Lookup,
@@ -35,8 +69,10 @@ impl CheckedNames {
             true => ip.is_loopback(),
             false => (self.is_public)(ip),
         };
+        let made_up = !here && !found.is_empty() && found.iter().all(MadeUpAddress::is);
         let admitted: Vec<_> = found.into_iter().filter(|at| may(at.ip())).collect();
         match admitted.is_empty() {
+            true if made_up => Err(io::Error::other(MadeUpAddress)),
             true => Err(io::Error::other(
                 "the allowed name does not lead to a public address",
             )),

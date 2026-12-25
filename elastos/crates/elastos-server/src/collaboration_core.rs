@@ -77,14 +77,21 @@ pub(crate) struct CollaborationCore {
     /// Serializes receive-rate admission through its durable commit and count.
     receive_admission_mutex: Mutex<()>,
     held: HeldFrames,
-    /// Acknowledged presence by envelope hash: its receipt and `expires_at`.
-    /// Presence is admissible only until its own expiry (at most 45 s), so it
-    /// needs no persisted 24-hour tombstone; this suppresses duplicates.
-    recent_presence: Mutex<HashMap<String, (String, u64)>>,
+    /// Acknowledged presence by envelope hash: its receipt, `expires_at` and
+    /// sender. Presence is admissible only until its own expiry (at most 45 s),
+    /// so it needs no persisted 24-hour tombstone; this suppresses duplicates.
+    recent_presence: Mutex<HashMap<String, (String, u64, String)>>,
+    /// Presence that renews one of `recent_presence` and waits for its product.
+    /// The sender renews it every 15 s, so it is never worth a save.
+    renewed_presence: Mutex<Vec<IncomingRecord>>,
+    other_clocks: crate::collaboration_clock::OtherClocks,
     message_verifications: Mutex<SignedBytesCache<AuthorizedDefaultConversationMessage>>,
     receipt_verifications: Mutex<SignedBytesCache<VerifiedCollaborationAcceptanceReceipt>>,
     bound_receipt_verifications: Mutex<SignedBytesCache<VerifiedCollaborationAcceptanceReceipt>>,
     verified_state: Mutex<Option<(Vec<u8>, CoreState)>>,
+    settled_history: Mutex<Option<SettledHistory>>,
+    #[cfg(test)]
+    history_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     verification_misses: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -93,6 +100,15 @@ pub(crate) struct CollaborationCore {
     write_fault: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     history_write_fault: std::sync::atomic::AtomicU8,
+}
+
+const SETTLED_HISTORY_SECS: u64 = 60;
+
+/// The history file, or its absence, as a complete read found it: every post
+/// that this Home keeps is in Chat.
+struct SettledHistory {
+    file: Option<fs::Metadata>,
+    since: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,10 +506,15 @@ impl CollaborationCore {
             receive_admission_mutex: Mutex::new(()),
             held: HeldFrames::default(),
             recent_presence: Mutex::new(HashMap::new()),
+            renewed_presence: Mutex::new(Vec::new()),
+            other_clocks: Default::default(),
             message_verifications: Mutex::new(SignedBytesCache::new()),
             receipt_verifications: Mutex::new(SignedBytesCache::new()),
             bound_receipt_verifications: Mutex::new(SignedBytesCache::new()),
             verified_state: Mutex::new(None),
+            settled_history: Mutex::new(None),
+            #[cfg(test)]
+            history_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             verification_misses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -545,6 +566,11 @@ impl CollaborationCore {
         self.validate_state(&state).unwrap();
         self.ensure_state_directory().unwrap();
         self.write_state(&state).unwrap();
+    }
+
+    /// Whether other Homes' online signs say that the clock here is wrong.
+    pub(crate) fn this_clock_seems_wrong(&self) -> bool {
+        self.other_clocks.this_clock_seems_wrong()
     }
 
     pub(crate) fn sender_service(&self) -> &str {
@@ -848,6 +874,9 @@ impl CollaborationCore {
     /// Retry verified reserved originals locally, within the unchanged history
     /// age/count/byte window, even when the sending peer is unavailable.
     pub(crate) fn pending_history_projection(&self, now: u64) -> anyhow::Result<Vec<Vec<u8>>> {
+        if self.history_is_settled(now)? {
+            return Ok(Vec::new());
+        }
         self.with_mutation(None, |_| {
             let (history, repaired) = self.load_history_raw()?;
             let mut history = history.unwrap_or_else(|| self.empty_history());
@@ -865,12 +894,55 @@ impl CollaborationCore {
                         .contains(&collaboration_message_envelope_sha256(original.as_bytes()))
                 })
                 .map(|original| original.as_bytes().to_vec())
-                .collect();
+                .collect::<Vec<_>>();
+            // Every writer of the file holds the locks that are held here, so
+            // this is the file that was just read, or written.
+            *self
+                .settled_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("collaboration history note poisoned"))? =
+                match value.is_empty() {
+                    true => Some(SettledHistory {
+                        file: self.history_file()?,
+                        since: now,
+                    }),
+                    false => None,
+                };
             Ok(Mutation {
                 value,
                 changed: false,
             })
         })
+    }
+
+    /// Whether the last complete read of this very file found nothing to do.
+    /// The worker asks twice a second, and the file holds up to 200 posts. This
+    /// says only that a read can wait. A read still checks every byte of it.
+    fn history_is_settled(&self, now: u64) -> anyhow::Result<bool> {
+        let settled = self
+            .settled_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("collaboration history note poisoned"))?;
+        let Some(settled) = settled.as_ref() else {
+            return Ok(false);
+        };
+        // Posts also leave the history by their age, so it is read now and then.
+        if now < settled.since || now >= settled.since.saturating_add(SETTLED_HISTORY_SECS) {
+            return Ok(false);
+        }
+        Ok(match (&settled.file, &self.history_file()?) {
+            (Some(read), Some(present)) => same_state_file(read, present),
+            (None, None) => true,
+            _ => false,
+        })
+    }
+
+    fn history_file(&self) -> anyhow::Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(self.history_path()) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn history_projection_state(
@@ -1152,7 +1224,7 @@ impl CollaborationCore {
                         && !entry.remote_acceptance_receipts.is_empty()
                 })
                 .count(),
-            pending_product_handoffs: state.incoming.len(),
+            pending_product_handoffs: state.incoming.len() + self.renewed_presence().len(),
             replay_tombstones: state.incoming_tombstones.len(),
         })
     }
@@ -1243,6 +1315,18 @@ impl CollaborationCore {
             ));
         }
 
+        let payload = &verified.envelope().payload;
+        if payload.payload_type == crate::collaboration_presence::PRESENCE_PAYLOAD_TYPE {
+            // An old sign that has not ended yet may only have come late.
+            let may_be_late = payload
+                .created_at
+                .saturating_add(MAX_COLLABORATION_CLOCK_SKEW_SECS)
+                < now
+                && now < payload.expires_at;
+            self.other_clocks
+                .note(source_endpoint_did, payload.created_at, now, may_be_late);
+        }
+
         let _receive_guard = self
             .receive_admission_mutex
             .lock()
@@ -1252,6 +1336,8 @@ impl CollaborationCore {
             .load_state()
             .map_err(|_| CollaborationTransportRetryableError)?
             .unwrap_or_else(|| self.empty_state());
+        // This copy only answers questions; it is not saved.
+        state.incoming.extend(self.renewed_presence().clone());
         if let Some(existing) = self
             .exact_incoming_replay(&state, frame, &envelope_hash, now)
             .map_err(|_| CollaborationTransportRetryableError)?
@@ -1932,16 +2018,27 @@ impl CollaborationCore {
             {
                 self.community_membership.require_joined()?;
             }
-            if let Some(existing) =
-                self.exact_incoming_replay(state, envelope_bytes, &envelope_hash, now)?
-            {
+            // Presence that waits in memory counts like the saved records, and
+            // leaves the state again before anything can be saved.
+            let saved = state.incoming.len();
+            state.incoming.extend(self.renewed_presence().clone());
+            let existing = self.exact_incoming_replay(state, envelope_bytes, &envelope_hash, now);
+            let admitted = match existing {
+                Ok(None) => self
+                    .reject_incoming_conflicts(state, incoming.message())
+                    .and_then(|()| {
+                        self.ensure_incoming_capacity(state, incoming.message(), envelope_bytes)
+                    }),
+                _ => Ok(()),
+            };
+            state.incoming.truncate(saved);
+            if let Some(existing) = existing? {
                 return Ok(Mutation {
                     value: existing,
                     changed: false,
                 });
             }
-            self.reject_incoming_conflicts(state, incoming.message())?;
-            self.ensure_incoming_capacity(state, incoming.message(), envelope_bytes)?;
+            admitted?;
 
             let receipt_bytes = self.authority.prepare_acceptance_receipt(&incoming, now)?;
             let record = IncomingRecord {
@@ -1951,15 +2048,20 @@ impl CollaborationCore {
                     .context("canonical collaboration acceptance receipt is not UTF-8")?,
                 product_handoff: ProductHandoffState::Pending,
             };
-            state.incoming.push(record);
-            ensure_state_fits(state)?;
+            let renews = self.renews_recent_presence(incoming.message(), now);
+            if renews {
+                self.renewed_presence().push(record);
+            } else {
+                state.incoming.push(record);
+                ensure_state_fits(state)?;
+            }
             Ok(Mutation {
                 value: DurableIncomingAcceptance {
                     authorized: incoming,
                     acceptance_receipt_bytes: receipt_bytes,
                     product_handoff_pending: true,
                 },
-                changed: true,
+                changed: !renews,
             })
         })
     }
@@ -1982,9 +2084,11 @@ impl CollaborationCore {
             // A separately changed history sidecar can invalidate a legacy
             // handoff even when the exact Core-state cache still hits.
             let changed = self.retire_history_conflicting_handoffs(state)?;
+            let renewed = self.renewed_presence().clone();
             let value = state
                 .incoming
                 .iter()
+                .chain(&renewed)
                 .map(|entry| {
                     let authorized = self.verify_incoming_record(entry)?;
                     Ok(PendingProductHandoff { authorized })
@@ -2065,9 +2169,20 @@ impl CollaborationCore {
         // A persisted pending record always wins over the in-memory presence
         // set, and presence is remembered only after its removal is durable.
         let acknowledged_presence = self.with_mutation(None, |state| {
-            let Some(index) = state.incoming.iter().position(|entry| {
+            let named = |entry: &IncomingRecord| {
                 collaboration_message_envelope_sha256(entry.envelope.as_bytes()) == envelope_hash
-            }) else {
+            };
+            let Some(index) = state.incoming.iter().position(named) else {
+                let mut renewed = self.renewed_presence();
+                if let Some(index) = renewed.iter().position(named) {
+                    let value = Some(self.acknowledged_presence(&renewed[index])?);
+                    renewed.remove(index);
+                    return Ok(Mutation {
+                        value,
+                        changed: false,
+                    });
+                }
+                drop(renewed);
                 if self.recent_presence_entry(envelope_hash).is_some()
                     || state.incoming_tombstones.iter().any(|entry| {
                         self.verify_receipt_envelope(entry.acceptance_receipt.as_bytes())
@@ -2099,7 +2214,7 @@ impl CollaborationCore {
             let payload = &verified.message().envelope().payload;
             let value =
                 if payload.payload_type == crate::collaboration_presence::PRESENCE_PAYLOAD_TYPE {
-                    Some((record.acceptance_receipt, payload.expires_at, accepted_at))
+                    Some(self.acknowledged_presence(&record)?)
                 } else {
                     state.incoming_tombstones.push(IncomingTombstone {
                         acceptance_receipt: record.acceptance_receipt,
@@ -2113,13 +2228,48 @@ impl CollaborationCore {
                 changed: true,
             })
         })?;
-        if let Some((receipt, expires_at, accepted_at)) = acknowledged_presence {
-            self.remember_presence(envelope_hash, receipt, expires_at, accepted_at);
+        if let Some((receipt, sender, expires_at, accepted_at)) = acknowledged_presence {
+            self.remember_presence(envelope_hash, receipt, sender, expires_at, accepted_at);
         }
         Ok(())
     }
 
-    fn recent_presence_entry(&self, envelope_hash: &str) -> Option<(String, u64)> {
+    /// The receipt, sender, expiry and acceptance time of a pending presence.
+    fn acknowledged_presence(
+        &self,
+        record: &IncomingRecord,
+    ) -> anyhow::Result<(String, String, u64, u64)> {
+        let verified = self.verify_incoming_record(record)?;
+        let payload = &verified.message().envelope().payload;
+        let receipt = self.verify_receipt_envelope(record.acceptance_receipt.as_bytes())?;
+        Ok((
+            record.acceptance_receipt.clone(),
+            payload.sender_profile_did.clone(),
+            payload.expires_at,
+            receipt.envelope().payload.accepted_at,
+        ))
+    }
+
+    fn renewed_presence(&self) -> std::sync::MutexGuard<'_, Vec<IncomingRecord>> {
+        self.renewed_presence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether this presence only says again that its sender is still there.
+    /// The first one of a sender is saved, so a restart does not lose it.
+    fn renews_recent_presence(&self, message: &VerifiedCollaborationMessage, now: u64) -> bool {
+        let payload = &message.envelope().payload;
+        payload.payload_type == crate::collaboration_presence::PRESENCE_PAYLOAD_TYPE
+            && self
+                .recent_presence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .any(|(_, until, sender)| *until >= now && *sender == payload.sender_profile_did)
+    }
+
+    fn recent_presence_entry(&self, envelope_hash: &str) -> Option<(String, u64, String)> {
         self.recent_presence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2130,16 +2280,23 @@ impl CollaborationCore {
     /// Keeps an acknowledged presence until its expiry plus skew. The receive
     /// limit keeps this to a few per sender; a full table forgets the oldest,
     /// which at worst projects a still-live presence once more.
-    fn remember_presence(&self, envelope_hash: &str, receipt: String, expires_at: u64, now: u64) {
+    fn remember_presence(
+        &self,
+        envelope_hash: &str,
+        receipt: String,
+        sender: String,
+        expires_at: u64,
+        now: u64,
+    ) {
         let mut recent = self
             .recent_presence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        recent.retain(|_, (_, until)| *until >= now);
+        recent.retain(|_, (_, until, _)| *until >= now);
         if recent.len() >= MAX_RECENT_PRESENCE {
             if let Some(oldest) = recent
                 .iter()
-                .min_by_key(|(_, (_, until))| *until)
+                .min_by_key(|(_, (_, until, _))| *until)
                 .map(|(hash, _)| hash.clone())
             {
                 recent.remove(&oldest);
@@ -2150,6 +2307,7 @@ impl CollaborationCore {
             (
                 receipt,
                 expires_at.saturating_add(MAX_COLLABORATION_CLOCK_SKEW_SECS * 2),
+                sender,
             ),
         );
     }
@@ -2173,7 +2331,7 @@ impl CollaborationCore {
                 product_handoff_pending: true,
             }));
         }
-        if let Some((receipt, until)) = self.recent_presence_entry(envelope_hash) {
+        if let Some((receipt, until, _)) = self.recent_presence_entry(envelope_hash) {
             if until >= now {
                 let authorized = self.authorize_stored_product_message(envelope_bytes)?;
                 self.verify_receipt_for_message(receipt.as_bytes(), authorized.message())?;
@@ -2570,6 +2728,9 @@ impl CollaborationCore {
     }
 
     fn load_history_raw(&self) -> anyhow::Result<(Option<ConversationHistoryState>, bool)> {
+        #[cfg(test)]
+        self.history_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !self.validate_existing_state_ancestors()? {
             return Ok((None, false));
         }
@@ -7110,6 +7271,74 @@ mod tests {
                 .is_empty());
             assert_eq!(restarted.conversation_history(now).unwrap(), originals);
         }
+    }
+    /// The worker asks twice a second for as long as Home runs. Reads of the file are counted, not time.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_history_is_read_once_a_minute_and_after_every_change() {
+        let fixture = Fixture::new();
+        let core = Arc::new(fixture.core());
+        let now = now_secs();
+        let product =
+            crate::collaboration_product::CollaborationChatProductPort::new(core.clone()).unwrap();
+        let reads = |seconds: std::ops::Range<u64>| {
+            let before = core
+                .history_reads
+                .load(std::sync::atomic::Ordering::Relaxed);
+            for second in seconds {
+                for _ in 0..2 {
+                    product
+                        .retry_pending_history_projection(&fixture.data_root, now + second)
+                        .unwrap();
+                }
+            }
+            core.history_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before
+        };
+        assert_eq!(reads(0..60), 1, "a Home without kept posts reads on");
+
+        let (_, original) = remote_message(&fixture, generate_keypair().0, now);
+        let originals = std::slice::from_ref(&original);
+        product
+            .project_history(&fixture.data_root, originals, now)
+            .unwrap();
+        assert_eq!(reads(0..60), 1, "an unchanged file is read again");
+        assert_eq!(reads(60..61), 1, "posts leave by their age as well");
+
+        // A reservation that another start left behind is found at the next look.
+        let bytes = fs::read(core.history_path()).unwrap();
+        let mut state: ConversationHistoryState = serde_json::from_slice(&bytes).unwrap();
+        state.pending_projection_hashes = vec![collaboration_message_envelope_sha256(&original)];
+        write_owner_only(
+            &core.history_path(),
+            &canonical_history_bytes(&state).unwrap(),
+        );
+        assert_eq!(
+            core.pending_history_projection(now + 61).unwrap(),
+            originals
+        );
+        // Pending work is never taken for settled.
+        assert_eq!(
+            core.pending_history_projection(now + 61).unwrap(),
+            originals
+        );
+        // A damaged file is still refused, although it was settled before.
+        write_owner_only(&core.history_path(), &bytes);
+        assert_eq!(reads(61..62), 1);
+        write_owner_only(&core.history_path(), b"{}");
+        for _ in 0..2 {
+            assert!(core.pending_history_projection(now + 62).is_err());
+        }
+        // So is one that others can read.
+        write_owner_only(&core.history_path(), &bytes);
+        assert!(core
+            .pending_history_projection(now + 62)
+            .unwrap()
+            .is_empty());
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(core.history_path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(core.pending_history_projection(now + 62).is_err());
     }
     #[cfg(unix)]
     #[test]

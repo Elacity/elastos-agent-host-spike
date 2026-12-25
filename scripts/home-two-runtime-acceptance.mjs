@@ -315,15 +315,6 @@ async function openAppWindow(side, target) {
     await signIn(side);
   }
   const homeGuiFrame = await waitForFrame(side, "home-gui");
-  if (target === "system" && await homeGuiFrame.locator("#setup-sheet:not(.is-yielded)").isVisible()) {
-    const saveRecoveryKit = homeGuiFrame.locator("#setup-sheet-recovery");
-    assertOk(
-      (await saveRecoveryKit.innerText()).trim() === "Save Recovery Kit",
-      `${side.prefix}: fresh Home Welcome did not offer Save Recovery Kit`,
-    );
-    await saveRecoveryKit.click();
-    return waitForAppWindow(side, target);
-  }
   const activeWindow = homeGuiFrame.locator(
     `section.window.window-active[data-target="${target}"] iframe.window-frame`,
   ).last();
@@ -480,17 +471,19 @@ async function completeRecoverySetup(side) {
     && before.recoverySchema === "elastos.recovery.readiness/v1" && before.recoveryStatus === "setup_required",
   `${side.prefix}: fresh signup did not create its consented Profile with Recovery still required`);
   const homeGuiFrame = await waitForFrame(side, "home-gui");
-  await homeGuiFrame.locator("#setup-sheet:not(.is-yielded)").waitFor({ state: "visible", timeout: 30_000 });
+  await homeGuiFrame.locator("#setup-sheet").waitFor({ state: "visible", timeout: 30_000 });
+  await homeGuiFrame.locator("#setup-sheet-close").click();
+  await homeGuiFrame.locator("#setup-sheet").waitFor({ state: "hidden", timeout: 5_000 });
   let downloads = 0;
   const countDownload = () => { downloads += 1; };
   side.page.on("download", countDownload);
   const downloadPromise = side.page.waitForEvent("download", { timeout: 45_000 });
   downloadPromise.catch(() => {});
   try {
-    const [systemFrame, download] = await Promise.all([
-      openAppWindow(side, "system"),
-      downloadPromise,
-    ]);
+    const systemFrame = await openAppWindow(side, "system");
+    await systemFrame.locator('button[data-settings="security"]').click();
+    await systemFrame.locator("#recovery-download").click();
+    const download = await downloadPromise;
     await systemFrame.locator('button[data-settings="security"].active').waitFor({
       state: "visible", timeout: 10_000,
     });
@@ -511,11 +504,6 @@ async function completeRecoverySetup(side) {
         value: current,
       };
     });
-    // Welcome returns with step 1 done and the next steps; the person closes it.
-    await homeGuiFrame.locator("#setup-sheet:not(.is-yielded) #setup-sheet-step-recovery.is-complete")
-      .waitFor({ state: "visible", timeout: 30_000 });
-    await homeGuiFrame.locator("#setup-sheet-close").click();
-    await homeGuiFrame.locator("#setup-sheet").waitFor({ state: "hidden", timeout: 5_000 });
     assertOk(after.signedIn && after.archiveSchema === "elastos.principal.root-recovery.status/v1"
       && after.principalId === side.signupPrincipalId && after.localhostRoot.startsWith("localhost://Users/")
       && after.profileSchema === "elastos.profile.readiness/v1" && after.profileStatus === "ready"
@@ -628,13 +616,13 @@ async function acceptContactRequest(side, frame, peerName) {
           return [];
         }
         let accept = [...entry.querySelectorAll("button")]
-          .find((button) => button.textContent?.trim() === "Accept");
+          .find((button) => /^Add( |$)/.test(button.textContent?.trim() || ""));
         if (!accept && entry.classList.contains("entry-row")) {
           entry.click();
           const detail = document.querySelector("#entry-detail");
           if (detail?.textContent?.includes(name)) {
             accept = [...detail.querySelectorAll("button")]
-              .find((button) => button.textContent?.trim() === "Accept");
+              .find((button) => /^Add( |$)/.test(button.textContent?.trim() || ""));
           }
         }
         return accept ? [{ accept }] : [];
@@ -652,7 +640,7 @@ async function acceptContactRequest(side, frame, peerName) {
 async function assertPeopleHasNoDecisionActions(side, frame) {
   const actions = await frame.evaluate(() => [...document.querySelectorAll("button")]
     .map((button) => button.textContent?.trim() || "")
-    .filter((label) => label === "Accept" || label === "Decline"));
+    .filter((label) => /^(Accept|Decline|Not now|Add .+)$/.test(label)));
   assertOk(actions.length === 0, `${side.prefix}: People exposed a contact decision action`, actions);
 }
 
@@ -732,10 +720,25 @@ async function selectDirectConversation(side, chatFrame, conversationId) {
   await assertDirectSelection(side, chatFrame, conversationId);
 }
 
+// Community asks at its own door how it may show this person. Home puts the question over the room, so nothing in the
+// room can be pressed before it is answered. "Just look" leaves the person unseen, as before the question.
+async function answerCommunityQuestion(side, chatFrame) {
+  const presence = await poll(`${side.prefix}: Community says how it shows this person`, 30_000, 250, async () => {
+    const value = await chatFrame.evaluate(() => document.body?.dataset?.communityPresence || "");
+    return { done: Boolean(value), value };
+  });
+  if (presence !== "requested") return;
+  const shell = await waitForFrame(side, "home-gui");
+  const question = shell.frameLocator('section.window[data-target="chat-room"] .window-question.is-shown iframe');
+  await question.getByRole("button", { name: "Just look", exact: true }).click({ timeout: 30_000 });
+  await shell.locator('section.window[data-target="chat-room"] .window-question').waitFor({ state: "detached", timeout: 30_000 });
+}
+
 async function selectSharedConversation(side, chatFrame) {
   await chatFrame.evaluate(() => {
     document.querySelector('[data-conversation-choice="shared"]')?.click();
   });
+  await answerCommunityQuestion(side, chatFrame);
   await poll(`${side.prefix}: Shared room selected`, 30_000, 250, async () => {
     const state = await chatFrame.evaluate(() => ({
       selected: document.querySelector("[data-conversation-choice].active")

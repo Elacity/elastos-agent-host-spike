@@ -306,7 +306,10 @@ bounded transfer; preparation separately verifies file hashes and package CID.
 One inventory worker owns preparation, status, cancellation and restart
 reconciliation. It reserves the full staging/backend/index charge before a new
 operation, checks aggregate budget and current authority, and keeps charges
-until provider work drains or an uncertain admission is reconciled. Verified
+until provider work drains or an uncertain admission is reconciled. While the
+bytes of a model arrive it keeps only the stage. The worker lock is then free,
+so the owner can save or end an online connection and remove another model. The
+worker takes the lock back before it changes what Home offers. Verified
 staging enters admission by exclusive same-filesystem rename. Exact-CID reuse
 retains one artifact charge with separate actor/request bindings.
 

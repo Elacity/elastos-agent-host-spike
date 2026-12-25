@@ -3335,15 +3335,13 @@ async fn a_hostile_frame_stops_reading_past_the_bound() {
     let app = gateway_router(test_state(dir.path()));
     // A read past the bound waits for the 30 s of this server or for Home's own
     // limit. Neither can end while the clock stands still.
-    let _still = StillClock::new();
-    let started = tokio::time::Instant::now();
-    let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
+    let (status, body) = timeout_on_a_still_clock(
+        std::time::Duration::from_millis(800),
+        frame_body(&app, &owner.home_token, "app=app-frame"),
+    )
+    .await
+    .expect("the gateway read past 48 KiB");
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(800),
-        "the gateway read past 48 KiB, elapsed {:?}",
-        started.elapsed()
-    );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap()["nodes"]
             .as_array()
@@ -3838,6 +3836,85 @@ async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
     task.abort();
 }
 
+/// An app that ended with an error tells its own person why, in the app's words
+/// when it gave any. A stopped app has nothing to tell, and nobody hears of
+/// another person's app.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_that_ended_with_an_error_tells_only_its_person_why() {
+    const NOTHING: &str = r#"{"nodes":[],"revision":0}"#;
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let person = |name: &str| {
+        passkey_authority_with_name_role_credential(
+            dir.path(),
+            Some(name),
+            crate::auth::RuntimePrincipalRole::Admin,
+            name,
+        )
+    };
+    let (owner, other) = (person("ended-owner"), person("ended-other"));
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    ));
+    let secret = "frame-of-an-ended-app";
+    let (api_url, task, _, _, _) = spawn_frame_runtime(dir.path(), runtime.clone(), secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+    let said = format!("the app ended: denied: {}", "é".repeat(900));
+    for (status, cause, told) in [
+        (
+            "failed",
+            "the app ended: denied: you said no",
+            Some("The app ended: denied: you said no".to_string()),
+        ),
+        (
+            "failed",
+            said.as_str(),
+            Some(format!("The app ended: denied: {}", "é".repeat(292))),
+        ),
+        (
+            "failed",
+            "abnormal worker exit",
+            Some("The app ended because of an error.".to_string()),
+        ),
+        ("stopped", "stopped: user", None),
+        ("stopped", "completed", None),
+    ] {
+        register_documents_resident(&runtime, "ended-app", &owner.principal_id).await;
+        {
+            let mut rows = runtime.hold_capsule_registry_for_test().await;
+            let row = rows.get_mut("ended-app").unwrap();
+            row.status = status.into();
+            row.cause = Some(cause.into());
+            row.ended_at = Some(std::time::Instant::now());
+        }
+        for query in ["app=ended-app", "app=ended-app&after=3"] {
+            let (code, body) = frame_body(&app, &owner.home_token, query).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+            match &told {
+                Some(why) => {
+                    assert_eq!(
+                        answer,
+                        json!({"revision": 0, "nodes": [], "ended": why}),
+                        "{cause}"
+                    )
+                }
+                None => assert_eq!(body, NOTHING, "{cause}"),
+            }
+            let (code, body) = frame_body(&app, &other.home_token, query).await;
+            assert_eq!((code, body.as_str()), (StatusCode::OK, NOTHING), "{cause}");
+        }
+    }
+    task.abort();
+}
+
 /// A document opening starts a new app under one name. Asked by the opening's
 /// own id, Home answers with that one's frame or with nothing.
 #[cfg(unix)]
@@ -3999,18 +4076,21 @@ async fn a_hanging_attach_for_one_principal_does_not_delay_another() {
     let shells = super::super::gateway_home_system::testing_frame_shell;
     let url = api_url.clone();
     let first = tokio::spawn(async move { shells(&url, "hang-secret", "person:local:p1").await });
-    let reached =
-        comes_without_a_later_look(async || armed.load(std::sync::atomic::Ordering::SeqCst)).await;
+    let limit = std::time::Duration::from_secs(2);
+    let reached = comes_without_a_later_look(limit, async || {
+        armed.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
     assert!(reached, "p1 did not reach its attach");
     let url = api_url.clone();
     let second = tokio::spawn(async move { shells(&url, "hang-secret", "person:local:p1").await });
-    let shared = comes_without_a_later_look(async || {
+    let shared = comes_without_a_later_look(limit, async || {
         super::super::gateway_home_system::frame_flight_waits() > 0
     })
     .await;
     assert!(shared, "the second p1 poll did not share the attach");
     let started = tokio::time::Instant::now();
-    let other = timeout_in_home_time(
+    let other = timeout_on_a_still_clock(
         std::time::Duration::from_millis(500),
         super::super::gateway_home_system::testing_frame_shell(
             &api_url,
@@ -4075,7 +4155,8 @@ async fn an_aborted_attach_drops_its_flight_and_the_next_poll_gets_the_frame() {
     });
     let count = super::super::gateway_home_system::frame_flight_count;
     async fn until(ready: impl Fn() -> bool) {
-        let ready = comes_without_a_later_look(async || ready()).await;
+        let limit = std::time::Duration::from_secs(2);
+        let ready = comes_without_a_later_look(limit, async || ready()).await;
         assert!(ready, "timed out");
     }
     let url = api_url.clone();
@@ -5500,7 +5581,7 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
                 crate::setup::BROWSER_KVM_MESSAGE
             }
         } else {
-            "Browse websites from this device."
+            "Browse websites from this Home."
         };
         assert_eq!(browser["description"], expected);
         assert_eq!(browser["route"], "/apps/browser/");
@@ -6113,6 +6194,65 @@ async fn test_services_summary_projects_configured_remote_exit_without_ticket() 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&body).contains("managed by Exit Provider config"));
 }
+/// One person approves an update, and Home stops for everybody. The page of a
+/// second person hears of it when the download starts, before the restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn everybody_on_home_hears_that_a_restart_is_coming() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let _owner = passkey_authority_with_name(dir.path(), Some("alice"));
+    let other = passkey_authority_with_name_role(
+        dir.path(),
+        Some("bob"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let read = |path: String| {
+        let (app, token) = (app.clone(), other.home_token.clone());
+        async move {
+            let (status, body) =
+                home_test_get_json(&app, &path, &token, "http://localhost:61180").await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+    };
+    let summary = || read("/api/apps/home/summary".to_string());
+    let events = |cursor: &serde_json::Value| {
+        let cursor: String =
+            url::form_urlencoded::byte_serialize(cursor.as_str().unwrap().as_bytes()).collect();
+        read(format!("/api/apps/home/events?wait_ms=0&cursor={cursor}"))
+    };
+    assert!(summary().await["runtime"]["restart_is_coming"].is_null());
+    let quiet = events(&json!("")).await["cursor"].clone();
+
+    let phase = |phase, version| {
+        crate::update_controller::publish_phase_for_test(dir.path(), phase, version)
+    };
+    for step in ["staging", "downloading", "verifying", "restarting"] {
+        phase(step, "99.0.0");
+        assert_eq!(
+            summary().await["runtime"]["restart_is_coming"],
+            true,
+            "{step}"
+        );
+    }
+    let told = events(&quiet).await;
+    assert!(
+        told["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["scope"] == "home"),
+        "the open page reads its summary again: {told}"
+    );
+
+    // An update that ended, and the Home that it started, announce nothing.
+    phase("failed", "99.0.0");
+    assert!(summary().await["runtime"]["restart_is_coming"].is_null());
+    phase("restarting", super::super::GATEWAY_VERSION);
+    assert!(summary().await["runtime"]["restart_is_coming"].is_null());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_services_selection_state_is_principal_scoped() {
@@ -6534,6 +6674,12 @@ async fn services_contact_fixture(
 }
 
 fn accept_services_contact_pair(left: &ServicesContactFixture, right: &ServicesContactFixture) {
+    add_services_contact_pair(left, right);
+    assert_eq!(left.store.snapshot().unwrap().contacts().len(), 1);
+    assert_eq!(right.store.snapshot().unwrap().contacts().len(), 1);
+}
+
+fn add_services_contact_pair(left: &ServicesContactFixture, right: &ServicesContactFixture) {
     use crate::collaboration_discovery::*;
     use elastos_common::collaboration_protocol::{
         CollaborationRecipient, CollaborationRecipientKind,
@@ -6604,8 +6750,6 @@ fn accept_services_contact_pair(left: &ServicesContactFixture, right: &ServicesC
         .store
         .record_contact_decision_receipt(&receipt, now + 2)
         .unwrap();
-    assert_eq!(left.store.snapshot().unwrap().contacts().len(), 1);
-    assert_eq!(right.store.snapshot().unwrap().contacts().len(), 1);
 }
 
 async fn services_contact_post(
@@ -9160,6 +9304,15 @@ async fn test_root_only_recovery_export_preserves_later_profile_consent() {
         .await
         .unwrap();
     assert_eq!(export.status(), StatusCode::OK);
+    let export: Value = serde_json::from_slice(
+        &axum::body::to_bytes(export.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let (status, answer) =
+        recovery::have_recovery_kit_file(&app, &authority.system_token, &export["bundle_id"]).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
     let protection = crate::auth::load_principal_root_protection(
         dir.path(),
         &principal.principal_id,
@@ -10755,7 +10908,7 @@ async fn accept_friend_by_did(
     store
         .record_incoming_profile_contact_request(&request, now)
         .unwrap();
-    let waiting = store.pending_incoming_requests().unwrap();
+    let waiting = store.pending_incoming_requests(now).unwrap();
     service
         .submit_contact_decision(
             store,
@@ -10843,6 +10996,8 @@ async fn home_opens_when_the_contact_list_cannot_be_read() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_events_long_poll_returns_cursor_and_keepalive() {
+    // A request of another test would be a change here too.
+    let _mint = super::cli_mint::mint_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let authority = passkey_authority_with_name(dir.path(), Some("events"));
@@ -11276,6 +11431,8 @@ async fn idle_home_events_stream_closes_when_passkey_is_revoked_without_later_wr
 #[cfg(unix)]
 #[tokio::test]
 async fn home_events_long_poll_refuses_after_sign_out() {
+    // A request of another test would end this poll before the sign-out.
+    let _mint = super::cli_mint::mint_test_guard().await;
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let authority = passkey_authority_with_name(dir.path(), Some("events"));
@@ -11360,6 +11517,8 @@ async fn home_events_long_poll_refuses_after_sign_out() {
 #[cfg(unix)]
 #[tokio::test]
 async fn home_events_long_poll_answers_signed_out_when_the_passkey_is_removed() {
+    // A request of another test would end this poll before the passkey is removed.
+    let _mint = super::cli_mint::mint_test_guard().await;
     for wallet in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let app = gateway_router(test_state(dir.path()));
@@ -12276,7 +12435,7 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
             let body = axum::body::to_bytes(response.into_body(), 256)
                 .await
                 .unwrap();
-            assert_eq!(body, "admin passkey required");
+            assert_eq!(body, "Sign in with your passkey to do this.");
         }
         assert!(port.community_membership().joined());
         assert!(!marker.exists());
@@ -13985,7 +14144,8 @@ async fn test_home_active_shell_resets_a_terminal_that_cannot_start_to_desktop()
     assert_eq!(selected.status(), StatusCode::BAD_REQUEST);
 }
 
-/// Somebody who chose Terminal in an earlier version finds it again.
+/// Somebody who chose Terminal in an earlier version finds it again, also on a
+/// Home with a passphrase.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_active_shell_keeps_a_terminal_chosen_before_the_update() {
@@ -14003,6 +14163,17 @@ async fn test_home_active_shell_keeps_a_terminal_chosen_before_the_update() {
             "active": "home-cli"
         }),
     );
+    let (status, payload) = home_test_get_json(
+        &app,
+        "/api/apps/home/summary",
+        &authority.home_token,
+        "http://localhost:61180",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["active_shell"]["active"], "home-cli");
+
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let (status, payload) = home_test_get_json(
         &app,
         "/api/apps/home/summary",
@@ -14973,6 +15144,81 @@ async fn test_home_browser_state_isolated_by_verified_principal() {
     assert!(admin_state_path.is_file());
 }
 
+/// A look at Home on a phone leaves the computer's open windows alone: every
+/// browser finds its own list again, also when the phone has nothing open.
+#[tokio::test]
+async fn test_home_browser_state_keeps_one_window_list_per_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let app = gateway_router(test_state(dir.path()));
+    let browser = |n: usize| format!("browser:{n:032x}");
+    let list = |n: usize, windows: serde_json::Value| json!({ "browser_context_id": browser(n), "root_shell": "home-gui", "windows": windows });
+    let save = |body: serde_json::Value| {
+        let (app, token) = (app.clone(), authority.home_token.clone());
+        async move {
+            let (status, state) = home_test_post_json(
+                &app,
+                "/api/apps/home/state",
+                &token,
+                "http://localhost:61180",
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            state
+        }
+    };
+    let (computer, phone) = (1, 2);
+    let desk = list(
+        computer,
+        json!([{ "target": "system" }, { "target": "people" }]),
+    );
+
+    let state = save(json!({ "session": desk })).await;
+    assert_eq!(state["session"], desk);
+    assert!(state.get("other_sessions").is_none());
+
+    // The phone opens with no windows, and then with one.
+    let state = save(json!({ "session": list(phone, json!([])) })).await;
+    assert!(state["session"].is_null());
+    assert_eq!(state["other_sessions"], json!([desk]));
+    let pocket = list(phone, json!([{ "target": "system" }]));
+    save(json!({ "session": pocket })).await;
+    save(json!({ "recent_targets": ["system"] })).await;
+    let (status, state) = home_test_get_json(
+        &app,
+        "/api/apps/home/state",
+        &authority.home_token,
+        "http://localhost:61180",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["session"], pocket);
+    assert_eq!(state["other_sessions"], json!([desk]));
+
+    // The computer saves again: its list moves, it is not kept twice.
+    let desk = list(computer, json!([{ "target": "people" }]));
+    let state = save(json!({ "session": desk })).await;
+    assert_eq!(state["session"], desk);
+    assert_eq!(state["other_sessions"], json!([pocket]));
+
+    // Old browsers give way, and never refuse the one that saves.
+    for n in 3..20 {
+        save(json!({ "session": list(n, json!([{ "target": "system" }])) })).await;
+    }
+    let long = |n| {
+        list(
+            n,
+            json!([{ "target": "system", "query": { "uri": "x".repeat(20_000) } }]),
+        )
+    };
+    for n in 20..26 {
+        let state = save(json!({ "session": long(n) })).await;
+        assert_eq!(state["session"], long(n));
+        assert!(state["other_sessions"].as_array().unwrap().len() <= 8);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
@@ -15054,6 +15300,43 @@ async fn test_home_browser_state_keeps_the_later_change_of_a_browser() {
         )
         .await;
         assert_eq!(answer["session"]["windows"], json!([]), "{at}");
+    }
+    // Another browser saved in between. Each one's earlier list still does not
+    // count, also when its later one closed the last window.
+    let (desk, phone) = ("browser:d", "browser:e");
+    let window = json!([{ "target": "system" }]);
+    for (browser, windows, at, last, other) in [
+        (desk, &window, 2, (desk, 2), None),
+        (phone, &json!([]), 2, (phone, 2), Some((desk, 2))),
+        (desk, &window, 1, (phone, 2), Some((desk, 2))),
+        (desk, &window, 3, (desk, 3), Some((phone, 2))),
+        (phone, &window, 1, (desk, 3), Some((phone, 2))),
+        (phone, &window, 3, (phone, 3), Some((desk, 3))),
+    ] {
+        let list =
+            json!({ "browser_context_id": browser, "windows": windows, "saved": of(browser, at) });
+        let (status, answer) = home_test_post_json(
+            &app,
+            "/api/apps/home/state",
+            &authority.home_token,
+            "http://localhost:61180",
+            json!({ "session": list }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{browser} {at}");
+        assert_eq!(
+            answer["session"]["saved"],
+            of(last.0, last.1),
+            "{browser} {at}"
+        );
+        let others: Vec<_> = answer["other_sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        let kept: Vec<_> = others.iter().map(|list| list["saved"].clone()).collect();
+        let expected: Vec<_> = other.iter().map(|(by, at)| of(by, *at)).collect();
+        assert_eq!(kept, expected, "{browser} {at}");
     }
 }
 
@@ -16667,18 +16950,24 @@ async fn test_private_engine_request_requires_share_before_inbox_approval() {
         .unwrap();
         std::fs::create_dir_all(right.path().join("bin")).unwrap();
         std::fs::write(right.path().join("bin/model-provider"), b"").unwrap();
+        // Bob shares something else. A Home that shares nothing is not on the
+        // line and gets no request (a_home_is_on_the_services_line_...).
+        std::fs::write(right.path().join("config/exit-provider.json"), "{}").unwrap();
+        let shared = if model_shared {
+            MODEL_LOCAL_OFFER
+        } else {
+            "local:provider:browser-exit"
+        };
         let services_token =
             app_token_for_authority(right.path(), SERVICES_CAPSULE_ID, &bob.authority);
-        if model_shared {
-            let (status, _) = services_contact_post(
-                &bob.app,
-                &services_token,
-                "/api/apps/services/offers",
-                json!({"offer_id":MODEL_LOCAL_OFFER,"section":"mine","selected":true}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-        }
+        let (status, _) = services_contact_post(
+            &bob.app,
+            &services_token,
+            "/api/apps/services/offers",
+            json!({"offer_id":shared,"section":"mine","selected":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         let alice_token =
             app_token_for_authority(left.path(), SERVICES_CAPSULE_ID, &alice.authority);
@@ -18881,6 +19170,171 @@ async fn test_services_runtime_mailbox_receives_requests_when_only_models_are_sh
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_is_on_the_services_line_only_while_it_shares_or_asks() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    accept_services_contact_pair(&alice, &bob);
+    bind_test_exit(left.path(), right.path());
+    std::fs::create_dir_all(right.path().join("config")).unwrap();
+    std::fs::write(right.path().join("config/exit-provider.json"), "{}").unwrap();
+    // The gossip operations of one Home since the last look, after one pass.
+    let pass = |home: &ServicesContactFixture, dir: &std::path::Path| {
+        let service = home.discovery_service.clone();
+        let requests = home.peer_provider.state.provider_requests.clone();
+        let dir = dir.to_path_buf();
+        async move {
+            service.sync_services_mailboxes_once(&dir, 0).await;
+            std::mem::take(&mut *requests.lock().await)
+                .iter()
+                .filter_map(|call| call["op"].as_str())
+                .filter(|op| op.starts_with("gossip_"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        }
+    };
+    let share = |selected: bool| json!({"offer_id":"local:provider:browser-exit","section":"mine","selected":selected});
+    let bob_services = app_token_for_authority(right.path(), SERVICES_CAPSULE_ID, &bob.authority);
+    let alice_services =
+        app_token_for_authority(left.path(), SERVICES_CAPSULE_ID, &alice.authority);
+    let offers = "/api/apps/services/offers";
+    let polls = ["gossip_join", "gossip_join_peers", "gossip_recv"];
+
+    // One contact, and nothing shared or asked for.
+    for _ in 0..2 {
+        assert!(pass(&alice, left.path()).await.is_empty());
+        assert!(pass(&bob, right.path()).await.is_empty());
+    }
+
+    let (status, body) = services_contact_post(&bob.app, &bob_services, offers, share(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pass(&bob, right.path()).await, polls);
+    let (status, body) = services_contact_post(
+        &alice.app,
+        &alice_services,
+        offers,
+        json!({"offer_id":services_contact_offer(&bob),"section":"others","selected":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked = pass(&alice, left.path()).await;
+    assert_eq!(
+        asked[..3],
+        ["gossip_join", "gossip_join_peers", "gossip_send"]
+    );
+    assert_eq!(asked[3..], polls, "an open request keeps Alice on the line");
+
+    // Bob has a request to answer, so the line stays after he stops sharing.
+    assert_eq!(pass(&bob, right.path()).await, polls);
+    let (status, body) = services_contact_post(&bob.app, &bob_services, offers, share(false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pass(&bob, right.path()).await, polls);
+    let saved =
+        services_mailbox_saved_state(right.path(), &bob.authority, "services-requests.json");
+    let request = saved["requests"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let inbox = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &inbox,
+        "/api/apps/inbox/actions",
+        json!({"action_id":format!("service-deny-request:{request}")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        pass(&bob, right.path()).await,
+        [
+            "gossip_join",
+            "gossip_join_peers",
+            "gossip_send",
+            "gossip_leave"
+        ]
+    );
+    let mut answered = polls.to_vec();
+    answered.push("gossip_leave");
+    assert_eq!(pass(&alice, left.path()).await, answered);
+
+    for _ in 0..2 {
+        assert!(pass(&alice, left.path()).await.is_empty());
+        assert!(pass(&bob, right.path()).await.is_empty());
+    }
+}
+
+/// Somebody else on the line is not the person who was asked. A request that did
+/// not reach that person can be sent again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_services_request_counts_as_sent_only_when_the_asked_home_is_there() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    {
+        let mut bus = bus.lock().await;
+        bus.only_own_joins = true;
+        // Carol shares something, so her Home is on the line already.
+        let line = super::super::gateway_home_system::HOME_SERVICES_REQUESTS_TOPIC;
+        let there = bus.topic_members.entry(line.to_string()).or_default();
+        there.insert("carols-home".to_string());
+    }
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    accept_services_contact_pair(&alice, &bob);
+    bind_test_exit(left.path(), right.path());
+    std::fs::create_dir_all(right.path().join("config")).unwrap();
+    std::fs::write(right.path().join("config/exit-provider.json"), "{}").unwrap();
+    let offers = "/api/apps/services/offers";
+    let token = app_token_for_authority(right.path(), SERVICES_CAPSULE_ID, &bob.authority);
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &token,
+        offers,
+        json!({"offer_id":"local:provider:browser-exit","section":"mine","selected":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Bob's Home joins with its next pass. Alice asks before and after that.
+    let token = app_token_for_authority(left.path(), SERVICES_CAPSULE_ID, &alice.authority);
+    let ask = json!({"offer_id":services_contact_offer(&bob),"section":"others","selected":true});
+    let (status, body) = services_contact_post(&alice.app, &token, offers, ask.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (_, summary) =
+        home_test_get_json(&alice.app, "/api/apps/services/summary", &token, "null").await;
+    assert_eq!(summary["remote_offers"], json!([]), "{summary}");
+
+    let bobs_pass = || {
+        bob.discovery_service
+            .sync_services_mailboxes_once(right.path(), 0)
+    };
+    bobs_pass().await;
+    let (status, body) = services_contact_post(&alice.app, &token, offers, ask).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked = services_mailbox_saved_state(left.path(), &alice.authority, "services-state.json");
+    let asked = &asked["remote_offer_requests"][services_contact_offer(&bob)];
+    assert_eq!(asked["status"], "requested");
+    bobs_pass().await;
+    let got = services_mailbox_saved_state(right.path(), &bob.authority, "services-requests.json");
+    let got = got["requests"].as_object().unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[asked["request_id"].as_str().unwrap()]["status"],
+        "pending"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_services_runtime_mailbox_requires_current_sharing_contact_and_signed_message() {
     let left = tempfile::tempdir().unwrap();
     let right = tempfile::tempdir().unwrap();
@@ -19793,6 +20247,64 @@ async fn test_system_ai_provider_openrouter_key_rejected_by_provider_is_not_save
         assert!(!ai_provider_config_path(dir.path()).exists());
     }
 }
+/// System closes while Disconnect waits for a request that is still open. The
+/// key goes as soon as that request ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_system_ai_provider_disconnect_goes_on_after_system_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    install_valid_hosted_doubles();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({
+            "provider": "openrouter",
+            "name": "Jev",
+            "api_key": "sk-or-fixture-valid",
+            "model": "fixture/model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = connection_id(&serde_json::from_str(&body).unwrap(), "openrouter");
+    let config = ai_provider_config_path(dir.path());
+    let listed = || std::fs::read_to_string(&config).unwrap().contains(&id);
+    let key = config.with_file_name("secrets").join(id.replace(':', "_"));
+    assert!(listed() && key.exists());
+
+    let open_request =
+        crate::api::hosted_egress_admission::hold_admission_for_test(dir.path(), &id).await;
+    let mut disconnect = Box::pin(ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({ "id": id })),
+    ));
+    tokio::select! {
+        answer = &mut disconnect => panic!("Disconnect did not wait: {answer:?}"),
+        () = async {
+            while listed() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    drop(disconnect);
+    assert!(key.exists());
+    drop(open_request);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while key.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the key stayed after System closed");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_ai_provider_admin_save_replace_disconnect_keeps_peer() {
@@ -21460,6 +21972,96 @@ async fn home_shared_content_post(
     )
 }
 
+/// The conversation with the newest message stands first in Chat's list, an
+/// ended one last, whatever their identifiers are.
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_lists_the_conversation_with_the_newest_message_first() {
+    let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let person = |index: usize, name| {
+        services_contact_fixture(dirs[index].path(), name, bus.clone(), network.clone())
+    };
+    let alice = person(0, "Alice").await;
+    let mut others = Vec::new();
+    for (index, name) in [(1, "bob"), (2, "Carol"), (3, "Zoe")] {
+        let other = person(index, name).await;
+        add_services_contact_pair(&alice, &other);
+        others.push(other);
+    }
+    let direct = alice.discovery_service.direct_message_service();
+    alice
+        .discovery_service
+        .register_runtime_owned_contexts(dirs[0].path())
+        .unwrap();
+    let local = alice.profile.document().profile_did.clone();
+    let now = crate::auth::now_ts();
+    let write = |index: usize, at: u64| {
+        let remote = others[index].profile.document().profile_did.clone();
+        let contacts = alice.store.snapshot().unwrap();
+        let contact = contacts
+            .contacts()
+            .iter()
+            .find(|contact| contact.remote_profile_did() == remote)
+            .unwrap();
+        direct
+            .persist_outgoing_for_test(
+                &local,
+                &format!("order-{index}-{at}"),
+                contact.conversation_id(),
+                &remote,
+                "hello",
+                at,
+            )
+            .unwrap();
+    };
+    let chat_token = projection_launch_token_for_authority_context(
+        dirs[0].path(),
+        CHAT_ROOM_CAPSULE_ID,
+        &alice.authority,
+    );
+    let listed = || async {
+        let (status, list) = home_test_get_json(
+            &alice.app,
+            "/api/apps/chat-room/direct/conversations",
+            &chat_token,
+            "null",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let conversations = list["conversations"].as_array().unwrap().clone();
+        conversations
+            .iter()
+            .map(|conversation| conversation["display_name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, ["bob", "Carol", "Zoe"], "by name at first");
+    // Each of them in turn, so no order of identifiers can pass for this one.
+    for (at, person, expected) in [
+        (now - 10, 0, ["bob", "Carol", "Zoe"]),
+        (now - 9, 1, ["Carol", "bob", "Zoe"]),
+        (now - 8, 2, ["Zoe", "Carol", "bob"]),
+        (now - 7, 0, ["bob", "Zoe", "Carol"]),
+    ] {
+        write(person, at);
+        assert_eq!(listed().await, expected);
+    }
+    // Bob wrote last. An ended conversation still goes below the others.
+    alice
+        .discovery_service
+        .remove_contact(
+            &alice.store,
+            &alice.profile,
+            &others[0].profile.document().profile_did,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed().await, ["Zoe", "Carol", "bob"]);
+}
+
 /// Alice's Home gets a file her contact Bob linked in Community, straight
 /// from Bob's Home over Carrier: check, then one get per check id, under
 /// Home-shell authority only, and only the exact bytes of the linked CID.
@@ -23047,15 +23649,24 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         home_token: &home,
         principal: owner.principal_id.as_str(),
     };
-    for selected in [None, Some(" \t ")] {
-        let refused = documents.launch(selected).await.unwrap_err();
-        assert!(
-            refused.contains(crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT),
-            "{refused}"
-        );
-    }
-    assert!(documents.live_ids().await.is_empty());
-    let first = documents.launch(Some(uri.as_str())).await.unwrap();
+    // Its icon opens Documents also when no file is chosen: once, however often
+    // and however quickly it is pressed.
+    let (empty, twice) = tokio::join!(documents.launch(None), documents.launch(None));
+    let empty = empty.unwrap();
+    assert_eq!(twice.unwrap(), empty);
+    assert_eq!(documents.launch(Some(" \t ")).await.unwrap(), empty);
+    assert_eq!(documents.live_ids().await, vec![empty.clone()]);
+    // A file from Library takes its place, and a press beside it changes nothing.
+    let (first, _) = tokio::join!(documents.launch(Some(uri.as_str())), documents.launch(None));
+    let first = first.unwrap();
+    assert_ne!(first, empty);
+    assert!(runtime
+        .get_capsule(&empty)
+        .await
+        .unwrap()
+        .ended_at
+        .is_some());
+    assert_eq!(documents.live_ids().await, vec![first.clone()]);
     let second = documents
         .launch(Some(downloads_uri.as_str()))
         .await
@@ -23088,6 +23699,29 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     .await
     .unwrap();
     provider.stop(&kept).await.unwrap();
+    // The app is told that no file was chosen, by one empty message.
+    let fresh = documents.launch(None).await.unwrap();
+    assert_ne!(fresh, second);
+    let started = runtime.get_capsule(&fresh).await.unwrap().handle.unwrap();
+    assert!(provider.launch_document(&started.id).await.is_none());
+    provider
+        .deliver_grant_revoked(&started.id, "end")
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime.get_capsule(&fresh).await.unwrap();
+            if entry.ended_at.is_some() {
+                break entry;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = ended.cause.unwrap();
+    assert!(report.ends_with("denied: M|"), "{report}");
+    provider.stop(&started).await.unwrap();
     if let Some(task) = task {
         task.abort();
         task.await.unwrap_err();
@@ -23394,15 +24028,13 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     let owner_marketplace = token(&owner, MARKETPLACE_CAPSULE_ID);
     let guest_wallet = token(&guest, WALLET_CAPSULE_ID);
     let read = async |path, token: &str| home_test_get_json(&app, path, token, "null").await;
-    let (_, none) = read(WALLET, &owner_wallet).await;
-    assert_eq!(none, json!({"needs":[],"can_allow":true}));
-    store_wallet_price_http_policy(home, "owner", 1)?;
-    MARKET_DIRECTORY.store_policy(home, "owner", 1)?;
+    // A new Home: nobody answered anything, and Wallet names its price address.
     let prices = json!([{"host":PRICES,"purpose":"prices"}]);
     let (_, seen) = read(WALLET, &owner_wallet).await;
     assert_eq!(seen, json!({"needs":prices,"can_allow":true}));
     let (_, seen) = read(WALLET, &guest_wallet).await;
     assert_eq!(seen, json!({"needs":prices,"can_allow":false}));
+    MARKET_DIRECTORY.store_policy(home, "owner", 1)?;
     let (_, market) = read(MARKET, &owner_marketplace).await;
     assert_eq!(market["needs"][0]["purpose"], "items");
     assert_ne!(market["needs"][0]["host"], PRICES);
@@ -23500,7 +24132,6 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     let (status, _) = ai_provider_raw(&app, "POST", WALLET, &owner_wallet, Some(bare)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!home.join("carrier/www-policy.json").exists());
-
     // Access is off with an older list. Allowing one host brings none of it back.
     set_policy(home, false, Some(vec!["older.example".into()]))?;
     let (sent, again) = allow(WALLET, "wallet", &owner_wallet, PRICES).await;
@@ -23510,7 +24141,7 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     assert!(policy.enabled && allows_host(home, PRICES));
     assert_eq!(policy.allowed_hosts, Some(vec![PRICES.into()]));
     let (_, seen) = read(WALLET, &owner_wallet).await;
-    assert_eq!(seen, none);
+    assert_eq!(seen, json!({"needs":[],"can_allow":true}));
     // Somebody else allowed one of two addresses while the box was open. The
     // owner's yes to both leaves both allowed, and the answer names them.
     let items = market["needs"][0]["host"].as_str().unwrap();
@@ -23575,7 +24206,6 @@ async fn web_access_an_updated_home_says_so_once() -> anyhow::Result<()> {
     assert!(unread >= 1, "the notice counts in the badge");
     assert_eq!(cards(&guest_inbox).await.0, 0);
     // Wallet asks for its price address itself. Only the other refusal is here.
-    store_wallet_price_http_policy(home, "owner", 1)?;
     for url in [WALLET_PRICE_API_URL, "https://publisher.example/"] {
         assert!(crate::carrier_www::check_allowed(home, &url.parse()?).is_err());
     }
@@ -23744,6 +24374,57 @@ async fn carrier_www_owner_control() -> anyhow::Result<()> {
     std::fs::remove_file(&file)?;
     std::fs::create_dir(&file)?;
     assert_eq!(post(sign(all)).await, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn carrier_www_save_changes_only_the_list_the_page_showed() -> anyhow::Result<()> {
+    use crate::carrier_www::{allow_hosts_if, get_policy, set_policy};
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let token = &passkey_authority(home).system_token;
+    let save = async |shown: &Value, hosts: Value| {
+        let mut body = json!({"enabled":true,"allowed_hosts":hosts});
+        let proof = step_up_token_for_app_context(home, "system", token, "system.www.set", &body);
+        body["step_up_token"] = json!(proof);
+        body["shown"] = json!({"enabled":shown["enabled"],"allowed_hosts":shown["allowed_hosts"]});
+        let (status, answer) = ai_provider_raw(&app, "POST", PATH, token, Some(body)).await;
+        (status, serde_json::from_str(&answer).unwrap_or(Value::Null))
+    };
+    let stored = || get_policy(home).map(|now| (now.enabled, now.allowed_hosts));
+    let list = |hosts: &[&str]| Some(hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+
+    // The first save, on a Home that never saved a list.
+    let (_, first) = home_test_get_json(&app, PATH, token, "null").await;
+    let (status, shown) = save(&first, json!(["a.example"])).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Wallet allows an address while the System page is open.
+    allow_hosts_if(home, vec!["wallet.example".into()], || Ok(true))?;
+    let (status, _) = save(&shown, json!(["a.example", "b.example"])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored()?, (true, list(&["a.example", "wallet.example"])));
+
+    // Another page turns web access off, or allows every address.
+    let (_, shown) = home_test_get_json(&app, PATH, token, "null").await;
+    for (enabled, hosts) in [
+        (false, list(&["a.example", "wallet.example"])),
+        (true, None),
+    ] {
+        set_policy(home, enabled, hosts.clone())?;
+        let (status, _) = save(&shown, json!(["b.example"])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored()?, (enabled, hosts));
+    }
+
+    // The list as it is now can be changed.
+    let (_, shown) = home_test_get_json(&app, PATH, token, "null").await;
+    let (status, _) = save(&shown, json!(["b.example"])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored()?, (true, list(&["b.example"])));
     Ok(())
 }
 

@@ -15,9 +15,9 @@ export function validIsolationClaims(isolation) {
   const scope = {
     apps: "opaque-browser-frames-runtime-checks",
     home: "cross-app-capabilities",
-    providers: "native-processes-model-partly-confined",
+    providers: "native-processes-identity-wallet-model-confined",
     stolen_device_key: "kit-same-keys-rotate-profile-when-closed",
-    stored_keys: "beside-data-backups-include-all-keys",
+    stored_keys: "beside-data-backups-include-all-keys-until-passphrase",
     seed_operator: "can-read-data-wallet-keys-recovery-phrases",
     proof: "requires-integrated-s0-and-installed-acceptance",
     host_protection: "sign-in-controls-host-access-remains-while-locked",

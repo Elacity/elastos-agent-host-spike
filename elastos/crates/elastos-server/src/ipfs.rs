@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 
+use elastos_common::held_path::{HeldName, NameKind};
 use elastos_runtime::provider;
 
 /// Runtime selects the backend lifetime from its command, before provider Init.
@@ -91,8 +92,7 @@ impl IpfsBridge {
 
         let mut file_entries = Vec::new();
         for rel_path in &files {
-            let abs_path = dir.join(rel_path);
-            let bytes = std::fs::read(&abs_path)?;
+            let bytes = read_collected_file(dir, rel_path)?;
             let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             file_entries.push(serde_json::json!({
                 "path": rel_path.to_string_lossy().replace('\\', "/"),
@@ -449,6 +449,24 @@ pub async fn prepare_capsule_from_cid(
     Ok(capsule_dir)
 }
 
+/// The size of the capsule's root image, when the folder follows the rule of
+/// every published folder. The two files are also opened by name, because the
+/// walk passes over hidden and build folders.
+fn check_microvm_files(
+    path: &std::path::Path,
+    manifest: &elastos_common::CapsuleManifest,
+) -> anyhow::Result<u64> {
+    collect_files_for_ipfs(path, path, &mut Vec::new())?;
+    let microvm = manifest.microvm.as_ref();
+    if let Some(kernel) = microvm.and_then(|microvm| microvm.kernel.as_ref()) {
+        if path.join(kernel).exists() {
+            open_collected_file(path, std::path::Path::new(kernel))?;
+        }
+    }
+    let rootfs = open_collected_file(path, std::path::Path::new(&manifest.entrypoint))?;
+    Ok(rootfs.metadata()?.len())
+}
+
 /// Publish a MicroVM capsule to IPFS.
 ///
 /// MicroVM capsules require special handling because their rootfs files are
@@ -461,6 +479,7 @@ pub async fn publish_microvm_capsule(
 ) -> anyhow::Result<()> {
     println!("Publishing MicroVM capsule '{}' to IPFS...", manifest.name);
     println!("This requires ipfs-provider for upload of large files.");
+    let rootfs_size = check_microvm_files(path, manifest)?;
 
     // Check IPFS availability
     if !ipfs.health().await.unwrap_or(false) {
@@ -473,8 +492,6 @@ pub async fn publish_microvm_capsule(
 
     // Upload rootfs
     let rootfs_path = path.join(&manifest.entrypoint);
-    let rootfs_metadata = std::fs::metadata(&rootfs_path)?;
-    let rootfs_size = rootfs_metadata.len();
 
     println!("\nUploading rootfs ({} MB)...", rootfs_size / (1024 * 1024));
 
@@ -587,33 +604,109 @@ pub fn find_viewer_dir(name: &str) -> anyhow::Result<std::path::PathBuf> {
 
 // ── File collection helpers ─────────────────────────────────────────
 
+/// The refusal of a link in, or in place of, a folder that is published.
+pub(crate) const LINKED_PUBLISH_ENTRY: &str = "published folders do not allow symlinks";
+
 /// Recursively collect relative file paths under `base`, skipping hidden files
-/// and common build artifacts.
+/// and common build artifacts. A link is refused, never followed.
 pub fn collect_files_for_ipfs(
     base: &std::path::Path,
     dir: &std::path::Path,
     out: &mut Vec<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
+    let below = dir
+        .strip_prefix(base)
+        .map_err(|e| anyhow::anyhow!("path strip error: {}", e))?;
+    let entries = hold_published(base, below)?
+        .entries()
+        .map_err(|error| published_error(error, dir))?;
+    for entry in entries {
+        let name_str = entry.name.to_string_lossy();
 
         if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
             continue;
         }
 
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files_for_ipfs(base, &path, out)?;
-        } else {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|e| anyhow::anyhow!("path strip error: {}", e))?;
-            out.push(rel.to_path_buf());
+        let path = dir.join(&entry.name);
+        match entry.kind {
+            NameKind::Folder => collect_files_for_ipfs(base, &path, out)?,
+            NameKind::File => out.push(below.join(&entry.name)),
+            NameKind::Link => anyhow::bail!("{LINKED_PUBLISH_ENTRY}: {}", path.display()),
+            NameKind::Other => return Err(not_a_file(&path)),
         }
     }
     Ok(())
+}
+
+fn not_a_file(path: &std::path::Path) -> anyhow::Error {
+    anyhow::anyhow!("not a regular file or folder: {}", path.display())
+}
+
+/// Holds `rel` below the folder `base` without following a link, also when
+/// `base` itself is one. The way to `base` is trusted as the person wrote it.
+fn hold_published(base: &std::path::Path, rel: &std::path::Path) -> anyhow::Result<HeldName> {
+    let rel = rel.strip_prefix(".").unwrap_or(rel);
+    match (base.parent(), base.file_name()) {
+        (Some(parent), Some(name)) => {
+            let here = parent.as_os_str().is_empty();
+            let parent = if here {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            HeldName::hold(parent, &std::path::Path::new(name).join(rel))
+        }
+        _ => HeldName::hold(base, rel),
+    }
+    .map_err(|error| published_error(error, &base.join(rel)))
+}
+
+/// `held_path` itself refuses a link; what the system refuses has a number.
+fn published_error(error: std::io::Error, shown: &std::path::Path) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_none() {
+        anyhow::anyhow!("{LINKED_PUBLISH_ENTRY}: {}", shown.display())
+    } else {
+        anyhow::Error::new(error).context(format!("cannot read {}", shown.display()))
+    }
+}
+
+/// Opens one file that `collect_files_for_ipfs` listed as `rel` below `base`.
+/// A link on the way is refused, also one that came after the listing.
+pub fn open_collected_file(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+) -> anyhow::Result<std::fs::File> {
+    let shown = base.join(rel);
+    let file = hold_published(base, rel)?
+        .open()
+        .map_err(|error| published_error(error, &shown))?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_file(&shown));
+    }
+    Ok(file)
+}
+
+pub fn read_collected_file(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut open_collected_file(base, rel)?, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads one file that a person named. The way to it may go through links; the
+/// file itself may not be one.
+pub fn read_named_file(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("no file name: {}", path.display()))?;
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .canonicalize()?;
+    read_collected_file(&folder, std::path::Path::new(name))
 }
 
 #[cfg(test)]
@@ -653,5 +746,206 @@ mod tests {
 
         assert!(viewer_root_is_valid(&viewer));
         assert!(!viewer_root_is_valid(&tmp.path().join("capsules/missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_refuses_links_to_outside_files_and_folders() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other.txt"), b"outside").unwrap();
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        std::fs::write(outside.path().join("dir/inner.txt"), b"outside").unwrap();
+
+        for (target, link) in [("other.txt", "linked.txt"), ("dir", "sub/linked")] {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::create_dir(folder.path().join("sub")).unwrap();
+            std::fs::write(folder.path().join("ok.txt"), b"ok").unwrap();
+            std::os::unix::fs::symlink(outside.path().join(target), folder.path().join(link))
+                .unwrap();
+            let mut files = Vec::new();
+            let err = collect_files_for_ipfs(folder.path(), folder.path(), &mut files).unwrap_err();
+            assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| !file.ends_with("linked.txt") && !file.ends_with("inner.txt")),
+                "{files:?}"
+            );
+
+            // No link: the same folder lists its own file.
+            std::fs::remove_file(folder.path().join(link)).unwrap();
+            let mut files = Vec::new();
+            collect_files_for_ipfs(folder.path(), folder.path(), &mut files).unwrap();
+            assert_eq!(files, vec![std::path::PathBuf::from("ok.txt")]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_collected_file_refuses_a_link_put_in_place_after_listing() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other.txt"), b"outside").unwrap();
+        std::fs::write(outside.path().join("a.txt"), b"outside").unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let rel = std::path::Path::new("a.txt");
+        let file = folder.path().join(rel);
+        std::fs::write(&file, b"own").unwrap();
+        assert_eq!(read_collected_file(folder.path(), rel).unwrap(), b"own");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("other.txt"), &file).unwrap();
+        let err = read_collected_file(folder.path(), rel).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+
+        // A folder on the way became a link after the listing.
+        let rel = std::path::Path::new("sub/a.txt");
+        std::fs::create_dir(folder.path().join("sub")).unwrap();
+        std::fs::write(folder.path().join(rel), b"own").unwrap();
+        assert_eq!(read_collected_file(folder.path(), rel).unwrap(), b"own");
+        std::fs::remove_dir_all(folder.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder.path().join("sub")).unwrap();
+        let err = read_collected_file(folder.path(), rel).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+    }
+
+    /// A published root folder that is itself a link is refused, by the walk
+    /// and by the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_folder_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other.txt"), b"outside").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let root = holder.path().join("root");
+        std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+        let mut files = Vec::new();
+        let err = collect_files_for_ipfs(&root, &root, &mut files).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+        assert!(files.is_empty());
+        let err = read_collected_file(&root, std::path::Path::new("other.txt")).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+
+        // The same link spelled with a separator after its name.
+        let slashed = std::path::PathBuf::from(format!("{}/", root.display()));
+        assert!(slashed.to_string_lossy().ends_with('/'));
+        let err = collect_files_for_ipfs(&slashed, &slashed, &mut files).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+        assert!(files.is_empty());
+        let err = read_collected_file(&slashed, std::path::Path::new("other.txt")).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+
+        // No link: the same folder, named directly, lists and reads, also
+        // when spelled with a separator after its name.
+        let real_slashed = std::path::PathBuf::from(format!("{}/", outside.path().display()));
+        collect_files_for_ipfs(&real_slashed, &real_slashed, &mut files).unwrap();
+        assert_eq!(files, vec![std::path::PathBuf::from("other.txt")]);
+        assert_eq!(
+            read_collected_file(&real_slashed, &files[0]).unwrap(),
+            b"outside"
+        );
+        files.clear();
+        collect_files_for_ipfs(outside.path(), outside.path(), &mut files).unwrap();
+        assert_eq!(files, vec![std::path::PathBuf::from("other.txt")]);
+        assert_eq!(
+            read_collected_file(outside.path(), &files[0]).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_is_read_through_a_linked_folder_and_not_through_a_link_of_its_own() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("own.txt"), b"own").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), holder.path().join("way")).unwrap();
+        let through = holder.path().join("way/own.txt");
+        assert_eq!(read_named_file(&through).unwrap(), b"own");
+        let link = holder.path().join("own.txt");
+        std::os::unix::fs::symlink(outside.path().join("own.txt"), &link).unwrap();
+        let err = read_named_file(&link).unwrap_err();
+        assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_microvm_capsule_is_published_from_its_own_files_only() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other"), b"outside").unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_value(serde_json::json!({
+            "schema": elastos_common::SCHEMA_V1, "version": "0.1.0", "name": "box",
+            "role": "app", "type": "microvm", "entrypoint": "./rootfs.ext4",
+            "microvm": {"kernel": "kernel/vmlinux"},
+        }))
+        .unwrap();
+        std::fs::create_dir(folder.path().join("kernel")).unwrap();
+        for own in ["rootfs.ext4", "kernel/vmlinux"] {
+            std::fs::write(folder.path().join(own), b"own").unwrap();
+        }
+        assert_eq!(check_microvm_files(folder.path(), &manifest).unwrap(), 3);
+        for name in ["rootfs.ext4", "kernel/vmlinux"] {
+            let file = folder.path().join(name);
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("other"), &file).unwrap();
+            let err = check_microvm_files(folder.path(), &manifest).unwrap_err();
+            assert!(err.to_string().contains(LINKED_PUBLISH_ENTRY), "{err}");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, b"own").unwrap();
+        }
+    }
+
+    /// Any link in the folder counts, also beside the two files that are sent.
+    /// Those two count as well where the walk does not look.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_microvm_folder_with_a_link_is_refused_before_anything_is_sent() {
+        use tokio::io::AsyncReadExt;
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let (rootfs, kernel) = ("target/rootfs.ext4", ".boot/vmlinux");
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_value(serde_json::json!({
+            "schema": elastos_common::SCHEMA_V1, "version": "0.1.0", "name": "box",
+            "role": "app", "type": "microvm", "entrypoint": rootfs,
+            "microvm": {"kernel": kernel},
+        }))
+        .unwrap();
+        for own in ["target", ".boot", "docs"] {
+            std::fs::create_dir(folder.path().join(own)).unwrap();
+        }
+        for own in [rootfs, kernel] {
+            std::fs::write(folder.path().join(own), b"own").unwrap();
+        }
+        // This provider takes every question and answers none.
+        let publish = || async {
+            let (writer, mut asked) = tokio::io::duplex(4096);
+            let bridge = provider::ProviderBridge::from_io(tokio::io::empty(), writer);
+            let ipfs = IpfsBridge::new(Arc::new(bridge));
+            let mut manifest = manifest.clone();
+            let refused = publish_microvm_capsule(folder.path(), &mut manifest, &ipfs).await;
+            drop(ipfs);
+            let mut sent = String::new();
+            asked.read_to_string(&mut sent).await.unwrap();
+            (refused.unwrap_err().to_string(), sent)
+        };
+        for name in ["notes", "docs/notes", rootfs, kernel] {
+            let file = folder.path().join(name);
+            let own = std::fs::read(&file).ok();
+            if own.is_some() {
+                std::fs::remove_file(&file).unwrap();
+            }
+            std::os::unix::fs::symlink(outside.path(), &file).unwrap();
+            let (refused, sent) = publish().await;
+            assert!(refused.contains(LINKED_PUBLISH_ENTRY), "{name}: {refused}");
+            assert!(refused.contains(name), "{name}: {refused}");
+            assert_eq!(sent, "", "{name}");
+            std::fs::remove_file(&file).unwrap();
+            if let Some(own) = own {
+                std::fs::write(&file, own).unwrap();
+            }
+        }
+        // No link: the same folder gets as far as the provider.
+        let (refused, sent) = publish().await;
+        assert!(refused.contains("not healthy"), "{refused}");
+        assert!(sent.contains("health"), "{sent}");
     }
 }

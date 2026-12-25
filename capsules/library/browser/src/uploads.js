@@ -1,5 +1,5 @@
 import { createTransferProgress, announceTransferProgress } from "../transfer-progress.js?v=download-progress-20261112";
-import { escapeHtml } from "./model.js?v=download-progress-20261112";
+import { escapeHtml } from "./model.js?v=home-sixth-1";
 
 export function createLibraryUploads({ container, perf, state }) {
   let uploadRenderFrame = 0;

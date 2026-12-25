@@ -46,6 +46,7 @@ function unsignedSummary() {
 
 async function fixture(overrides = {}) {
   const timers = new Map();
+  const timerDelays = new Map();
   let next = 0;
   let launches = 0;
   let current = summaryFor("alice");
@@ -138,8 +139,8 @@ async function fixture(overrides = {}) {
   const v2Status = { id: "home-v2-frame-status", textContent: "" };
   const home = {
     location: { origin: homeOrigin, href: homeOrigin },
-    setTimeout(fn) { timers.set(++next, fn); return next; },
-    clearTimeout(id) { timers.delete(id); },
+    setTimeout(fn, delay) { timers.set(++next, fn); timerDelays.set(next, delay); return next; },
+    clearTimeout(id) { timers.delete(id); timerDelays.delete(id); },
     setInterval() { return 1; },
     clearInterval() {},
     addEventListener() {},
@@ -177,11 +178,14 @@ async function fixture(overrides = {}) {
     bindKeyboardInsetRelay() {},
     bindHomeUnlock() {},
     hideHomeUnlock() { hideUnlocks += 1; },
+    releaseHomeUnlock() {},
+    rememberPerson() {},
     showHomeUnlock: async () => {},
     handleHomeWalletConnectorEffect: () => false,
     handleWalletAppUse: () => false,
     retireWalletAppUse() {},
     isHomeAuthError: () => false,
+    homeSignInRanOut: () => false,
     refreshHomeSession: overrides.refreshHomeSession || (async () => {
       token = `token:${person}`;
       return {
@@ -296,6 +300,10 @@ async function fixture(overrides = {}) {
       person = next;
       current = summaryFor(next);
     },
+    setDesktop(desktop) {
+      current = { ...summaryFor(person), desktop_objects: desktop };
+    },
+    timerDelays: () => [...timerDelays.values()],
     personName() {
       return person;
     },
@@ -322,6 +330,30 @@ test("a tab whose signed-in person changed closes open windows and loads the new
   assert.equal(f.frames.has("alice-library"), false, "Alice's open window stays closed");
   assert.equal(f.launches(), 2, "the desktop loads again for the new person");
   assert.notEqual(f.frame.dataset.route, aliceRoute);
+});
+
+test("a Desktop that Home could not read yet keeps its files, and the page asks again", async () => {
+  const file = { uri: "localhost://Users/alice/Desktop/photo.jpg", name: "photo.jpg", kind: "file" };
+  const f = await fixture();
+  const shown = () => f.shellState.currentSummary.desktop_objects;
+  const asksAgain = () => f.timerDelays().includes(5_000);
+  f.setDesktop({ objects: [file], stale: false, error: null });
+  await f.api.refreshShellSummary();
+  assert.deepEqual([shown().objects, asksAgain()], [[file], false]);
+
+  f.setDesktop({ objects: [], stale: true, error: null });
+  await f.api.refreshShellSummary();
+  assert.deepEqual([shown().objects, shown().stale, asksAgain()], [[file], true, true]);
+
+  // Another person never sees them.
+  f.setPerson("bob");
+  f.setDesktop({ objects: [], stale: true, error: null });
+  await f.api.refreshShellSummary();
+  assert.deepEqual(shown().objects, []);
+
+  f.setDesktop({ objects: [], stale: false, error: null });
+  await f.api.refreshShellSummary();
+  assert.deepEqual([shown().objects, shown().stale], [[], false]);
 });
 
 test("a tab whose signed-in person is unchanged keeps its open windows", async () => {

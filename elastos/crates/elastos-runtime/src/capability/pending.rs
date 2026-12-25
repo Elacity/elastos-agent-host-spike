@@ -23,6 +23,10 @@ pub const MAX_PENDING_REQUESTS: usize = 1024;
 /// Prevents a single session from starving other sessions.
 pub const MAX_PENDING_PER_SESSION: usize = 32;
 
+/// The longest resource name and the longest reason that a request may carry.
+pub const MAX_CAPABILITY_RESOURCE_BYTES: usize = 4096;
+pub const MAX_CAPABILITY_REASON_BYTES: usize = 2048;
+
 /// Unique identifier for a pending request
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestId(pub String);
@@ -232,12 +236,7 @@ pub struct PendingRequestStore {
 impl PendingRequestStore {
     /// Create a new pending request store
     pub fn new(audit_log: Arc<AuditLog>) -> Self {
-        Self {
-            requests: RwLock::new(HashMap::new()),
-            session_requests: RwLock::new(HashMap::new()),
-            audit_log,
-            timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
-        }
+        Self::with_timeout(audit_log, DEFAULT_REQUEST_TIMEOUT_SECS)
     }
 
     /// Shared audit sink used by Runtime-owned bridge adapters.
@@ -281,7 +280,8 @@ impl PendingRequestStore {
             .await
     }
 
-    /// Open a request bound to `principal_did`. `None` is unbound.
+    /// Open a request bound to `principal_did`. `None` is unbound. One that is
+    /// refused for its size or for want of room is not kept.
     pub async fn create_request_with_context(
         &self,
         session_id: SessionId,
@@ -290,66 +290,7 @@ impl PendingRequestStore {
         action: Action,
         reason: String,
     ) -> PendingCapabilityRequest {
-        // Capacity guard: evict expired if at limit
-        {
-            let count = self.requests.read().await.len();
-            if count >= MAX_PENDING_REQUESTS {
-                self.cleanup_expired().await;
-                self.cleanup_old(0).await;
-            }
-        }
-        // Re-check after cleanup — reject if still at capacity
-        {
-            let count = self.requests.read().await.len();
-            if count >= MAX_PENDING_REQUESTS {
-                let mut request = PendingCapabilityRequest::new_with_context(
-                    session_id.clone(),
-                    principal_did.clone(),
-                    resource.clone(),
-                    action,
-                    reason.clone(),
-                    self.timeout_secs,
-                );
-                request.status = RequestStatus::Denied {
-                    reason: "Too many pending requests".to_string(),
-                    settled_by: Settler::Runtime,
-                };
-                return request;
-            }
-        }
-
-        // Per-session rate limit: prevent one session from starving others
-        {
-            let session_requests = self.session_requests.read().await;
-            if let Some(ids) = session_requests.get(&session_id.0) {
-                let requests = self.requests.read().await;
-                let pending_count = ids
-                    .iter()
-                    .filter(|id| {
-                        requests
-                            .get(*id)
-                            .is_some_and(|r| matches!(r.status, RequestStatus::Pending))
-                    })
-                    .count();
-                if pending_count >= MAX_PENDING_PER_SESSION {
-                    let mut request = PendingCapabilityRequest::new_with_context(
-                        session_id.clone(),
-                        principal_did.clone(),
-                        resource.clone(),
-                        action,
-                        reason.clone(),
-                        self.timeout_secs,
-                    );
-                    request.status = RequestStatus::Denied {
-                        reason: "Too many pending requests for this session".to_string(),
-                        settled_by: Settler::Runtime,
-                    };
-                    return request;
-                }
-            }
-        }
-
-        let request = PendingCapabilityRequest::new_with_context(
+        let mut request = PendingCapabilityRequest::new_with_context(
             session_id.clone(),
             principal_did,
             resource.clone(),
@@ -357,6 +298,13 @@ impl PendingRequestStore {
             reason,
             self.timeout_secs,
         );
+        if let Some(reason) = self.no_room_for(&request).await {
+            request.status = RequestStatus::Denied {
+                reason: reason.to_string(),
+                settled_by: Settler::Runtime,
+            };
+            return request;
+        }
 
         // Store request
         {
@@ -384,6 +332,33 @@ impl PendingRequestStore {
             });
 
         request
+    }
+
+    /// Why the store cannot keep `request`.
+    async fn no_room_for(&self, request: &PendingCapabilityRequest) -> Option<&'static str> {
+        if request.resource.as_str().len() > MAX_CAPABILITY_RESOURCE_BYTES
+            || request.reason.len() > MAX_CAPABILITY_REASON_BYTES
+        {
+            return Some("Capability request exceeds maximum field size");
+        }
+        // Evict expired if at the limit, and count again.
+        if self.requests.read().await.len() >= MAX_PENDING_REQUESTS {
+            self.cleanup_expired().await;
+            self.cleanup_old(0).await;
+            if self.requests.read().await.len() >= MAX_PENDING_REQUESTS {
+                return Some("Too many pending requests");
+            }
+        }
+        // Per-session rate limit: prevent one session from starving others
+        let session_requests = self.session_requests.read().await;
+        let requests = self.requests.read().await;
+        let pending = |id: &&String| {
+            let status = requests.get(*id).map(|request| &request.status);
+            matches!(status, Some(RequestStatus::Pending))
+        };
+        let ids = session_requests.get(&request.session_id.0)?;
+        (ids.iter().filter(pending).count() >= MAX_PENDING_PER_SESSION)
+            .then_some("Too many pending requests for this session")
     }
 
     /// Snapshot at most MAX_PENDING_REQUESTS rows before entering the picker
@@ -510,22 +485,27 @@ impl PendingRequestStore {
         if !matches!(request.status, RequestStatus::Pending) {
             return Err(format!("Request {} is not pending", request_id));
         }
+        self.settle_denied(request, reason, settled_by);
+        Ok(())
+    }
 
+    fn settle_denied(
+        &self,
+        request: &mut PendingCapabilityRequest,
+        reason: &str,
+        settled_by: Settler,
+    ) {
         request.status = RequestStatus::Denied {
             reason: reason.to_string(),
             settled_by,
         };
-
-        // Audit
         self.audit_log
             .emit(crate::primitives::audit::AuditEvent::CapabilityDenied {
                 timestamp: SecureTimestamp::now(),
-                request_id: request_id.to_string(),
+                request_id: request.id.to_string(),
                 session_id: request.session_id.to_string(),
                 reason: reason.to_string(),
             });
-
-        Ok(())
     }
 
     /// List all pending requests (for shell to display)
@@ -573,29 +553,15 @@ impl PendingRequestStore {
     ///
     /// Returns the number of requests cleaned up
     pub async fn cleanup_expired(&self) -> usize {
-        let mut expired_ids = Vec::new();
-
-        // Find expired requests
-        {
-            let requests = self.requests.read().await;
-            for (id, request) in requests.iter() {
-                if request.is_expired() && matches!(request.status, RequestStatus::Pending) {
-                    expired_ids.push(id.clone());
-                }
+        let mut requests = self.requests.write().await;
+        let mut expired = 0;
+        for request in requests.values_mut() {
+            if request.is_expired() && matches!(request.status, RequestStatus::Pending) {
+                request.status = RequestStatus::Expired;
+                expired += 1;
             }
         }
-
-        // Mark them as expired
-        {
-            let mut requests = self.requests.write().await;
-            for id in &expired_ids {
-                if let Some(request) = requests.get_mut(id) {
-                    request.status = RequestStatus::Expired;
-                }
-            }
-        }
-
-        expired_ids.len()
+        expired
     }
 
     /// Remove old completed/expired requests
@@ -657,19 +623,7 @@ impl PendingRequestStore {
         let mut requests = self.requests.write().await;
         if let Some(request) = requests.get_mut(request_id) {
             if request.is_granted() {
-                request.status = RequestStatus::Denied {
-                    reason: reason.to_string(),
-                    settled_by,
-                };
-
-                // Audit
-                self.audit_log
-                    .emit(crate::primitives::audit::AuditEvent::CapabilityDenied {
-                        timestamp: SecureTimestamp::now(),
-                        request_id: request_id.to_string(),
-                        session_id: request.session_id.to_string(),
-                        reason: reason.to_string(),
-                    });
+                self.settle_denied(request, reason, settled_by);
             }
         }
     }
@@ -679,23 +633,9 @@ impl PendingRequestStore {
     /// Called when epoch is advanced to revoke all capabilities
     pub async fn revoke_all_granted(&self) {
         let mut requests = self.requests.write().await;
-        let now = SecureTimestamp::now();
-
-        for (request_id, request) in requests.iter_mut() {
-            if request.is_granted() {
-                request.status = RequestStatus::Denied {
-                    reason: "Epoch advanced - all capabilities revoked".to_string(),
-                    settled_by: Settler::Shell,
-                };
-
-                self.audit_log
-                    .emit(crate::primitives::audit::AuditEvent::CapabilityDenied {
-                        timestamp: now,
-                        request_id: request_id.clone(),
-                        session_id: request.session_id.to_string(),
-                        reason: "Epoch advanced - all capabilities revoked".to_string(),
-                    });
-            }
+        let reason = "Epoch advanced - all capabilities revoked";
+        for request in requests.values_mut().filter(|r| r.is_granted()) {
+            self.settle_denied(request, reason, Settler::Shell);
         }
     }
 
@@ -1436,5 +1376,39 @@ mod tests {
         assert_eq!(bound.reason, "because");
         let stored = store.get_request(bound.id.as_str()).await.unwrap();
         assert_eq!(stored.principal_did, did);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_resource_and_reason_denied_without_allocation() {
+        let store = create_test_store();
+        let session = || SessionId::from_string("sess-bounds");
+        let name = |len: usize| {
+            let start = "elastos://doc/";
+            ResourceId::new(format!("{start}{}", "a".repeat(len - start.len())))
+        };
+        for (resource, reason, kept) in [
+            (
+                MAX_CAPABILITY_RESOURCE_BYTES,
+                MAX_CAPABILITY_REASON_BYTES,
+                true,
+            ),
+            (MAX_CAPABILITY_RESOURCE_BYTES + 1, 0, false),
+            (100, MAX_CAPABILITY_REASON_BYTES + 1, false),
+        ] {
+            let request = store
+                .create_request_with_reason(
+                    session(),
+                    name(resource),
+                    Action::Read,
+                    "r".repeat(reason),
+                )
+                .await;
+            assert_eq!(request.is_pending(), kept, "{resource} {reason}");
+            assert_eq!(store.get_request(&request.id.0).await.is_some(), kept);
+            if !kept {
+                assert_eq!(settler(&request), Some(Settler::Runtime));
+            }
+        }
+        assert_eq!(store.list_pending().await.len(), 1);
     }
 }

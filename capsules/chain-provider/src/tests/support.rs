@@ -413,7 +413,7 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
     }
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut buf = [0u8; 1024];
     let body_start = loop {
@@ -445,7 +445,12 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
     Some(request[body_start..body_start + content_length].to_vec())
 }
 
-fn write_http_reply(stream: &mut std::net::TcpStream, status: &str, extra: &str, body: &str) {
+pub(super) fn write_http_reply(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    extra: &str,
+    body: &str,
+) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),

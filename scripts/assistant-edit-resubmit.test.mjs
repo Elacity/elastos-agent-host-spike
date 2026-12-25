@@ -21,9 +21,10 @@ const until = async (predicate, label) => {
 
 /** Run N answers "Reply N"; `firstReply` holds run 1's events until it resolves.
     `eventsPage(after_sequence)`, when given, serves every run's events pages instead.
-    `offers`, when given, are Home's models; `offersReady` holds the list back. */
-async function openAssistant(t, { firstReply = null, eventsPage = null, offers = null, offersReady = null } = {}) {
-  let stored = { schema, revision: 0, document: { v: 1, liveOfferId: offerId, sessions: [] } };
+    `offers`, when given, are Home's models; `offersReady` holds the list back.
+    `chosen` is the model the person has chosen before, "" when they never did. */
+async function openAssistant(t, { firstReply = null, eventsPage = null, offers = null, offersReady = null, chosen = offerId } = {}) {
+  let stored = { schema, revision: 0, document: { v: 1, liveOfferId: chosen, sessions: [] } };
   const creates = [], errors = [], cancels = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
@@ -216,8 +217,8 @@ test("Edit on a queued follow-up sent in this view resubmits that message", asyn
   t.after(() => release());
   await app.send("First question");
   await until(() => app.creates.length === 1, "first run created");
-  // While a reply streams the composer's Enter is Stop, so the composer cannot
-  // queue; queue through the capsule's own module instance instead.
+  // Queue through the capsule's own module instance; Enter in the composer is
+  // covered in assistant-asks-and-keeps.test.mjs.
   const capsule = app.page.frames().find(frame => frame.url().includes("/apps/assistant/"));
   await capsule.evaluate(async () => (await import("/apps/assistant/agent-stream.js"))
     .enqueueFollowUp("Second question", { displayText: "Second question" }));
@@ -602,6 +603,39 @@ test("Until Home knows the chosen model, a new chat does not say that it is priv
   assert.equal(await emptyLine(app).textContent(), "");
   release();
   await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  assert.deepEqual(app.errors, []);
+});
+
+test("Without a choice Assistant takes a model on this Home, never one that sends messages away", async t => {
+  const [here, ...away] = KINDS.map(kind => kind.offer);
+  const offers = [...away, here];
+  const app = await openAssistant(t, { offers, chosen: "" });
+  const picker = app.frame.locator("#agent-model-picker");
+  const send = app.frame.locator("#agent-composer-send");
+  await emptyLine(app).getByText("Private on this Home", { exact: true }).waitFor({ timeout: 5000 });
+  await app.send("Question 1", "Reply 1");
+  assert.equal(app.creates[0].offer_id, here.id, "the model on this Home answers, also when others stand before it");
+
+  // The model on this Home goes away in the middle of the chat.
+  offers.pop();
+  await picker.click();
+  await app.frame.locator('#agent-model-menu [data-model-action="refresh-models"]').click();
+  await app.frame.locator('#agent-model-picker[aria-label="Choose a model"]').waitFor({ timeout: 5000 });
+  assert.equal((await picker.locator(".agent-model-name").textContent()).trim(), "Choose a model");
+  await picker.click();
+  await app.composer.fill("Question 2");
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await send.getAttribute("title"), "Choose a model");
+  await app.composer.press("Enter");
+  const edit = await app.startEdit(0);
+  await edit.locator("textarea").fill("Question 1 again");
+  await edit.getByRole("button", { name: "Save & submit" }).click();
+  await app.frame.locator("[data-agent-stream-status]").getByText("Choose a model to send this.", { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(app.creates.length, 1, "nothing goes to a model that the person did not choose");
+
+  await chooseModel(app, "Online model");
+  await app.send("Question 2", "Reply 2");
+  assert.equal(app.creates[1].offer_id, away[0].id, "the person's own choice answers");
   assert.deepEqual(app.errors, []);
 });
 

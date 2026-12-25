@@ -4,6 +4,7 @@
 // scripts/v3-acceptance/path-17-people.py starts the installed Homes and calls this.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { pressPhoneIcon } from "./lib/e2e-journey-common.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, what, other] = process.argv.slice(2);
@@ -27,7 +28,7 @@ const screen = page.locator('#home-v2-frame[data-app="people"]');
 const button = (label) => screen.getByRole("button", { name: label, exact: typeof label === "string" });
 
 async function desktop() {
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor(wait);
@@ -36,15 +37,18 @@ async function desktop() {
 }
 
 async function openPeople(shell) {
-  // On a phone the icon is on the first screen. On a desktop it is among the apps behind the grid button.
-  if (page.viewportSize().width < 600) {
-    await shell.locator('.phone-home-app[data-target="people"]').click();
+  // The icon is in the Dock, else on a phone's first screen or among the desktop's apps behind the grid button.
+  const dock = shell.locator('#taskbar-targets .taskbar-item[data-target="people"]').first();
+  if (await dock.isVisible()) {
+    await dock.click();
+  } else if (page.viewportSize().width < 600) {
+    await pressPhoneIcon(shell, "people", { timeout: 30000 });
   } else {
     await shell.locator("#launcher-toggle").click();
     await shell.locator('#launcher-grid [data-target="people"]').click();
   }
   // The app runs on, so it can still show where the person was last.
-  const [contacts, back] = [screen.getByText(/^Contacts \(/), button("Back to your contacts")];
+  const [contacts, back] = [screen.getByText(/^Contacts \(/), button(/^(Back to your|Your) contacts$/)];
   await contacts.or(back).first().waitFor(wait);
   if (await back.isVisible()) await back.click();
   await contacts.waitFor(wait);
@@ -89,7 +93,7 @@ try {
     step = "accept the request in Inbox";
     const request = inbox.locator("#entry-rows > *", { hasText: other }).first();
     await request.waitFor(wait);
-    const accept = inbox.getByRole("button", { name: "Accept", exact: true });
+    const accept = inbox.getByRole("button", { name: /^Add( |$)/ });
     if (!await accept.first().isVisible()) await request.click();
     await accept.first().click();
     step = "see the new contact in People";

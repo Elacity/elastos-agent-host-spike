@@ -7,7 +7,7 @@
 //! independently.
 
 use crate::provider_claims::register_builtin;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +45,9 @@ pub(crate) const DIRECT_MESSAGE_PROVIDER_OP: &str = "deliver";
 /// their receive rule differs from a message's: an already-removed pair must
 /// still settle the sender's retry instead of refusing an unknown sender.
 pub(crate) const DIRECT_REVOCATION_PROVIDER_OP: &str = "revoke";
+/// A contact's acceptance of a request by DID, for the person who asked: the
+/// signed answer and Profile that the Community node carries too.
+const DIRECT_ACCEPTANCE_PROVIDER_OP: &str = "accept";
 
 /// The explicit declared read policy for a conversation whose relationship
 /// ended. Refusing a read is a capability, not a side effect: history the
@@ -63,11 +66,12 @@ pub(crate) const DIRECT_MESSAGE_PAYLOAD_TYPE: &str = "elastos.chat.direct-messag
 const DIRECT_MESSAGE_STATE_SCHEMA: &str = "elastos.chat.direct-message-store/v1";
 const DIRECT_MESSAGE_STATE_OBJECT: &str = ".AppData/ElastOS/Chat/direct-messages.json";
 const MAX_DIRECT_MESSAGE_STATE_BYTES: usize = 24 * 1024 * 1024;
-const MAX_DIRECT_MESSAGES: usize = 4_096;
+pub(crate) const MAX_DIRECT_MESSAGES: usize = 4_096;
 /// The part of the store (one in four) that one contact's messages may take
 /// while Home may not delete them yet. Past it Home refuses that contact's next
 /// message, their Home keeps trying, and there is room for everybody else.
 const LIVE_INCOMING_STORE_PARTS: usize = 4;
+/// What Chat gets of a conversation until the person asks for earlier messages.
 const MAX_DIRECT_MESSAGE_READ_RECORDS: usize = 200;
 const MAX_DIRECT_MESSAGE_TEXT_BYTES: usize = 8 * 1024;
 const DIRECT_MESSAGE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -80,6 +84,35 @@ const MAX_DIRECT_CONTEXTS: usize = 32;
 const MAX_DIRECT_WIRE_BASE64_BYTES: usize = 128 * 1024;
 
 static DIRECT_MESSAGE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// What Home already checked in each message store. An entry is known by the
+/// hash of its exact signed bytes, so a changed entry is a new one and is
+/// checked again. It holds only what the store itself holds.
+static CHECKED_ENTRIES: OnceLock<Mutex<BTreeMap<CheckedStore, Arc<CheckedEntries>>>> =
+    OnceLock::new();
+
+/// A store's place on disk and the network its entries were checked for.
+type CheckedStore = (PathBuf, String);
+
+#[derive(Default)]
+struct CheckedEntries {
+    /// Checked messages by envelope hash.
+    messages: HashMap<String, Arc<CheckedMessage>>,
+    /// The checked receipt of a message: message hash to receipt hash.
+    receipts: HashMap<String, String>,
+}
+
+/// What Home needs of a checked message to compare it with the others.
+struct CheckedMessage {
+    message_id: String,
+    nonce: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Signatures of stored entries checked on this thread.
+    static STORED_SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone)]
 pub(crate) struct DirectMessageStore {
@@ -152,6 +185,14 @@ struct DirectDeliveryRequest {
 struct DirectDeliveryResponse {
     status: String,
     receipt: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectAcceptanceRequest {
+    op: String,
+    receipt: String,
+    recipient_profile: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +272,26 @@ pub(crate) struct DirectConversationSummary {
     pub(crate) removed: bool,
     /// A message arrived that this person has not opened yet.
     pub(crate) unread: bool,
+    /// The newest message, for a list that shows it. Only when asked for:
+    /// released Chat pages refuse a field that they do not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last: Option<DirectLastMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct DirectLastMessage {
+    /// Its beginning, on one line.
+    pub(crate) text: String,
+    pub(crate) created_at: u64,
+    pub(crate) outgoing: bool,
+}
+
+/// As much of a message as a row of a list has room for.
+const LAST_MESSAGE_CHARS: usize = 120;
+
+fn first_line_of(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.chars().take(LAST_MESSAGE_CHARS).collect()
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -347,6 +408,18 @@ impl DirectMessageStore {
                 })
             })
             .collect()
+    }
+
+    /// When the newest message of each conversation was recorded here.
+    fn newest_by_conversation(&self) -> anyhow::Result<BTreeMap<String, u64>> {
+        let mut newest = BTreeMap::<String, u64>::new();
+        for entry in self.load()?.map(|state| state.messages).unwrap_or_default() {
+            let envelope: SignedCollaborationMessage =
+                serde_json::from_slice(&decode(&entry.envelope, "direct message")?)?;
+            let recorded = newest.entry(envelope.payload.conversation_id).or_default();
+            *recorded = entry.recorded_at.max(*recorded);
+        }
+        Ok(newest)
     }
 
     pub(crate) fn has_receipt(&self, message_hash: &str) -> anyhow::Result<bool> {
@@ -732,46 +805,97 @@ impl DirectMessageStore {
         {
             anyhow::bail!("direct message store binding or schema mismatch");
         }
+        let store = (self.object_path()?, state.network_id.clone());
+        let known = Self::checked_entries()?
+            .get(&store)
+            .cloned()
+            .unwrap_or_default();
+        let mut checked = CheckedEntries::default();
         let mut message_ids = std::collections::HashSet::new();
         let mut nonces = std::collections::HashSet::new();
-        let mut messages = std::collections::HashMap::new();
-        let mut receipt_messages = std::collections::HashSet::new();
+        let mut messages = HashMap::new();
         for entry in &state.messages {
             let bytes = decode(&entry.envelope, "direct message")?;
-            let message = crate::collaboration_protocol::verify_stored_collaboration_message(
-                &bytes,
-                &self.network,
-                "chat",
-            )?;
-            if message.envelope().payload.payload_type != DIRECT_MESSAGE_PAYLOAD_TYPE {
-                anyhow::bail!("stored direct message has an invalid payload type");
-            }
-            let payload: DirectMessagePayload =
-                serde_json::from_value(message.envelope().payload.payload.clone())
-                    .context("invalid stored direct message payload")?;
-            if payload.text.is_empty() || payload.text.len() > MAX_DIRECT_MESSAGE_TEXT_BYTES {
-                anyhow::bail!("stored direct message text has an invalid byte length");
-            }
-            if !message_ids.insert(message.envelope().payload.message_id.clone())
-                || !nonces.insert(message.envelope().payload.nonce.clone())
+            let hash = collaboration_message_envelope_sha256(&bytes);
+            let message = match known.messages.get(&hash) {
+                Some(message) => message.clone(),
+                None => Arc::new(self.check_stored_message(&bytes)?),
+            };
+            if !message_ids.insert(message.message_id.clone())
+                || !nonces.insert(message.nonce.clone())
             {
                 anyhow::bail!("stored direct message conflicts with an existing message identity");
             }
-            messages.insert(message.envelope_sha256().to_string(), message);
+            checked.messages.insert(hash.clone(), message);
+            messages.insert(hash, bytes);
         }
         for receipt in &state.receipts {
-            if !receipt_messages.insert(receipt.message_envelope_sha256.as_str()) {
+            let message_hash = &receipt.message_envelope_sha256;
+            let message = messages
+                .get(message_hash)
+                .ok_or_else(|| anyhow::anyhow!("stored direct receipt has no message"))?;
+            let bytes = decode(&receipt.envelope, "direct receipt")?;
+            let hash = collaboration_message_envelope_sha256(&bytes);
+            if known.receipts.get(message_hash) != Some(&hash) {
+                self.check_stored_receipt(&bytes, message)?;
+            }
+            if checked
+                .receipts
+                .insert(message_hash.clone(), hash)
+                .is_some()
+            {
                 anyhow::bail!("stored direct receipt conflicts with an existing receipt");
             }
-            let message = messages
-                .get(&receipt.message_envelope_sha256)
-                .ok_or_else(|| anyhow::anyhow!("stored direct receipt has no message"))?;
-            crate::collaboration_protocol::verify_stored_collaboration_acceptance_receipt(
-                &decode(&receipt.envelope, "direct receipt")?,
-                message,
-            )?;
         }
+        Self::checked_entries()?.insert(store, Arc::new(checked));
         Ok(())
+    }
+
+    fn checked_entries(
+    ) -> anyhow::Result<std::sync::MutexGuard<'static, BTreeMap<CheckedStore, Arc<CheckedEntries>>>>
+    {
+        CHECKED_ENTRIES
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| anyhow::anyhow!("direct message check record is poisoned"))
+    }
+
+    /// Everything about one stored message that its own bytes decide.
+    fn check_stored_message(&self, bytes: &[u8]) -> anyhow::Result<CheckedMessage> {
+        let message = self.verify_stored_message(bytes)?;
+        let envelope = &message.envelope().payload;
+        if envelope.payload_type != DIRECT_MESSAGE_PAYLOAD_TYPE {
+            anyhow::bail!("stored direct message has an invalid payload type");
+        }
+        let payload: DirectMessagePayload = serde_json::from_value(envelope.payload.clone())
+            .context("invalid stored direct message payload")?;
+        if payload.text.is_empty() || payload.text.len() > MAX_DIRECT_MESSAGE_TEXT_BYTES {
+            anyhow::bail!("stored direct message text has an invalid byte length");
+        }
+        Ok(CheckedMessage {
+            message_id: envelope.message_id.clone(),
+            nonce: envelope.nonce.clone(),
+        })
+    }
+
+    fn check_stored_receipt(&self, bytes: &[u8], message: &[u8]) -> anyhow::Result<()> {
+        let message = self.verify_stored_message(message)?;
+        #[cfg(test)]
+        STORED_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        crate::collaboration_protocol::verify_stored_collaboration_acceptance_receipt(
+            bytes, &message,
+        )?;
+        Ok(())
+    }
+
+    fn verify_stored_message(&self, bytes: &[u8]) -> anyhow::Result<VerifiedCollaborationMessage> {
+        #[cfg(test)]
+        STORED_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        crate::collaboration_protocol::verify_stored_collaboration_message(
+            bytes,
+            &self.network,
+            "chat",
+        )
     }
 
     fn mutate<T>(
@@ -981,6 +1105,15 @@ impl CollaborationDirectMessageService {
             contact_store.as_ref(),
             &profile,
         )?;
+        if !contexts.contains_key(&key) && contexts.len() >= MAX_DIRECT_CONTEXTS {
+            contexts.retain(|_, context| {
+                !matches!(
+                    &context.authority,
+                    DirectContextAuthority::RuntimeOwned { proof_binding_id }
+                        if account_is_removed(&context.contact_store, proof_binding_id)
+                )
+            });
+        }
         if !contexts.contains_key(&key) && contexts.len() >= MAX_DIRECT_CONTEXTS {
             anyhow::bail!("direct message context limit reached");
         }
@@ -1246,6 +1379,7 @@ impl CollaborationDirectMessageService {
                 display_name: contact.remote_display_name().to_string(),
                 removed: false,
                 unread: false,
+                last: None,
             })
             .collect::<Vec<_>>();
         match DECLARED_DIRECT_HISTORY_POLICY {
@@ -1256,6 +1390,7 @@ impl CollaborationDirectMessageService {
                         display_name: removed.display_name().to_string(),
                         removed: true,
                         unread: false,
+                        last: None,
                     }
                 }));
             }
@@ -1264,11 +1399,103 @@ impl CollaborationDirectMessageService {
         Ok(conversations)
     }
 
+    /// The order a person sees: the newest message first, ended conversations
+    /// last. Messages that cannot be read take nothing off the list.
+    pub(crate) fn sort_newest_first(
+        &self,
+        conversations: &mut [DirectConversationSummary],
+        contact_store: &crate::collaboration_contact_store::CollaborationContactStore,
+        profile: &VerifiedCollaborationProfileDocument,
+    ) {
+        let newest = DirectMessageStore::new(
+            contact_store.data_root(),
+            contact_store.principal_id(),
+            contact_store.localhost_root(),
+            self.inner.network.clone(),
+            profile.clone(),
+            contact_store.local_device_did(),
+        )
+        .and_then(|store| store.newest_by_conversation())
+        .unwrap_or_else(|error| {
+            tracing::warn!("Chat lists its conversations by name only: {error:#}");
+            BTreeMap::new()
+        });
+        conversations.sort_by_cached_key(|conversation| {
+            let recorded = newest.get(&conversation.conversation_id);
+            (
+                conversation.removed,
+                std::cmp::Reverse(recorded.copied()),
+                conversation.display_name.to_lowercase(),
+            )
+        });
+    }
+
+    /// Puts the newest message into each of `conversations`. They come from
+    /// [`Self::conversation_summaries`], so this person may read all of them.
+    pub(crate) fn add_last_messages(
+        &self,
+        contact_store: &crate::collaboration_contact_store::CollaborationContactStore,
+        profile: &VerifiedCollaborationProfileDocument,
+        conversations: &mut [DirectConversationSummary],
+    ) -> Result<(), DirectApiError> {
+        let store = DirectMessageStore::new(
+            contact_store.data_root(),
+            contact_store.principal_id(),
+            contact_store.localhost_root(),
+            self.inner.network.clone(),
+            profile.clone(),
+            contact_store.local_device_did(),
+        )
+        .map_err(|_| DirectApiError::Internal)?;
+        for record in store.records().map_err(|_| DirectApiError::Internal)? {
+            let envelope: SignedCollaborationMessage =
+                serde_json::from_slice(&record.envelope_bytes)
+                    .map_err(|_| DirectApiError::Internal)?;
+            let message = envelope.payload;
+            let Some(conversation) = conversations
+                .iter_mut()
+                .find(|row| row.conversation_id == message.conversation_id)
+            else {
+                continue;
+            };
+            // Of two messages of one second the later record is the newer one.
+            if conversation
+                .last
+                .as_ref()
+                .is_some_and(|last| last.created_at > message.created_at)
+            {
+                continue;
+            }
+            let payload: DirectMessagePayload =
+                serde_json::from_value(message.payload).map_err(|_| DirectApiError::Internal)?;
+            conversation.last = Some(DirectLastMessage {
+                text: first_line_of(&payload.text),
+                created_at: message.created_at,
+                outgoing: !record.incoming,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn message_summaries(
         &self,
         contact_store: &crate::collaboration_contact_store::CollaborationContactStore,
         profile: &VerifiedCollaborationProfileDocument,
         conversation_id: &str,
+        now: u64,
+    ) -> Result<Vec<DirectMessageSummary>, DirectApiError> {
+        self.newest_message_summaries(contact_store, profile, conversation_id, 0, now)
+    }
+
+    /// The newest messages of one conversation, oldest first: what Chat gets by
+    /// itself, or `count` when the person asked for earlier ones too.
+    pub(crate) fn newest_message_summaries(
+        &self,
+        contact_store: &crate::collaboration_contact_store::CollaborationContactStore,
+        profile: &VerifiedCollaborationProfileDocument,
+        conversation_id: &str,
+        count: usize,
         now: u64,
     ) -> Result<Vec<DirectMessageSummary>, DirectApiError> {
         let contacts = contact_store
@@ -1351,9 +1578,8 @@ impl CollaborationDirectMessageService {
         // The records are in the order in which messages came and went. A stable
         // sort keeps it within a second, so an answer stays below its question.
         messages.sort_by_key(|message| message.created_at);
-        if messages.len() > MAX_DIRECT_MESSAGE_READ_RECORDS {
-            messages.drain(..messages.len() - MAX_DIRECT_MESSAGE_READ_RECORDS);
-        }
+        let count = count.max(MAX_DIRECT_MESSAGE_READ_RECORDS);
+        messages.drain(..messages.len().saturating_sub(count));
         Ok(messages)
     }
 
@@ -1607,18 +1833,30 @@ impl CollaborationDirectMessageService {
             anyhow::bail!("direct message provider receipt has an invalid byte length");
         }
         let receipt_bytes = decode(&response.receipt, "direct message receipt")?;
-        let receipt = verify_collaboration_acceptance_receipt(&receipt_bytes, &verified, now)?;
+        let receipt =
+            crate::collaboration_protocol::verify_stored_collaboration_acceptance_receipt(
+                &receipt_bytes,
+                &verified,
+            )?;
         if receipt.accepting_endpoint_did() != recipient_endpoint_did {
             anyhow::bail!("direct message receipt came from another endpoint");
         }
-        context
-            .message_store
-            .persist_receipt(&message_hash, &receipt_bytes, now)?;
         self.inner
             .delivery_issues
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&message_hash);
+        // A receipt dated in this Home's future says the other clock is ahead,
+        // not that the message failed. It does not count yet: the message stays
+        // unconfirmed, and a retry gets the same receipt again.
+        if verify_collaboration_acceptance_receipt(&receipt_bytes, &verified, answer_clock(now))
+            .is_err()
+        {
+            return Ok(DirectDeliveryStatus::Pending);
+        }
+        context
+            .message_store
+            .persist_receipt(&message_hash, &receipt_bytes, now)?;
         Ok(DirectDeliveryStatus::ReceiptSettled)
     }
 
@@ -1652,7 +1890,7 @@ impl CollaborationDirectMessageService {
                 transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
                     peer_did: recipient_endpoint_did.to_string(),
                     timeout_ms: Some(DIRECT_PROVIDER_TIMEOUT_MS),
-                    reply_wait_ms: None,
+                    reply_wait_ms: Some(DIRECT_PROVIDER_TIMEOUT_MS),
                 }),
             })
             .await
@@ -1670,10 +1908,82 @@ impl CollaborationDirectMessageService {
             anyhow::bail!("contact revocation receipt has an invalid byte length");
         }
         let receipt = decode(&response.receipt, "contact revocation receipt")?;
-        let receipt = verify_collaboration_acceptance_receipt(&receipt, verified.message(), now)?;
+        let receipt = verify_collaboration_acceptance_receipt(
+            &receipt,
+            verified.message(),
+            answer_clock(now),
+        )?;
         if receipt.accepting_endpoint_did() != recipient_endpoint_did {
             anyhow::bail!("contact revocation receipt came from another endpoint");
         }
+        Ok(())
+    }
+
+    /// Hands one acceptance to the computer of the person who asked. This is
+    /// one attempt; the caller tries again until that Home confirms.
+    pub(crate) async fn deliver_contact_acceptance(
+        &self,
+        acceptance: &crate::collaboration_contact_store::ProfileContactAcceptance,
+    ) -> anyhow::Result<()> {
+        let response = self
+            .inner
+            .registry
+            .invoke_provider(ProviderInvocation {
+                source: DIRECT_MESSAGE_PROVIDER_SCHEME.to_string(),
+                target: DIRECT_MESSAGE_PROVIDER_SCHEME.to_string(),
+                op: DIRECT_ACCEPTANCE_PROVIDER_OP.to_string(),
+                request: serde_json::to_value(DirectAcceptanceRequest {
+                    op: DIRECT_ACCEPTANCE_PROVIDER_OP.to_string(),
+                    receipt: encode(&acceptance.receipt),
+                    recipient_profile: encode(&acceptance.recipient_profile),
+                })?,
+                transfer: ProviderTransfer::Json,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                    peer_did: acceptance.recipient_endpoint_did.clone(),
+                    timeout_ms: Some(DIRECT_PROVIDER_TIMEOUT_MS),
+                    reply_wait_ms: Some(DIRECT_PROVIDER_TIMEOUT_MS),
+                }),
+            })
+            .await
+            .context("contact acceptance delivery failed")?;
+        anyhow::ensure!(
+            response.get("status").and_then(serde_json::Value::as_str) == Some("ok"),
+            "contact acceptance was not confirmed"
+        );
+        Ok(())
+    }
+
+    /// The asking side of an acceptance. The contact store takes it only for a
+    /// request this person sent, and only signed by a computer that the asked
+    /// Profile names, so it does not matter who carried it. One already held
+    /// is confirmed again.
+    fn receive_contact_acceptance(
+        &self,
+        request: serde_json::Value,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let request: DirectAcceptanceRequest = serde_json::from_value(request)?;
+        anyhow::ensure!(
+            request.receipt.len().max(request.recipient_profile.len())
+                <= MAX_DIRECT_WIRE_BASE64_BYTES,
+            "contact acceptance is too large"
+        );
+        let receipt = decode(&request.receipt, "contact acceptance")?;
+        let recipient_profile = decode(&request.recipient_profile, "contact acceptance Profile")?;
+        let answer = serde_json::from_slice::<
+            crate::collaboration_discovery::SignedCollaborationContactDecisionReceipt,
+        >(&receipt)?
+        .payload;
+        anyhow::ensure!(
+            answer.decision
+                == crate::collaboration_discovery::CollaborationContactDecision::Accepted,
+            "contact acceptance is another answer"
+        );
+        self.context(&answer.requester_profile_did, now)?
+            .contact_store
+            .record_profile_contact_decision(&receipt, &recipient_profile, now)?;
         Ok(())
     }
 
@@ -1843,6 +2153,17 @@ impl Provider for CollaborationDirectMessageProvider {
         if object.get("op").and_then(serde_json::Value::as_str) == Some(app_inbox::APP_READ_OP) {
             return Ok(service.receive_app_read(request, &source_endpoint_did));
         }
+        if object.get("op").and_then(serde_json::Value::as_str)
+            == Some(DIRECT_ACCEPTANCE_PROVIDER_OP)
+        {
+            return service
+                .receive_contact_acceptance(request, now_ts())
+                .map(|()| serde_json::json!({ "status": "ok" }))
+                .map_err(|err| {
+                    tracing::debug!(error = %format!("{err:#}"), "contact acceptance rejected");
+                    ProviderError::Provider("contact acceptance rejected".to_string())
+                });
+        }
         let request: DirectDeliveryRequest = serde_json::from_value(request).map_err(|_| {
             ProviderError::Provider("invalid direct message provider request".to_string())
         })?;
@@ -1889,16 +2210,32 @@ impl Provider for CollaborationDirectMessageProvider {
     }
 }
 
+/// True when Home's sign-in records can be read and no longer hold the person
+/// this place was registered for. Records that cannot be read free no place.
+pub(crate) fn account_is_removed(
+    store: &crate::collaboration_contact_store::CollaborationContactStore,
+    proof_binding_id: &str,
+) -> bool {
+    let (data_root, principal_id) = (store.data_root(), store.principal_id());
+    crate::auth::ensure_person_still_receives(data_root, principal_id, proof_binding_id).is_err()
+        && crate::auth::active_passkey_principals(data_root).is_ok_and(|people| {
+            people
+                .iter()
+                .all(|person| person.principal_id != principal_id)
+        })
+}
+
 fn validate_direct_runtime_invocation(value: Option<&serde_json::Value>) -> anyhow::Result<String> {
     let runtime = value
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("direct message provider invocation is missing"))?;
-    // Four ops share this plane; the capability must match the invoked op
+    // Five ops share this plane; the capability must match the invoked op
     // exactly — a deliver grant is not a revoke grant.
     let op = match runtime.get("op").and_then(serde_json::Value::as_str) {
         Some(
             op @ (DIRECT_MESSAGE_PROVIDER_OP
             | DIRECT_REVOCATION_PROVIDER_OP
+            | DIRECT_ACCEPTANCE_PROVIDER_OP
             | app_inbox::APP_DELIVER_OP
             | app_inbox::APP_READ_OP),
         ) => op,
@@ -1919,6 +2256,13 @@ fn validate_direct_runtime_invocation(value: Option<&serde_json::Value>) -> anyh
         }
     }
     crate::collaboration_protocol::authenticated_carrier_source_endpoint(runtime.get("carrier"))
+}
+
+/// The time an answer arrives. One delivery pass takes one time at its start
+/// and may then wait for several Homes, so an answer is judged by the clock
+/// when it is here.
+pub(crate) fn answer_clock(pass_started: u64) -> u64 {
+    pass_started.max(now_ts())
 }
 
 /// Signs the acceptance receipt for a verified collaboration message. Shared so

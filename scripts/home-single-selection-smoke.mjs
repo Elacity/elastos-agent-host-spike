@@ -17,7 +17,7 @@ const queryFor = target => target === "inbox" ? { notification_id: "notification
 
 function host(target, pending = false) {
   const messages = [], listeners = new Set(), timers = new Map();
-  let serial = 0, launches = 0, release;
+  let serial = 0, launches = 0, release, clockOffset = 0, waited = 0;
   const gate = pending ? new Promise(resolve => { release = resolve; }) : Promise.resolve();
   const frame = { dataset: { route: `/apps/${target}/#home_token=token` },
     contentWindow: { postMessage(data) { messages.push(data); } },
@@ -28,7 +28,8 @@ function host(target, pending = false) {
     targetById: () => ({ window_policy: "single" }), topBrowserWindowEntryForTarget: () => state.windows.get(target),
     focusWindow() {}, activateWindowEntry: () => true, browserLaunchAuthority: () => ({ homeToken: "token" }),
     async createBrowserTargetWindow() { launches++; await gate; state.windows.set(target, entry); return entry; },
-    window: { crypto: { randomUUID: () => `request-${++serial}` },
+    Date: { now: () => Date.now() + clockOffset },
+    window: { crypto: { randomUUID: () => `request-${++serial}` }, performance: { now: () => performance.now() + waited },
       addEventListener: (_type, listener) => listeners.add(listener), removeEventListener: (_type, listener) => listeners.delete(listener),
       setTimeout: callback => { timers.set(serial, callback); return serial; }, clearTimeout: id => timers.delete(id) } });
   const functions = ["isSingleWindowTarget", "launchBrowserTargetWindow", "hasExactKeys",
@@ -45,7 +46,8 @@ function host(target, pending = false) {
     const command = messages.at(-1);
     event({ type: `elastos.${target}.window.result/v1`, requestId: command.requestId, documentNonce: "document-one", ok: true, ...overrides });
   }
-  return { c, entry, frame, state, messages, event, ready, result, timers, release, launches: () => launches };
+  return { c, entry, frame, state, messages, event, ready, result, timers, release, launches: () => launches,
+    clock(ms) { clockOffset += ms; }, wait(ms) { clockOffset += ms; waited += ms; } };
 }
 
 for (const target of ["inbox", "wallet"]) {
@@ -138,7 +140,7 @@ function receiver(target) {
     homeToken: "token", requestId: "request-1", documentNonce: "document-one", sequence: 1,
     expiresAt: Date.now() + 15000, query: queryFor(target) };
   return { c, messages, calls, renders, statuses, state, modal, refresh, release, fail, data,
-    expire() { clockOffset += 15001; }, unload() { listeners.get("pagehide")(); },
+    expire() { clockOffset += 15001; }, clock(ms) { clockOffset += ms; }, unload() { listeners.get("pagehide")(); },
     block() { if (target === "inbox") refresh.disabled = true; else modal.hidden = false; },
     event(data, overrides = {}) { return listeners.get("message")({ data, source: parent, origin: "null", ...overrides }); } };
 }
@@ -156,6 +158,19 @@ for (const target of ["inbox", "wallet"]) {
     assert.equal(r.modal.value, "intentional draft");
     const count = r.messages.length; await r.event(h.messages.at(-1));
     assert.equal(r.messages.length, count, "duplicate sequence is ignored");
+  });
+  test(`${target}: a clock that is put back while the window opens costs no selection`, async () => {
+    const h = host(target), r = receiver(target);
+    const p = h.c.launchBrowserTargetWindow(target, { query: queryFor(target) }); await tick();
+    h.wait(4000); r.clock(4000);
+    h.clock(-6480); r.clock(-6480);
+    await r.event(h.messages[0]); h.event(r.messages.at(-1));
+    const left = h.messages.at(-1).expiresAt - (Date.now() - 2480);
+    assert(left > 9000 && left <= 11000, `the app has ${left} ms left of 15000 after 4000`);
+    const delivery = r.event(h.messages.at(-1)); await tick();
+    r.release(); await delivery;
+    assert.deepEqual(r.renders, [Object.values(queryFor(target))[0]], "the person's item was not shown");
+    h.event(r.messages.at(-1)); await p;
   });
   for (const invalid of ["source", "origin", "token", "document", "query", "expired", "extra"]) {
     test(`${target}: denies ${invalid} selection without reading or changing state`, async () => {

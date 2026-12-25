@@ -205,7 +205,7 @@ async function resourceLifecycle(assistant, offer, context) {
     const { owner, contender, final: refused, rounds: busyRounds } = await refuseBusyModelRun({ runStatus,
       startOwner: round => round === 1 ? first : nextLongTurn(assistant, offer),
       startContender: () => startResourceTurn(second, offer, "Say hello.", 16),
-      visibleFailure: message => visibleFailure(second, message) });
+      contenderAssistant: second, visibleFailure: message => visibleFailure(second, message) });
     assert(!owner.run.terminal && ["prepared", "running"].includes(owner.run.status));
     await secondPage.screenshot({ path: join(evidence, "finite-model-busy.png"), fullPage: true });
     resourceTurns.push({ stage: "busy", run_id: contender.run.run_id, status: refused.status, code: refused.error.code, rounds: busyRounds });
@@ -332,7 +332,7 @@ async function repairJourney(assistant, offer) {
   subcheck = "restarted_page_load";
   assert((await page.goto(`${base}/home/`, { waitUntil: "domcontentloaded" })).ok());
   subcheck = "restarted_home_ready";
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" || document.querySelector("#home-unlock")?.hidden === false, null, { timeout: 60000 });
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" || document.querySelector("#home-unlock")?.hidden === false, null, { timeout: 60000 });
   if (await page.locator("#home-unlock").isVisible()) await page.locator("#home-unlock-primary").click();
   subcheck = "restarted_signed_in";
   await openInstalledHomeKeys(page, "Unlock Home");

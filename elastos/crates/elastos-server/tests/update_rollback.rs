@@ -190,6 +190,111 @@ async fn publisher(items: HashMap<String, Vec<u8>>) -> (iroh::Endpoint, String) 
     (server, ticket.to_ascii_lowercase())
 }
 
+/// install.sh asks the program of the new release before it stops or replaces
+/// anything. Home cannot start with parts of another release, and setup can only
+/// fetch the new ones from the release source.
+#[tokio::test]
+async fn the_installer_keeps_a_home_whose_release_source_does_not_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let data = root.join("share/elastos");
+    let binary = root.join("bin/elastos");
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let build = |version, program: &[u8], home: &[u8]| {
+        release(&key, version, program, home, &raw_cid(home))
+    };
+    let installed = build("1.0.0", b"old program", b"old home");
+    let next = build(NEXT_VERSION, b"new program", b"new home");
+    let (server, ticket) = publisher(HashMap::from([(
+        raw_cid(&next.components),
+        next.components.clone(),
+    )]))
+    .await;
+    let sources = |version: &str, head: &[u8]| {
+        serde_json::to_vec(&json!({
+            "schema": "elastos.trusted-sources/v1", "default_source": "default",
+            "sources": [{
+                "name": "default", "channel": "stable", "discovery_uri": "", "gateways": [],
+                "publisher_dids": [elastos_server::crypto::encode_signing_key_did(&key)],
+                "connect_ticket": ticket, "publisher_node_id": server.id().to_string(),
+                "ipns_name": "", "install_path": binary, "installed_version": version,
+                "head_cid": raw_cid(head),
+            }],
+        }))
+        .unwrap()
+    };
+    private(&binary, b"old program", 0o755);
+    let old = [
+        (data.join("sources.json"), sources("1.0.0", &installed.head)),
+        (data.join("components.json"), installed.components),
+        (
+            elastos_common::localhost::installation_release_head_path(&data),
+            installed.head,
+        ),
+        (
+            elastos_common::localhost::installation_release_manifest_path(&data),
+            installed.release,
+        ),
+    ];
+    for (path, bytes) in &old {
+        private(path, bytes, 0o600);
+    }
+    for folder in [&data, &data.join("installation")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let candidate = [
+        ("elastos", b"new program".to_vec()),
+        ("sources.json", sources(NEXT_VERSION, &next.head)),
+        ("release-head.json", next.head),
+        ("release.json", next.release),
+    ]
+    .map(|(name, bytes)| {
+        let path = root.join("candidate").join(name);
+        private(&path, &bytes, 0o600);
+        path
+    });
+    let check = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos"));
+        command
+            .args(["install-release", "--check", "--data-dir"])
+            .arg(&data)
+            .arg("--binary")
+            .arg(&binary)
+            .arg("--candidate")
+            .args(&candidate)
+            .env_clear()
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .env("ELASTOS_CARRIER_NETWORK", "direct")
+            .env("ELASTOS_CARRIER_MDNS", "0")
+            .kill_on_drop(true);
+        command.output()
+    };
+
+    let answered = check().await.unwrap();
+    assert!(answered.status.success(), "{answered:?}");
+    server.close().await;
+    let refused = check().await.unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        said.contains("this installation was not changed") && said.contains("UDP port 4433"),
+        "{said}"
+    );
+    for word in ["Internet", "internet", "network", "Carrier", "DID"] {
+        assert!(!said.contains(word), "{word}: {said}");
+    }
+    assert_eq!(fs::read(&binary).unwrap(), b"old program");
+    for (path, bytes) in &old {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+
+    // The parts of this release are there already: nothing to ask for.
+    fs::write(data.join("components.json"), &next.components).unwrap();
+    let repeated = check().await.unwrap();
+    assert!(repeated.status.success(), "{repeated:?}");
+}
+
 /// The controller and its Homes. Dropping it stops them all.
 struct Home {
     child: Child,

@@ -21,10 +21,11 @@ export const ProgressPhase = {
 
 export const PROGRESS_REVEAL_DELAY_MS = 500;
 export const MIN_STATUS_VISIBLE_MS = 1200;
-export const MAX_STATUS_STALE_MS = 8000;
 export const FINDING_VISIBLE_MS = 3000;
 export const MAX_VISIBLE_MILESTONES = 4;
 export const MEANINGFUL_ANSWER_THRESHOLD = 80;
+/** Stands with a finished answer that has the model's own thinking to open. */
+export const THOUGHT_LABEL = "Thought";
 
 const PRIORITY = {
   error: 100,
@@ -44,22 +45,6 @@ const PRIORITY = {
   done: 0,
 };
 
-const STALE_VARIANTS = {
-  planning: ["Working out the best approach…", "Checking the details…"],
-  searching: ["Searching for relevant information…", "Looking for stronger sources…"],
-  reading: ["Reviewing what I found…", "Checking the strongest results…"],
-  analyzing: [
-    "Analyzing the findings…",
-    "Comparing the strongest findings…",
-    "Checking for anything inconsistent…",
-  ],
-  coding: ["Working through the implementation…", "Checking the implementation path…"],
-  running: ["Running the checks…", "Waiting on the result…"],
-  verifying: ["Checking the result…", "Verifying the final details…"],
-  synthesizing: ["Pulling the findings together…", "Putting the answer together…"],
-  answering: ["Writing the answer…", "Checking the final details…"],
-};
-
 let progressSeq = 0;
 
 export function createInitialProgress(generationId) {
@@ -72,7 +57,6 @@ export function createInitialProgress(generationId) {
     currentText: null,
     milestones: [],
     finding: null,
-    staleIndex: 0,
     lastKey: "",
   };
 }
@@ -82,15 +66,13 @@ export function narrateProgress(event) {
   const subject = sanitizeSubject(event?.subject || "");
   switch (phase) {
     case ProgressPhase.PLANNING:
-      return subject
-        ? `Working out the best approach for ${subject}…`
-        : "Working out the best approach…";
+      return "Thinking…";
     case ProgressPhase.SEARCHING:
       return subject ? `Searching for ${subject}…` : "Searching for relevant information…";
     case ProgressPhase.READING:
       return subject ? `Reviewing ${subject}…` : "Reviewing what I found…";
     case ProgressPhase.ANALYZING:
-      return subject ? `Analyzing ${subject}…` : "Analyzing the findings…";
+      return subject ? `Analyzing ${subject}…` : "Thinking…";
     case ProgressPhase.CODING:
       return subject ? `Working through ${subject}…` : "Working through the implementation…";
     case ProgressPhase.RUNNING:
@@ -152,15 +134,12 @@ export function milestoneLabel(current) {
     .replace(/^Searching for /i, "Searched for ")
     .replace(/^Reviewing /i, "Reviewed ")
     .replace(/^Analyzing /i, "Analyzed ")
-    .replace(/^Working out the best approach(?: for )?/i, "Chose an approach")
     .replace(/^Working through /i, "Worked through ")
     .replace(/^Running /i, "Ran ")
     .replace(/^Verifying /i, "Verified ")
     .replace(/^Checking /i, "Checked ")
     .replace(/^Pulling the findings together/i, "Pulled the findings together")
-    .replace(/^Writing the answer/i, "Wrote the answer")
-    .replace(/^Looking for /i, "Looked for ")
-    .replace(/^Comparing /i, "Compared ");
+    .replace(/^Writing the answer/i, "Wrote the answer");
 }
 
 export function sanitizeSubject(raw) {
@@ -208,6 +187,11 @@ function shouldReplaceStatus(current, next, at) {
   return at - current.shownAt >= MIN_STATUS_VISIBLE_MS;
 }
 
+/** Only what a tool did is a step. Thinking and writing leave none behind. */
+export function isStep({ kind, source } = {}) {
+  return kind === "finding" || source === "tool";
+}
+
 function promoteMilestone(state, current, at) {
   if (!current?.meaningful) {
     return state.milestones;
@@ -220,6 +204,7 @@ function promoteMilestone(state, current, at) {
     key: current.key,
     phase: current.phase,
     kind: current.kind || "phase",
+    source: current.source,
     text: milestoneLabel(current),
     completedAt: at,
   };
@@ -238,7 +223,7 @@ function makeCurrent({ phase, subject, text, kind, at, source }) {
     key: semanticKey(phase, subject, kind || "phase"),
     priority,
     source: source || "system",
-    meaningful: kind === "finding" || (phase !== ProgressPhase.ANSWERING && phase !== ProgressPhase.IDLE),
+    meaningful: isStep({ kind, source }),
     shownAt: at,
   };
 }
@@ -301,7 +286,6 @@ export function progressReducer(state, event) {
         currentText: state.secondary ? shortenNarration(next.text) : next.text,
         milestones,
         lastKey: next.key,
-        staleIndex: 0,
         finding: null,
       };
     }
@@ -391,33 +375,6 @@ export function progressReducer(state, event) {
       return nextState;
     }
 
-    case "STALE_REFRESH": {
-      if (!state.current || state.finding) {
-        return state;
-      }
-      if (state.phase === ProgressPhase.DONE || state.phase === ProgressPhase.STOPPED) {
-        return state;
-      }
-      if (at - state.current.shownAt < MAX_STATUS_STALE_MS) {
-        return state;
-      }
-      const variants = STALE_VARIANTS[state.phase];
-      if (!variants?.length) {
-        return state;
-      }
-      const idx = (state.staleIndex + 1) % variants.length;
-      const text = variants[idx];
-      if (text === state.currentText) {
-        return { ...state, staleIndex: idx, current: { ...state.current, shownAt: at } };
-      }
-      return {
-        ...state,
-        staleIndex: idx,
-        current: { ...state.current, text, shownAt: at },
-        currentText: state.secondary ? shortenNarration(text) : text,
-      };
-    }
-
     case "FINDING_EXPIRE": {
       if (!state.finding) {
         return state;
@@ -445,7 +402,7 @@ export function progressReducer(state, event) {
         revealed: n > 0 ? true : state.revealed,
         secondary: true,
         current: null,
-        currentText: n ? `✓ ${n} step${n === 1 ? "" : "s"}` : null,
+        currentText: n ? `✓ ${n} step${n === 1 ? "" : "s"}` : THOUGHT_LABEL,
         milestones,
         finding: null,
       };
@@ -497,37 +454,15 @@ export function progressReducer(state, event) {
 
 export function createProgressController({ generationId, onChange, now = () => Date.now() } = {}) {
   let state = createInitialProgress(generationId);
-  let staleTimer = 0;
   let findingTimer = 0;
   const notify = (prev) => {
     onChange?.(state, prev);
   };
   const clearTimers = () => {
-    if (staleTimer) {
-      window.clearTimeout(staleTimer);
-      staleTimer = 0;
-    }
     if (findingTimer) {
       window.clearTimeout(findingTimer);
       findingTimer = 0;
     }
-  };
-  const armStale = () => {
-    if (staleTimer) {
-      window.clearTimeout(staleTimer);
-      staleTimer = 0;
-    }
-    if (
-      !state.current ||
-      state.phase === ProgressPhase.DONE ||
-      state.phase === ProgressPhase.ERROR ||
-      state.phase === ProgressPhase.STOPPED
-    ) {
-      return;
-    }
-    staleTimer = window.setTimeout(() => {
-      dispatch({ type: "STALE_REFRESH" });
-    }, MAX_STATUS_STALE_MS);
   };
   const dispatch = (event) => {
     const prev = state;
@@ -547,7 +482,6 @@ export function createProgressController({ generationId, onChange, now = () => D
         dispatch({ type: "FINDING_EXPIRE" });
       }, FINDING_VISIBLE_MS);
     }
-    armStale();
     notify(prev);
     return state;
   };
@@ -569,6 +503,7 @@ export function snapshotProgress(state) {
       key: m.key,
       phase: m.phase,
       kind: m.kind,
+      source: m.source,
       text: m.text,
     })),
   };

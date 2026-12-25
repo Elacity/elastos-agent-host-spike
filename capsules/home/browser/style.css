@@ -18,6 +18,8 @@
   --brand-line: rgba(246, 146, 26, 0.45);
   --shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
   --shadow-soft: 0 12px 28px rgba(0, 0, 0, 0.22);
+  /* Home's own landscape. The colours stand in until the picture is there. */
+  --home-landscape: url("/apps/home-gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
 }
 
 * {
@@ -86,8 +88,124 @@ img {
   position: fixed;
   inset: 0;
   z-index: 190050;
-  background: #050608;
+  background: var(--home-landscape);
   pointer-events: none;
+}
+
+/* Another shell than the desktop has no landscape. */
+html[data-home-shell-boot="alternate"],
+html[data-home-shell-hint="alternate"],
+body[data-home-shell="alternate"] {
+  --home-landscape: #050608;
+}
+
+#home-arrival {
+  position: fixed;
+  inset: 0;
+  z-index: 190060;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(ellipse 70% 46% at 50% 50%, rgba(10, 18, 34, 0.52), rgba(10, 18, 34, 0.26) 60%, rgba(10, 18, 34, 0.1)), var(--home-landscape);
+  color: #fff;
+  text-align: center;
+  pointer-events: none;
+}
+
+#home-arrival[hidden],
+#home-arrival [hidden] {
+  display: none;
+}
+
+#home-arrival .home-unlock-avatar {
+  width: 88px;
+  height: 88px;
+  font-size: 34px;
+}
+
+.home-arrival-check {
+  position: relative;
+  margin: -26px 0 0 68px;
+}
+
+#home-arrival h1 {
+  margin: 22px 0 0;
+  font-size: 34px;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.45);
+}
+
+#home-arrival-kit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  font-size: 15px;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55);
+}
+
+.home-arrival-phone {
+  display: none;
+}
+
+.home-arrival-bar {
+  position: relative;
+  width: 220px;
+  height: 4px;
+  margin-top: 26px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.home-arrival-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0 60% 0 0;
+  border-radius: 4px;
+  background: #fff;
+  animation: home-arrival-moves 1.4s ease-in-out infinite alternate;
+}
+
+.home-arrival-leaving {
+  animation: home-unlock-overlay-out 320ms ease both;
+}
+
+@keyframes home-arrival-moves {
+  to { transform: translateX(150%); }
+}
+
+@media (max-width: 720px) {
+  #home-arrival h1 {
+    font-size: 27px;
+  }
+
+  .home-arrival-desk {
+    display: none;
+  }
+
+  .home-arrival-phone {
+    display: inline;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-arrival-leaving {
+    animation: none;
+  }
+
+  /* It still shows that Home works, slowly and in its place. */
+  .home-arrival-bar::before {
+    inset: 0;
+    animation: home-arrival-breathes 2.4s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes home-arrival-breathes {
+  from { opacity: 0.35; }
 }
 
 .home-shell-boot-mask[hidden] {
@@ -123,8 +241,7 @@ img {
 
 .home-unlock[data-surface="neutral"],
 .home-unlock[data-surface="neutral"][data-mode="prompt"] {
-  background-color: #050608;
-  background-image: none;
+  background: linear-gradient(rgba(0, 0, 0, 0.28), transparent 22%, transparent 72%, rgba(0, 0, 0, 0.34)), radial-gradient(ellipse at 50% 42%, rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.48) 58%, rgba(0, 0, 0, 0.62)), var(--home-landscape);
   backdrop-filter: none;
 }
 
@@ -133,6 +250,7 @@ img {
 .home-unlock[data-flow="picker"] {
   display: block;
   padding: 0;
+  overflow-y: auto;
   background-color: #050608;
   background-image: none;
   backdrop-filter: none;
@@ -240,7 +358,7 @@ img {
   flex-direction: column;
   align-items: center;
   width: max-content;
-  max-width: min(220px, 72vw);
+  max-width: min(360px, calc(100vw - 48px));
   margin-top: auto;
   padding-top: clamp(32px, 8vh, 80px);
   padding-bottom: clamp(12px, 4vh, 40px);
@@ -268,7 +386,7 @@ img {
 }
 
 .home-unlock-person:focus-visible {
-  outline: 2px solid var(--brand-focus);
+  outline: 2px solid var(--el-focus);
   outline-offset: 4px;
 }
 
@@ -293,23 +411,23 @@ img {
 .home-unlock-avatar-monogram {
   font-weight: 650;
   line-height: 1;
-  text-transform: lowercase;
 }
 
 .home-unlock .home-unlock-account-name {
   display: block;
   margin: 10px 0 0;
   color: #f5f5f7;
-  font-size: 14px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: 0;
   text-align: center;
+  overflow-wrap: anywhere;
   pointer-events: none;
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.35);
 }
 
 .home-unlock .home-unlock-account-name[hidden] {
-  visibility: hidden;
+  display: none;
 }
 
 .home-unlock .home-unlock-face-status {
@@ -352,13 +470,21 @@ img {
   cursor: pointer;
 }
 
+.home-unlock .home-unlock-recover[hidden] {
+  display: none;
+}
+
+.home-unlock .home-unlock-recover + .home-unlock-recover {
+  margin-top: 0;
+}
+
 .home-unlock .home-unlock-recover:hover,
 .home-unlock .home-unlock-recover:focus-visible {
   color: rgba(245, 245, 247, 0.85);
 }
 
 .home-unlock .home-unlock-recover:focus-visible {
-  outline: 2px solid var(--brand-focus);
+  outline: 2px solid var(--el-focus);
   outline-offset: 3px;
 }
 
@@ -401,21 +527,16 @@ img {
 }
 
 .home-unlock-card {
-  width: min(390px, 100%);
+  width: min(400px, 100%);
   max-height: 100%;
   overflow-y: auto;
-  padding: 28px 30px 30px;
+  padding: 30px 32px 28px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 18px;
   background: #1c1c1e;
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6);
   text-align: center;
   animation: home-unlock-pop 220ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
-}
-
-.home-unlock[data-mode="prompt"] .home-unlock-card {
-  width: min(370px, 100%);
-  padding: 26px 28px 28px;
 }
 
 .home-unlock[data-surface="lock-face"] .home-unlock-card {
@@ -435,60 +556,77 @@ img {
 
 .home-unlock h1 {
   margin: 0;
-  font-size: 34px;
-  line-height: 1.04;
-  letter-spacing: 0;
-}
-
-.home-unlock[data-mode="prompt"] h1 {
   font-size: 30px;
+  line-height: 1.12;
+  letter-spacing: 0;
 }
 
 .home-unlock p {
   margin: 12px 0 0;
-  color: #9ca3af;
-  font-size: 13px;
-  line-height: 1.55;
+  color: #a9b0bb;
+  font-size: 14px;
+  line-height: 1.5;
 }
 
 .home-unlock-actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
   gap: 10px;
-  justify-content: center;
-  margin-top: 24px;
-}
-
-#home-enrollment-choice {
-  min-width: 0;
-  margin: 18px 0;
-  padding: 4px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  text-align: left;
-}
-
-#home-enrollment-choice legend {
-  padding: 0 6px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-#home-enrollment-choice label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  cursor: pointer;
-}
-
-#home-enrollment-choice input {
-  margin: 0;
-  accent-color: var(--brand);
+  margin-top: 14px;
 }
 
 #home-unlock-name {
-  margin-top: 8px;
+  min-height: 52px;
+  font-size: 17px;
+}
+
+.home-unlock .home-unlock-next {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 20px;
+  color: #a9b0bb;
+  text-align: left;
+}
+
+.home-unlock .home-unlock-next[hidden] {
+  display: none;
+}
+
+.home-unlock-next svg {
+  flex: none;
+  color: var(--brand-strong);
+}
+
+/* A quiet line for the few who come back, below a hairline. */
+.home-unlock-switch {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 20px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  color: #d5dae2;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-unlock-switch[hidden] {
+  display: none;
+}
+
+.home-unlock-switch:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.home-unlock-switch:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.home-unlock-switch:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 3px;
 }
 
 .home-unlock-input {
@@ -513,18 +651,19 @@ img {
 }
 
 .home-unlock-input:focus-visible {
-  outline: 2px solid var(--brand-focus);
+  border-color: var(--el-accent);
+  outline: 2px solid var(--el-focus);
   outline-offset: 3px;
 }
 
 .home-unlock-button {
-  min-height: 42px;
+  min-height: 50px;
   padding: 0 18px;
   border-radius: 999px;
-  background: var(--brand);
-  color: #161616;
-  font-size: 13px;
-  font-weight: 800;
+  background: var(--el-accent);
+  color: var(--el-accent-ink);
+  font-size: 16px;
+  font-weight: 700;
   letter-spacing: 0;
   cursor: pointer;
 }
@@ -540,7 +679,7 @@ img {
 }
 
 .home-unlock-button:focus-visible {
-  outline: 2px solid var(--brand-focus);
+  outline: 2px solid var(--el-focus);
   outline-offset: 3px;
 }
 
@@ -680,7 +819,402 @@ img {
   outline-offset: 3px;
 }
 
-/* After an update: one bar over the shell asking for a reload, centred below
+/* The passphrase sheet. A new Home shows nothing but its landscape behind it. */
+#home-keys {
+  margin: auto;
+  width: min(400px, calc(100% - 32px));
+  max-height: calc(100dvh - 24px);
+  padding: 30px 32px 28px;
+  color: var(--text);
+}
+
+#home-keys::backdrop {
+  background: rgba(0, 0, 0, 0.28);
+}
+
+#home-keys.keys-first::backdrop {
+  background: url("/apps/home-gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
+}
+
+#home-keys [hidden] {
+  display: none;
+}
+
+#home-keys p {
+  margin: 10px 0 0;
+  color: #a9b0bb;
+  font-size: 14px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+#home-keys p:empty {
+  display: none;
+}
+
+.keys-part {
+  margin-top: 20px;
+  text-align: left;
+}
+
+.keys-part label {
+  color: #e9ecf1;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.keys-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.keys-label button {
+  margin: -14px -8px -14px 0;
+  padding: 14px 8px;
+  border-radius: 8px;
+  color: #8fb0ff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.keys-label button:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: -4px;
+}
+
+#keys-note {
+  text-align: left;
+}
+
+#keys-kit {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 14px;
+  align-items: center;
+  margin-top: 18px;
+  padding: 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  text-align: left;
+}
+
+.keys-kit-mark {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: rgba(246, 146, 26, 0.16);
+  color: var(--brand-strong);
+}
+
+#home-keys #keys-kit p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.42;
+}
+
+#keys-kit strong {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--text);
+  font-size: 14px;
+}
+
+#keys-kit button {
+  margin: -12px -4px;
+  padding: 12px 4px;
+  border-radius: 6px;
+  color: #8fb0ff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#keys-kit button:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: -8px;
+}
+
+#home-keys #keys-kit-note {
+  font-size: 13px;
+}
+
+/* The ready passphrase is shown whole, on two lines if it has to be. */
+#keys-ready {
+  flex: 1;
+  min-width: 0;
+  padding: 14px 4px 14px 16px;
+  font-size: 16px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+#keys-right {
+  padding: 0 14px;
+  color: var(--el-ok);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#keys-right:empty {
+  display: none;
+}
+
+#keys-right::before {
+  content: "✓ " / "";
+}
+
+.keys-field {
+  display: flex;
+  align-items: center;
+  min-height: 52px;
+  margin-top: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.keys-field:focus-within {
+  border-color: var(--el-accent);
+  outline: 2px solid var(--el-focus);
+  outline-offset: 2px;
+}
+
+/* 16px keeps a phone from zooming into the field. */
+.keys-field input {
+  flex: 1;
+  min-width: 0;
+  min-height: 50px;
+  padding: 0 4px 0 16px;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text);
+  font-size: 16px;
+}
+
+.keys-field button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 48px;
+  height: 50px;
+  border-radius: 12px;
+  color: #aeb5c0;
+  cursor: pointer;
+}
+
+.keys-field button:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: -4px;
+}
+
+.keys-field [aria-pressed="true"] .keys-shut {
+  display: none;
+}
+
+#keys-count {
+  text-align: left;
+}
+
+.keys-bar {
+  height: 6px;
+  margin-top: 12px;
+  overflow: hidden;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.keys-bar i {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 9px;
+  background: var(--el-accent);
+}
+
+#keys-letters b {
+  margin-inline-end: 6px;
+  color: var(--brand-strong);
+  font-weight: 600;
+}
+
+#home-keys #keys-reason {
+  margin-top: 6px;
+  color: var(--brand-strong);
+  font-weight: 600;
+}
+
+#home-keys form > .keys-quiet {
+  width: auto;
+  min-height: 44px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: #d5dae2;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.35);
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+.keys-quiet:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: -2px;
+}
+
+.keys-accept {
+  display: block;
+  margin-top: 14px;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+#home-keys form > button {
+  width: 100%;
+  min-height: 50px;
+  margin-top: 18px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+#home-keys form > button + button {
+  margin-top: 10px;
+}
+
+#home-keys form > button:not([type]) {
+  background: var(--el-accent);
+  color: var(--el-accent-ink);
+}
+
+#home-keys form > button:not([type]):disabled {
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(245, 247, 250, 0.6);
+  opacity: 1;
+}
+
+@media (max-width: 720px) {
+  #home-keys {
+    padding: 26px 22px 24px;
+  }
+}
+
+/* The passphrase of a locked Home, on the sign-in picture itself: one field, its
+   arrow, and why it asks. */
+#home-keys.keys-face {
+  position: static;
+  width: min(340px, calc(100vw - 48px));
+  max-height: none;
+  margin: 18px 0 0;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.keys-face form {
+  position: relative;
+}
+
+.keys-face h1,
+.keys-face .keys-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.keys-face form {
+  display: flex;
+  flex-direction: column;
+}
+
+.keys-face .keys-part {
+  order: -1;
+  margin: 0;
+}
+
+.keys-face .keys-field {
+  margin: 0;
+  padding-right: 50px;
+  border-color: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(16, 20, 28, 0.6);
+  backdrop-filter: blur(14px);
+}
+
+.keys-face .keys-field input {
+  padding-left: 20px;
+}
+
+#home-keys.keys-face form > button:not([type]) {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 46px;
+  min-height: 46px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-size: 0;
+}
+
+#home-keys.keys-face form > button:not([type])::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>') center / 22px no-repeat;
+}
+
+#home-keys.keys-face p {
+  color: #f5f5f7;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.6);
+}
+
+#home-keys.keys-face :is(#keys-said, #keys-reason, #keys-lost):not(:empty) {
+  padding: 13px 16px;
+  border-radius: 16px;
+  background: rgba(16, 20, 28, 0.78);
+  text-align: left;
+  text-shadow: none;
+}
+
+/* What went wrong and its likely reason share one box. */
+#home-keys.keys-face #keys-said:has(+ #keys-reason:not([hidden])):not(:empty) {
+  padding-bottom: 4px;
+  border-radius: 16px 16px 0 0;
+}
+
+#home-keys.keys-face #keys-reason:not(:empty) {
+  color: var(--brand-strong);
+}
+
+#home-keys.keys-face #keys-said:not(:empty) + #keys-reason:not(:empty) {
+  margin-top: 0;
+  padding-top: 4px;
+  border-radius: 0 0 16px 16px;
+}
+
+#home-unlock-keys:has(> [open]) ~ #home-unlock-face-status:empty {
+  display: none;
+}
+
+.home-unlock-account:has(.keys-face[open]) .home-unlock-passkey-label {
+  display: none;
+}
+
+/* Around an update: one bar over the shell that says that Home restarts soon,
+   and then asks for a reload, centred below
    the Desktop toolbar (at most 44 px tall: home-gui style.css --toolbar-h) so
    it covers neither the toolbar nor the dock. It gives way to a Home sheet,
    the lock screen and the recovery panel, so it never stacks. */
@@ -707,6 +1241,15 @@ img {
   margin: 0;
   font-size: 14px;
   line-height: 1.35;
+}
+
+/* The notice before the restart has no button. */
+.home-update-bar:has(> button[hidden]) {
+  padding: 12px 18px;
+}
+
+.home-update-bar > button[hidden] {
+  display: none;
 }
 
 .home-update-bar[hidden],
@@ -744,18 +1287,13 @@ img {
     font-size: 18px;
   }
 
-  .home-unlock-card,
-  .home-unlock[data-mode="prompt"] .home-unlock-card {
-    width: min(360px, 100%);
-    padding: 24px 22px 26px;
+  .home-unlock-card {
+    width: min(358px, 100%);
+    padding: 26px 22px 24px;
   }
 
-  .home-unlock-actions {
-    display: grid;
-  }
-
-  .home-unlock-button {
-    width: 100%;
+  .home-unlock h1 {
+    font-size: 27px;
   }
 }
 
@@ -869,7 +1407,7 @@ img {
   position: fixed;
   inset: 0;
   z-index: 190000;
-  background: #050608;
+  background: var(--home-landscape);
 }
 
 body[data-home-shell="resolving"] .active-shell-root,
@@ -894,7 +1432,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   width: 100%;
   height: 100%;
   border: 0;
-  background: #050608;
+  background: var(--home-landscape);
 }
 
 .shell-host-recovery {
@@ -1011,7 +1549,8 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   padding: 20px 24px;
   border: 1px solid var(--line);
   border-radius: 16px;
-  background: var(--panel-strong);
+  /* What lies below does not shine through what an app says. */
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), #16181d;
   box-shadow: var(--shadow);
   color: var(--text);
   transform: translateX(-50%);
@@ -1061,6 +1600,10 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   cursor: pointer;
 }
 
+:is(#home-v2-frame, #home-view-frame) button[hidden] {
+  display: none;
+}
+
 :is(#home-v2-frame, #home-view-frame) button:hover:not(:disabled) {
   border-color: var(--brand-border);
   background: var(--brand-ring);
@@ -1079,6 +1622,11 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 :is(#home-v2-frame, #home-view-frame) :is(p, li, label, blockquote, td, th, article, [role="tabpanel"]) {
   font-size: 15px;
   line-height: 1.5;
+}
+
+/* A line of a text is a line on the screen. */
+#home-v2-frame p {
+  white-space: pre-wrap;
 }
 
 /* What an app shows lies apart, also when two boxes follow each other. */
@@ -1241,6 +1789,110 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 #home-view-frame[hidden],
 .active-shell-root:has(> .shell-host-recovery:not([hidden])) > :is(#home-view-frame, #home-view-frame-status) {
   display: none;
+}
+
+/* An ID in People is one long word. On a phone it takes two lines, so that the
+   person sees all of it. */
+#home-v2-frame[data-app="people"] pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The invite in People. The card is white in every theme, so that it can be
+   scanned. */
+#home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > :is(h3, p) {
+  text-align: center;
+}
+
+/* Below Close, which lies over the panel's corner. */
+#home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > h3 {
+  margin: 28px 0 0;
+  font-size: 26px;
+}
+
+/* An invite that somebody else sent: one line, with Send beside it. */
+#home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+#home-v2-frame .home-invite ~ form textarea {
+  height: 46px;
+  min-height: 46px;
+}
+
+#home-v2-frame .home-invite ~ form button {
+  margin: 0;
+}
+
+#home-v2-frame .home-invite ~ form [role="status"] {
+  grid-column: 1 / -1;
+}
+
+#home-v2-frame .home-invite {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  margin-block: 20px;
+}
+
+#home-v2-frame .home-invite-card {
+  display: grid;
+  gap: 8px;
+  box-sizing: border-box;
+  width: min(300px, 100%);
+  padding: 20px 24px 24px;
+  border-radius: 24px;
+  background: #fff;
+  color: #14161a;
+}
+
+#home-v2-frame .home-invite-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+}
+
+#home-v2-frame .home-invite-name strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#home-v2-frame .home-invite-initial {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #2f5fe0;
+  color: #fff;
+  font-weight: 700;
+}
+
+#home-v2-frame .home-invite-card img {
+  width: 100%;
+  border-radius: 0;
+  image-rendering: pixelated;
+}
+
+#home-v2-frame .home-invite-card button,
+#home-v2-frame .home-invite-card button:hover:not(:disabled) {
+  margin: 0;
+  border-color: transparent;
+  background: #2f5fe0;
+  color: #fff;
+}
+
+#home-v2-frame .home-invite pre {
+  width: 100%;
+  box-sizing: border-box;
+  text-align: start;
 }
 
 /* The phone list of docs/HOME_MOBILE.md. */

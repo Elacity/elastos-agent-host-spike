@@ -24,19 +24,24 @@ async fn set_mock_wallet_transaction_default(
     }));
 }
 
-struct ProtectedContentGatewayMockLock(&'static tokio::sync::Mutex<()>);
+pub(super) struct ProtectedContentGatewayMockLock(&'static tokio::sync::Mutex<()>);
 
-struct ProtectedContentGatewayMockGuard {
+pub(super) struct ProtectedContentGatewayMockGuard {
     _mock: tokio::sync::MutexGuard<'static, ()>,
     _held_lock: crate::test_support::HeldTestLockGuard,
 }
 
 impl ProtectedContentGatewayMockLock {
-    async fn lock(&self) -> ProtectedContentGatewayMockGuard {
+    pub(super) async fn lock(&self) -> ProtectedContentGatewayMockGuard {
         let _mock = self.0.lock().await;
         let _held_lock = crate::test_support::record_held_test_lock();
         ProtectedContentGatewayMockGuard { _mock, _held_lock }
     }
+}
+
+/// The turn of a test that counts or clears what the mock chain was asked.
+pub(super) fn mock_chain_turn() -> ProtectedContentGatewayMockLock {
+    protected_content_gateway_mock_test_guard()
 }
 
 fn protected_content_gateway_mock_test_guard() -> ProtectedContentGatewayMockLock {
@@ -1526,6 +1531,69 @@ async fn an_upload_to_a_space_leaves_the_file_that_is_there() {
     }
 }
 
+/// A Space takes files up to 8 MB. A larger one is refused before it is sent on,
+/// with the limit in the answer, and nothing is saved.
+#[tokio::test]
+async fn a_file_too_large_for_a_space_is_refused_before_it_is_sent() {
+    static LARGE: [u8; 8 * 1024 * 1024 + 1] = [b'x'; 8 * 1024 * 1024 + 1];
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_webspace_test_state(dir.path()).await;
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let uri = "localhost://WebSpaces/Mutable/Folder/large.bin";
+    let limit = "Files up to 8 MB can be saved in a Space. This file was not saved.";
+
+    let (_, _, refused) = put_library_upload(app.clone(), &token, uri, &LARGE).await;
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(refused["message"], limit);
+    let start = json!({"uri": uri, "size_bytes": LARGE.len()});
+    let (status, refused) = post_library_upload_start(app.clone(), &token, start).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refused["message"], limit);
+    let saved_size = || async {
+        let stat = post_library(app.clone(), &token, "stat", json!({"uri": uri}));
+        stat.await.1["data"]["object"]["size"].clone()
+    };
+    assert_eq!(saved_size().await, 0);
+
+    // The same size goes to a folder of the person, and the limit to a Space.
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let start = json!({"uri": format!("{root}/Documents/large.bin"), "size_bytes": LARGE.len()});
+    let (status, _) = post_library_upload_start(app.clone(), &token, start).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, saved) = put_library_upload(app.clone(), &token, uri, &LARGE[1..]).await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+    assert_eq!(saved_size().await, LARGE.len() - 1);
+}
+
+/// "New Text Document" makes a new file in a Space too, or none.
+#[tokio::test]
+async fn a_new_text_document_in_a_space_leaves_the_file_that_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let folder = "localhost://WebSpaces/Mutable/Folder";
+    let write = |name: &str, more: Value| {
+        let mut asked = json!({ "uri": format!("{folder}/{name}"), "data": "" });
+        asked
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (app, token) = (app.clone(), token.clone());
+        async move { post_library(app, &token, "write", asked).await.1 }
+    };
+    let taken = write("note.txt", json!({ "create_only": true })).await;
+    assert_eq!(taken["status"], "error", "{taken}");
+    assert_eq!(taken["message"], "library destination already exists");
+    let new = write("other.txt", json!({ "create_only": true })).await;
+    assert_eq!(new["status"], "ok", "{new}");
+    // Saving a file that is there stays possible.
+    let saved = write("note.txt", json!({})).await;
+    assert_eq!(saved["status"], "ok", "{saved}");
+}
+
 /// What has arrived of an upload is not readable on the disk, and neither is
 /// the file's name. A Home that locks ends it, and removes what an older
 /// version left there.
@@ -1577,6 +1645,104 @@ async fn an_unfinished_upload_is_sealed_and_ends_when_home_locks() {
     assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
     let (status, _, _) = post_library_upload_finish(app, &token, upload_id).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Uploads that nobody finishes do not pile up: a person has a few at a time,
+/// and one more ends the one that waits longest for its next part. The uploads
+/// of another person stay.
+#[tokio::test]
+async fn one_more_upload_ends_the_persons_own_that_waits_longest() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let start = async |authority: &TestPasskeyAuthority, name: &str| {
+        let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, authority);
+        let root = crate::auth::principal_localhost_root(&authority.principal_id);
+        let body = json!({"uri": format!("{root}/Documents/{name}.txt"), "size_bytes": 2});
+        let (status, started) = post_library_upload_start(app.clone(), &token, body).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let id = started["data"]["upload_id"].as_str().unwrap().to_string();
+        (token, id)
+    };
+    let part = async |(token, id): &(String, String), offset: u64| {
+        put_library_upload_chunk(app.clone(), token, id, offset, b"x")
+            .await
+            .0
+    };
+    let theirs = start(&guest, "theirs").await;
+    let mut own = Vec::new();
+    for number in 0..4 {
+        own.push(start(&authority, &format!("own-{number}")).await);
+    }
+    // The first one goes on, so the second one waits longest now.
+    assert_eq!(part(&own[0], 0).await, StatusCode::OK);
+    own.push(start(&authority, "own-4").await);
+    assert_eq!(part(&own[1], 0).await, StatusCode::NOT_FOUND);
+    for open in [&own[2], &own[3], &own[4], &theirs] {
+        assert_eq!(part(open, 0).await, StatusCode::OK);
+    }
+    assert_eq!(part(&own[0], 1).await, StatusCode::OK);
+    let staged = dir.path().join("Runtime/ObjectUploadSessions");
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 5);
+    assert!(!staged.join(&own[1].1).exists());
+}
+
+/// An upload leaves this computer the space that every write of Home keeps
+/// free. What has arrived before stays and is finished once there is space.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_keeps_the_free_space_of_this_computer() {
+    use crate::install_transaction::tests::hold_available_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/Documents/film.txt");
+    let start = || json!({"uri": uri, "size_bytes": 6});
+    let keeps = u128::from(elastos_common::FREE_SPACE_RESERVE_BYTES);
+    let refused = |(status, said): (StatusCode, serde_json::Value)| {
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{said}");
+        assert_eq!(said["code"], "not_enough_space");
+        assert_eq!(
+            said["message"],
+            "not enough free space: this needs 0.1 GB plus 2 GB kept free"
+        );
+    };
+
+    let full = hold_available_bytes(dir.path(), keeps + 5);
+    refused(post_library_upload_start(app.clone(), &token, start()).await);
+    let (status, _, said) = put_library_upload(app.clone(), &token, &uri, b"sixsix").await;
+    refused((status, said));
+    drop(full);
+    assert!(!dir.path().join("Runtime/ObjectUploadSessions").exists());
+
+    let just_enough = hold_available_bytes(dir.path(), keeps + 6);
+    let (status, started) = post_library_upload_start(app.clone(), &token, start()).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let id = started["data"]["upload_id"].as_str().unwrap();
+    let (status, _) = put_library_upload_chunk(app.clone(), &token, id, 0, b"six").await;
+    assert_eq!(status, StatusCode::OK);
+    drop(just_enough);
+
+    let full = hold_available_bytes(dir.path(), keeps + 2);
+    refused(put_library_upload_chunk(app.clone(), &token, id, 3, b"six").await);
+    drop(full);
+    let (status, _) = put_library_upload_chunk(app.clone(), &token, id, 3, b"six").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let full = hold_available_bytes(dir.path(), keeps + 5);
+    let (status, _, said) = post_library_upload_finish(app.clone(), &token, id).await;
+    refused((status, said));
+    drop(full);
+    let (status, _, said) = post_library_upload_finish(app, &token, id).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["status"], "ok", "{said}");
 }
 
 #[tokio::test]
@@ -3617,6 +3783,8 @@ async fn test_library_provider_lists_supported_archive_entries_through_viewer_ro
         .unwrap()
         .iter()
         .any(|folder| folder["label"] == "Documents" && folder["id"] == "documents"));
+    // Home has something to say here only when a ZIP writes names in an older way.
+    assert_eq!(told["data"].get("note"), Some(&json!(null)), "{told}");
 
     let look = json!({"entry": "Nested/deep.txt"});
     let told = archive.ask(&zip_uri, "archive_preview_entry", look).await;
@@ -6668,6 +6836,98 @@ async fn library_events_stream_closes_after_sign_out() {
     assert!(ended, "signed-out Library stream stayed open: {after}");
 }
 
+/// Library's helper that refuses until it gets events to answer with, and
+/// counts how often it is asked.
+#[derive(Default)]
+struct RefusingLibrary {
+    asked: std::sync::atomic::AtomicUsize,
+    events: std::sync::Mutex<Option<Vec<Value>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for RefusingLibrary {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("not used here".to_string()))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["object"]
+    }
+
+    fn name(&self) -> &'static str {
+        "refusing-library"
+    }
+
+    async fn send_raw(&self, _request: &Value) -> Result<Value, ProviderError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(match self.events.lock().unwrap().as_ref() {
+            Some(events) => json!({"status": "ok", "data": {"events": events}}),
+            None => json!({"status": "error", "message": "Library is busy"}),
+        })
+    }
+}
+
+/// Library that cannot answer, as while a Recovery Kit is saved, is asked once
+/// a second. The same live list goes on when it answers again.
+#[tokio::test(start_paused = true)]
+async fn library_live_list_waits_before_it_asks_again_after_an_error() {
+    use futures_util::StreamExt as _;
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let library = Arc::new(RefusingLibrary::default());
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider("object", library.clone())
+        .await
+        .unwrap();
+    let mut state = test_state(dir.path());
+    state.provider_registry = Some(registry);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/provider/object/events/stream")
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Without a pause the clock stands still, so the count ends the loop too.
+    while library.asked.load(Ordering::SeqCst) <= 4 {
+        match tokio::time::timeout_at(end, stream.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(text.contains("Library is busy"), "{text}");
+            }
+            Ok(other) => panic!("the live list ended: {other:?}"),
+            Err(_) => break,
+        }
+    }
+    let asked = library.asked.load(Ordering::SeqCst);
+    assert!((2..=4).contains(&asked), "asked {asked} times in 3 seconds");
+
+    // The first answer is where the list starts; what comes later is shown.
+    *library.events.lock().unwrap() = Some(vec![json!({"event_id": "before"})]);
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await;
+    assert!(next.is_err(), "{next:?}");
+    let events = vec![json!({"event_id": "before"}), json!({"event_id": "after"})];
+    *library.events.lock().unwrap() = Some(events);
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(shown.contains(r#""event_id":"after""#), "{shown}");
+    assert!(!shown.contains(r#""event_id":"before""#), "{shown}");
+}
+
 #[tokio::test]
 async fn idle_library_events_stream_closes_after_sign_out_without_later_write() {
     use futures_util::StreamExt as _;
@@ -6936,7 +7196,9 @@ async fn test_library_provider_audits_provider_operations() {
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
 
-    let (status, payload) = post_library(app, &token, "roots", json!({})).await;
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let folder = json!({ "parent_uri": root, "name": "New" });
+    let (status, payload) = post_library(app, &token, "mkdir", folder).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["status"], "ok");
 
@@ -6959,7 +7221,124 @@ async fn test_library_provider_audits_provider_operations() {
         library_events[0].capsule_id.as_deref(),
         Some(LIBRARY_CAPSULE_ID)
     );
-    assert!(library_events[0].reason.contains("roots"));
+    assert!(library_events[0].reason.contains("mkdir"));
+}
+
+/// Looking through folders leaves the owner's sign-ins where they are, and it
+/// goes on when the record cannot be saved. A change is still refused then.
+#[tokio::test]
+async fn looking_through_library_takes_no_room_in_the_record_and_needs_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let signed_in = elastos_runtime::auth::RuntimeAuditEventV1 {
+        schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+        event_id: "audit:sign-in".into(),
+        event_type: "auth.passkey.authenticated".into(),
+        principal_id: Some(authority.principal_id.clone()),
+        proof_binding_id: None,
+        session_id: None,
+        challenge_id: None,
+        capsule_id: None,
+        result: "ok".into(),
+        reason: "signed in".into(),
+        occurred_at: now_ts(),
+        signer_did: None,
+        signature: None,
+    };
+    crate::auth::append_audit_event(dir.path(), signed_in).unwrap();
+    let before = crate::auth::load_auth_state(dir.path()).unwrap().audit;
+    assert!(before.iter().any(|event| event.event_id == "audit:sign-in"));
+    for _ in 0..600 {
+        let (status, listed) =
+            post_library(app.clone(), &token, "list", json!({ "uri": root })).await;
+        assert_eq!((status, &listed["status"]), (StatusCode::OK, &json!("ok")));
+    }
+    let ids = |events: &[elastos_runtime::auth::RuntimeAuditEventV1]| -> Vec<String> {
+        events.iter().map(|event| event.event_id.clone()).collect()
+    };
+    let after = crate::auth::load_auth_state(dir.path()).unwrap().audit;
+    assert_eq!(ids(&after), ids(&before));
+
+    let full = |_: &std::path::Path| Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    let sign_in_file = crate::auth::auth_state_path(dir.path()).unwrap();
+    hooks.lock().unwrap().insert(sign_in_file, Box::new(full));
+    for (op, body) in [
+        ("roots", json!({})),
+        ("list", json!({ "uri": root })),
+        ("stat", json!({ "uri": root })),
+        ("status", json!({ "uri": root })),
+        ("events", json!({})),
+    ] {
+        let (status, answer) = post_library(app.clone(), &token, op, body).await;
+        assert_eq!(
+            (status, &answer["status"]),
+            (StatusCode::OK, &json!("ok")),
+            "{op}"
+        );
+    }
+    let folder = json!({ "parent_uri": root, "name": "New" });
+    let refused = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/provider/object/mkdir")
+        .header("x-elastos-home-token", &token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(provider_body(folder))
+        .unwrap();
+    let refused = app.oneshot(refused).await.unwrap();
+    assert!(!refused.status().is_success(), "a change needs its entry");
+}
+
+/// With a full disk Home gives up its reserve, so Trash can be emptied and the
+/// record says it was. With room again the reserve is back.
+#[tokio::test]
+async fn trash_can_be_emptied_and_recorded_when_the_disk_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/Documents/old.txt");
+    let bytes = base64::engine::general_purpose::STANDARD.encode(b"old");
+    for (op, body) in [
+        ("write", json!({ "uri": uri, "data": bytes })),
+        ("trash", json!({ "uri": uri })),
+    ] {
+        let (_, answer) = post_library(app.clone(), &token, op, body).await;
+        assert_eq!(answer["status"], "ok", "{op}: {answer}");
+    }
+    let reserve = crate::disk_reserve::path(dir.path());
+    assert!(reserve.metadata().unwrap().len() > 1024 * 1024);
+
+    let full = crate::install_transaction::tests::hold_available_bytes(dir.path(), 0);
+    let held = reserve.clone();
+    let save = move |_: &std::path::Path| match held.exists() {
+        true => Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
+        false => Ok(()),
+    };
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    let sign_in_file = crate::auth::auth_state_path(dir.path()).unwrap();
+    hooks.lock().unwrap().insert(sign_in_file, Box::new(save));
+    let (status, emptied) = post_library(app.clone(), &token, "empty_trash", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(emptied["data"]["deleted_count"], 1, "{emptied}");
+    assert!(!reserve.exists(), "the disk is still full");
+    let audit = crate::auth::load_auth_state(dir.path()).unwrap().audit;
+    let recorded = audit.iter().rev().take(2);
+    assert_eq!(
+        recorded
+            .filter(|e| e.reason.ends_with("empty_trash"))
+            .count(),
+        2
+    );
+
+    drop(full);
+    let (_, emptied) = post_library(app, &token, "empty_trash", json!({})).await;
+    assert_eq!(emptied["status"], "ok");
+    assert!(reserve.exists());
 }
 
 #[tokio::test]
@@ -7182,6 +7561,59 @@ async fn listing_blocks_damaged_items_and_lists_the_rest() {
         .map(|name| std::fs::read(path_of(name)).unwrap())
         .collect();
     assert_eq!(after, before, "List and Read change no bytes");
+}
+
+/// A file in Trash that Home cannot open can be deleted for good. Outside Trash
+/// nothing changes.
+#[tokio::test]
+async fn a_damaged_file_in_trash_can_be_deleted_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let ask = |op: &'static str, body: Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move { post_library(app, &token, op, body).await.1 }
+    };
+    let damage = |uri: &str| {
+        let path = library_object_path(dir.path(), uri);
+        let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let length = envelope["ciphertext"].as_str().unwrap().len();
+        envelope["ciphertext"] = json!("Q".repeat(length));
+        std::fs::write(&path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        path
+    };
+    let mut places = Vec::new();
+    for name in ["gone.txt", "stays.txt"] {
+        let uri = format!("{root}/Documents/{name}");
+        write_library_bytes(&app, &token, &uri, b"a note").await;
+        places.push(uri);
+    }
+    let trashed = ask("trash", json!({ "uri": places[0] })).await;
+    let in_trash = trashed["data"]["object"]["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (gone, stays) = (damage(&in_trash), damage(&places[1]));
+
+    let object = ask("stat", json!({ "uri": in_trash })).await["data"]["object"].clone();
+    let damaged = "protected_principal_root_object_damaged";
+    assert_eq!(object["blocked_reason"], damaged);
+    let offered = json!(["delete_permanently", "properties"]);
+    assert_eq!(object["capabilities"], offered);
+    let deleted = json!({ "uri": in_trash, "if_revision": object["revision"] });
+    let deleted = ask("delete_permanently", deleted).await;
+    assert_eq!(deleted["status"], "ok", "{deleted}");
+    assert!(!gone.exists());
+
+    let object = ask("stat", json!({ "uri": places[1] })).await["data"]["object"].clone();
+    assert_eq!(object["blocked_reason"], damaged);
+    assert_eq!(object["capabilities"], json!(["properties"]));
+    let refused = ask("delete_permanently", json!({ "uri": places[1] })).await;
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert!(stays.exists());
 }
 
 #[tokio::test]
@@ -7569,6 +8001,38 @@ async fn test_library_provider_publish_uses_content_provider() {
     assert_eq!(status["data"]["published"]["cid"], TEST_CIDV1);
 }
 
+/// A helper of Home that has ended answers nothing. The page says what helps
+/// instead of a sentence about processes; a refusal keeps its own words.
+#[tokio::test]
+async fn a_page_hears_what_helps_when_a_helper_of_home_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_external_provider_test_state(dir.path()).await;
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
+    let ended =
+        elastos_runtime::provider::ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+    registry.unregister_sub_provider("object").await.unwrap();
+    let (_, answer) = post_library(app.clone(), &token, "roots", json!({})).await;
+    assert_eq!(
+        answer["message"], "no provider for scheme: object",
+        "{answer}"
+    );
+    let ended = crate::library::installed_object_provider(Arc::new(ended), dir.path());
+    registry
+        .register_sub_provider("object", ended)
+        .await
+        .unwrap();
+    let (_, answer) = post_library(app, &token, "roots", json!({})).await;
+    assert_eq!(answer["status"], "error", "{answer}");
+    assert_eq!(answer["code"], "provider_error", "{answer}");
+    assert_eq!(
+        answer["message"], "A part of Home has stopped. Stop Home and start it again.",
+        "{answer}"
+    );
+}
+
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -7682,6 +8146,92 @@ async fn gateway_record_changes_wait_for_the_writer_with_a_confined_object_provi
             assert_eq!(reply["status"], "ok", "{op}: {reply}");
         }
     }
+    helper.bridge().shutdown().await.unwrap();
+}
+
+/// The helper that keeps the files has no log. Home's log says why a file
+/// could not be written or moved, and the page's answer names no folder.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn a_fault_in_the_confined_object_provider_is_written_to_the_log() {
+    use crate::confine_helper_tests::{helper_data_root, provider_binary, spawn_object};
+    use std::os::unix::fs::PermissionsExt as _;
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let state = library_external_provider_test_state(&data).await;
+    let authority = passkey_authority_with_name(&data, Some("admin"));
+    let token = app_token_for_authority(&data, LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::store_test_principal_root_protection(&data, &authority.principal_id)
+        .localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let helper = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("object").await.unwrap();
+    registry
+        .register_sub_provider(
+            "object",
+            crate::library::installed_object_provider(helper.bridge().clone(), &data),
+        )
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let uri = format!("{root}/Documents/report.txt");
+    let write = json!({"uri": uri, "data": "YWJj"});
+    let (_, wrote) = post_library(app.clone(), &token, "write", write).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let documents = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+    let documents = documents.parent().unwrap().to_owned();
+    let mode =
+        |mode| std::fs::set_permissions(&documents, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    for (op, body) in [
+        (
+            "write",
+            json!({"uri": format!("{root}/Documents/new.txt"), "data": "YWJj"}),
+        ),
+        ("rename", json!({"uri": uri, "name": "new.txt"})),
+    ] {
+        // The log line is known after one call, also when other tests run.
+        post_library(app.clone(), &token, op, body.clone()).await;
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = std::sync::Mutex::new(log.reopen().unwrap());
+        let lines = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(writer)
+            .finish();
+        let guard = tracing::subscriber::set_default(lines);
+        let (status, answer) = post_library(app.clone(), &token, op, body).await;
+        drop(guard);
+        assert_eq!(status, StatusCode::OK, "{op}: {answer}");
+        assert_eq!(answer["status"], "error", "{op}: {answer}");
+        let answer = answer.to_string();
+        assert!(!answer.contains("_failure_cause"), "{op}: {answer}");
+        assert!(!answer.contains(data.to_str().unwrap()), "{op}: {answer}");
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let causes: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("Library request failed: "))
+            .collect();
+        assert_eq!(causes.len(), 1, "{op}: {text}");
+        assert!(causes[0].contains("Permission denied"), "{op}: {text}");
+    }
+    mode(0o700);
     helper.bridge().shutdown().await.unwrap();
 }
 
@@ -19281,6 +19831,172 @@ async fn test_library_provider_unpublish_and_repair_update_status() {
     );
 }
 
+/// Documents only reads, so Library takes back what an earlier release
+/// published from it: its own person's, and by the address of the listed file.
+#[tokio::test]
+async fn library_takes_back_what_documents_published_and_changes_no_document() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let provider = crate::documents::DocumentsProvider::new(
+        dir.path().to_path_buf(),
+        Arc::downgrade(&registry),
+    );
+    crate::provider_claims::replace_builtin(&registry, "test", Arc::new(provider))
+        .await
+        .expect("test provider claim");
+    let app = gateway_router(state);
+    let admin = passkey_authority_with_name(dir.path(), Some("admin"));
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let documents = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &admin);
+    let library = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &admin);
+    let guest_library = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &guest);
+    let ask = |token: &str, op: &str, body: &serde_json::Value| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(format!("/api/provider/documents/{op}"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(provider_body(body.clone()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+            (status, answer)
+        }
+    };
+
+    let (_, created) = ask(&documents, "create", &json!({"title": "Old page"})).await;
+    let document = json!({"doc_did": created["data"]["document"]["doc_did"]});
+    let (_, published) = ask(&documents, "publish", &document).await;
+    assert_eq!(published["data"]["cid"], TEST_CIDV1, "{published}");
+
+    let (_, summary) = ask(&library, "summary", &json!({})).await;
+    let item = &summary["data"]["documents"][0];
+    assert_eq!(item["latest_published_cid"], TEST_CIDV1, "{summary}");
+    let root = crate::auth::principal_localhost_root(&admin.principal_id);
+    let folder = json!({"uri": format!("{root}/Documents")});
+    let (_, listed) = post_library(app.clone(), &library, "list", folder).await;
+    assert_eq!(
+        listed["data"]["objects"][0]["uri"],
+        item["working_copy_uri"]
+    );
+
+    let (_, foreign) = ask(&guest_library, "unpublish", &document).await;
+    assert_eq!(foreign["status"], "error", "{foreign}");
+    for op in ["create", "save", "save_as", "publish", "delete"] {
+        let (status, _) = ask(&library, op, &document).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{op}");
+    }
+    let (_, before) = ask(&library, "get", &document).await;
+    let before = &before["data"]["document"];
+    assert_eq!(before["latest_published_cid"], TEST_CIDV1, "{before}");
+
+    let (status, taken_back) = ask(&library, "unpublish", &document).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(taken_back["data"]["cid"], TEST_CIDV1, "{taken_back}");
+    let (_, after) = ask(&library, "get", &document).await;
+    let after = &after["data"]["document"];
+    assert_eq!(after["latest_published_cid"], serde_json::Value::Null);
+    assert_eq!(after["body"], before["body"]);
+}
+
+/// Library shows Unpublish on the file of a published document, so that file
+/// keeps its name and place until then. The confined helper cannot read what
+/// Documents keeps, so this runs with the real one.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn a_published_document_keeps_its_place_until_it_is_unpublished() {
+    use crate::confine_helper_tests::{helper_data_root, provider_binary, spawn_object};
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let (hold, data) = helper_data_root();
+    let state = library_external_provider_test_state(&data).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let authority = passkey_authority_with_name(&data, Some("admin"));
+    let token = app_token_for_authority(&data, LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::store_test_principal_root_protection(&data, &authority.principal_id)
+        .localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let binary = provider_binary("object-provider");
+    let helper = spawn_object(&heavy, &hold, &binary, &data, &did).await;
+    registry.unregister_sub_provider("object").await.unwrap();
+    let object = crate::library::installed_object_provider(helper.bridge().clone(), &data);
+    registry
+        .register_sub_provider("object", object)
+        .await
+        .unwrap();
+    let provider =
+        crate::documents::DocumentsProvider::new(data.clone(), Arc::downgrade(&registry));
+    crate::provider_claims::replace_builtin(&registry, "test", Arc::new(provider))
+        .await
+        .expect("test provider claim");
+    let documents =
+        crate::documents::DocumentsClient::for_principal(registry, authority.principal_id.clone());
+    let app = gateway_router(state);
+    let ask = |op: &'static str, body: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move { post_library(app, &token, op, body).await.1 }
+    };
+
+    let document = documents.create(Some("Old page")).await.unwrap();
+    documents.publish(&document.doc_did).await.unwrap();
+    let uri = document.working_copy_uri;
+    assert_eq!(uri, format!("{root}/Documents/old-page.md"));
+    for (op, body) in [
+        ("rename", json!({"uri": uri, "name": "new.md"})),
+        ("move", json!({"uri": uri, "target_parent_uri": root})),
+        ("trash", json!({"uri": uri})),
+        ("trash", json!({"uri": format!("{root}/Documents")})),
+    ] {
+        let refused = ask(op, body).await;
+        assert_eq!(refused["code"], "document_published", "{op}: {refused}");
+        let listed = documents.summary().await.unwrap();
+        assert_eq!(listed.len(), 1, "{op}");
+        assert_eq!(listed[0].working_copy_uri, uri, "{op}");
+        assert!(listed[0].latest_published_cid.is_some(), "{op}");
+    }
+
+    // Every other file moves as before, and so does this one after Unpublish.
+    let beside = format!("{uri}.txt");
+    let wrote = ask("write", json!({"uri": beside, "data": "YWJj"})).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let trashed = ask("trash", json!({"uri": beside})).await;
+    assert_eq!(trashed["status"], "ok", "{trashed}");
+    documents.unpublish(&document.doc_did).await.unwrap();
+    for (op, body) in [
+        ("rename", json!({"uri": uri, "name": "new.md"})),
+        (
+            "move",
+            json!({"uri": format!("{root}/Documents/new.md"), "target_parent_uri": root}),
+        ),
+        ("trash", json!({"uri": format!("{root}/new.md")})),
+    ] {
+        let moved = ask(op, body).await;
+        assert_eq!(moved["status"], "ok", "{op}: {moved}");
+    }
+    helper.bridge().shutdown().await.unwrap();
+}
+
 // Task 7 (#42 gap 2): the `creator` app capsule uploads through the Library
 // transport and protects-and-lists in one flow. These two tests prove the
 // gateway allowlist change: a Creator launch token may reach the upload and
@@ -23926,3 +24642,124 @@ mod audit_j2_granted;
 // AUDIT-REPRO J1 (red tests, no fix).
 #[cfg(unix)]
 mod audit_j1_mint;
+
+/// A file helper like the real one: one request at a time. A list of the folder
+/// `Large` is answered when the test says so.
+struct OneAtATimeObjectProvider {
+    files: MockExternalObjectProvider,
+    line: TokioMutex<()>,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Provider for OneAtATimeObjectProvider {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.files.handle(request).await
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        self.files.schemes()
+    }
+
+    fn name(&self) -> &'static str {
+        self.files.name()
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let _line = self.line.lock().await;
+        let large = request["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("/Large"));
+        if request["op"] == "list" && large {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.files.send_raw(request).await
+    }
+}
+
+#[tokio::test]
+async fn home_opens_while_the_file_helper_is_at_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_external_provider_test_state(dir.path()).await;
+    let helper = Arc::new(OneAtATimeObjectProvider {
+        files: MockExternalObjectProvider {
+            data_dir: dir.path().to_path_buf(),
+        },
+        line: TokioMutex::new(()),
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("object").await.unwrap();
+    registry
+        .register_sub_provider(
+            "object",
+            crate::library::installed_object_provider_through(helper.clone(), dir.path()),
+        )
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    for (parent, name) in [("Desktop", "Photos"), ("Documents", "Large")] {
+        let body = json!({"parent_uri": format!("{root}/{parent}"), "name": name});
+        let (_, made) = post_library(app.clone(), &token, "mkdir", body).await;
+        assert_eq!(made["status"], "ok", "{made}");
+    }
+    let home = |path: String| {
+        let request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .uri(path)
+            .header("x-elastos-home-token", authority.home_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            // Far more than Home needs, and no answer comes from the helper.
+            let answer = tokio::time::timeout(Duration::from_secs(60), app.oneshot(request))
+                .await
+                .expect("Home waits for the file helper")
+                .unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let summary = || home("/api/apps/home/summary".into());
+    let names = |summary: &Value| {
+        let objects = summary["desktop_objects"]["objects"].as_array().unwrap();
+        let names = objects.iter().map(|object| object["name"].clone());
+        names.collect::<Vec<_>>()
+    };
+    let before = summary().await;
+    assert_eq!(before["desktop_objects"]["stale"], false, "{before}");
+    assert_eq!(names(&before), ["Photos", "Trash"]);
+    let events = home("/api/apps/home/events?wait_ms=0".into()).await;
+    let cursor = events["cursor"].as_str().unwrap().to_string();
+
+    // A large folder is read, and the person who opened it has left already.
+    let (list_app, list_token) = (app.clone(), token.clone());
+    let large = json!({"uri": format!("{root}/Documents/Large")});
+    let list = tokio::spawn(async move {
+        post_library(list_app, &list_token, "list", large).await;
+    });
+    helper.reached.notified().await;
+    list.abort();
+    assert!(list.await.unwrap_err().is_cancelled());
+
+    let during = summary().await;
+    assert_eq!(during["authority"]["signed_in"], true);
+    assert_eq!(during["desktop_objects"]["stale"], true);
+    assert!(during["desktop_objects"]["error"].is_null(), "{during}");
+    let events = home(format!("/api/apps/home/events?wait_ms=0&cursor={cursor}")).await;
+    assert_eq!(events["keepalive"], true, "waiting is no change: {events}");
+
+    helper.release.notify_one();
+    let after = summary().await;
+    assert_eq!(after["desktop_objects"]["stale"], false, "{after}");
+    assert_eq!(names(&after), ["Photos", "Trash"]);
+}

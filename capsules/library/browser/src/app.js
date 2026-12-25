@@ -3,6 +3,7 @@ import {
   canPublishObject,
   escapeHtml,
   hasCapability,
+  homeErrorText,
   inTrash,
   isBlockedObject,
   isDirectory,
@@ -13,19 +14,20 @@ import {
   isTrashRootUri,
   isTrashUri,
   isWebSpaceUri,
-  libraryErrorText,
+  markPublishedDocuments,
   matchRoot,
   parentUri,
   pathCrumbs,
   publishedLink,
   viewerOptions,
 } from "./model.js?v=home-sixth-1";
-import { createLibraryRuntime } from "./api.js?v=library-20261028a";
+import { createLibraryRuntime } from "./api.js?v=home-sixth-1";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 import { createLibraryActions } from "./actions.js?v=home-sixth-1";
 import { createLibraryDialog } from "./dialog.js?v=home-sixth-1";
 import { createLibraryEditor } from "./editor.js";
 import { bindLibraryEvents } from "./events.js";
+import { itemsAfter } from "./folder-changes.js";
 import { createLibraryMenu } from "./menu.js";
 import { createLibraryNavigation } from "./navigation.js";
 import { createLibraryPreview } from "./preview.js";
@@ -76,6 +78,7 @@ import {
     const homeClipboard = createHomeClipboardClient(clipboardOptions());
     homeClipboard.start();
     const {
+      documentsApi,
       providerApi: runtimeProviderApi,
       uploadObject,
       downloadObjectRaw,
@@ -121,6 +124,7 @@ import {
     let rootStateStale = false;
     let renderContent = () => {};
     let renderFooter = () => {};
+    let revealObject = () => {};
     let scheduleContentRender = () => {};
     let syncContentViewMode = () => {};
     let syncViewButtons = () => {};
@@ -128,6 +132,7 @@ import {
     let revokePreviewUrl = () => {};
     let startCreateObject = () => {};
     let startRename = () => {};
+    let scheduleLibraryEventRefresh = () => {};
     let startLibraryEventStream = () => {};
     let stopLibraryEventStream = () => {};
     let canPasteInto = () => false;
@@ -163,6 +168,7 @@ import {
     let showStatusObject = async () => {};
     let trashObject = async () => {};
     let trashSelectedObjects = async () => {};
+    let unpublishDocument = async () => {};
     let unpublishObject = async () => {};
     let unpublishSelectedObjects = async () => {};
     let uploadFiles = async () => {};
@@ -251,6 +257,7 @@ import {
       revokePreviewUrl,
     } = createLibraryPreview({
       dialog: elements.dialog,
+      downloadObjectRaw,
       providerApi,
       setStatus,
       showProperties,
@@ -259,10 +266,13 @@ import {
     ({
       renderContent,
       renderFooter,
+      revealObject,
       scheduleContentRender,
       syncContentViewMode,
       syncViewButtons,
     } = createLibraryRenderer({
+      choosing: isAttachMode,
+      currentFolderReadOnly,
       elements,
       isSelected,
       perf,
@@ -276,18 +286,21 @@ import {
       startRename,
     } = createLibraryEditor({
       content: elements.content,
-      loadCurrentFolder,
+      loadCurrentFolder: () => loadCurrentFolder({ named: true }),
       providerApi,
       renderContent,
+      revealObject,
       setObjects,
       setStatus,
       showError,
       state,
     }));
     ({
+      scheduleLibraryEventRefresh,
       startLibraryEventStream,
       stopLibraryEventStream,
     } = createLibraryRealtime({
+      applyFolderChanges,
       loadCurrentFolder,
       parentUri,
       showError,
@@ -327,6 +340,7 @@ import {
       showStatusObject,
       trashObject,
       trashSelectedObjects,
+      unpublishDocument,
       unpublishObject,
       unpublishSelectedObjects,
       uploadFiles,
@@ -338,6 +352,7 @@ import {
       confirmPublish,
       currentFolderReadOnly,
       deliverToTarget,
+      documentsApi,
       downloadObjectRaw,
       loadCurrentFolder,
       loadRoots,
@@ -377,21 +392,11 @@ import {
       );
     }
 
+    // Library's own sentences and the names in them are shown as they are.
     function setStatus(text) {
-      const message = publicLibraryText(text);
+      const message = String(text || "").trim();
       elements.statusText.textContent = message;
       elements.statusText.classList.toggle("hidden", !message);
-    }
-
-    function publicLibraryText(value) {
-      const message = String(value || "").trim();
-      if (
-        !message ||
-        !/\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|objects?|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)
-      ) {
-        return message;
-      }
-      return "Library action could not be completed.";
     }
 
     function attachStatusText() {
@@ -400,7 +405,12 @@ import {
         : "Choose an item for Chat.";
     }
 
+    // Changes that Home tells while a listing is on its way.
+    let listingsOnTheWay = 0;
+    let changesMeanwhile = [];
+
     async function providerApi(op, payload) {
+      if (op === "list") return listFolder({ ...payload, rows: true });
       const result = await runtimeProviderApi(op, payload);
       if (MUTATING_PROVIDER_OPS.has(op)) {
         state.folderCache.clear();
@@ -463,8 +473,9 @@ import {
       const pickerMode = isAttachMode();
       const readOnly = currentFolderReadOnly();
       elements.pickerActionButton.classList.toggle("hidden", !pickerMode);
-      // New and Upload live in the "…" menu (New ▸ Folder, Upload Here) like Sort and Refresh.
-      elements.uploadButton.classList.toggle("hidden", true);
+      // New, Sort and Refresh live in the "…" menu. Who chooses a file for
+      // another app has that one button; Add is in the menu there.
+      elements.uploadButton.classList.toggle("hidden", pickerMode || readOnly);
       elements.newFolderButton.classList.toggle("hidden", true);
       elements.sortSelect.classList.toggle("hidden", true);
       elements.refreshButton.classList.toggle("hidden", true);
@@ -479,7 +490,6 @@ import {
         elements.pickerActionButton.textContent =
           state.returnTarget === "browser" ? "Select for Browser" : "Attach to Chat";
         setStatus(attachStatusText());
-        elements.uploadButton.textContent = "Upload";
         return;
       }
       setStatus("Ready.");
@@ -487,6 +497,12 @@ import {
 
     function showToolbarMenu(button) {
       const rect = button.getBoundingClientRect();
+      const selection = selectedObjects();
+      // A finger on an iPhone or iPad has no other way to an item's actions.
+      if (selection.length === 1) {
+        showMenuForObject(selection[0], rect.left, rect.bottom + 8, ["-", ...folderActions("Folder Properties")]);
+        return;
+      }
       showBackgroundMenu(rect.left, rect.bottom + 8);
     }
 
@@ -668,27 +684,76 @@ import {
       setStatus("Sidebar order saved.");
     }
 
+    async function listFolder(payload) {
+      if (payload.ahead) return runtimeProviderApi("list", payload);
+      listingsOnTheWay += 1;
+      if (listingsOnTheWay === 1) changesMeanwhile = [];
+      try {
+        const data = await runtimeProviderApi("list", payload);
+        // The listing has what was told meanwhile, or it was made too early.
+        if (payload.uri === state.currentUri && Array.isArray(data.objects)
+          && itemsAfter(data.objects, payload.uri, changesMeanwhile) !== data.objects) {
+          scheduleLibraryEventRefresh();
+        }
+        return data;
+      } finally {
+        listingsOnTheWay -= 1;
+      }
+    }
+
+    /** Shows what changed in the open folder. False when it has to be listed. */
+    function applyFolderChanges(events) {
+      if (listingsOnTheWay) {
+        changesMeanwhile.push(...events);
+        return true;
+      }
+      // A folder that did not open is asked for again.
+      if (state.listedUri !== state.currentUri) return false;
+      const objects = itemsAfter(state.objects, state.currentUri, events);
+      if (!objects) return false;
+      if (objects === state.objects) return true;
+      state.folderCache.delete(state.currentUri);
+      perf.folderCacheSize = state.folderCache.size;
+      setObjects(objects);
+      setFolderStatus(`${objects.length} item${objects.length === 1 ? "" : "s"}.`);
+      renderAll({ keepName: true });
+      showPublishedDocuments(state.currentUri, state.loadSeq);
+      return true;
+    }
+
+    // `quiet` reads the open folder again because something in it changed. What
+    // Library said last and what is still there of the selection stay.
     async function loadCurrentFolder(options = {}) {
       if (!state.currentUri) return;
       const loadSeq = ++state.loadSeq;
       if (rootStateStale) refreshRootState().catch(showError);
       const uri = state.currentUri;
+      // The files of the folder before never stand under the name of this one.
+      const known = state.objects.find((object) => object.uri === uri) || null;
+      const sameFolder = state.listedUri === uri;
+      if (!sameFolder) {
+        state.listedUri = "";
+        setObjects([]);
+        state.selectedUris.clear();
+      }
       const cached = options.useCache ? state.folderCache.get(uri) : null;
       let renderedCached = false;
       let renderAfterFetch = true;
+      let listed = false;
       if (cached) {
         perf.folderCacheHits += 1;
         state.loading = false;
         state.currentObject = cached.object || null;
+        state.listedUri = uri;
         setObjects(cached.objects);
         state.selectedUris.clear();
         setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
         renderAll();
         await runInitialObjectAction();
         renderedCached = true;
-      } else {
+      } else if (!options.quiet) {
         state.loading = true;
-        state.currentObject = null;
+        state.currentObject = known;
         setStatus("Loading...");
       }
       try {
@@ -696,6 +761,7 @@ import {
         if (loadSeq !== state.loadSeq || uri !== state.currentUri) {
           return;
         }
+        listed = true;
         const objects = Array.isArray(data.objects) ? data.objects : [];
         const currentObject = data.object || null;
         const nextCache = cacheFolderListing(state, perf, uri, objects, currentObject);
@@ -708,14 +774,34 @@ import {
           setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
           return;
         }
+        state.listedUri = uri;
         setObjects(objects);
+        // A folder that opens at last does not go on saying that it did not.
+        if (options.quiet && sameFolder) return;
         state.selectedUris.clear();
         setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
       } finally {
         if (loadSeq === state.loadSeq && uri === state.currentUri) {
           state.loading = false;
-          if (renderAfterFetch) renderAll();
-          if (renderAfterFetch) await runInitialObjectAction();
+          if (renderAfterFetch) renderAll({ keepName: sameFolder && !options.named });
+          if (listed) await showPublishedDocuments(uri, loadSeq);
+          if (renderAfterFetch && loadSeq === state.loadSeq) await runInitialObjectAction();
+        }
+      }
+    }
+
+    // Documents only reads, so Library shows what an earlier release published
+    // from it and takes it back. Those files are directly in Documents.
+    async function showPublishedDocuments(uri, loadSeq) {
+      if (state.mode !== "browse" || uri !== state.roots.find((root) => root.id === "documents")?.uri) return;
+      if (state.objects.every(isDirectory)) return;
+      try {
+        const { documents } = await documentsApi("summary");
+        if (loadSeq === state.loadSeq && markPublishedDocuments(state.objects, documents)) renderAll({ keepName: true });
+      } catch {
+        // What Library said about the last action stays, when the folder is only read again.
+        if (loadSeq === state.loadSeq && !elements.statusText.textContent) {
+          setStatus("Library could not check which documents are still published. Refresh to try again.");
         }
       }
     }
@@ -752,8 +838,9 @@ import {
       if (!uri || state.folderCache.has(uri) || state.folderPrefetches.has(uri)) {
         return Promise.resolve();
       }
-      const promise = providerApi("list", { uri })
-        .then((data) => cacheFolderListing(state, perf, uri, data.objects, data.object || null))
+      // Home leaves out a folder that takes long to read until it is opened.
+      const promise = providerApi("list", { uri, ahead: true })
+        .then((data) => data.later || cacheFolderListing(state, perf, uri, data.objects, data.object || null))
         .catch(() => null)
         .finally(() => {
           state.folderPrefetches.delete(uri);
@@ -766,17 +853,22 @@ import {
       if (state.rootPrefetchStarted || !state.roots.length) return;
       state.rootPrefetchStarted = true;
       window.setTimeout(() => {
-        const roots = state.roots
-          .filter((root) => root.uri !== state.currentUri)
-          .map((root) => prefetchFolder(root.uri));
-        Promise.all(roots).catch(() => null);
+        // One after another: the folder that the person opens meanwhile is next.
+        const ahead = async () => {
+          for (const root of [...state.roots]) {
+            if (root.uri !== state.currentUri) await prefetchFolder(root.uri);
+          }
+        };
+        ahead().catch(() => null);
       }, 50);
     }
 
-    function renderAll() {
+    function renderAll({ keepName = false } = {}) {
       syncPlacesActive();
       renderBreadcrumbs();
-      renderContent();
+      // Nothing takes away a name field while the person types in it. What
+      // changed in the folder is drawn when the field closes.
+      if (!keepName || !document.activeElement?.matches(".rename-input")) renderContent();
       renderFooter();
       renderUploads();
       syncViewButtons();
@@ -926,7 +1018,7 @@ import {
       hideDialogIfTargetsHidden();
     }
 
-    function showMenuForObject(object, x, y) {
+    function showMenuForObject(object, x, y, moreActions = []) {
       if (!isSelected(object.uri)) {
         selectOnly(object.uri);
       }
@@ -938,7 +1030,7 @@ import {
       const actions = [];
       if (isBlockedObject(object)) {
         actions.push(menuAction("Properties", () => showProperties(object)));
-        renderMenu(actions, x, y, [object.uri]);
+        renderMenu([...actions, ...moreActions], x, y, [object.uri]);
         return;
       }
       if (isDirectory(object)) {
@@ -995,6 +1087,7 @@ import {
               actions.push(menuAction("Protect and List...", () => protectAndListObject(object)));
             }
           }
+          if (object.published_document) actions.push(menuAction("Unpublish", () => unpublishDocument(object)));
         }
         actions.push("-");
         if (hasCapability(object, "move")) actions.push(menuAction("Cut", () => setClipboard("move", [object])));
@@ -1013,7 +1106,7 @@ import {
       }
       actions.push("-");
       actions.push(menuAction("Properties", () => showProperties(object)));
-      renderMenu(actions, x, y, [object.uri]);
+      renderMenu([...actions, ...moreActions], x, y, [object.uri]);
     }
 
     function isPolicyGatedArchive(object) {
@@ -1079,6 +1172,10 @@ import {
     }
 
     function showBackgroundMenu(x, y) {
+      renderMenu(folderActions("Properties"), x, y);
+    }
+
+    function folderActions(propertiesLabel) {
       const readOnly = currentFolderReadOnly();
       const actions = [];
       actions.push(menuAction("Sort By", null, {
@@ -1114,8 +1211,8 @@ import {
       if (canPasteInto(state.currentUri)) actions.push(menuAction("Paste", () => pasteClipboardTo(state.currentUri)));
       if (!readOnly) actions.push(menuAction("Upload Here", () => elements.fileInput.click()));
       actions.push("-");
-      actions.push(menuAction("Properties", () => showFolderProperties()));
-      renderMenu(actions, x, y);
+      actions.push(menuAction(propertiesLabel, () => showFolderProperties()));
+      return actions;
     }
 
     async function showFolderProperties() {
@@ -1155,7 +1252,7 @@ import {
 
     function showError(error) {
       console.error(error);
-      setStatus(libraryErrorText(error) || (error && error.message ? error.message : "Library action failed."));
+      setStatus(homeErrorText(error));
     }
 
     function bindEvents() {
@@ -1196,6 +1293,7 @@ import {
       });
       bindLibraryEvents({
         bindDialogEvents,
+        choosing: isAttachMode,
         clearSelection,
         copySelectedObjectsTo,
         createFolder,
@@ -1212,6 +1310,7 @@ import {
         objectByUri,
         openObject,
         prepareDragSelection,
+        publishObject,
         reorderPlace,
         scheduleContentRender,
         selectAllVisible,

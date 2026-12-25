@@ -36,7 +36,7 @@ pub(crate) async fn start_gateway_local_control(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
 ) -> anyhow::Result<GatewayLocalControl> {
-    start_gateway_local_control_with_home_url(data_dir, registry, None, String::new()).await
+    start_gateway_local_control_with_home_url(data_dir, registry, None, String::new(), None).await
 }
 
 pub(crate) async fn start_gateway_local_control_with_home_url(
@@ -44,6 +44,7 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     registry: Arc<ProviderRegistry>,
     contacts: Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
     home_url: String,
+    carrier: Option<iroh::Endpoint>,
 ) -> anyhow::Result<GatewayLocalControl> {
     // Resolve fallible release identity before opening listeners or spawning tasks.
     let binary_sha256 = crate::running_executable::RunningExecutable::current()?.sha256;
@@ -63,8 +64,13 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let home_door = super::home_door::host(data_dir, registry.clone()).with_contacts(contacts);
     #[cfg(not(unix))]
     drop(contacts);
-    let (app, key_tasks) =
-        gateway_local_control_router(data_dir, registry, session_registry, &attach_secret);
+    let (app, key_tasks) = gateway_local_control_router(
+        data_dir,
+        registry,
+        session_registry,
+        &attach_secret,
+        carrier,
+    );
     #[cfg(unix)]
     let app = app.merge(rights);
     let (shutdown, shutdown_rx) = oneshot::channel();
@@ -188,6 +194,7 @@ fn gateway_local_control_router(
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: &str,
+    carrier: Option<iroh::Endpoint>,
 ) -> (Router, watch::Sender<()>) {
     let attach = attach_router(
         Some(data_dir.into()),
@@ -203,7 +210,11 @@ fn gateway_local_control_router(
             registry: registry.clone(),
         });
     let (keys, key_tasks) = home_key_router(data_dir.to_owned(), Some(registry), true);
-    let peer = peer.merge(keys);
+    let catalog = Router::new()
+        .route(crate::app_catalog_sync::REFRESH_PATH, post(refresh_catalog))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
+        .with_state((data_dir.to_owned(), carrier));
+    let peer = peer.merge(keys).merge(catalog);
     let peer = peer
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
@@ -444,6 +455,16 @@ pub(crate) fn home_security_command(
         Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => Ok(false),
         Err(error) => Err((StatusCode::CONFLICT, error.to_string())),
     }
+}
+
+/// `elastos catalog refresh` while this Home runs. The command shows the reason.
+async fn refresh_catalog(
+    State((dir, carrier)): State<(std::path::PathBuf, Option<iroh::Endpoint>)>,
+    Json(request): Json<super::gateway::CatalogRefreshRequest>,
+) -> Result<Json<u64>, (StatusCode, String)> {
+    let refresh = super::gateway::refresh_catalog(&dir, carrier.as_ref(), &request);
+    let refused = |error| (StatusCode::BAD_GATEWAY, format!("{error:#}"));
+    refresh.await.map(Json).map_err(refused)
 }
 
 async fn peer_get_ticket(
@@ -1093,6 +1114,7 @@ mod tests {
             Arc::new(ProviderRegistry::new()),
             sessions,
             "fixture-secret",
+            None,
         );
         for action in ["wrap-keys", "lock", "unlock"] {
             let request = Request::post(format!("/api/security/{action}"))
@@ -1140,6 +1162,7 @@ mod tests {
             Arc::new(ProviderRegistry::new()),
             sessions,
             "fixture-secret",
+            None,
         );
         let ask = |action: &str| {
             let request = Request::post(format!("/api/security/{action}"))
@@ -1458,6 +1481,7 @@ mod tests {
                 Arc::new(ProviderRegistry::new()),
                 sessions,
                 "fixture-secret",
+                None,
             );
             let coords = serde_json::from_value(serde_json::json!({
                 "api_url": "http://127.0.0.1:61180", "pid": std::process::id(),
@@ -1537,7 +1561,7 @@ mod tests {
         // The publish hold expires after 30 s. Each wait here has 10 s,
         // and only the disconnect wait runs inside the hold.
         let (entered, release) = crate::home_key_custody::arm_unlock_publish_hold(dir);
-        let finished = crate::home_key_custody::arm_unlock_commit_done();
+        let finished = crate::home_key_custody::arm_unlock_commit_done(dir);
         let handler_dropped = crate::home_key_custody::arm_unlock_handler_drop();
         let url = format!("{}/api/security/unlock", coords.api_url);
         let token = tokens.shell_token.clone();

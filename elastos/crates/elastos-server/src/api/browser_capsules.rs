@@ -8,8 +8,7 @@ use elastos_common::{CapsuleManifest, CapsuleRole, CapsuleType};
 use sha2::{Digest, Sha256};
 
 use super::capsule_inventory::{
-    installed_active_capsule_dir, installed_capsules_root, list_active_capsule_manifests,
-    load_capsule_manifest,
+    installed_active_capsule_dir, installed_capsules_root, load_capsule_manifest, InstalledApps,
 };
 use super::gateway::{
     capsule_icon_variants, capsule_is_offered, content_type, is_trusted_home_shell_id,
@@ -600,119 +599,155 @@ pub(super) fn list_launchable_browser_capsules_for(
     data_dir: &Path,
     platform: &str,
 ) -> Vec<LaunchableBrowserCapsule> {
-    let mut capsules = BTreeMap::new();
-    for manifest in list_active_capsule_manifests(data_dir) {
-        if !manifest.role.is_shell_launchable() {
-            continue;
-        }
-        if !capsule_is_offered(data_dir, &manifest.name) {
-            continue;
-        }
-        if manifest.name == "browser" && !crate::setup::browser_available(platform) {
-            continue;
-        }
-        let manifest_typed_frame = manifest.is_component_capsule()
-            && is_typed_frame_contract(
-                manifest.runtime_abi.as_ref(),
-                manifest.bus_contract.as_deref(),
-                &manifest.wit_interfaces,
-            );
-        // An old page of these two is not offered either.
-        if ["documents", HOME_CLI_SHELL_ID].contains(&manifest.name.as_str())
-            && !manifest_typed_frame
-        {
-            continue;
-        }
-        // A view of Home is one of Home's own, never one that calls itself so.
-        let app_or_own_view =
-            manifest.role != CapsuleRole::Shell || is_trusted_home_shell_id(&manifest.name);
-        let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
-            Ok(capsule) => capsule.manifest,
-            Err(_) if manifest_typed_frame && app_or_own_view => {
-                let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
-                    continue;
-                };
-                if !dir.join(&manifest.entrypoint).is_file() {
-                    continue;
-                }
-                manifest
-            }
-            Err(_) => continue,
-        };
-        let typed_frame = manifest.is_component_capsule()
-            && is_typed_frame_contract(
-                manifest.runtime_abi.as_ref(),
-                manifest.bus_contract.as_deref(),
-                &manifest.wit_interfaces,
-            );
-        capsules.insert(
-            manifest.name.clone(),
-            LaunchableBrowserCapsule {
-                name: manifest.name,
-                window_policy: manifest.window_policy,
-                description: manifest.description,
-                role: manifest.role,
-                entrypoint: manifest.entrypoint,
-                icon: manifest.icon,
-                typed_frame,
-            },
-        );
-    }
+    let Some(apps) = InstalledApps::read(data_dir) else {
+        return Vec::new();
+    };
+    launchable_browser_capsules(data_dir, &apps, platform)
+}
 
-    capsules.into_values().collect()
+/// The same answer for one app, without a look at any other.
+pub(super) fn launchable_browser_capsule_for(
+    data_dir: &Path,
+    name: &str,
+    platform: &str,
+) -> Option<LaunchableBrowserCapsule> {
+    let apps = InstalledApps::read(data_dir)?;
+    launchable_browser_capsule(data_dir, apps.app(name)?, platform)
+}
+
+fn launchable_browser_capsules(
+    data_dir: &Path,
+    apps: &InstalledApps,
+    platform: &str,
+) -> Vec<LaunchableBrowserCapsule> {
+    let root = installed_capsules_root(data_dir);
+    apps.manifests()
+        .into_iter()
+        .filter_map(|manifest| {
+            let app = (root.join(&manifest.name), manifest);
+            launchable_browser_capsule(data_dir, app, platform)
+        })
+        .collect()
+}
+
+fn launchable_browser_capsule(
+    data_dir: &Path,
+    (dir, manifest): (PathBuf, CapsuleManifest),
+    platform: &str,
+) -> Option<LaunchableBrowserCapsule> {
+    if !manifest.role.is_shell_launchable() || !capsule_is_offered(data_dir, &manifest.name) {
+        return None;
+    }
+    // An agent runs as itself. System starts it, and no person opens it.
+    if manifest.agent.is_some() {
+        return None;
+    }
+    if manifest.name == "browser" && !crate::setup::browser_available(platform) {
+        return None;
+    }
+    let typed_frame = |manifest: &CapsuleManifest| {
+        manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+                &manifest.wit_interfaces,
+            )
+    };
+    // An old page of these two is not offered either.
+    if ["documents", HOME_CLI_SHELL_ID].contains(&manifest.name.as_str()) && !typed_frame(&manifest)
+    {
+        return None;
+    }
+    // A view of Home is one of Home's own, never one that calls itself so.
+    let app_or_own_view =
+        manifest.role != CapsuleRole::Shell || is_trusted_home_shell_id(&manifest.name);
+    let manifest = match load_browser_capsule(&dir, &manifest.name) {
+        Some(capsule) => capsule.manifest,
+        None if typed_frame(&manifest) && app_or_own_view => {
+            if !dir.join(&manifest.entrypoint).is_file() {
+                return None;
+            }
+            manifest
+        }
+        None => return None,
+    };
+    Some(LaunchableBrowserCapsule {
+        typed_frame: typed_frame(&manifest),
+        name: manifest.name,
+        window_policy: manifest.window_policy,
+        description: manifest.description,
+        role: manifest.role,
+        entrypoint: manifest.entrypoint,
+        icon: manifest.icon,
+    })
 }
 
 pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<ViewerBoundCapsule> {
-    let Ok(viewer_capsule) = resolve_browser_capsule(data_dir, viewer) else {
+    let Some(apps) = InstalledApps::read(data_dir) else {
         return Vec::new();
     };
-    if viewer_capsule.manifest.role != CapsuleRole::Viewer {
-        return Vec::new();
-    }
-    let window_policy = viewer_capsule.manifest.window_policy;
-    let mut capsules = BTreeMap::new();
-    let installed_root = installed_capsules_root(data_dir);
-    for manifest in list_active_capsule_manifests(data_dir) {
-        let dir = installed_root.join(&manifest.name);
-        if manifest.role != CapsuleRole::Content
-            || manifest.capsule_type != CapsuleType::Data
-            || manifest.viewer.as_deref() != Some(viewer)
-            || !dir.join(&manifest.entrypoint).is_file()
-        {
-            continue;
-        }
-        capsules.insert(
-            manifest.name.clone(),
-            ViewerBoundCapsule {
-                name: manifest.name,
-                window_policy,
-                description: manifest.description,
-                viewer: viewer.to_string(),
-                entrypoint: manifest.entrypoint,
-                storage: manifest.permissions.storage,
-                icon: manifest.icon,
-            },
-        );
-    }
+    let manifests = apps.manifests();
+    viewer_bound_capsules(data_dir, &apps, &manifests, viewer)
+}
 
-    capsules.into_values().collect()
+fn viewer_bound_capsules(
+    data_dir: &Path,
+    apps: &InstalledApps,
+    manifests: &[CapsuleManifest],
+    viewer: &str,
+) -> Vec<ViewerBoundCapsule> {
+    let Some(viewer_capsule) = apps
+        .app(viewer)
+        .and_then(|(dir, _)| load_browser_capsule(&dir, viewer))
+        .filter(|capsule| capsule.manifest.role == CapsuleRole::Viewer)
+    else {
+        return Vec::new();
+    };
+    let root = installed_capsules_root(data_dir);
+    manifests
+        .iter()
+        .filter(|manifest| {
+            manifest.role == CapsuleRole::Content
+                && manifest.capsule_type == CapsuleType::Data
+                && manifest.viewer.as_deref() == Some(viewer)
+                && root
+                    .join(&manifest.name)
+                    .join(&manifest.entrypoint)
+                    .is_file()
+        })
+        .cloned()
+        .map(|manifest| ViewerBoundCapsule {
+            name: manifest.name,
+            window_policy: viewer_capsule.manifest.window_policy,
+            description: manifest.description,
+            viewer: viewer.to_string(),
+            entrypoint: manifest.entrypoint,
+            storage: manifest.permissions.storage,
+            icon: manifest.icon,
+        })
+        .collect()
 }
 
 pub(crate) fn list_all_viewer_bound_capsules(data_dir: &Path) -> Vec<ViewerBoundCapsule> {
-    let mut capsules = BTreeMap::new();
-    for viewer in list_launchable_browser_capsules(data_dir)
+    let Some(apps) = InstalledApps::read(data_dir) else {
+        return Vec::new();
+    };
+    let manifests = apps.manifests();
+    // By viewer, then by name.
+    launchable_browser_capsules(data_dir, &apps, &crate::setup::detect_platform())
         .into_iter()
         .filter(|capsule| capsule.role == CapsuleRole::Viewer)
-        .map(|capsule| capsule.name)
-    {
-        for capsule in list_viewer_bound_capsules(data_dir, &viewer) {
-            capsules
-                .entry((capsule.viewer.clone(), capsule.name.clone()))
-                .or_insert(capsule);
-        }
-    }
+        .flat_map(|viewer| viewer_bound_capsules(data_dir, &apps, &manifests, &viewer.name))
+        .collect()
+}
 
-    capsules.into_values().collect()
+/// The entry of [`list_all_viewer_bound_capsules`] for one piece of content.
+pub(super) fn viewer_bound_capsule_for(data_dir: &Path, name: &str) -> Option<ViewerBoundCapsule> {
+    let (_, manifest) = InstalledApps::read(data_dir)?.app(name)?;
+    let viewer = manifest.viewer?;
+    launchable_browser_capsule_for(data_dir, &viewer, &crate::setup::detect_platform())
+        .filter(|capsule| capsule.role == CapsuleRole::Viewer)?;
+    resolve_viewer_bound_capsule(data_dir, name, &viewer)
 }
 
 pub(crate) fn resolve_viewer_bound_capsule(
@@ -3014,6 +3049,29 @@ mod tests {
         assert!(!list_launchable_browser_capsules(data_dir.path())
             .iter()
             .any(|capsule| capsule.name == WALLET_WALLETCONNECT_CAPSULE_ID));
+    }
+
+    /// The app for agents that ships with Home: installed like any other, and
+    /// not among those that a person opens. Without its agent part it would be.
+    #[test]
+    fn an_app_for_agents_is_not_launchable() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let shipped = include_str!("../../../../../capsules/helper/capsule.json");
+        activate_test_capsule(data_dir.path(), "helper");
+        let dir = data_dir.path().join("capsules/helper");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("helper.component.wasm"), b"\0asm").unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(shipped).unwrap();
+        for (agent, listed) in [(true, false), (false, true)] {
+            if !agent {
+                manifest.as_object_mut().unwrap().remove("agent").unwrap();
+            }
+            fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+            assert!(load_capsule_manifest(&dir, "helper").is_some(), "{agent}");
+            let found = list_launchable_browser_capsules(data_dir.path());
+            let found = found.iter().any(|capsule| capsule.name == "helper");
+            assert_eq!(found, listed, "{agent}");
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ ARM_FENCE = "musl-check-linux-arm64"
 COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
-    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules",
+    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos",
@@ -112,7 +112,7 @@ GATES = ("source-gate", "release-proofs", "production-callers")
 # Every job the required check sums up: all but itself and cancel-on-failure.
 REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
-                  "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
+                  "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
                   "cc2-macos-paths", "cc2-repro-macos",
@@ -317,7 +317,10 @@ NON_WRITER_CASES = [
 # macOS, which no PR runs, keeps the shipped profile on every push and nightly.
 NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64",
                            "musl-check-linux", "musl-check-linux-arm64"}
+# A cache with build outputs is restored under the same lock files only. One that holds packages and
+# sccache objects is not bound to them: both are looked up by what they are made of.
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
+RUST_OBJECTS_KEY = "-${{ hashFiles('rust-toolchain.toml') }}"
 # The shared-key input both x64 journey Swatinem caches set, replacing the action's
 # automatic job-id key so they resolve one cache entry.
 JOURNEY_SHARED_KEY = "journey"
@@ -793,7 +796,7 @@ def validate_no_indirect_cache_writers(sources):
 
 
 def validate_rust_cache_keys(source):
-    """A Rust cache restores only under the same lockfiles and toolchain, even by prefix."""
+    """A Rust cache with build outputs restores only under the same lockfiles, and every one under the same toolchain."""
     workflow_jobs = jobs(source)
     caches = [(job, step) for job in workflow_jobs for step in steps(job, workflow_jobs)
               if "Swatinem/rust-cache@" in step]
@@ -812,7 +815,14 @@ def validate_rust_cache_keys(source):
                 raise AssertionError(f"{job} Rust cache must pin the shared journey key")
         # rust-cache's fallback restore key is prefix-key, the shared or job key, the
         # runner OS and CPU architecture, and the rustc environment hash; its lockfile
-        # hash covers only the named workspace.
+        # hash covers only the named workspace. Without target directories and programs the
+        # entry holds the registry and the sccache folder, and nothing that a build takes unasked.
+        elif ("\n          cache-targets: false\n" in step
+              and "\n          cache-directories: ${{ env.SCCACHE_DIR }}\n" in step):
+            if not field(step, "prefix-key").endswith(RUST_OBJECTS_KEY):
+                raise AssertionError(f"{job} Rust cache prefix lacks the toolchain")
+            if not any(f"uses: {LOCAL_CACHE_ACTION}" in other for other in steps(job, workflow_jobs)):
+                raise AssertionError(f"{job} caches compiler objects that no sccache made")
         elif not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
         allowed = {"shared-key": JOURNEY_SHARED_KEY} if job in JOURNEY_CACHE_JOBS else \
@@ -1130,8 +1140,18 @@ class PlaywrightDependenciesTests(unittest.TestCase):
             for suite in suites:
                 self.assertEqual(files.count(f"scripts/ci-installed-home-{suite}.test.mjs"), 1, (command, suite))
 
+    def test_the_two_rows_of_the_behaviour_suite_are_all_of_it(self):
+        # Which file a row takes, and that two rows run each file once, is tested in run-node-tests.test.mjs.
+        self.assertEqual(field(JOBS["test-behaviour"], "part"), "[1/2, 2/2]")
+        suite, = [step for step in steps("test-behaviour") if step.startswith("name: JavaScript behavior tests\n")]
+        self.assertEqual(field(suite, "run"), "./scripts/test-behaviour.sh ${{ matrix.part }}")
+        self.assertNotRegex(suite, r"(?m)^        (?:if|continue-on-error):")
+        # Two rows cannot save one artifact under one name.
+        self.assertEqual(field(JOBS["test-behaviour"].split("upload-artifact@", 1)[1], "name"),
+                         "browser-startup-status-${{ strategy.job-index }}")
+
     def test_hosted_install_and_rootless_parity(self):
-        for job in ("test-behaviour", "test-elastos", "test-capsules"):
+        for job in ("test-behaviour", "test-elastos", "page-layouts"):
             job_steps = steps(job)
             install, = [s for s in job_steps if s.startswith("name: install Playwright system libraries\n")]
             parity, = [s for s in job_steps if s.startswith("name: verify Playwright system library parity\n")]
@@ -1154,7 +1174,8 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                 self.assertIn('chromium webkit', parity)
                 self.assertLess(job_steps.index(install), job_steps.index(fixture))
                 self.assertLess(job_steps.index(fixture), job_steps.index(parity))
-                self.assertLess(job_steps.index(parity), next(i for i, s in enumerate(job_steps) if s.startswith('name: Rust compile cache statistics\n')))
+                self.assertLess(job_steps.index(parity), next(i for i, s in enumerate(job_steps) if s.startswith(
+                    'name: Rust compile cache statistics\n' if job == "test-elastos" else 'name: browser layout smokes\n')))
             else:
                 self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", JOBS[job])
                 self.assertIn('browser/node_modules/.bin/playwright" chromium', parity)
@@ -1397,6 +1418,65 @@ class PlaywrightDependenciesTests(unittest.TestCase):
                     self.assertEqual(commands[1], str(inputs / 'core/node_modules/playwright-core/cli.js') + ' install chromium')
 
 
+class PageLayoutTests(unittest.TestCase):
+    """CI's page-layouts runs every page test of scripts/product-ui-browser.sh once, and each one says its result."""
+
+    def run_pages(self, *arguments, red=(), environment=None):
+        """Run a copy of the script with a node that only writes down what it was given."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy(REPO / "scripts/product-ui-browser.sh", root / "scripts")
+            (root / "node").write_text('#!/bin/bash\necho "$*" >> "$ROOT/calls"\n'
+                                       'for red in $RED; do [[ "${@: -1}" != "$red" ]] || exit 3; done\n')
+            (root / "node").chmod(0o700)
+            (root / "calls").write_text("")
+            result = subprocess.run(["bash", "scripts/product-ui-browser.sh", *arguments], cwd=root, capture_output=True, text=True,
+                                    timeout=30, env={"PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root), "RED": " ".join(red),
+                                                     **(environment or {})})
+            return result, (root / "calls").read_text().splitlines()
+
+    def test_the_two_rows_run_every_page_test_once(self):
+        whole, everything = self.run_pages()
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        parts = {}
+        for part in json.loads(field(JOBS["page-layouts"], "part").replace("pages", '"pages"').replace("phone", '"phone"')):
+            result, parts[part] = self.run_pages(part)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(parts[part])
+        self.assertEqual(sorted(call for calls in parts.values() for call in calls), sorted(everything))
+        self.assertEqual(len(everything), len(set(everything)))
+        for call in everything:
+            path = call.split()[-1]
+            self.assertTrue((REPO / path).is_file(), path)
+            # node:test files need the guard that notices an unfinished test.
+            self.assertEqual(call, f"scripts/run-node-tests.mjs {path}" if path.endswith(".test.mjs") else path)
+        self.assertGreaterEqual(len(everything), 24)
+        self.assertIn('\nproduct-ui-browser part="all":\n    bash scripts/product-ui-browser.sh {{part}}\n',
+                      (REPO / "justfile").read_text())
+        smoke, = [step for step in steps("page-layouts") if step.startswith("name: browser layout smokes\n")]
+        self.assertIn("\n          just product-ui-browser ${{ matrix.part }}\n", smoke)
+        self.assertEqual(field(smoke, "timeout-minutes"), "25")
+        self.assertNotRegex(smoke, r"(?m)^        (?:if|continue-on-error):")
+        self.assertEqual(field(JOBS["page-layouts"], "fail-fast"), "false")
+        self.assertNotIn("just product-ui-browser", JOBS["test-capsules"])
+
+    def test_a_red_page_test_is_named_and_the_others_still_run(self):
+        _, everything = self.run_pages()
+        files = [call.split()[-1] for call in everything]
+        for red in ([files[0]], [files[-1]], [files[1], files[5]], files):
+            with self.subTest(red=len(red)):
+                result, calls = self.run_pages(red=red, environment={"GITHUB_ACTIONS": "true"})
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(calls, everything)
+                self.assertEqual(re.findall(r"(?m)^::error file=(\S+)::", result.stdout), red)
+                self.assertEqual(result.stderr.splitlines(),
+                                 [f"{len(red)} of {len(files)} page tests are red:", *("  " + name for name in red)])
+        for wrong in (["page"], [""], ["pages", "phone"]):
+            result, calls = self.run_pages(*wrong)
+            self.assertEqual((result.returncode, calls), (2, []), wrong)
+
+
 class ReleasePolicyTests(unittest.TestCase):
     def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
         release = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -1600,7 +1680,7 @@ class ReleasePolicyTests(unittest.TestCase):
         variant = "${{ (" + field(profile, "if") + ") && 'pr' || 'shipped' }}"
         registry = registry.replace("-elastos-bd-", "-musl-fence-bd-" + variant + "-")
         self.assertEqual(field(registry, "prefix-key"),
-                         "${{ runner.os }}-musl-fence-bd-" + variant + RUST_CACHE_KEY)
+                         "${{ runner.os }}-musl-fence-bd-" + variant + RUST_OBJECTS_KEY)
 
         def check(block):
             actual = steps(ARM_FENCE, {ARM_FENCE: block})
@@ -1623,7 +1703,7 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_arm64_musl_cache_tracks_release_profile(self):
         registry, = [s for s in steps(ARM_FENCE) if s.startswith("uses: Swatinem/rust-cache@")]
-        prefix = field(registry, "prefix-key").removesuffix(RUST_CACHE_KEY)
+        prefix = field(registry, "prefix-key").removesuffix(RUST_OBJECTS_KEY)
         base = "${{ runner.os }}-musl-fence-bd-"
         self.assertTrue(prefix.startswith(base), f"missing release profile in {prefix}")
         expression = prefix.removeprefix(base)
@@ -3508,16 +3588,20 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_rust_cache_keys_bind_every_lockfile_and_the_toolchain(self):
         validate_rust_cache_keys(SOURCE)
         mutations = {
-            "a prefix drops the lockfiles": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + RUST_CACHE_KEY,
+            "a prefix drops the toolchain": SOURCE.replace("prefix-key: ${{ runner.os }}-capsules-bd" + RUST_OBJECTS_KEY,
                                                            "prefix-key: ${{ runner.os }}-capsules-bd", 1),
+            "build outputs under any lock files": SOURCE.replace("prefix-key: ${{ runner.os }}-custody-smoke-bd" + RUST_CACHE_KEY,
+                                                                 "prefix-key: ${{ runner.os }}-custody-smoke-bd" + RUST_OBJECTS_KEY, 1),
+            **{f"{job} saves its build outputs": SOURCE.replace(JOBS[job], JOBS[job].replace("          cache-targets: false\n", "", 1), 1)
+               for job in sorted(UNIT_CACHE_JOBS | {"source-home-macos", "musl-check-linux-arm64"})},
             "a prefix hashes one lockfile": SOURCE.replace("hashFiles('**/Cargo.lock', 'rust-toolchain.toml')",
                                                            "hashFiles('elastos/Cargo.lock', 'rust-toolchain.toml')", 1),
             "the compiler leaves the key": SOURCE.replace(
                 "          cache-bin: false\n", "          cache-bin: false\n          add-rust-environment-hash-key: false\n", 1),
             "a journey cache drops the shared key": SOURCE.replace("          shared-key: journey\n", "", 1),
             "another job joins the shared key": SOURCE.replace(
-                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY,
-                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY + "\n          shared-key: journey", 1),
+                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_OBJECTS_KEY,
+                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_OBJECTS_KEY + "\n          shared-key: journey", 1),
         }
         for name, changed in mutations.items():
             self.assertNotEqual(changed, SOURCE, name)
@@ -3777,8 +3861,9 @@ class ReleasePolicyTests(unittest.TestCase):
             # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
             "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-elastos-agents": ("test-elastos-agents", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
-            "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
+            "test-behaviour": ("test-behaviour (${{ matrix.part }})", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
+            "page-layouts": ("page-layouts (${{ matrix.part }})", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
             "release-upstream-paths": ("release-upstream-paths", "ubuntu-24.04"),
             "release-upstream-assets": ("release-upstream-assets (${{ matrix.platform }})", "${{ matrix.os }}"),
@@ -3859,9 +3944,9 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
             "test-behaviour": "fork-gate",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
-            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate",
+            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate", "page-layouts": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
-            "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
+            "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, fork-gate]",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
@@ -3873,7 +3958,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
             "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
-                        "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, "
+                        "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
@@ -3910,8 +3995,54 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(JOBS["source-gate"], "timeout-minutes"), "15")
         self.assertEqual(re.findall(r"\./scripts/test-source-gate\.sh ([\w-]+)", "".join(
             JOBS[job] for job in ("source-gate", "release-proofs", "production-callers"))),
-            ["audit", "product-data", "prepush", "product-ui", "redteam", "bus-wit", "trusted", "release", "callers"])
+            ["locks", "audit", "product-data", "prepush", "product-ui", "redteam", "bus-wit", "trusted", "release", "callers"])
         self.assertEqual(SOURCE.count("./scripts/test-source-gate.sh release"), 1)
+
+    def test_an_outdated_lock_file_or_record_is_named_in_the_source_gate(self):
+        def run(stale=(), record="same\n", missing=(), locks=("a", "b/c", "d e", "vendored")):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                shims, paid = root / "shims", root / "elastos/tests/fixtures/components/bus-v2-paid"
+                for folder in (shims, paid, root / "scripts", root / "elastos/vendor/iroh"):
+                    folder.mkdir(parents=True)
+                shutil.copy(REPO / "scripts/check-lock-files.sh", root / "scripts")
+                (root / "scripts/paid-fixture-inputs.py").write_text('print("same")\n')
+                (paid / "built-from.txt").write_text(record)
+                for name in locks:
+                    folder = root / (name if name != "vendored" else "elastos/vendor/iroh")
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "Cargo.lock").write_text("")
+                    if name not in missing:
+                        (folder / "Cargo.toml").write_text("")
+                (shims / "cargo").write_text(textwrap.dedent("""\
+                    #!/bin/bash
+                    echo "$*" >> "$ASKED"
+                    [[ "$1 $2 $3 $4" == "update --workspace --locked --manifest-path" ]] || exit 9
+                    [[ " $STALE " != *" $5 "* ]] || { echo "error: cannot update the lock file" >&2; exit 101; }
+                    """))
+                (shims / "cargo").chmod(0o700)
+                (root / "asked").write_text("")
+                environment = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+                               "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}", "ASKED": str(root / "asked"),
+                               "STALE": " ".join(f"{name}/Cargo.toml" for name in stale)}
+                subprocess.run(["git", "init", "-q", "."], cwd=root, check=True, env=environment)
+                subprocess.run(["git", "add", "-A"], cwd=root, check=True, env=environment)
+                result = subprocess.run(["bash", "scripts/check-lock-files.sh"], cwd=root, capture_output=True, text=True, timeout=60, env=environment)
+                return result.returncode, result.stdout, result.stderr, (root / "asked").read_text().splitlines()
+        status, output, error, asked = run()
+        self.assertEqual((status, output), (0, "3 lock files and the paid test app's record are up to date.\n"), error)
+        self.assertEqual(sorted(line.split(" ", 4)[4] for line in asked), ["a/Cargo.toml", "b/c/Cargo.toml", "d e/Cargo.toml"])
+        status, _, error, asked = run(stale=("a", "b/c"))
+        self.assertEqual((status, len(asked)), (1, 3), error)
+        for name in ("a", "b/c"):
+            self.assertIn(f"OUTDATED or unreadable: {name}/Cargo.lock\nerror: cannot update the lock file\n", error)
+        self.assertIn("2 of 3 lock files are not up to date.", error)
+        status, _, error, _ = run(missing=("d e",))
+        self.assertEqual((status, "OUTDATED or unreadable: d e/Cargo.lock\n" in error), (1, True), error)
+        status, _, error, _ = run(record="older\n")
+        self.assertEqual((status, "OUTDATED: elastos/tests/fixtures/components/bus-v2-paid/built-from.txt" in error), (1, True), error)
+        # No lock file at all proves nothing.
+        self.assertNotEqual(run(locks=())[0], 0)
 
     def run_quick_gate(self, failing="", meeting=True):
         """Run `test-source-gate.sh quick` in a folder of its own, with a python3 and a node that do
@@ -3924,6 +4055,7 @@ class ReleasePolicyTests(unittest.TestCase):
             shutil.copy(REPO / "scripts/test-source-gate.sh", root / "scripts")
             for script in ("vendor-ui-tokens.sh", "browser-source-home-config-smoke.sh"):
                 (root / "scripts" / script).write_text("exit 0\n")
+            (root / "scripts/check-lock-files.sh").write_text("python3 scripts/check-lock-files.sh\n")
             shim = ('#!/bin/sh\ntouch "$MET/$PPID"\ntries=0\n'
                     'while [ "$MEETING" = 1 ] && [ "$(ls "$MET" | wc -l)" -lt "$SECTIONS" ]; do\n'
                     '  tries=$((tries + 1)); [ "$tries" -lt 600 ] || { echo "the other sections never started"; exit 9; }; sleep 0.05\ndone\n'
@@ -4083,9 +4215,8 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_cc2_macos_half_waits_for_linux_and_compares_with_that_live_receipt(self):
         job = JOBS["cc2-repro-macos"]
-        # Without a status function in its if, a job starts only when every job it needs passed,
-        # so a broken change never takes the scarce runner.
-        self.assertEqual(field(job, "needs"), "[cc2-macos-paths, cc2-repro-linux]")
+        # Without a status function in its if, a job starts only when every job it needs passed.
+        self.assertEqual(field(job, "needs"), "[cc2-macos-paths, fork-gate]")
         self.assertNotRegex(field(job, "if"), r"(?:always|failure|cancelled|success)\(")
         linux, macos = steps("cc2-repro-linux"), steps("cc2-repro-macos")
         upload, = [step for step in linux if "actions/upload-artifact@" in step]
@@ -4100,6 +4231,42 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn('--against "$RUNNER_TEMP/linux/linux-receipt.json"', build)
         self.assertNotIn("tools/capsule-builder/macos-receipt.json", build)
         self.assertLess(macos.index(download), macos.index(build))
+        # It starts beside the Linux half, so it waits for that half's verdict right before the download.
+        wait, = [step for step in macos if step_name(step) == "wait for the live Linux half"]
+        self.assertEqual(macos.index(wait) + 1, macos.index(download))
+        self.assertEqual(field(wait, "timeout-minutes"), "30")
+        self.assertEqual(field(wait, "GH_TOKEN"), "${{ github.token }}")
+        self.assertRegex(SOURCE, r"(?m)^permissions:\n  contents: read\n  actions: read\n")
+        self.assertNotRegex(job, r"(?m)^    permissions:")
+        script = textwrap.dedent(re.match(r"(?:(?: {10}[^\n]*)?\n)*", wait.split("        run: |\n", 1)[1])[0])
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # gh answers from a file of listings, one per call; the real jq reads them with the step's own filter.
+            (root / "gh").write_text('#!/bin/bash\nset -e\necho "$2" >> "$ROOT/asked"\nn=$(wc -l < "$ROOT/asked")\n'
+                                     'f="$ROOT/answer-$((n))"\n[ -s "$f" ] || exit 1\njq -r "$4" "$f"\n')
+            (root / "sleep").write_text("#!/bin/bash\nexit 0\n")
+            for name in ("gh", "sleep"):
+                (root / name).chmod(0o700)
+            other = {"name": "lint", "conclusion": "success"}
+            for answers, expected, asked in (
+                    ([[("cc2-repro-linux", "success")]], 0, 1),
+                    ([[("cc2-repro-linux", None)], None, [], [("cc2-repro-linux", "success")]], 0, 4),
+                    *(([[("cc2-repro-linux", None)], [("cc2-repro-linux", bad)]], 1, 2)
+                      for bad in ("failure", "cancelled", "skipped", "timed_out"))):
+                with self.subTest(answers=answers):
+                    (root / "asked").write_text("")
+                    for path in root.glob("answer-*"):
+                        path.unlink()
+                    for index, answer in enumerate(answers, 1):
+                        listing = None if answer is None else {"jobs": [other, *({"name": n, "conclusion": c} for n, c in answer)]}
+                        (root / f"answer-{index}").write_text("" if listing is None else json.dumps(listing))
+                    result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, timeout=30,
+                                            env={"PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root),
+                                                 "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7"})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual((root / "asked").read_text().splitlines(),
+                                     ["repos/o/r/actions/runs/7/jobs?filter=latest&per_page=100"] * asked)
         for step in macos:
             self.assertFalse(step_guard(step))
             self.assertNotIn("continue-on-error:", step)
@@ -4603,7 +4770,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(self.run_cancel_watcher([[watch, part], [watch, part, lint], done, done]), (0, [], 4))
         # No matrix stops its other rows at the first red one, and no job but the watcher can cancel the run.
         self.assertEqual({job: field(block, "fail-fast") for job, block in JOBS.items() if "\n    strategy:\n" in block},
-                         dict.fromkeys(("release-upstream-assets", "source-home-linux", "source-home-linux-arm64",
+                         dict.fromkeys(("test-behaviour", "page-layouts", "release-upstream-assets", "source-home-linux", "source-home-linux-arm64",
                                         "engine-box-static"), "false"))
         self.assertEqual([job for job, block in JOBS.items() if "actions: write" in block], ["cancel-on-failure"])
         # The budget mode is the job's: enforce, so a failed verdict is a red job.
@@ -9240,6 +9407,7 @@ SOURCE_HOME_JOURNEY_SHARDS = {
     "mixed-version Community and direct messages": "mixed-version",
 }
 SOURCE_HOME_SUMMARY = "summarize installed model journey"
+SOURCE_HOME_INSTALL = "source-home into isolated HOME"
 # The released-tag step's event guard from before sharding: the events that pair the
 # candidate with the released Runtime. The mixed-version steps ran only on these.
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
@@ -9364,8 +9532,11 @@ class SourceHomeShardTests(unittest.TestCase):
         self.assertLessEqual(set(SOURCE_HOME_JOURNEY_SHARDS) | {SOURCE_HOME_SUMMARY}, set(named))
         for step in workflow:
             self.assertNotIn("continue-on-error", step, step_name(step))
-            # Only journey steps and the summary choose a shard; every setup step runs in each.
-            if "matrix.shard" in step_guard(step):
+            # Only journey steps and the summary choose a shard; every setup step runs in each,
+            # but the two-home shard installs no source Home.
+            if step_name(step) == SOURCE_HOME_INSTALL:
+                self.assertEqual(step_guard(step), "matrix.shard != 'two-home'")
+            elif "matrix.shard" in step_guard(step):
                 self.assertIn(step_name(step), {*SOURCE_HOME_JOURNEY_SHARDS, SOURCE_HOME_SUMMARY})
         self.assertNotRegex(JOBS["source-home-linux"], r"(?m)^    continue-on-error:")
         # Shard artifacts get distinct names; the ARM row (all) keeps its established names.
@@ -9373,6 +9544,40 @@ class SourceHomeShardTests(unittest.TestCase):
                      "source-home-linux-${{ matrix.os }}" + SHARD_SUFFIX + "-logs"):
             self.assertIn("name: " + name + "\n", JOBS["source-home-linux"])
         self.assertEqual(field(JOBS["source-home-linux"], "fail-fast"), "false")
+
+    def test_the_two_home_shard_needs_no_source_home(self):
+        """It installs none, so nothing that its one journey runs may read one. Every other row installs it."""
+        for job, runner in (("source-home-linux", "ubuntu-24.04"), ("source-home-linux-arm64", "ubuntu-22.04-arm")):
+            install, = [step for step in steps(job) if step_name(step) == SOURCE_HOME_INSTALL]
+            for shard in ("core", "two-home", "mixed-version", "all"):
+                with self.subTest(job=job, shard=shard):
+                    context = event_context(*QUEUE, **{"matrix.os": runner, "matrix.shard": shard})
+                    self.assertEqual(evaluate(step_guard(install), context), shard != "two-home")
+        # Run the journey step's own command for the matrix, with programs that only write down what they are given.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ("scripts", "bin", "runner"):
+                (root / name).mkdir()
+            shutil.copy(REPO / "scripts/ci-installed-journeys.sh", root / "scripts")
+            for path in ("scripts/ci-two-home-namespace-preflight.sh", "scripts/test-behaviour.sh", "bin/python3"):
+                (root / path).write_text('#!/bin/bash\nprintf "%s\\n" "$0 $*" >> "$CALLS"\n')
+                (root / path).chmod(0o700)
+            result = subprocess.run(
+                ["bash", "scripts/ci-installed-journeys.sh", "two-home-messages"], cwd=root, capture_output=True, text=True, timeout=30,
+                env={"PATH": f"{root}/bin:{os.environ['PATH']}", "HOME": str(root), "RUNNER_TEMP": str(root / "runner"),
+                     "CALLS": str(root / "calls"), "CI_SOURCE_HOME": str(root / "no-source-home"), "CI_TWO_HOME_NETWORK_MATRIX": "true"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / "calls").read_text()
+            self.assertIn("--two-home-matrix --evidence-dir " + str(root / "runner/source-home-journeys/two-home-messages"), calls)
+            self.assertNotIn("no-source-home", calls)
+            self.assertFalse((root / "no-source-home").exists())
+        # And the matrix itself builds, installs and reads a Home of its own.
+        source = (REPO / "scripts/ci-installed-journeys.py").read_text()
+        matrix = source.split("\ndef two_home_message_matrix(", 1)[1].split("\n\n\n", 1)[0]
+        self.assertIn('home = work / "source"\n    data = home / ".local/share/elastos"\n', matrix)
+        self.assertIn('["cargo", "build", "--locked", "--release", "-p", "elastos-server", "-p", "localhost-provider"]', matrix)
+        for name in ("CI_SOURCE_HOME", "elastos-source-home"):
+            self.assertNotIn(name, source)
 
     def test_shard_summaries_require_exactly_the_unsharded_results(self):
         summary, = [step for step in steps("source-home-linux") if step_name(step) == SOURCE_HOME_SUMMARY]

@@ -51,6 +51,13 @@ env:
   # spike/agent-host write shared caches (Rust, apt, Kubo, engine). PR, merge-queue,
   # dispatch and main runs only read them. Each save writes that condition out in github
   # context alone: a step can change env through GITHUB_ENV, so no save reads env.
+  # A Rust cache that holds only packages and compiler objects names no lock file in its
+  # prefix. With all of them there, one changed line in any of the 69 lock files left the
+  # job without a cache: the first two builds of test-elastos took 31 minutes instead of 13
+  # (pull requests of 23 and 24 Dec 2026). An object is found by its compiler, sources and
+  # settings, and Cargo checks a package against the lock file, so an entry of other lock
+  # files gives nothing wrong. The one cache with build outputs (custody-harness-smoke)
+  # stays bound to the lock files.
   # Playwright's own `install-deps chromium webkit` list for Ubuntu 24.04 (identical in
   # 1.59.1 and 1.60.0, x64 and arm64). Hosted Browser jobs install it through
   # scripts/ci-apt-prerequisites.sh with bounded attempts and mirror fallback.
@@ -104,6 +111,9 @@ jobs:
       - name: cargo fmt
         working-directory: elastos
         run: cargo fmt --all -- --check
+      # Before any job has compiled for the lock file that a changed crate left behind.
+      - name: lock files and the paid test app's record
+        run: ./scripts/test-source-gate.sh locks
       # An expired re-review date in elastos/.cargo/audit.toml fails here and
       # names the advisory. This step does not fetch.
       - name: audit re-review dates
@@ -215,11 +225,16 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: python3 scripts/pr-substance.py
 
+  # 415 files one after another took 32 to 38 minutes; two rows run every second file each.
   test-behaviour:
-    name: test-behaviour
+    name: test-behaviour (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     needs: fork-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -247,12 +262,12 @@ jobs:
           python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
           python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
       - name: JavaScript behavior tests
-        run: ./scripts/test-behaviour.sh
+        run: ./scripts/test-behaviour.sh ${{ matrix.part }}
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: browser-startup-status
+          name: browser-startup-status-${{ strategy.job-index }}
           path: ${{ runner.temp }}/browser-status-screenshots/
           if-no-files-found: ignore
 
@@ -472,7 +487,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-bd-${{ hashFiles('rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -993,13 +1008,14 @@ jobs:
           fi
 
   # The Intel Mac runner is a standard runner, free for a public repository. GitHub
-  # announced it until August 2027.
+  # announced it until August 2027. This half starts beside the Linux half: it has 45
+  # minutes of compiling and fetching to do before it needs that half's receipt.
   cc2-repro-macos:
     name: cc2-repro-macos
     runs-on: macos-15-intel
     if: (needs.cc2-macos-paths.outputs.run == 'true') && !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))
     timeout-minutes: 90
-    needs: [cc2-macos-paths, cc2-repro-linux]
+    needs: [cc2-macos-paths, fork-gate]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -1050,6 +1066,23 @@ jobs:
             exit 1
           fi
           python3 -I scripts/repeat-download.py --limit 900 --total 1800 docker pull --platform=linux/amd64 "$image"
+      # The Linux half took 10 and 14 minutes on 24 Dec 2026, and this half needs 45 to get
+      # here. A red Linux half stops this job; an unreadable listing waits again.
+      - name: wait for the live Linux half
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
+          while true; do
+            conclusion="$(gh api "$jobs" --jq '[.jobs[] | select(.name == "cc2-repro-linux") | .conclusion // "pending"] | if length == 1 then .[0] else "pending" end')" || conclusion=pending
+            case "$conclusion" in
+              success) exit 0 ;;
+              pending) sleep 15 ;;
+              *) echo "::error::cc2-repro-linux concluded $conclusion; there is no Linux half to compare with"; exit 1 ;;
+            esac
+          done
       # This run's own artifact: the script also refuses a receipt from any other run.
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -1099,7 +1132,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('rust-toolchain.toml') }}
           # One entry for test-elastos and test-elastos-agents, which compile the same crates;
           # test-elastos compiles all of them, so it writes. All entries of all branches share
           # 10 GB, and the least used ones are dropped.
@@ -1349,7 +1382,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-elastos-test-bd-${{ hashFiles('rust-toolchain.toml') }}
           # One entry for test-elastos and test-elastos-agents, which compile the same crates;
           # test-elastos compiles all of them, so it writes. All entries of all branches share
           # 10 GB, and the least used ones are dropped.
@@ -1531,9 +1564,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    # Clippy and tests for every own-workspace capsule, then the browser install
-    # (20 min cap, now with WebKit) and the layout smokes (25 min cap, now with
-    # wallet sign-in and Storage parity): 45 minutes left those caps no room.
+    # Clippy and tests for every own-workspace capsule.
     timeout-minutes: 75
     needs: fork-gate
     steps:
@@ -1551,7 +1582,7 @@ jobs:
         with:
           # Registry/index and sccache objects; sccache owns compilation reuse.
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-capsules-bd-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-capsules-bd-${{ hashFiles('rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -1574,62 +1605,6 @@ jobs:
               (cd "$capsule" && python3 -I ../../scripts/repeat-failed-test.py cargo test --no-fail-fast) || failed=1
           done
           exit "$failed"
-      # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
-      # the smokes themselves run on Node 26 below.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
-      - name: install Playwright system libraries
-        if: runner.environment == 'github-hosted'
-        timeout-minutes: 13
-        env:
-          CI_APT_PACKAGES: just ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
-        run: |
-          bash scripts/ci-apt-prerequisites.sh
-      - name: install browser layout smoke tools
-        timeout-minutes: 20
-        env:
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          # Hosted just and system libraries come from scripts/ci-apt-prerequisites.sh above.
-          python3 -I scripts/repeat-download.py npm ci --prefix elastos/tools/browser-playwright-engine
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium webkit
-          else
-            sudo apt-get -o Acquire::Retries=5 update
-            sudo apt-get -o Acquire::Retries=5 install -y just
-            npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
-          fi
-      - name: verify Playwright system library parity
-        if: runner.environment == 'github-hosted'
-        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium webkit
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '26'
-      # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
-      # wallet sign-in and Storage parity also exercise its WebKit.
-      - name: browser layout smokes
-        timeout-minutes: 25
-        env:
-          ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
-          SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
-          # Arms the people smoke's own PEOPLE_SMOKE_DEADLINE_MS deadline (15 minutes):
-          # a hung smoke kills its browser and removes its profile and exits
-          # before this step's 25-minute limit ends the process uncleanly.
-          PEOPLE_SMOKE_DEADLINE_MS: 900000
-        run: |
-          BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
-          export BRAVE_BIN
-          just product-ui-browser
-      - name: wallet sign-in browser evidence
-        if: always()
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: wallet-signin-screens
-          path: ${{ runner.temp }}/wallet-signin-screens
-          retention-days: 7
-          if-no-files-found: error
-
       - name: list own-workspace capsule tests
         run: |
           set -euo pipefail
@@ -1674,6 +1649,83 @@ jobs:
           name: repeated-tests-${{ github.job }}
           path: ${{ runner.temp }}/repeated-tests/repeated-tests.json
           if-no-files-found: ignore
+
+  # The page tests that open the real app pages in Chromium and WebKit. They compile nothing
+  # and waited 26 to 30 minutes in test-capsules for its capsules. On 24 Dec 2026 they took
+  # 18.6 minutes one after another, 12.9 of them in the phone test, so that one has a row of
+  # its own. scripts/product-ui-browser.sh holds the list.
+  page-layouts:
+    name: page-layouts (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
+    # 13 for the system libraries, 20 for the browsers and 25 for the tests.
+    timeout-minutes: 60
+    needs: fork-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [pages, phone]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
+      # the smokes themselves run on Node 26 below.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install Playwright system libraries
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: just ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}
+        run: |
+          bash scripts/ci-apt-prerequisites.sh
+      - name: install browser layout smoke tools
+        timeout-minutes: 20
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          # Hosted just and system libraries come from scripts/ci-apt-prerequisites.sh above.
+          python3 -I scripts/repeat-download.py npm ci --prefix elastos/tools/browser-playwright-engine
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            npx --prefix elastos/tools/browser-playwright-engine playwright install chromium webkit
+          else
+            sudo apt-get -o Acquire::Retries=5 update
+            sudo apt-get -o Acquire::Retries=5 install -y just
+            npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
+          fi
+      - name: verify Playwright system library parity
+        if: runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium webkit
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
+      # wallet sign-in and Storage parity also exercise its WebKit.
+      - name: browser layout smokes
+        # A red page test does not stop the others; the end of the step names every red one.
+        timeout-minutes: 25
+        env:
+          ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
+          SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
+          # Arms the people smoke's own PEOPLE_SMOKE_DEADLINE_MS deadline (15 minutes):
+          # a hung smoke kills its browser and removes its profile and exits
+          # before this step's 25-minute limit ends the process uncleanly.
+          PEOPLE_SMOKE_DEADLINE_MS: 900000
+        run: |
+          BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
+          export BRAVE_BIN
+          just product-ui-browser ${{ matrix.part }}
+      - name: wallet sign-in browser evidence
+        if: always() && matrix.part == 'pages'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: wallet-signin-screens
+          path: ${{ runner.temp }}/wallet-signin-screens
+          retention-days: 7
+          if-no-files-found: error
 
   # Rehearses the ELACITY-2298 dKMS ceremony (offline custody composition +
   # Carrier dial-proof preflight) against a fresh instance of the
@@ -2030,12 +2082,14 @@ jobs:
       matrix:
         os: [ubuntu-24.04]
         # Each shard is its own runner. Every shard repeats the shared setup
-        # (toolchain, prerequisites, engine input, source-home into isolated
-        # HOME, installed Home browser), then runs one journey group:
+        # (toolchain, prerequisites, engine input, installed Home browser),
+        # installs the source Home unless it is two-home, and then runs one
+        # journey group:
         #   core: local-carrier smoke, signed SmolLM2 fixture, Marketplace Get
         #     and Assistant reply, model Stop/switch/interrupted Get recovery;
         #   two-home: the two-Home network matrix, which builds its own
-        #     fixture Runtime and reads no journey state;
+        #     fixture Runtime, installs that into a Home of its own and reads
+        #     neither journey state nor the source Home;
         #   mixed-version: the released Runtime beside the candidate and the
         #     four mixed-version arrangements.
         # No group reads state another group leaves, so each journey step runs
@@ -2202,7 +2256,11 @@ jobs:
       - name: verify pinned ARM64 engine input
         if: matrix.os == 'ubuntu-22.04-arm'
         run: bash scripts/build/build-llama-server-bundle.sh --verify-archive "$RUNNER_TEMP/llama-arm64-bundle"
+      # The two-home shard has no use for this Home (see the matrix above). Installing it
+      # there took 26 and 33 of that shard's 56 and 65 minutes on 24 Dec 2026, and the
+      # core shard does the same on the same kind of runner in the same run.
       - name: source-home into isolated HOME
+        if: matrix.shard != 'two-home'
         env:
           ELASTOS_COLLABORATION_STARTUP_MODE: isolated
           SETUP_SOURCE_HOME_INSTALL_LLAMA_SERVER: '1'
@@ -2531,7 +2589,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-source-home-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-source-home-registry-${{ hashFiles('rust-toolchain.toml') }}
           # Cache Cargo inputs; journey artifacts start fresh.
           cache-targets: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -3596,7 +3654,7 @@ jobs:
         if: env.CI_USE_CACHE == 'true'
         with:
           workspaces: elastos
-          prefix-key: ${{ runner.os }}-musl-fence-bd-${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')) && 'pr' || 'shipped' }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          prefix-key: ${{ runner.os }}-musl-fence-bd-${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')) && 'pr' || 'shipped' }}-${{ hashFiles('rust-toolchain.toml') }}
           cache-targets: false
           cache-bin: false
           cache-directories: ${{ env.SCCACHE_DIR }}
@@ -3720,7 +3778,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
+    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
@@ -3735,7 +3793,7 @@ jobs:
           import json, os
           needs = json.loads(os.environ["NEEDS"])
           # Lane pull requests (spark/*) run only the quick checks.
-          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules",
+          full_proof = {"engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts",
                         "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
                         "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
                         "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos"}

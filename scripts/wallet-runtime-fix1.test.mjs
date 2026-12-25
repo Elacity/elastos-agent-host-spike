@@ -107,6 +107,32 @@ test("fix1 Wallet accounts remain visible when only requests are unavailable",as
   await r.capture("wallet-requests-unavailable-light-window.png");
 });
 
+test("Wallet says that it has no prices, and the box alone says what an owner can do",async t=>{
+  const needs=[{host:"api.coingecko.com",purpose:"prices"}];
+  for (const [access,box] of [
+    [{needs,can_allow:true},"See prices|Wallet looks up prices on the web.|Prices: api.coingecko.com."],
+    [{needs,can_allow:false},"See prices|An owner of this Home can allow it in Wallet.|"],
+    // The address is allowed, and it does not answer.
+    [{needs:[],can_allow:true},""],
+  ]) {
+    const r=await runtimeView(t,"wallet",{accounts:[{account_id:"managed",chain_namespace:"eip155:20",address:request().address,proof_type:"managed_evm",label:"Main"}],
+      answer:path=>path==="POST /api/provider/chain/balance"?{body:{status:"ok",data:{balance_hex:"0x0"}}}
+        :path==="GET /api/apps/wallet/web-access"?{body:access}:undefined});
+    const line=r.frame.locator("#wallet-balance-state").filter({hasText:/price/});
+    await line.waitFor({state:"attached"});
+    assert.equal(await line.textContent(),"Home could not get prices.");
+    const asked=r.frame.locator("#wallet-web-access");
+    if (box) {
+      await asked.waitFor();
+      assert.equal((await asked.locator("strong,p,small").allTextContents()).join("|"),box);
+      assert.equal(await asked.locator("button").isVisible(),access.can_allow);
+    }
+    // The line steps aside while the question stands below it.
+    await line.waitFor({state:box?"hidden":"visible"});
+    assert.equal(await asked.isVisible(),Boolean(box));
+  }
+});
+
 test("fix1 removal dialog names its row and uses the shared removal sentence",async t=>{
   const r=await runtimeView(t,"wallet",{accounts:[{account_id:"external",chain_namespace:"eip155:20",address:request().address,
     connector_id:"wallet-walletconnect",proof_type:"siwe",wallet_display_name:"Trust Wallet",wallet_mark:"wallet"}]});

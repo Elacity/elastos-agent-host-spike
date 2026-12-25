@@ -104,8 +104,11 @@ class People:
         return self.see(*wanted)
 
     def contacts(self):
-        """Back to the list of contacts, from wherever the person is."""
-        if "view.contacts" in [node.get("action") for node in self.shown()[1]]:
+        """Back to the list of contacts, from wherever the person is. Whoever has none yet starts with the invite."""
+        def drawn():
+            actions = [node.get("action") for node in self.shown()[1]]
+            return "view.contacts" in actions or "view.add" in actions
+        if self.home.until(drawn, 120) and "view.contacts" in [node.get("action") for node in self.shown()[1]]:
             self.press("view.contacts", "Contacts (")
         return self.see("Contacts (")
 
@@ -118,8 +121,13 @@ class People:
 
     def add(self, identity, *wanted):
         self.contacts()
-        self.press("view.add", "Add somebody")
+        self.press("view.add", "Invite someone you know")
         return self.type("add", identity, *wanted)
+
+    def ask(self, identity):
+        """Sends somebody a contact request: People says who the ID belongs to, and sends it on the second press."""
+        self.add(identity, "If that is right, send the request.")
+        return self.press("add.wanted", "Request sent.")
 
     def button_of(self, name):
         """The action that opens the contact with this name, when it is in the list."""

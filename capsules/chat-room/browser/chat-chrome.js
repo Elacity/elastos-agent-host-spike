@@ -4,12 +4,16 @@
       const homeParentOrigin = launchParams.get("home_origin") || "";
       const participantToggle = document.getElementById("participant-toggle");
       const roomAccessToggle = document.getElementById("room-access-toggle");
-      const conversationSelector = document.getElementById("conversation-selector");
       const composerForm = document.getElementById("composer-form");
       const composerField = composerForm?.querySelector(".composer-field") || null;
       const messageInput = document.getElementById("message-input");
       const sendButton = document.getElementById("send-button");
       const communityStatus = document.getElementById("community-status");
+      const messageList = document.getElementById("message-list");
+      const conversationSelector = document.getElementById("conversation-selector");
+      const newestMessage = document.getElementById("newest-message");
+      let drawnConversation = "";
+      let drawnMessages = null;
       let homeReadySent = false;
       let lastMenuManifest = "";
 
@@ -81,13 +85,34 @@
         window.top.postMessage(manifest, homeParentOrigin);
       }
 
-      function syncCompactConversationRail() {
-        if (!conversationSelector) {
+      // The list is drawn anew at every update, so this line of its own is read
+      // out instead: once for a message of somebody else that has arrived, and
+      // never for what a conversation held when it was opened.
+      function sayNewestMessage() {
+        const conversation = conversationSelector
+          ?.querySelector('[data-conversation-choice][aria-current="true"]')?.dataset.conversationChoice || "";
+        const messages = [...messageList.querySelectorAll(".message")];
+        const id = (message) => message.dataset.directMessageId || message.dataset.seq;
+        const before = conversation === drawnConversation ? drawnMessages : null;
+        drawnConversation = conversation;
+        // Until Chat knows what a conversation holds, the list stands without
+        // even "No messages yet."
+        drawnMessages = messageList.childElementCount ? new Set(messages.map(id)) : before;
+        if (!before) {
           return;
         }
-        const choiceCount = conversationSelector.querySelectorAll("[data-conversation-choice]").length;
-        const canHideCompactRail = choiceCount < 2;
-        document.body.setAttribute("data-room-compact-rail", canHideCompactRail ? "hidden" : "visible");
+        const firstKnown = messages.findIndex((message) => before.has(id(message)));
+        const message = messages.slice(Math.max(firstKnown, 0))
+          .filter((entry) => !before.has(id(entry)) && !entry.classList.contains("self-message")).pop();
+        if (!message) {
+          return;
+        }
+        const body = message.querySelector(".message-body");
+        const text = (body?.querySelector(".attachment-name, .link-title") || body)?.textContent || "";
+        // Home's own notes name the person in their text.
+        newestMessage.textContent = message.classList.contains("system-message")
+          ? text
+          : `${message.querySelector(".message-meta span")?.textContent}: ${text}`;
       }
 
       function syncComposerPresentation() {
@@ -139,7 +164,6 @@
       globalThis.elastosChatSyncComposer = syncComposerPresentation;
 
       announceHomeChrome();
-      syncCompactConversationRail();
       syncComposerPresentation();
 
       window.addEventListener("elastos-chat-authority-renewed", () => {
@@ -195,11 +219,8 @@
         });
       }
 
-      if (conversationSelector) {
-        new MutationObserver(syncCompactConversationRail).observe(conversationSelector, {
-          childList: true,
-          subtree: true,
-        });
+      if (messageList && newestMessage) {
+        new MutationObserver(sayNewestMessage).observe(messageList, { childList: true });
       }
 
       window.addEventListener("message", (event) => {

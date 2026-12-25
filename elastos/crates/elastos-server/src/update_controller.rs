@@ -107,6 +107,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_CARRIER_MDNS",
     "ELASTOS_RELAY_URL",
     "ELASTOS_RELAY_SPKI_SHA256",
+    "ELASTOS_HOME_LOCK_IDLE_SECS",
     "ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID",
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
@@ -324,13 +325,17 @@ fn require_legacy_home_launch(data: &Path) -> Result<()> {
     if !managed_install(data)? {
         return Ok(());
     }
-    let setup = "Managed Home needs its trusted source. Ask your administrator to restore it and retry setup.";
-    let sources = load_trusted_sources(data).context(setup)?;
+    // No version has that service yet, so each refusal also names the way back.
+    // The installer made the mark as an empty folder and left setup out.
+    let mark = crate::install_transaction::shell_quote_path(&data.join("managed-install"));
+    let way_back = format!("To open Home without the system service, run: rmdir {mark} && elastos setup && elastos home --browser");
+    let setup = format!("Managed Home needs its trusted source. Ask your administrator to restore it and retry setup. {way_back}");
+    let sources = load_trusted_sources(data).context(setup.clone())?;
     sources.default_source().context(setup)?;
 
     // The managed service client is introduced separately. A legacy controller
     // child flag cannot grant access to a managed root.
-    bail!("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.");
+    bail!("Managed Home requires the ElastOS system service, which this version does not have. Ask your administrator first if someone else manages this computer. {way_back}");
 }
 
 /// Standalone Runtime commands use a separate root and identity.
@@ -408,7 +413,11 @@ fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<Recover
     })? {
         return Ok(None);
     }
-    let kept = "Home restart recovery needs its retained update controller. Recovery files are kept for operator repair.";
+    let kept = concat!(
+        "Home restart recovery needs its retained update controller. The recovery files are kept. Ask for help at ",
+        help_address!(),
+        "."
+    );
     check_controller_directory(&directory).context(kept)?;
     let lease = acquire_lease(&directory)?;
     let receipt_path = directory.join(RECEIPT);
@@ -481,6 +490,8 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
 thread_local! {
     static CONTROLLER_EXEC_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// How many of the next statuses find a full disk.
+    static FULL_DISK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(windows)]
@@ -801,6 +812,14 @@ struct OwnerActionReceipt {
     request_sha256: String,
     request: UpdateRequest,
     queued: bool,
+}
+
+/// The update that the owner approved last. status.json names an update only by its id and
+/// version, and a publisher can sign two releases of one version. None: not known.
+pub(crate) fn last_approved_update(data_dir: &Path) -> Option<UpdateRequest> {
+    let path = data_dir.join(DIRECTORY).join("owner-action.json");
+    let receipt: OwnerActionReceipt = read_private_json(&path).ok()?;
+    (receipt.schema == "elastos.home-update-owner/v1").then_some(receipt.request)
 }
 
 /// Another owner action holds the lock or has a request queued or running.
@@ -2003,9 +2022,89 @@ pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
     Ok(Some(status))
 }
 
+/// An approved update is on its way, and this Home stops for it. The Home that
+/// the update starts already has the new version.
+pub(crate) fn restart_is_coming(data_dir: &Path, running_version: &str) -> bool {
+    status(data_dir).ok().flatten().is_some_and(|status| {
+        matches!(
+            status.phase.as_str(),
+            "staging" | "downloading" | "verifying" | "restarting"
+        ) && status.new_version.is_some_and(|new| new != running_version)
+    })
+}
+
+/// What the controller publishes in `phase`, with this process as controller.
+#[cfg(all(test, unix))]
+pub(crate) fn publish_phase_for_test(data_dir: &Path, phase: &str, new_version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = data_dir.join(DIRECTORY);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = UpdateStatus {
+        id: Some("b".repeat(32)),
+        phase: phase.into(),
+        current_version: "0.7.0".into(),
+        new_version: Some(new_version.into()),
+        message: "fixture".into(),
+        controller_pid: std::process::id(),
+        controller_start: process_start(std::process::id()).unwrap(),
+        host_pid: Some(std::process::id()),
+        generation: "a".repeat(32),
+        completed_bytes: 0,
+        total_bytes: None,
+    };
+    write_private(&directory.join(STATUS), &status).unwrap();
+}
+
 pub(crate) fn has_queued_update(data_dir: &Path) -> Result<bool> {
     let directory = data_dir.join(DIRECTORY);
     Ok(path_present(&directory.join(REQUEST))? || path_present(&directory.join(ACTIVE_REQUEST))?)
+}
+
+/// While a queued update waits for a file move.
+const QUEUED_LOOK: Duration = Duration::from_millis(100);
+/// Home of another version may queue an update without a word.
+const LOOK_ANYWAY: Duration = Duration::from_secs(5);
+
+/// What the controller of a running Home waits for: that Home ends, or that it
+/// says it queued an update. Both come as the signal of a child, which is
+/// ignored by a process that does not listen for it.
+struct News {
+    #[cfg(unix)]
+    child: tokio::signal::unix::Signal,
+}
+
+impl News {
+    fn listen() -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            child: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn next(&mut self) {
+        let _ = tokio::time::timeout(LOOK_ANYWAY, self.child.recv()).await;
+    }
+
+    #[cfg(windows)]
+    async fn next(&mut self) {
+        tokio::time::sleep(QUEUED_LOOK).await;
+    }
+
+    /// `controller` was read from a status whose process start still matches.
+    fn tell(controller: u32) {
+        #[cfg(unix)]
+        if let Some(pid) = libc::pid_t::try_from(controller)
+            .ok()
+            .filter(|pid| *pid > 1)
+        {
+            // SAFETY: a signal to one process, which ignores it or looks once more.
+            unsafe { libc::kill(pid, libc::SIGCHLD) };
+        }
+        #[cfg(windows)]
+        let _ = controller;
+    }
 }
 
 /// The existing owner/passkey action supplies this exact signed release choice.
@@ -2069,7 +2168,9 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         next_step(Path::new(&source.install_path))
     );
     publish_new_private(&data_dir.join(DIRECTORY).join(REQUEST), &request)
-        .context("Another update is queued. Wait for it to finish.")
+        .context("Another update is queued. Wait for it to finish.")?;
+    News::tell(status.controller_pid);
+    Ok(())
 }
 
 const CUT_REQUEST: &str = "The approved update was not saved completely, so it was not started. Approve it again in System.";
@@ -2342,9 +2443,7 @@ impl Controller {
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
         let start = process_start(pid).context("Home exited before readiness")?;
-        let client = crate::tls_provider::reqwest_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let client = crate::tls_provider::reqwest_loopback_client_builder()
             .timeout(Duration::from_secs(2))
             .build()?;
         #[cfg(all(test, unix))]
@@ -2475,6 +2574,11 @@ impl Controller {
             }
         }
         let source = installed_source(&self.receipt.data_dir)?;
+        #[cfg(all(test, unix))]
+        if let Some(left) = FULL_DISK.get().checked_sub(1) {
+            FULL_DISK.set(left);
+            return Err(storage_full_error().into());
+        }
         write_private(
             &self.directory.join(STATUS),
             &UpdateStatus {
@@ -2509,11 +2613,26 @@ impl Controller {
         Ok(())
     }
 
+    fn home_runs(&self) -> bool {
+        let exit = self.child.as_ref().map(|child| child.observed_exit());
+        self.host_ready && matches!(exit, Some(Ok(None)))
+    }
+
     fn publish_apply_result(&self, result: &Result<()>) -> Result<()> {
         if let Err(error) = result {
-            // The page shows a plain sentence. The reason goes to the log.
-            eprintln!("The update did not finish: {error:#}");
+            // The page shows a plain sentence. The reason goes to Home's log, which
+            // stays when the terminal window is closed.
+            let reason = format!("The update did not finish: {error:#}");
+            let log = open_private_log(&self.directory.join(RUNTIME_LOG));
+            if let Err(error) = log.and_then(|mut log| Ok(writeln!(log, "{reason}")?)) {
+                eprintln!("Home's log could not be written: {error:#}");
+            }
+            eprintln!("{reason}");
         }
+        self.save_apply_result(result)
+    }
+
+    fn save_apply_result(&self, result: &Result<()>) -> Result<()> {
         if result.is_ok() {
             if let Some(request) = self.request.as_ref() {
                 forget_refused_release(&self.directory, request)?;
@@ -2545,6 +2664,9 @@ impl Controller {
     }
 
     async fn serve(&mut self) -> Result<()> {
+        // Registered before the first look, so nothing that ends or is queued
+        // after that look is missed.
+        let mut news = News::listen()?;
         loop {
             if self
                 .child
@@ -2558,7 +2680,12 @@ impl Controller {
             if !self.process_request().await? {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // A request that has to wait for a file move is looked at again soon.
+            if path_present(&self.directory.join(REQUEST))? {
+                tokio::time::sleep(QUEUED_LOOK).await;
+            } else {
+                news.next().await;
+            }
         }
     }
 
@@ -2580,8 +2707,10 @@ impl Controller {
             File::open(&self.directory)?.sync_all()?;
             drop(move_guard);
             self.request = Some(request);
-            self.publish("staging", "Checking the signed update.")?;
-            let result = self.apply().await;
+            let result = match self.publish("staging", "Checking the signed update.") {
+                Ok(()) => self.apply().await,
+                refused => refused,
+            };
             return self.settle_apply(result).await;
         }
         Ok(true)
@@ -2592,16 +2721,27 @@ impl Controller {
     async fn end(&mut self, result: Result<()>) -> Result<()> {
         let closed = self.close_carrier().await;
         let stopped = self.stop_child().await;
-        let ended = result.and(closed).and(stopped).map_err(|error| {
-            crate::install_transaction::explain_recovery(&self.receipt.binary, error)
+        let binary = &self.receipt.binary;
+        let ended = result.and(closed).and(stopped);
+        // A terminal update replaces the program, and that ends this Home. While
+        // its window still holds the installation lock, it is not interrupted.
+        let sentence = crate::install_transaction::recovery_instruction(binary).map(|sentence| {
+            if crate::install_transaction::another_writer_works(binary) {
+                "An update is being installed in another window. Wait for it to end, then run `elastos home --browser`.".into()
+            } else {
+                sentence
+            }
         });
-        if let (Ok(()), Some(sentence)) = (
-            &ended,
-            crate::install_transaction::recovery_instruction(&self.receipt.binary),
-        ) {
-            eprintln!("{sentence}");
+        match (ended, sentence) {
+            (Err(error), Some(sentence)) if !format!("{error:#}").contains(&sentence) => {
+                Err(error.context(sentence))
+            }
+            (Ok(()), Some(sentence)) => {
+                eprintln!("{sentence}");
+                Ok(())
+            }
+            (ended, _) => ended,
         }
-        ended
     }
 
     /// What follows one update attempt; false ends the controller's serving loop.
@@ -2615,7 +2755,14 @@ impl Controller {
         } else {
             Ok(())
         };
-        self.publish_apply_result(&result)?;
+        let mut published = self.publish_apply_result(&result);
+        // Home itself goes on with a full disk. Its page gets the result as soon
+        // as there is room for it.
+        while published.as_ref().is_err_and(controller_space_error) && self.home_runs() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            published = self.save_apply_result(&result);
+        }
+        published?;
         stopped?;
         if !self.host_ready {
             return result.map(|()| false);
@@ -3199,7 +3346,7 @@ enum ApplyFailure {
 impl ApplyFailure {
     fn message(&self) -> &str {
         match self {
-            Self::SourceUnavailable => "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again.",
+            Self::SourceUnavailable => "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again.",
             Self::NotEnoughSpace => "There is not enough free disk space for this update. Your current version is unchanged. Free some space and select Update again.",
             Self::DownloadMismatch => "The downloaded update did not match what the publisher signed. Your current version is unchanged. Select Update again.",
             Self::Refused => REFUSED_MESSAGE,
@@ -3377,7 +3524,7 @@ pub fn update_can_roll_back(data_dir: &Path) -> bool {
         || (fs::symlink_metadata(dir.join(ACTIVE_REQUEST)).is_ok() && controller_lease_held(&dir))
 }
 
-fn rollback_binary(data_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn rollback_binary(data_dir: &Path) -> Option<PathBuf> {
     if let Ok(receipt) = read_private_json::<Receipt>(&data_dir.join(DIRECTORY).join(RECEIPT)) {
         if fs::canonicalize(data_dir).is_ok_and(|dir| dir == receipt.data_dir) {
             return Some(receipt.binary);
@@ -3405,9 +3552,12 @@ fn controller_lease_held(_: &Path) -> bool {
 /// A Home that was copied here brings the receipt of the controller that ran it
 /// in its old place. Setup and every start would stop at it. The next start
 /// writes this Home's own. Call it with the host lock and no pending recovery.
+/// The records of the old place's app processes go too: a stop refuses them, and
+/// an update would end at it.
 /// The receipt goes last, so a run that was cut is finished by the next one.
 #[cfg(unix)]
 pub(crate) fn drop_receipt_from_elsewhere(data_dir: &Path, binary: &Path) -> Result<()> {
+    crate::runtime_control::gateway_children::drop_records_from_elsewhere(data_dir)?;
     let directory = data_dir.join(DIRECTORY);
     if !path_present(&directory.join(RECEIPT))? {
         return Ok(());
@@ -3659,8 +3809,24 @@ fn acquire_lease(directory: &Path) -> Result<FileLock> {
         file.metadata()?.len() == 0,
         "controller lease file must be empty"
     );
-    FileLock::try_exclusive(file)
-        .context("Home already has an update controller. Keep its terminal open.")
+    FileLock::try_exclusive(file).with_context(|| home_already_opened(directory))
+}
+
+/// The lease is taken: this Home was opened before. Once it is ready it names its
+/// address, and the process that wrote the address holds the host lock. A Home
+/// that was cut off leaves an address too, but no lock.
+#[cfg(unix)]
+fn home_already_opened(directory: &Path) -> String {
+    let address = directory.parent().and_then(|data| {
+        let path = crate::runtime_control::gateway_runtime_coord_path(data);
+        let coords: crate::runtime_control::RuntimeCoords = read_private_json(&path).ok()?;
+        let holder = crate::host_lock::active_host_process(data).ok()??;
+        (holder.pid == coords.pid && !coords.home_url.is_empty()).then_some(coords.home_url)
+    });
+    match address {
+        Some(url) => format!("Home already runs. Open {url} in your browser."),
+        None => "Home is starting or updating in another window. Keep that window open.".into(),
+    }
 }
 
 #[cfg(windows)]
@@ -3668,18 +3834,45 @@ fn acquire_lease(_directory: &Path) -> Result<FileLock> {
     Err(unsupported_windows("update controller lease"))
 }
 
+/// The lease that the program before this one left open, until it is adopted.
+#[cfg(unix)]
+static INHERITED_LEASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Takes the lease out of the environment, so no program that Home starts gets
+/// to see it. `main` calls this before the first thread: later another thread
+/// could read the environment in the same moment.
+#[cfg(unix)]
+pub fn take_inherited_lease() {
+    if let Ok(value) = std::env::var(LEASE_ENV) {
+        std::env::remove_var(LEASE_ENV);
+        *INHERITED_LEASE
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = Some(value);
+    }
+}
+
 #[cfg(unix)]
 fn inherited_or_new_lease(directory: &Path) -> Result<FileLock> {
-    let Ok(value) = std::env::var(LEASE_ENV) else {
-        return acquire_lease(directory);
-    };
-    std::env::remove_var(LEASE_ENV);
+    let inherited = INHERITED_LEASE
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .take();
+    match inherited {
+        Some(value) => adopt_lease(directory, &value),
+        None => acquire_lease(directory),
+    }
+}
+
+#[cfg(unix)]
+fn adopt_lease(directory: &Path, value: &str) -> Result<FileLock> {
     let fd: i32 = value.parse()?;
     anyhow::ensure!(
         fd >= 3 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
         "controller lease descriptor is unavailable"
     );
-    let file = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: the descriptor is open. It is this process's own only once it
+    // proves to be the lease; until then nothing here closes it.
+    let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
     check_private_file(&file)?;
     let expected = fs::symlink_metadata(directory.join("controller.lock"))?;
     let metadata = file.metadata()?;
@@ -3691,7 +3884,8 @@ fn inherited_or_new_lease(directory: &Path) -> Result<FileLock> {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
         "protect controller lease descriptor"
     );
-    FileLock::try_exclusive(file).context("controller lease is busy")
+    FileLock::try_exclusive(std::mem::ManuallyDrop::into_inner(file))
+        .context("controller lease is busy")
 }
 
 #[cfg(windows)]
@@ -3786,6 +3980,70 @@ fn check_private_file(file: &File) -> Result<()> {
         "private controller file is unsafe"
     );
     Ok(())
+}
+
+/// Files that Home always writes for its owner alone.
+#[cfg(unix)]
+const OWNER_ONLY_FILES: [&str; 6] = [
+    "update-controller/receipt.json",
+    "update-controller/controller.lock",
+    "identity/device.key",
+    "ElastOS/System/Auth/auth-state.json",
+    "ElastOS/System/Auth/recovery-archive.key",
+    "ElastOS/System/Auth/recovery-archive.key.enc",
+];
+
+/// Folders of programs, as docs/INSTALL.md lists them. Their files stay
+/// executable.
+#[cfg(unix)]
+const PROGRAMS: [&str; 8] = [
+    "bin/*",
+    "capsules/*",
+    "tools/*",
+    "libexec/*",
+    "scripts/*",
+    "browser-vm/*",
+    "protected-content/media-provider/tools/*",
+    "update-controller/runtime",
+];
+
+/// A USB stick or a shared drive may keep no file rights. A Home that was copied
+/// to one and back does not start, because its private files must be the owner's
+/// alone. When that is so for all of them, this says it with the command that
+/// sets the rights. The start stays refused.
+#[cfg(unix)]
+pub fn explain_lost_rights(data_dir: &Path, error: anyhow::Error) -> anyhow::Error {
+    match lost_rights(data_dir) {
+        Some(what_to_do) => error.context(what_to_do),
+        None => error,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn explain_lost_rights(_data_dir: &Path, error: anyhow::Error) -> anyhow::Error {
+    error
+}
+
+#[cfg(unix)]
+fn lost_rights(data_dir: &Path) -> Option<String> {
+    let mut lost = 0;
+    for name in OWNER_ONLY_FILES {
+        let file = match fs::symlink_metadata(data_dir.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            file => file.ok()?,
+        };
+        let owned = file.is_file() && file.uid() == unsafe { libc::geteuid() } && file.nlink() == 1;
+        if !owned || file.mode() & 0o7777 == 0o600 {
+            return None;
+        }
+        lost += 1;
+    }
+    let folder = data_dir.to_str().filter(|_| lost > 0)?;
+    let quoted = folder.replace('\'', "'\\''");
+    let programs = PROGRAMS.map(|name| format!("! -path './{name}'")).join(" ");
+    Some(format!(
+        "The files in {folder} have lost their access rights. A USB stick or a shared drive may not keep them. If you copied this folder there and back, set them again with this command, then start Home:\ncd '{quoted}' && chmod -R go-rwx . && find . -type f {programs} -exec chmod 600 {{}} +\n"
+    ))
 }
 
 #[cfg(unix)]
@@ -4157,9 +4415,7 @@ async fn finalize_principal_root_migrations_after_ready(
     let port = url::Url::parse(&coords.home_url)?
         .port()
         .context("accepted Home listener port is missing")?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(2))
         .build()?;
     prove_ready(
@@ -4210,14 +4466,17 @@ pub const BROWSER_HOME_PORT: u16 = 8090;
 /// Home binds `localhost`, which names both loopback addresses. A program holding
 /// either one would take Home's browser traffic or leave Home half-bound, so Home
 /// refuses to start. A Runtime that still owns this Home's data is left to the host
-/// lock, which names it.
+/// lock, which names it; one that was started for a terminal is named here.
 pub fn refuse_browser_home_port_in_use(data_dir: &Path, port: u16) -> Result<()> {
     check_browser_home_port(data_dir, port, std::io::stderr())
 }
 
 fn check_browser_home_port(data_dir: &Path, port: u16, output: impl Write) -> Result<()> {
-    if crate::host_lock::active_host_process(data_dir)?.is_some() {
-        return Ok(());
+    if let Some(holder) = crate::host_lock::active_host_process(data_dir)? {
+        return match crate::runtime_control::held_for_a_terminal(data_dir, &holder) {
+            Some(what_helps) => Err(anyhow::anyhow!(what_helps)),
+            None => Ok(()),
+        };
     }
     let in_use = [
         std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),

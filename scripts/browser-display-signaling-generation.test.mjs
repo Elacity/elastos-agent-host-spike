@@ -370,3 +370,24 @@ test('the caller signal aborts a hung connect; an aborted signal never dispatche
   await assert.rejects(f.controller.connect(f.display('b'), {}, { signal: close.signal }), /closing/);
   assert.equal(f.calls.length, sent);
 });
+
+// The picture goes to the computer that runs Home. A viewer elsewhere finds
+// nothing at that address, and Browser says so.
+for (const [place, address, reached, expected] of [
+  ['another computer', '127.0.0.1', false, 'viewer_elsewhere'],
+  ['this computer, after the picture was reached', '127.0.0.1', true, 'signaling'],
+  ['a viewer of an Engine with an address of its own', '192.0.2.7', false, 'signaling'],
+]) test(`a display that fails is explained for ${place}`, async () => {
+  const f = controllerFixture({ audio: false });
+  const line = `candidate:1 1 udp 1 ${address} 49992 typ relay`;
+  const display = f.display('a');
+  display.initial_offer.sdp += `a=${line}\r\n`;
+  f.state.fetch = (body, ack) => ({ ...ack(body), candidates: [{ candidate: line, sdpMid: '0' }] });
+  await f.controller.connect(display, {});
+  const [peer] = f.peers;
+  if (reached) { peer.iceConnectionState = 'connected'; peer.emit('iceconnectionstatechange'); }
+  peer.iceConnectionState = 'failed'; peer.emit('iceconnectionstatechange'); await flush();
+  assert.equal(f.recovered.length, 1);
+  assert.equal(f.recovered[0][1].failureKind, expected);
+  f.controller.close();
+});

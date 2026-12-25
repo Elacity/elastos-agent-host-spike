@@ -103,7 +103,8 @@ On an operator-run Home the web apps that ship with Home, such as Library and
 Assistant, let a guest read but not save. Community chat keeps a record of each
 reader, so a guest cannot join it. Home answers "Guests cannot save on this
 Home." A changing request is refused unless its route is on a short list:
-signing in and out, opening apps, using an open Component app, and reads.
+signing in and out, removing the own account with a fresh passkey, opening apps,
+using an open Component app, and reads.
 
 A guest's Component app can save, to scratch storage that ends with the visit.
 Runtime encrypts each file with AES-256-GCM before it reaches the disk, under
@@ -147,6 +148,9 @@ Home keeps, in its data folder:
   either file.
 - `identity/credentials.json`: the public half of the passkey, encrypted.
 - `Users/<person>/.AppData/ElastOS/Profile/profile-authority.json`: the Profile.
+- `ElastOS/System/Auth/passkey-step-up`: after a guest removed their account, a
+  record that this passkey answer was used. It counts for minutes, and a later
+  passkey answer removes it.
 - `capability_store`: random numbers of ended permissions. They name nobody.
 
 Audit records say when an app used guest storage. They do not hold
@@ -169,11 +173,25 @@ records the remaining gates. Source checks describe this source tree. Accepted
 installed proof binds the exact Runtime, components and app assets to the
 journeys tested on that device.
 
+## How other Homes reach this Home
+
+Home listens for other Homes on UDP port 4433. It asks the router, by UPnP, PCP
+or NAT-PMP, to pass that port on to it, so that they can reach it directly. If
+you do not want this, turn off automatic port opening in the router.
+
+A new Home joins Community, and the Homes connected there pass each other's
+addresses on. **Leave Community** ends the messages, presence and Discovery, and
+with the connection there also this exchange of addresses. A restart does not join
+again. Who learned your address before still has it. The Homes that pass on news of
+published apps are a second such meeting place, and your Home stays there after
+Leave Community. A Home stays out of both only when you choose `--isolated` for the
+installer or for `elastos setup` before its first start.
+
 ## Browser internet consent
 
 A new or updated Home starts with Browser internet access off. The Home owner
-allows this computer's internet connection for Browser from the current Inbox
-request with a passkey. Runtime binds that approval to its request ID and expiry.
+allows this computer's internet connection for Browser with a passkey. The
+request belongs to Inbox, whose own page Home shows over the Browser window. Runtime binds that approval to its request ID and expiry.
 Browser Settings offers Manage in Inbox. Inbox confirms Turn Off and requires
 a passkey. Runtime
 stores the consent decision separately from the capability token; the decision,
@@ -198,6 +216,33 @@ The approval display still has the [trusted-display gap (#178)](https://github.c
 Home renders the request and starts the passkey ceremony; WebAuthn does not prove
 that the person saw that exact text on an independent trusted display. The target
 is a trusted display that binds what the person sees to the approved effect.
+
+## Connection to the publisher's server
+
+From every start, and also while it is locked, an installed Home stays connected
+to the meeting point of its release. This is the publisher's server,
+`elastos.elacitylabs.com`. Other Homes find yours there and reach it when a
+router stands between you. `elastos setup --isolated` and Leave Community do not
+end this connection.
+
+The meeting point learns the Carrier ID of your Home, the address it connects from
+and the hours it runs. When two Homes cannot connect directly, their traffic goes
+through it. Then it sees which two Homes talk, when and how much. It cannot read
+the traffic, because that is encrypted from Home to Home.
+
+The update service and the Community node run on the same server. So the publisher
+can put together the address and hours of your Home with your name, with who asked
+whom to be a contact, and with the Marketplace items that your Home asks it for.
+[Contact requests by DID](#contact-requests-by-did) says when it gets your name.
+Homes also pass on news of published apps. They meet for that through the Community
+node, also after Leave Community, and see each other's Carrier ID and address.
+
+To end the connection to the meeting point, set `ELASTOS_CARRIER_NETWORK=direct` in
+Runtime's environment before starting it. Restart Runtime after changing this
+setting. Then only Homes on your local network, and Homes at an address that yours
+can reach directly, can connect. Most home routers stop everybody else: messages,
+files, shared models and Community posts then do not arrive. Home still asks the
+same server for updates, and for Community until you leave it.
 
 ## Stored keys and recovery
 
@@ -248,11 +293,20 @@ protection for new saves, and a plain file copied into those folders stays
 plain without blocking Kit export. A plain file over the size or batch
 limits in any scanned root blocks Recovery Kit export until you fix it.
 
+A Home with a passphrase that finds a plain file in a visible Library folder when it
+starts, starts locked and encrypts the file when you unlock it. It does not start
+beside a file over those limits or a plain file under `.AppData` or `.Trash`, and
+names the file. A Home without a passphrase does not start beside a plain file and
+prints the command that encrypts it. An encryption step that was stopped is
+finished at the next start, or at the unlock.
+
 System's **Download Recovery Kit** saves one recovery file for the signed-in
 person, with optional password protection. If you leave the password empty, Home
 writes plain JSON that includes Wallet private keys, the recovery phrase, and
 the Profile signing seed when a Profile is present. Use a strong password and
-keep the file offline. The Auth archive holds the person's data key.
+keep the file offline. The Auth archive holds the person's data key. A page
+cannot see whether the browser kept the file, so a kit counts as saved only
+after the person chooses **I have the file** in System.
 
 The Wallet provider starts locked. It accepts a 32-byte storage key from
 Runtime through the private `unlock` request and clears the key on lock,
@@ -266,10 +320,11 @@ Protect any other copy of an existing key file as a secret.
 After the passphrase is set, an older version cannot open private files or
 built-in Wallet accounts. If one ran anyway and left its own key files, Home
 names the file to move away before it unlocks. A lost passphrase cannot be
-reset: move this Home's data folder aside, start a new Home and restore a saved
-Recovery Kit into it. Home locks when its last signed-in owner signs out or uses
-Lock Screen. While Home is locked, files you share with your contacts wait until
-you unlock this Home.
+reset. Stop Home and give its data folder and the program `~/.local/bin/elastos`
+other names ([where they are](docs/INSTALL.md#installed-files)). Then run the
+install command again and choose Recover account with a saved Recovery Kit. Home
+locks when its last signed-in owner signs out or uses Lock Screen. While Home is
+locked, files you share with your contacts wait until you unlock this Home.
 
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
 |---|---|---|---|
@@ -281,6 +336,7 @@ you unlock this Home.
 | Contacts and Profile: `Users/<person>/.AppData/ElastOS/People`, `Users/<person>/.AppData/ElastOS/Profile` | Yes for Home-written bodies; a copied plain file stays plain until re-written | Person's data key; Profile signing key inside the protected file | Profile identity and contacts present at export |
 | Documents: `Users/<person>/Documents`; titles and file names in `ElastOS/Documents/<document>/document.json`; published bytes in `ipfs-repo` | Bodies Home writes after protection exists use principal-root protection; existing files stay plain if over 16 MiB or if the batch is over 64 files or 64 MiB until re-written; only plain files inside scanned roots for these reasons block Kit export; metadata and published bytes are plain | Person's data key for bodies | Data key; files separate |
 | Library files and records under `Users/<person>`; publication index under `ElastOS/SystemServices/Library`; published bytes in `ipfs-repo` | Private files and records Library writes after protection exists use principal-root protection; an earlier plain file stays plain if it is over 16 MiB, if its batch is over 64 files or 64 MiB, or if it is outside the migration folders; only plain files inside scanned roots block Kit export; files outside those roots remain unchecked and may stay plain; published bytes and shared index are plain | Person's data key for private files/records | Data key; files separate |
+| Spaces: `ElastOS/SystemServices/WebSpaces` | No | None | Omitted |
 | Notifications: `Local/Shared/System/Notifications` | No | None | Omitted |
 | Built-in Wallet: `ElastOS/SystemServices/Wallet/wallet-state.json` | Signing keys only; account and approval records are plain | Derived in memory from the storage key supplied by Runtime and the person's principal ID | Active built-in Wallet account keys at export; export a key before removing an account |
 | Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4` | No | None | Omitted |
@@ -289,8 +345,10 @@ you unlock this Home.
 | Publisher key and app catalog: `publisher/` | No; files restricted to the host account | `signing.key` in the same folder | Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal |
 | Home settings: `Users/<person>/.AppData/ElastOS/Home` | Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk stays plain | Person's data key | Data key; files separate |
 
-Community history, notifications, document metadata, and the Wallet file are
-shared Home files, outside each person's private folder.
+Community history, notifications, document metadata, Spaces, and the Wallet file
+are shared Home files, outside each person's private folder. Everybody with an
+account on this Home can open its Spaces in Library, and can change and delete
+what is in a writable one.
 
 The Runtime account, software running as that host account, root and the
 hosting operator can read files in the Home data folder even while Home is
@@ -310,7 +368,11 @@ stolen, move funds to new wallet keys and create a new Profile before you treat
 the old identity as closed.
 
 A complete data-folder copy contains the keys needed to read the protected data.
-Protect that backup and your Recovery Kit as secrets. Use hosted accounts only for public
+Once a Home passphrase is set, these keys are encrypted with it, and a copy made
+since then needs that passphrase to open the protected data. The passphrase does
+not protect the rest of the copy, such as your website sign-ins in Browser, your
+keys for online AI and the publisher key. The table above says which data stays
+plain. Protect that backup and your Recovery Kit as secrets. Use hosted accounts only for public
 demos; keep wallets, private data, and recovery material on your own device until
 hosted protection passes its acceptance gate. Independent review and installed
 proof remain security gates.
@@ -334,10 +396,12 @@ The check refuses a record with a changed, removed, added or reordered entry, an
 older copy of the record, and a missing end mark. Home keeps the newest 512
 entries of everybody; a signed anchor ties them to the entries before. The
 owner's entries that make room for newer ones go to a second signed list, which
-keeps the newest 512 of them (without mere extensions of a sign-in). The check
-covers that list and prints how many there are, with the first and last number;
-write these down too. A record from before there was such a list starts one when
-the next entry makes room.
+keeps the newest 512 of them (without mere extensions of a sign-in, without
+Library's work on files and without what pages in Browser read from a chain). The
+check covers that list and prints how many there are, with the first and last
+number; write these down too. A record from before there was such a list starts
+one when the next entry makes room. Folders, properties and previews in Library
+leave no entry. A file opened in an app, a download and a change to a file do.
 
 A small signed file, `owner-audit-required.json`, says that there is a list and
 which. When the list is missing, changed or older, the command fails and says so.
@@ -350,7 +414,8 @@ you wrote down: they show you when a list is gone.
 
 When the check refuses the record, Home does not start. It says at the terminal
 what is wrong, in the same words as the command, and changes nothing in the
-record. To use the Home again, put back a complete backup of its folder.
+record. To use the Home again, put back a complete backup of its folder. Without
+one, start a new Home and recover the account there with its Recovery Kit.
 
 Home's own check at a start is the same with one exception. When only the end mark
 is missing, a start takes that for a first save that was interrupted, for example
@@ -372,7 +437,7 @@ verifies only when no Critical or High finding is listed below, and when the
 person who signed it accepted every listed finding by name. It covers six areas:
 admission, confinement, the embedded loader, the secure storage area, paid
 content, and sign-in with sessions, permissions and updates. It does not cover
-messages between Homes. It also leaves out 90 trusted files that the scope lists
+messages between Homes. It also leaves out 99 trusted files that the scope lists
 as `outside`, each with a reason; the largest group is what an app may do while
 it runs. The command shows these reasons before a person signs.
 
@@ -418,9 +483,12 @@ it was asked for and never removes an existing pin. No peer can publish,
 remove or repair content on a Home or a seed. Peers cannot use the
 availability provider. A Home signs an availability announcement only from its
 own pin state. Peers cannot push or read gossip messages directly. Only topics
-that a Home joins keep messages, to a maximum of 100 topics. A granted peer's
-`ensure` (once the pin succeeds) announces the CID and joins its topic, so a
-granted peer shares that limit with the Home's own topics. A granted peer's
+that a Home joins keep messages: at most 100 joined by name and 128 of single
+items. When all 128 are taken, a new item takes the place of one that is not in
+use, a fetched one before an announced one; if all are in use, it is refused.
+A granted peer's `ensure` (once the pin succeeds) announces the CID and joins its
+topic, so a granted peer shares the 128 places with the items of the Home and
+takes none of the 100. A granted peer's
 `import_exact`, `admission` and `status`, and any peer's `fetch`, join no
 topic. No peer can push a whole object with `import_object`.
 
@@ -438,14 +506,17 @@ not grant capsule authority.
 Anyone who has a Profile's DID can send it one contact request through the
 seed's Community node, whether or not that Profile is visible in Discovery.
 The node learns which Profile asked which and holds the requester's signed
-Profile; it learns nothing more about the recipient until the recipient
-answers in Inbox. Only the device that signed a request, answer or mailbox
+Profile. It also learns who can be asked. While a person is signed in, their
+Home asks the node for new requests every 30 seconds, and every 15 seconds while
+Public is on. Each question carries that person's signed Profile, so the node
+gets their name, handle and Profile DID, with the Carrier ID and the address of
+their Home. This also happens when Public is off or they are hidden in Community.
+Leave Community ends these questions. Only the device that signed a request, answer or mailbox
 read may submit it, and the recipient's Home checks every request and answer
-itself. Profiles and devices are free to create, so the per-sender and
-per-device limits bound one identity only: many new identities can fill one
-person's 16 request slots on the node until those requests expire after
-24 hours, and that person's other requests wait meanwhile. Leave Community
-stops all requests.
+itself. The per-sender and per-device limits are for one identity. The node
+keeps at most 16 requests for one person, each for at most 24 hours. When all
+places are taken, other requests to that person wait. Leave Community stops all
+requests.
 
 ## Resolved Findings
 
@@ -473,7 +544,8 @@ old signatures. Runtime restores the previous files on a write error and
 keeps the active key and epoch until both directory syncs succeed.
 The rotation starts only when Home can add it to its signed audit record; the
 owner can decide otherwise with `--without-record`, and the command then says
-that the record does not show it. Restart the running Home to load the new key. Home also refuses to start
+that the record does not show it. Restart the running Home to load the new key; the
+earlier permissions end then. A rotation signs nobody out. Home also refuses to start
 when it cannot save its first key, or cannot read the saved one: it never
 runs with a key that exists only in memory.
 
@@ -493,14 +565,25 @@ cannot verify that value, keep Home offline and contact the operator for
 recovery. Deleting the file or resetting it to zero can restore revoked
 grants because a Home without an epoch file starts at zero.
 
-Home also stops at startup if `capability_store/revoked_tokens` holds a line
-it cannot read, or if either file is a link, a pipe or a folder. Restore the
-file from a verified copy in the same way.
+Home also stops at startup if `capability_store/revoked_tokens` or
+`capability_store/use_counts` holds a line it cannot read, or if one of these
+files is a link, a pipe or a folder. Restore the file from a verified copy in
+the same way.
+
+A permission for a limited number of uses keeps its count in `use_counts`, and
+Home reads it at every start. A use whose count cannot be saved is refused. The
+last use is written to `revoked_tokens` first, because a Home of an older
+version reads only that list
+(`a_permission_for_one_use_stays_used_after_a_restart`,
+`test_try_use_token_fails_closed_when_use_counts_target_is_directory`).
 
 Two processes can have the same store open. One with an older epoch cannot save
 its state over the newer one. A save of the revocation list keeps every
 revocation that another process saved before it
-(`separate_stores_only_move_the_epoch_forward`).
+(`separate_stores_only_move_the_epoch_forward`), and both count the uses of one
+permission together (`separate_stores_count_the_uses_of_one_token_together`).
+Such a permission has no more uses in either once one of them saved its end
+(`a_use_is_refused_once_any_store_has_saved_its_end`).
 
 `startup_refuses_damaged_epoch_until_restored` checks refusal and recovery.
 `revoke_all_refuses_busy_store_before_changing_grants` checks the shell
@@ -563,10 +646,27 @@ observation time.
 **Status:** Fixed
 
 Lines from peers are read with a size cap and a deadline, and longer lines are
-refused before they are buffered. Incoming Carrier requests allow one provider
-request or one gossip message plus envelope, within 10 seconds. Operator
+refused before they are buffered. An incoming Carrier request has 10 seconds
+and brings at most 64 KiB of content, a line of 90 KiB with its base64 form and
+its envelope. A line of up to 1 MiB plus 64 KiB is read only from an accepted
+contact of a person on this Home, or from a Home that its owner gave a
+permission with `elastos node peer add`. A Home with protected content switched
+on takes such a line for its buyers too. Operator
 requests, read before their signature is checked, allow 64 KiB within 10
-seconds. Replies are capped by what the request can return: a full gossip
+seconds.
+
+A Home works on at most 100 Carrier requests and 32 operator requests of one
+sender at once, over all of its connections. It drops a further one unread; a
+Carrier request is told that the Home is busy. A Browser stream counts until it
+is admitted; from then on it has limits of its own. An answer has 30 seconds
+for each 64 KiB that the peer takes, and Home waits at most 30 seconds until
+the peer confirms it. A seed keeps the whole content of a `content_fetch` in
+memory for one request of each sender; the others wait. A peer that opens a
+one-way stream beside gossip loses its connection. These limits are for each
+sender. 3.0 has no limit for all senders together and none for the number of
+open connections.
+
+Replies are capped by what the request can return: a full gossip
 topic for a pull, one importable object for a provider call, update metadata
 for an operator answer. Provider replies share a 256 MiB in-flight budget.
 Single-line content replies have a 128 KiB limit.

@@ -147,6 +147,47 @@ mod tests {
         }
     }
 
+    /// A person who types `elastos init` gets the project that Home accepts.
+    #[tokio::test]
+    async fn plain_init_makes_the_project_of_capsule_init() {
+        use clap::Parser;
+
+        if std::env::var_os(CHILD).is_some() {
+            for args in [
+                &["elastos", "init", "hello"][..],
+                &["elastos", "capsule", "init", "hello", "--dir", "other"],
+            ] {
+                let cli = crate::Cli::try_parse_from(args).unwrap();
+                Box::pin(crate::run_cli(cli)).await.unwrap();
+            }
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let test = "init_cmd::tests::plain_init_makes_the_project_of_capsule_init";
+        let stdout = run_init_child(temp.path(), test).await.unwrap();
+        let read = |path: String| std::fs::read_to_string(temp.path().join(path)).unwrap();
+        for file in [
+            "capsule.json",
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/lib.rs",
+            "lib/VERSION",
+        ] {
+            let plain = read(format!("hello/{file}"));
+            assert_eq!(plain, read(format!("other/hello/{file}")), "{file}");
+        }
+        let manifest = serde_json::from_str(&read("hello/capsule.json".into())).unwrap();
+        names_its_interfaces(&manifest);
+        assert!(manifest.get("bus_contract").is_none(), "{manifest}");
+        for step in ["build", "sign", "dev"] {
+            let step = format!("  elastos capsule {step}");
+            // Both print the steps, for the first time and after a change.
+            let printed = stdout.lines().filter(|line| *line == step).count();
+            assert!(printed >= 2 && printed % 2 == 0, "{step}: {stdout}");
+        }
+    }
+
     #[tokio::test]
     async fn capsule_init_rejects_invalid_name_before_creating_parent() {
         use clap::Parser;
