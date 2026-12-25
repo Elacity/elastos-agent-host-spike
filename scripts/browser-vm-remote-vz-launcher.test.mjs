@@ -659,9 +659,12 @@ test("an ended launch is settled on both computers, or stays pending", async (t)
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const request = transportRequest(`${root}/e.sock`, `${root}/m.sock`, await availableTcpPort());
   const authority = request.launch_request.transport_authority;
-  // The other computer is this one: the stand-in runs each command here.
+  // The other computer is this one: the stand-in runs each command here. That computer is a Mac, whose sh is bash.
   const ssh = path.join(root, "ssh");
+  fs.mkdirSync(path.join(root, "bin"));
+  fs.symlinkSync("/bin/bash", path.join(root, "bin/sh"));
   fs.writeFileSync(ssh, `#!/bin/bash
+PATH="${root}/bin:$PATH"
 for last; do :; done
 [[ " $* " == *" -N "* ]] && { sleep 600 & trap "kill $!; exit" TERM; wait; }
 eval "$last"

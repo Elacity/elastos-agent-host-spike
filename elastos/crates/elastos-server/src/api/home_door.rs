@@ -2028,6 +2028,7 @@ mod tests {
 
     /// Somebody who only visits this Home may look at People. Home gives their
     /// app no right to change it.
+    #[cfg(not(elastos_unsupported_os_check))]
     #[test]
     fn a_visitors_people_app_gets_only_the_right_to_look() {
         use crate::enclave::bridge::{current, tests::with_guest};

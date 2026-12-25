@@ -40,6 +40,7 @@ class LinuxFacts(unittest.TestCase):
         (self.data / "providers/model-provider/secrets/key").write_text("secret")
         self.process(10, 1, "runtime", net="net:[1]", user="user:[1]")
         (self.proc / "10/environ").write_text("HOME=/home/x\0")
+        (self.proc / "10/limits").write_text(LIMITS.format(0, "unlimited"))
         self.process(20, 10, "engine", net="net:[2]", user="user:[2]")
 
     def process(self, pid, parent, binary, net, user):
@@ -50,7 +51,7 @@ class LinuxFacts(unittest.TestCase):
         (folder / "stat").write_text(f"{pid} (llama (x) server) " + " ".join(fields))
         (folder / "exe").write_text(binary)
         (folder / "status").write_text(STATUS)
-        (folder / "limits").write_text(LIMITS.format(0, 0))
+        (folder / "limits").write_text(LIMITS.format(1, 1))
         (folder / "environ").write_bytes(b"LD_LIBRARY_PATH=" + os.fsencode(str(self.libraries)) + b"\0")
         (folder / "net/unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 1 1 555 /s\n")
         (folder / "ns/net").symlink_to(net)
@@ -87,6 +88,12 @@ class LinuxFacts(unittest.TestCase):
         with self.assertRaisesRegex(Unsure, "descriptors are not readable"):
             self.facts()
 
+    def test_a_machine_that_allows_no_core_file_leaves_the_limit_at_0(self):
+        (self.proc / "10/limits").write_text(LIMITS.format(0, 0))
+        self.refuses("core dump")
+        (self.proc / "20/limits").write_text(LIMITS.format(0, 0))
+        self.facts()
+
     def test_each_opened_box_is_refused(self):
         engine = self.proc / "20"
         rows = [
@@ -94,6 +101,8 @@ class LinuxFacts(unittest.TestCase):
             ("status", STATUS.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"), "gain privileges"),
             ("status", STATUS.replace("0000000000000000", "0000000000200000"), "capability"),
             ("limits", LIMITS.format(0, "unlimited"), "core dump"),
+            ("limits", LIMITS.format(1, "unlimited"), "core dump"),
+            ("limits", LIMITS.format(0, 0), "core dump"),
             ("environ", "OPENAI_API_KEY=x\0", "variable it was not given"),
             ("environ", "HOME=/home/x\0", "variable it was not given"),
             ("environ", "LD_LIBRARY_PATH=/tmp/evil\0", "variable it was not given"),

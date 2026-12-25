@@ -16275,7 +16275,7 @@ pub(crate) mod tests {
     /// A sign-out ends an app when its person is signed in nowhere, also when
     /// somebody else still is. A sign-in that is taken back ends what it
     /// opened, and not what another window opened as well.
-    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[cfg(all(unix, feature = "passphrase-unlock", not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn an_app_ends_with_its_person_or_with_a_removed_sign_in() {
         use crate::enclave::bridge::tests::{sign_in, signed_in};

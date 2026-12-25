@@ -303,9 +303,13 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
             fact(f"own {name} namespace", os.readlink(directory / "ns" / name) != os.readlink(
                 proc / str(runtime) / "ns" / name), f"shares the Runtime's {name} namespace")
     fact("root folder", os.readlink(directory / "cwd") == "/", "runs outside the root folder")
-    limit = next(line for line in (directory / "limits").read_text().splitlines()
-                 if line.startswith("Max core file size")).split()
-    fact("no core dump", limit[4:6] == ["0", "0"], "may write a core dump")
+
+    def core_limit(number):
+        return next(line for line in (proc / str(number) / "limits").read_text().splitlines()
+                    if line.startswith("Max core file size")).split()[4:6]
+    limit, most = core_limit(pid), core_limit(runtime)
+    # At 0 Linux would still hand a crash to a crash program, at 1 it does not. 0 counts only where no more is allowed.
+    fact("no core dump", limit == ["0" if most[1] == "0" else "1"] * 2, "may write a core dump")
     own, given = ((proc / str(number) / "environ").read_bytes().decode(errors="replace").split("\0")
                   for number in (runtime, pid))
     require(any(entry.startswith("HOME=") for entry in own), "a live process environment is not readable here", Unsure)
