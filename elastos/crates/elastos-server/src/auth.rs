@@ -12857,14 +12857,12 @@ mod scan_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     mod removed_admin;
+    #[cfg(unix)]
     use super::reads::begin_declarative_principal_root_protection_activation_migrating_plaintext;
     use super::*;
 
     #[cfg(unix)]
-    use crate::auth_state_files::AUTH_STATE_WRITE_HOOKS;
-
-    #[cfg(unix)]
-    use crate::auth_state_files::ensure_regular_auth_parent;
+    use crate::auth_state_files::{ensure_regular_auth_parent, AUTH_STATE_WRITE_HOOKS};
 
     #[cfg(unix)]
     #[test]

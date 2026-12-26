@@ -273,9 +273,53 @@ class FixtureRecordsTests(unittest.TestCase):
                                 record["payload"]["bundle_cid"] == row["bundle_cid"]
                                 for record in fields["capsule_records_v2"]))
             with tarfile.open(data / "capsules/.archives" / row["checksum"][7:]) as archive:
+                # Home refuses a helper without the icons that its manifest names, as a release does.
+                for size in (32, 64, 128, 256):
+                    icon = f"icons/icon-{size}.png"
+                    self.assertEqual(archive.extractfile("pkg/" + icon).read(), (contract.parent / icon).read_bytes())
                 member = archive.getmember("pkg/capsule.json")
                 self.assertEqual(member.pax_headers, {})
                 self.assertEqual(archive.extractfile(member).read(), contract.read_bytes())
+
+    def test_every_helper_of_a_test_release_has_what_a_real_release_ships(self):
+        root = Path(__file__).resolve().parent.parent
+        listed = json.loads((root / "components.json").read_bytes())["external"]
+        helpers = {name: row for name, row in listed.items() if isinstance(row.get("provider_runtime"), dict)}
+        kept = {"model-provider": b'{"name":"model-provider","icon":"icons","changed":true}'}
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary)
+            (data / "bin").mkdir()
+            for name in helpers:
+                if name != "chain-provider":  # one that this Home does not have
+                    (data / "bin" / name).write_bytes(b"program of " + name.encode())
+            (data / "bin/own-provider").write_bytes(b"a helper of the test itself")
+            for name, raw in kept.items():
+                (data / "capsules" / name).mkdir(parents=True)
+                (data / "capsules" / name / "capsule.json").write_bytes(raw)
+            own = {"install_path": "bin/own-provider", "provider_runtime": {}, "platforms": {"linux-arm64": {}}}
+            (data / "components.json").write_text(json.dumps({"external": {**helpers, "own-provider": own}}))
+            module = fixture.signer()
+            result = subprocess.CompletedProcess([], 0, module.raw_cid(b"bundle"), "")
+            with mock.patch.object(fixture.subprocess, "run", return_value=result), \
+                    mock.patch.object(fixture, "signer", return_value=module), \
+                    mock.patch.object(module, "walk_installed_folder", return_value=result.stdout):
+                external = fixture.installed(data, "linux-arm64", Path("/helper"))["external"]
+            admission = load("admission", "release-platform-input.py")
+            for name, row in helpers.items():
+                with self.subTest(helper=name):
+                    if row["provider_runtime"].get("runtime_only") or name == "chain-provider":
+                        self.assertNotIn("capsule_metadata", external[name])
+                        self.assertFalse((data / "capsules" / name).exists())
+                        continue
+                    info = external[name]["capsule_metadata"]["platforms"]["linux-arm64"]
+                    source = admission.integrity.source_capsule_root(root, name)
+                    with tarfile.open(data / "capsules/.archives" / info["checksum"][7:]) as archive:
+                        packed = {entry.name: archive.extractfile(entry).read() for entry in archive if entry.isfile()}
+                    self.assertEqual(packed, {
+                        "pkg/capsule.json": kept.get(name) or (source / "capsule.json").read_bytes(),
+                        **{f"pkg/icons/icon-{size}.png": (source / f"icons/icon-{size}.png").read_bytes()
+                           for size in admission.integrity.PROVIDER_ICON_SIZES}})
+            self.assertNotIn("capsule_metadata", external["own-provider"])
 
     def test_source_kubo_executable_and_capsule_share_the_signed_archive(self):
         helper = self.real_helper()

@@ -915,6 +915,7 @@ pub(crate) mod after_readers_test {
     static BEFORE_PROTECTION: LazyLock<Mutex<HashMap<PathBuf, Act>>> =
         LazyLock::new(Default::default);
 
+    #[cfg(unix)]
     pub(crate) fn watch(
         data_dir: &Path,
         limit: Option<std::time::Duration>,
@@ -935,6 +936,7 @@ pub(crate) mod after_readers_test {
 
     /// What happens once the files are counted, just before their protection
     /// starts.
+    #[cfg(unix)]
     pub(crate) fn before_protection(data_dir: &Path, act: impl FnOnce() + Send + 'static) {
         let mut acts = BEFORE_PROTECTION.lock().unwrap();
         acts.insert(data_dir.to_owned(), Box::new(act));
@@ -948,7 +950,7 @@ pub(crate) mod after_readers_test {
 }
 
 /// Protection for a test that has nobody to wait for.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn begin_declarative_principal_root_protection_activation_migrating_plaintext(
     data_dir: &Path,
     principal_id: &str,

@@ -57,7 +57,7 @@ const menu = (item) => steady(async () => {
     && document.body.dataset.homeAuthority === "signed", null, wait);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   assert(shell, "contentFrame: Home's desktop is just loading");
-  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   const list = shell.locator("#toolbar-identity-menu");
   if (!await list.isVisible()) await shell.locator("[aria-controls=toolbar-identity-menu]").first().click();

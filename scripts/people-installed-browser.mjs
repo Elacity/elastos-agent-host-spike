@@ -31,7 +31,7 @@ async function desktop() {
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor(wait);
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor(wait);
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   return shell;
 }

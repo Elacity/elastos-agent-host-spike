@@ -26,7 +26,7 @@ SOURCE = Path(__file__).resolve().parent.parent
 LINUX_ONLY = {"linux-fixture-helper"}
 APPS = [
     "home-cli", "home-gui", "home", "system", "wallet-metamask", "wallet-unisat",
-    "wallet-walletconnect", "wallet", "browser", "documents", "library", "marketplace",
+    "wallet-walletconnect", "wallet", "browser", "documents", "helper", "library", "marketplace",
     "archive-manager", "inbox", "services", "people", "gba-emulator", "gba-ucity",
     "gba-nonogram", "chat-room", "assistant", "creator", "custody", "elacity-player",
     "elacity-reader",
@@ -1291,6 +1291,15 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertFalse(output.exists())
         calls = [json.loads(line)["args"][0] for line in (self.root / "cargo.log").read_text().splitlines()]
         self.assertNotIn("build", calls)
+
+    def test_a_release_packs_every_app_that_it_lists(self):
+        """An app that components.json lists for every system and no script packs would stop `prepare` after all builds."""
+        listed = json.loads((SOURCE / "components.json").read_text())["external"]
+        universal = {name for name, row in listed.items() if "*" in row.get("platforms", {})}
+        publisher = (SOURCE / "scripts/publish-release.sh").read_text()
+        packed = re.search(r"^UNIVERSAL_APPS=\((.*?)\n\)", publisher, re.S | re.M).group(1).split()
+        self.assertEqual(sorted(packed), sorted(universal))
+        self.assertLess({"documents", "helper"}, universal)
 
     def test_three_platform_inputs_admit_with_resolved_cache_and_linux_audit(self):
         for name in LINUX_ONLY:

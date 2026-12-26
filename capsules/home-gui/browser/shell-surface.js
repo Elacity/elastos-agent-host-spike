@@ -125,7 +125,63 @@ let homeNotificationToastTimer = null;
 let lastHomeNotificationToastId = "";
 let desktopHintDismissedThisSession = false;
 
+/* A press counts only when it ends on the icon on which it began. A redraw in
+   between puts another element there, and the browser then tells nobody of the
+   press. So the icons are drawn anew when no press on one of them is under way,
+   with what Home knows by then. */
+const ICON_PLACES = "#taskbar-targets, #launcher-grid, #desktop-shortcuts, #phone-home";
+const iconPresses = new Set();
+const redrawsAfterPress = new Set();
+
+function waitsForIconPress(redraw) {
+  if (iconPresses.size === 0) {
+    return false;
+  }
+  redrawsAfterPress.add(redraw);
+  return true;
+}
+
+function endIconPress(pointerId) {
+  if (!iconPresses.delete(pointerId)) {
+    return;
+  }
+  // The click comes right after this event, before the timer.
+  window.setTimeout(() => {
+    if (iconPresses.size > 0) {
+      return;
+    }
+    const redraws = [...redrawsAfterPress];
+    redrawsAfterPress.clear();
+    for (const redraw of redraws) {
+      if (shellState.currentSummary) {
+        redraw(shellState.currentSummary);
+      }
+    }
+  }, 0);
+}
+
+function bindIconPresses() {
+  document.addEventListener("pointerdown", (event) => {
+    if (event.target.closest?.(ICON_PLACES)) {
+      iconPresses.add(event.pointerId);
+    }
+  }, true);
+  for (const type of ["pointerup", "pointercancel"]) {
+    document.addEventListener(type, (event) => endIconPress(event.pointerId), true);
+  }
+  // A button that was let go outside the page: nobody told Home.
+  document.addEventListener("pointermove", (event) => {
+    if (event.buttons === 0) {
+      endIconPress(event.pointerId);
+    }
+  }, true);
+  window.addEventListener("blur", () => [...iconPresses].forEach(endIconPress));
+}
+
 export function renderDesktop(summary) {
+  if (waitsForIconPress(renderDesktop)) {
+    return;
+  }
   desktopShortcuts.replaceChildren();
   const apps = allVisibleTargets(summary).filter((app) => isTargetOnDesktop(app.target));
   // Trash lives in the dock only (macOS position); one affordance.
@@ -192,7 +248,7 @@ let phoneHomePageIds = [[]];
 // flight owns the grid until it lands.
 function renderPhoneHome(summary) {
   const template = document.querySelector("#phone-home-item-template");
-  if (!template || !summary || isPhoneHomeDragging()) {
+  if (!template || !summary || isPhoneHomeDragging() || waitsForIconPress(renderPhoneHome)) {
     return;
   }
   const pages = fitPhoneHomePages(
@@ -664,6 +720,9 @@ function keepDockFocus() {
 }
 
 export function renderTaskbar(summary) {
+  if (waitsForIconPress(renderTaskbar)) {
+    return;
+  }
   // Motion only between two populated docks (pin/unpin, running set). The
   // first population on load renders at its final width: easing from the
   // empty pill would slide the icons in from outside it.
@@ -871,6 +930,9 @@ function syncTaskbarGroupButton(entry, targetId, title, openCount) {
 }
 
 export function renderLauncher(summary) {
+  if (waitsForIconPress(renderLauncher)) {
+    return;
+  }
   const query = launcherSearch.value;
   launcherGrid.replaceChildren();
   /* One continuous grid (macOS Apps panel) — section order still puts
@@ -3162,6 +3224,7 @@ export function bindShellSurfaceDom(options = {}) {
     openHomeGuiTargetWithPayload: options.openHomeGuiTargetWithPayload,
   });
   setupDock();
+  bindIconPresses();
   syncDockAutoHide();
   bindDockAutoHideReveal();
   bindPhoneHomePager({

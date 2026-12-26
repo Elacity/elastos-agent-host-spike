@@ -122,12 +122,13 @@ def support(case, env):
             [sys.executable, ROOT / "scripts/ci-kubo-cache.py", "fetch", platform, cache], env)
     outside("tool", "kubo's files are not the pinned ones", [ROOT / "scripts/seed-kubo-cache.sh", cache, home.data, platform], env)
     manifest["external"]["kubo"] = json.loads((ROOT / "components.json").read_text())["external"]["kubo"]
-    # People is an app of its own in this source. The stamp below compares its program with the one beside its source.
+    # These are apps of their own in this source. The stamp below compares their programs with those beside their source.
     (home.data / "components.json").write_text(json.dumps(manifest))
-    people_app.lay_out(home)
+    for name in HOP.CLI_SEALED_CAPSULES:
+        people_app.lay_out(home, name)
+        program = f"capsules/{name}/{name}.component.wasm"
+        shutil.copy2(home.data / program, ROOT / program)
     manifest = json.loads((home.data / "components.json").read_text())
-    program = "capsules/people/people.component.wasm"
-    shutil.copy2(home.data / program, ROOT / program)
     for name in HOP.CLI_WEB_CAPSULES:
         if not (home.data / "capsules" / name).exists():
             shutil.copytree(ROOT / "capsules" / name, home.data / "capsules" / name,

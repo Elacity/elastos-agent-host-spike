@@ -126,6 +126,34 @@ SUPPORT_BINARY_ASSETS=(
     site-provider
     tunnel-provider
 )
+# Home's apps that a release carries once, in one file for every system.
+UNIVERSAL_APPS=(
+    home-gui
+    home
+    system
+    wallet-metamask
+    wallet-unisat
+    wallet-walletconnect
+    wallet
+    browser
+    documents
+    helper
+    library
+    marketplace
+    archive-manager
+    inbox
+    services
+    people
+    gba-emulator
+    gba-ucity
+    gba-nonogram
+    chat-room
+    assistant
+    creator
+    custody
+    elacity-player
+    elacity-reader
+)
 ALLOWED_CHANNELS=(
     stable
     canary
@@ -1080,31 +1108,7 @@ build_platform_independent_direct_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
-    for capsule in \
-        home-gui \
-        home \
-        system \
-        wallet-metamask \
-        wallet-unisat \
-        wallet-walletconnect \
-        wallet \
-        browser \
-        documents \
-        library \
-        marketplace \
-        archive-manager \
-        inbox \
-        services \
-        people \
-        gba-emulator \
-        gba-ucity \
-        gba-nonogram \
-        chat-room \
-        assistant \
-        creator \
-        custody \
-        elacity-player \
-        elacity-reader; do
+    for capsule in "${UNIVERSAL_APPS[@]}"; do
         if [[ "$capsule" != wallet-walletconnect && -n "${ARTIFACTS_DIR:-}" && -f "${ARTIFACTS_DIR}/${capsule}.capsule.tar.gz" ]]; then
             archive="${ARTIFACTS_DIR}/${capsule}.capsule.tar.gz"
         else

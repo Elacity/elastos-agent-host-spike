@@ -13,8 +13,9 @@ may have exactly one private folder with a copy of it, and one name for that fol
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
-A person's start notices the changed manifest even before Home runs, and does not start. There this test demands
-exactly that in place of the provider's refusal.
+A person's start notices the changed manifest even before Home runs. It puts the signed one back from the archive that
+Home keeps, and only then does anything of Home run. Without that archive Home does not start. There this test demands
+exactly these two in place of the provider's refusal.
 
 macOS needs a second kind of answer. It gives no exact one about another process's connections, signals and new
 processes: it says "refused" even where the rules allow some. So the harness takes on the live process's own rules
@@ -38,6 +39,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -138,9 +140,13 @@ def environment(pid):
 
 def refused_start(home):
     """A person's start compares the installed parts with the signed release before Home runs. The changed manifest is
-    noticed and Home does not start with it: Home wants the signed one again, and this release has no place to fetch it
-    from. Where a release can be fetched, Home would replace the changed file instead; that is not tried here."""
+    noticed and Home does not start with it: Home wants the signed one again. The archive that Home keeps of it is out of
+    reach here, and this release has no place to fetch it from."""
     manifest = home.data / "capsules/model-provider/capsule.json"
+    row = json.loads((home.data / "components.json").read_text())["external"]["model-provider"]["capsule_metadata"]
+    kept = home.data / "capsules/.archives" / row["platforms"][home.platform_key()]["checksum"].removeprefix("sha256:")
+    away = home.folder / "model-provider-archive"
+    kept.rename(away)
     changed, before = manifest.read_bytes(), home.log.stat().st_size if home.log.is_file() else 0
     try:
         home.start()
@@ -157,6 +163,25 @@ def refused_start(home):
     assert manifest.read_bytes() == changed, "the changed manifest was replaced, so nothing was refused"
     left = home.children()
     assert not left, f"programs of a Home that did not start: {left}"
+    home.stop()
+    away.rename(kept)
+
+
+def repaired_start(home, signed):
+    """With the archive that Home keeps, the same start puts the signed manifest back, and Home runs with that one. It is
+    back before anything runs: a start that ends there, because another program has Home's port, has done it already."""
+    manifest = home.data / "capsules/model-provider/capsule.json"
+    assert manifest.read_bytes() != signed, "the manifest is the signed one already, so this shows nothing"
+    if not home.until(lambda: v3home.port_is_free(v3home.PERSON_PORT)):
+        raise NoResult(f"port {v3home.PERSON_PORT} is not free")
+    with socket.create_server(("127.0.0.1", v3home.PERSON_PORT)):
+        code, _, told = home.command("home", "--browser", "--no-open")
+    assert code > 0 and f"Port {v3home.PERSON_PORT} is in use" in told, f"Home did not end at the port: {v3home.said(told)}"
+    left = home.children()
+    assert not left, f"programs of a Home that did not start: {left}"
+    assert manifest.read_bytes() == signed, "Home came to its port, and the model provider's manifest is still the changed one"
+    home.start()
+    assert manifest.read_bytes() == signed, "Home runs, and the model provider's manifest is not the signed one"
     home.stop()
 
 
@@ -185,12 +210,14 @@ with Case("SEC-CON-1") as case:
     with case.check("SEC-CON-1") as proven:
         installed = {}
         home = case.home().install(edit=lambda new: add_engine(new, installed))
+        signed = (home.data / "capsules/model-provider/capsule.json").read_bytes()
         undo = box.plant_manifest(home.data)
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
             if v3home.PERSON:
                 refused_start(home)
+                repaired_start(home, signed)
                 told = []
             else:
                 owner.start()

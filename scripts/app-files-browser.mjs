@@ -74,7 +74,7 @@ async function desktop({ page, answers }) {
       JSON.stringify(await said(page))}. Last answers: ${answers.slice(-14).join(", ")}`, { cause: error });
   }
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   return async (target) => {
     const homeToken = await shellToken(page);

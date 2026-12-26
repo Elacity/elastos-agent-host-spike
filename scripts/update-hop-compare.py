@@ -1462,7 +1462,7 @@ def cli_admit_home_support(root, manifest):
     native_paths = {"bin/" + name for name in setup_components if name not in CLI_WEB_CAPSULES}
     expected = set(cli_setup_files(manifest)) | {CLI_OPENER}
     if "did-provider" in setup_components:
-        expected.add("capsules/did-provider/capsule.json")
+        expected |= cli_manifest_files(manifest) | {"capsules/did-provider/capsule.json"}
     need(fixture["files"] == sorted(expected) and native_paths <= expected
          and CLI_OPENER in expected and "capsules/home/capsule.json" in expected and fixture["entrypoint"] in expected,
          "initial Home support closure is incomplete")
@@ -1507,15 +1507,17 @@ def cli_admit_home_support(root, manifest):
 
 CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library", "chat-room",
                     "people", "inbox", "browser", "wallet", "wallet-walletconnect",  # contacts, and what apps may do
-                    "wallet-metamask", "assistant")  # a linked wallet of another program, and a talk
+                    "wallet-metamask", "assistant",  # a linked wallet of another program, and a talk
+                    "helper")  # the app for agents, which a release signs by name
 # Of these, what this source has as an app of its own, without a page.
-CLI_SEALED_CAPSULES = ("people",)
+CLI_SEALED_CAPSULES = ("people", "helper")
 # Home-profile providers whose status must match the running Runtime; the update
 # journey compares their startup warnings before and after the update.
 CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-content-decrypt-provider")
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
-CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
+CLI_NATIVE_OPTIONAL = (*CLI_DID_SETUP, "elastos-component-worker")
+CLI_OPTIONAL_ON_PREVIOUS = (*CLI_NATIVE_OPTIONAL, "helper")
 CLI_BUNDLE_STORE = "capsules/by-cid"
 CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
 # The published release keeps the wallet key open. When the owner sets a passphrase it goes, and
@@ -1540,15 +1542,18 @@ CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 # 3.0 opens Browser only when the release has everything that Browser's manifest names, so the journey's releases have it.
 CLI_BROWSER_NEEDS = ("net-provider", "exit-provider", "browser-engine-adapter")
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider", *CLI_BROWSER_NEEDS)
-CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS)
+CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS)
 CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
 CLI_LOCALHOST_METADATA = "localhost-provider-capsule-metadata.tar.gz"
+# A release ships the manifest of each helper beside its program. 3.0 starts a helper only with the rights its manifest
+# names, and the one that 2.0.2 left names none. localhost-provider's lies in the archive above.
+CLI_MANIFEST_PROVIDERS = (*CLI_DATA_PROVIDERS, "ipfs-provider", *CLI_DID_SETUP)
 # Home opens Wallet's connection to other wallets only when its package holds the project number of the relay service.
 CLI_CONNECTOR = "capsules/wallet-walletconnect/vendor/connector.json"
 CLI_RELEASE_SUPPORT = (*("bin/" + name for name in CLI_NATIVE_SETUP),
-                       *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP)))
+                       *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_MANIFEST_PROVIDERS)))
 
 
 def cli_localhost_metadata_info(descriptor, platform_name):
@@ -1569,6 +1574,22 @@ def cli_localhost_metadata_info(descriptor, platform_name):
          and not any(selected.get(key) for key in ("url", "source", "strategy", "binary_path")),
          "localhost metadata archive binding differs")
     return selected
+
+
+def cli_localhost_metadata(platform_name):
+    """The manifest and icons of localhost-provider as a release packs them, from this source: its row and its archive."""
+    folder, name, output = Path(__file__).resolve().parents[1] / "elastos/capsules/localhost-provider", "localhost-provider", io.BytesIO()
+    with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for file in ("capsule.json", *(f"icons/icon-{size}.png" for size in (32, 64, 128, 256))):
+            raw = (folder / file).read_bytes()
+            member = tarfile.TarInfo(name + "/" + file)
+            member.size, member.mode, member.mtime = len(raw), 0o600, 0  # as the journey's other archives
+            archive.addfile(member, io.BytesIO(raw))
+    raw = output.getvalue()
+    return {"install_path": "capsules/" + name, "platforms": {platform_name: {
+        "release_path": CLI_LOCALHOST_METADATA, "extract_path": name, "install_path": "capsules/" + name,
+        "checksum": "sha256:" + hashlib.sha256(raw).hexdigest(), "size": len(raw)}}}, raw
 
 
 def cli_localhost_metadata_files(raw, selected):
@@ -1624,6 +1645,18 @@ def cli_setup_files(manifest):
             tuple("bin/" + name for name in CLI_NATIVE_SETUP)}
 
 
+def cli_manifest_files(manifest):
+    """The manifests and icons that setup files do not name: an older release leaves out the identity helper, and the
+    fixture of the published one has no manifest for ipfs-provider."""
+    return {target for target in manifest["consumer"]["files"] if target.startswith(tuple(
+        "capsules/" + name + "/" for name in CLI_MANIFEST_PROVIDERS if name not in CLI_DATA_PROVIDERS))}
+
+
+def cli_candidate_support(manifest):
+    """Every support file of the new release, with the manifest of each helper."""
+    return sorted(cli_manifest_files(manifest) | set(cli_setup_files(manifest)))
+
+
 def cli_view_setup_components(manifest):
     """The old view keeps only components its signed release supplied; new requires all."""
     if manifest.get("support_of") != "old":
@@ -1639,14 +1672,14 @@ def cli_support_view(manifest, release):
     if "previous" not in manifest:
         return manifest
     previous, setup_files = manifest["previous"], cli_setup_files(manifest)
-    did_files = {"capsules/did-provider/capsule.json"} if CLI_DID_SETUP else set()
+    manifest_files = cli_manifest_files(manifest)
     old = {name: value for name, value in manifest["publications"].items() if name in ("old", CLI_UNSIGNED_ROLLBACK)}
     if release in old:
         shared = {target: relative for target, relative in manifest["consumer"]["files"].items()
-                  if target not in setup_files and target not in did_files}
+                  if target not in setup_files and target not in manifest_files}
         return {**manifest, "support_of": "old", "setup": previous["setup"], "consumer": {"files": {**shared, **previous["support"]}},
                 "qualified_capsules": previous["qualified_capsules"], "publications": old}
-    return {**manifest, "support_of": "new", "initial_home": {**manifest["initial_home"], "files": sorted({*setup_files, *did_files, CLI_OPENER})},
+    return {**manifest, "support_of": "new", "initial_home": {**manifest["initial_home"], "files": sorted({*setup_files, *manifest_files, CLI_OPENER})},
             "publications": {name: value for name, value in manifest["publications"].items() if name not in old}}
 
 
@@ -1708,7 +1741,7 @@ def cli_admit_previous(root, manifest, env):
     # fetch- or install-previous-release checked the archives (Kubo, capsules) by their signed hashes.
     published = cli_json(cli_path(root, previous["published_components"]))
     platform_name = cli_component_platform(manifest["platform"])
-    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS):
+    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS):
         if name in CLI_OPTIONAL_ON_PREVIOUS and name not in published["external"]:
             need("bin/" + name not in previous["support"], "old support has an unpublished helper")
             continue
@@ -1744,7 +1777,7 @@ def cli_admit_setup(root, manifest):
         return {}
     has_metadata = "localhost_metadata" in setup
     setup_components = cli_view_setup_components(manifest)
-    providers = CLI_DATA_PROVIDERS if manifest.get("support_of") == "new" else ()
+    providers = CLI_MANIFEST_PROVIDERS if manifest.get("support_of") == "new" else ()
     setup_artifacts = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in setup_components)
     setup_artifacts += tuple(name + ".tar.gz" for name in providers)
     need(set(setup) == ({"artifacts", "localhost_metadata"} if has_metadata else {"artifacts"})
@@ -1753,7 +1786,7 @@ def cli_admit_setup(root, manifest):
     mapping = cli_setup_files(manifest)
     need(all("bin/" + name in mapping for name in setup_components if name not in CLI_WEB_CAPSULES)
          and all("capsules/" + name + "/" + cli_entrypoint(name, manifest.get("support_of") == "old") in mapping
-                 for name in CLI_WEB_CAPSULES),
+                 for name in setup_components if name in CLI_WEB_CAPSULES),
          "setup output inventory is incomplete")
     if "did-provider" in setup_components:
         need("capsules/did-provider/capsule.json" in manifest["consumer"]["files"],
@@ -1791,8 +1824,9 @@ def cli_admit_setup(root, manifest):
                      and entry["cid"] == binding["cid"] and entry["sha256"] == "sha256:" + binding["sha256"]
                      and entry["size"] == binding["bytes"], "Home setup package identity differs")
             elif artifact.endswith(".tar.gz"):
-                need(selected["extract_path"] == name and target + "/capsule.json" in mapping
-                     and cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, mapping, name),
+                files = manifest["consumer"]["files"]
+                need(selected["extract_path"] == name and target + "/capsule.json" in files
+                     and cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, files, name),
                      "provider metadata differs")
             else:
                 need(relative == mapping[target] and binding["mode"] & 0o111
@@ -1845,9 +1879,9 @@ def cli_verify_setup_support(root, manifest, home_path):
             return entry["cid"], entry["sha256"]
         selected = cli_platform_entry(components["external"][name], platform_name)
         return selected["cid"], selected["checksum"]
-    caches = [("capsules/" + name, cache_identity(name)) for name in CLI_WEB_CAPSULES]
+    caches = [("capsules/" + name, cache_identity(name)) for name in cli_view_setup_components(manifest) if name in CLI_WEB_CAPSULES]
     if manifest.get("support_of") == "new":
-        for name in CLI_DATA_PROVIDERS:
+        for name in CLI_MANIFEST_PROVIDERS:
             info = components["external"][name]["capsule_metadata"]["platforms"][platform_name]
             caches.append(("capsules/" + name, (info["cid"], info["checksum"])))
     if "localhost_metadata" in manifest["setup"]:
@@ -2519,6 +2553,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                                  if not old or name not in CLI_OPTIONAL_ON_PREVIOUS or name in qualified["external"])
         capsules, paths = {}, []
         for name in CLI_WEB_CAPSULES:
+            if name not in setup_components:
+                continue
             entry, found, localhost_descriptor = cli_qualified_home(support, component_platform, name, old)
             capsules[name] = entry
             paths.extend(found)
@@ -2536,6 +2572,11 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 cli_metadata_cid(info["cid"], raw)
         else:
             need(metadata_archive is None, "localhost metadata archive input has no source descriptor")
+            if not old:  # a source Home has no archive of it, and every release has
+                row, raw = cli_localhost_metadata(component_platform)
+                localhost_descriptor = {**localhost_descriptor, "capsule_metadata": row}
+                info = cli_localhost_metadata_info(localhost_descriptor, component_platform)
+                files_ = cli_localhost_metadata_files(raw, info)
         for path in (support / "bin" / name for name in native_names):
             need(path.is_file() and not path.is_symlink(), "built refusal input is unavailable")
         did_manifest_bytes = None
@@ -2659,7 +2700,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             content(relative, raw=True)
             mapping[target] = relative
         capsules, archives, external = dict(current["capsules"]), {}, {}
-        for name in CLI_WEB_CAPSULES:
+        for name in capsules:
             archive = add(prefix + name + ".tar.gz", cli_home_archive(root, manifest, mapping, name))
             content(archive)
             archives[name + ".tar.gz"] = archive
@@ -2669,7 +2710,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             external[name] = {"install_path": "capsules/" + name, "platforms": {component_platform: {
                 "release_path": name + ".tar.gz", "extract_path": name, "install_path": "capsules/" + name,
                 "cid": binding["cid"], "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
-        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS):
+            if "agent_app" in current["qualified"]["external"][name]:
+                external[name]["agent_app"] = current["qualified"]["external"][name]["agent_app"]
+        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS):
             if name not in native:
                 continue
             relative = native[name]
@@ -2685,7 +2728,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 "release_path": name}}}
             if "provider_runtime" in descriptor:
                 external[name]["provider_runtime"] = descriptor["provider_runtime"]
-            if not prefix and name in CLI_DATA_PROVIDERS:
+            if not prefix and name in CLI_MANIFEST_PROVIDERS:
                 folder = "capsules/" + name
                 for file in ("capsule.json", *(f"icons/icon-{size}.png" for size in (32, 64, 128, 256))):
                     target = folder + "/" + file
@@ -2874,7 +2917,15 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         # This source serves the hop, as the seed serves releases it did not build.
         manifest["holder"]["files"] = {".local/bin/elastos": next_relative, CLI_DATA + "/components.json": new["components"],
                                        CLI_DATA + "/bin/ipfs-provider": new["support"]["bin/ipfs-provider"],
-                                       CLI_DATA + "/bin/kubo": new["support"]["bin/kubo"]}
+                                       CLI_DATA + "/bin/kubo": new["support"]["bin/kubo"],
+                                       # Its Home starts ipfs-provider only from the folder that setup makes of the release.
+                                       **{CLI_DATA + "/" + target: relative for target, relative in new["support"].items()
+                                          if target.startswith("capsules/ipfs-provider/")}}
+        archive = new["setup"]["artifacts"]["ipfs-provider.tar.gz"]
+        packed = manifest["files"][archive]
+        manifest["holder"]["files"][CLI_DATA + "/capsules/.archives/" + packed["sha256"]] = archive
+        for name, value in zip(CLI_HOME_CACHE, (packed["cid"], packed["sha256"])):
+            manifest["holder"]["files"][CLI_DATA + "/capsules/ipfs-provider/" + name] = add("holder/" + name, (value + "\n").encode())
         for folder in ("blocks", "datastore"):
             for path in sorted((scratch / "ipfs-repo" / folder).rglob("*")):
                 if path.is_file():
@@ -5384,7 +5435,7 @@ def cli_run(config, output, local_rehearsal=None):
     if "previous" in manifest:
         pin = cli_previous_pin()
         result["target_version"] = manifest["new"]["version"]
-        result["candidate_support"] = sorted(cli_setup_files(manifest))
+        result["candidate_support"] = cli_candidate_support(manifest)
         result["previous_release"] = {"version": pin["version"], "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]}
     holder = output / "homes/holder"
     holder.mkdir(mode=0o700, parents=True)
@@ -5701,6 +5752,9 @@ def cli_run(config, output, local_rehearsal=None):
             refusal = cli_refusal(case, reply, processes.text(label), processes.text(label, "stderr"), cli_refusal_state(manifest, case, target) == original)
             result["paths"]["m2-discovery"]["checks"][case] = refusal
             need(refusal["status"] == "passed", "plain update refusal boundary differs")
+        # The last holder stops as the ones before it. The cleanup signals its helpers too, and Home then says that one of
+        # them did not end in order.
+        phase(None)
         for entry in result["paths"].values():
             entry["status"] = "passed"
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, KeyboardInterrupt) as error:

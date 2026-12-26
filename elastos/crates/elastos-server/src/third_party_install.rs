@@ -133,7 +133,7 @@ pub async fn install_discovered_capsule(
     let (temp, ticket) = fetch_offered(runtime, endpoint, home, p, false).await?;
     let cid = &p.bundle_cid;
     let (folder, signature) = fetched(&temp, cid);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     hold::before_storing(home).await;
     // These files take the place of stored ones that were changed since.
     stage_cmd::set_changed_aside(home, &cid.parse()?, &p.publisher_did).await?;
@@ -154,6 +154,7 @@ pub async fn install_discovered_capsule(
 }
 
 /// Lets a test act between the check of an app and its storing.
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) mod hold {
     use std::{collections::HashMap, path::Path, path::PathBuf, sync::Mutex};

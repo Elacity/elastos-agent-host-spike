@@ -13,9 +13,11 @@ NAME = "people"
 IDENTITY = r"did:key:z[1-9A-HJ-NP-Za-km-z]+"
 
 
-def lay_out(home):
-    """For `home.install(edit)`: the files of the app that a release carries, built from this source, and its row."""
-    source, place = ROOT / "capsules" / NAME, home.data / "capsules" / NAME
+def lay_out(home, name=NAME):
+    """For `home.install(edit)`: the files of the app that a release carries, built from this source, and its row.
+
+    `name` is another app of Home that is built the same way."""
+    source, place = ROOT / "capsules" / name, home.data / "capsules" / name
     if place.exists():
         return
     shutil.copytree(source / "icons", place / "icons")
@@ -23,10 +25,10 @@ def lay_out(home):
     built = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"), str(source)], cwd=ROOT,
                            env=dict(home.env, COMPONENT_CAPSULE_OUT_DIR=str(place)), capture_output=True, text=True, timeout=900)
     if built.returncode:
-        raise NoResult(f"People could not be built for this test: {built.stderr[-300:]}")
+        raise NoResult(f"{name} could not be built for this test: {built.stderr[-300:]}")
     rows = home.data / "components.json"
     manifest = json.loads(rows.read_text())
-    manifest["external"][NAME] = json.loads((ROOT / "components.json").read_text())["external"][NAME]
+    manifest["external"][name] = json.loads((ROOT / "components.json").read_text())["external"][name]
     rows.write_text(json.dumps(manifest, sort_keys=True) + "\n")
 
 

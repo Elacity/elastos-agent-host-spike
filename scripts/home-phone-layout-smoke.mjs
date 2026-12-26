@@ -879,8 +879,8 @@ const LONG_PRESS_HOLD_MS = 700;
 // pointerdown on the first visible match, then (on release) the pointerup and
 // the click a release produces. A touch pointer is captured by the pressed
 // tile, so the release goes to that tile, or to the element under the finger
-// when a redraw removed it. Records when the pressed tile left the page.
-// Returns the app the icon opens.
+// when a redraw removed it. Records when the pressed tile left the page and
+// when Home's next summary arrived. Returns the app the icon opens.
 async function pressApp(frame, selector) {
   return frame.evaluate((selector) => {
     const tile = Array.from(document.querySelectorAll(selector)).find((node) => {
@@ -907,9 +907,16 @@ async function pressApp(frame, selector) {
       }
     });
     removal.observe(document.body, { childList: true, subtree: true });
+    window.__smokePressedTile = tile;
+    window.__smokeSummaryAfterMs = null;
+    const arrival = ({ data }) => {
+      if (data?.type === "home:shell-summary") window.__smokeSummaryAfterMs ??= Math.round(performance.now() - pressedAt);
+    };
+    window.addEventListener("message", arrival);
     tile.dispatchEvent(new PointerEvent("pointerdown", init));
     window.__smokeReleaseLongPress = () => {
       removal.disconnect();
+      window.removeEventListener("message", arrival);
       const releasedOn = tile.isConnected ? tile : document.elementFromPoint(init.clientX, init.clientY);
       releasedOn?.dispatchEvent(new PointerEvent("pointerup", init));
       releasedOn?.dispatchEvent(new MouseEvent("click", init));
@@ -2217,6 +2224,59 @@ function resetOwnerReportFailures(label, probe) {
   return failures;
 }
 
+// Another window size is not an answer: the first question waits, with the
+// keyboard where it was, until the person answers. Only then does Home keep it.
+async function probeQuestionAcrossStages(browser, origin) {
+  const context = await browser.newContext({ viewport: STAGE_RESET_DESKTOP, reducedMotion: "reduce" });
+  const answers = [];
+  context.on("request", (request) => {
+    if (new URL(request.url()).pathname !== "/api/apps/home/state" || request.method() !== "POST") return;
+    const due = request.postDataJSON()?.layout?.firstWishDue;
+    if (due !== undefined) answers.push(due);
+  });
+  try {
+    const { page, frame } = await bootHome(context, origin, { answer: false });
+    const look = async () => ({
+      ...await frame.evaluate(() => ({
+        open: !document.querySelector("#setup-sheet").hidden,
+        keyboard: document.activeElement?.dataset.setupWish || document.activeElement?.tagName || null,
+      })),
+      answered: answers.includes(false),
+    });
+    await frame.locator('#setup-sheet [data-setup-wish="library"]').focus();
+    const steps = [await look()];
+    const resets = [];
+    for (const [size, factor] of [[STAGE_RESET_PHONE, "phone"], [STAGE_RESET_DESKTOP, "desktop"], [STAGE_RESET_PHONE, "phone"]]) {
+      resets.push(await resizeAcrossBoundary(page, frame, size, factor));
+      steps.push(await look());
+    }
+    if (!steps.at(-1).open) {
+      return { steps, resets, after: null };
+    }
+    await frame.locator("#setup-sheet-close").click();
+    await frame.locator("#setup-sheet").waitFor({ state: "hidden" });
+    await waitFor(() => answers.includes(false), BOOT_TIMEOUT_MS, "Home keeping the answer to the first question");
+    resets.push(await resizeAcrossBoundary(page, frame, STAGE_RESET_DESKTOP, "desktop"));
+    return { steps, resets, after: await look() };
+  } finally {
+    await context.close();
+  }
+}
+
+function questionAcrossStagesFailures(label, { steps, resets, after }) {
+  const failures = [];
+  if (resets.some((reset) => reset.runs !== 1)) {
+    failures.push(`${label}: each resize across the phone boundary must run one stage reset. Got ${JSON.stringify(resets)}`);
+  }
+  if (steps.some((step) => !step.open || step.keyboard !== "library" || step.answered)) {
+    failures.push(`${label}: the first question must stay open and unanswered, with the keyboard where it was. Got ${JSON.stringify(steps)}`);
+  }
+  if (after && (after.open || !after.answered)) {
+    failures.push(`${label}: an answered question must not come back. Got ${JSON.stringify(after)}`);
+  }
+  return failures;
+}
+
 // A fine-pointer desktop window that a person narrows to a phone and widens
 // again: its own context, so no profile's stage is disturbed.
 async function runStageReset(browser, engineId, origin) {
@@ -2233,7 +2293,8 @@ async function runStageReset(browser, engineId, origin) {
     const fullscreenToPhone = await probeFullscreenToPhone(page, frame);
     const libraryAcrossStages = await probeLibraryAcrossStages(page, frame);
     const ownerReports = await probeResetOwnerReports(page, frame);
-    return { engine: engineId, bootFactor, fullscreenToPhone, libraryAcrossStages, ownerReports };
+    const question = await probeQuestionAcrossStages(browser, origin);
+    return { engine: engineId, bootFactor, fullscreenToPhone, libraryAcrossStages, ownerReports, question };
   } finally {
     await context.close();
   }
@@ -2270,6 +2331,7 @@ function stageResetFailures(run) {
   }
 
   failures.push(...resetOwnerReportFailures(`${label}/owner-reports`, run.ownerReports));
+  failures.push(...questionAcrossStagesFailures(`${label}/first-question`, run.question));
 
   const library = run.libraryAcrossStages;
   if (!library) {
@@ -2354,7 +2416,7 @@ async function screenshot(page, dir, name) {
   await page.screenshot({ path, fullPage: false });
 }
 
-async function bootHome(context, origin) {
+async function bootHome(context, origin, { answer = true } = {}) {
   const bootConsoleErrors = [];
   if (process.env.HOME_PHONE_FRAME_TRACE) {
     await context.addInitScript(() => {
@@ -2437,9 +2499,11 @@ async function bootHome(context, origin) {
     console.log("FRAME_TRACE writes", JSON.stringify(await page.evaluate(() => window.__phoneFrameWrites)));
   }
   // The first desktop asks what the person would like to do first. The probes
-  // are about the desktop behind it, so somebody looks around here.
+  // are about the desktop behind it, so somebody looks around here. The
+  // question comes with the summary, which can be later than the Dock.
   const question = frame.locator("#setup-sheet");
-  if (await question.isVisible()) {
+  await question.waitFor({ state: "visible", timeout: BOOT_TIMEOUT_MS });
+  if (answer) {
     await question.locator("#setup-sheet-close").click();
     await question.waitFor({ state: "hidden" });
   }
@@ -2511,6 +2575,20 @@ async function recordPointerEvents(frame) {
         window.phoneSmokePointerEvents.splice(0, window.phoneSmokePointerEvents.length - 8);
       }, true);
     }
+  });
+}
+
+// System's choices stand on pages this layout run does not open. One more of
+// the same kind, put on the open page, takes the height that all of them have.
+function systemSelectHeight(page) {
+  const system = page.frames().find((candidate) => candidate.url().includes("/apps/system/"));
+  return system.evaluate(() => {
+    const select = document.querySelector("select.pc2-input").cloneNode(true);
+    select.hidden = false;
+    document.querySelector(".settings-content").append(select);
+    const { height } = select.getBoundingClientRect();
+    select.remove();
+    return height;
   });
 }
 
@@ -2607,6 +2685,9 @@ async function runProfile(browser, engineId, profile, origin) {
       const shell = await measure(frame, "window");
       shell.target = target;
       Object.assign(shell, await measureCapsuleFrame(page, target));
+      if (target === "system") {
+        shell.selectHeight = await systemSelectHeight(page);
+      }
       surfaces.push(shell);
       await screenshot(page, dir, `window-${target}`);
       if (target === "browser") {
@@ -3292,9 +3373,9 @@ function phoneTouchMenuFailures(run) {
 
 // Closed event stream on a portrait phone: the host keeps reconnecting and
 // refreshing its summary, and each refresh rebuilds the Dock. A finger holds a
-// Dock tile while the next refresh lands; the redraw must come before the
-// long-press fires, and the release must open that app's menu and launch
-// nothing.
+// Dock tile while the next refresh lands, before the long-press fires. The tile
+// must stay under the finger, the release must open that app's menu and launch
+// nothing, and only then does the Dock show what the refresh brought.
 const CLOSED_STREAM_REFRESH_TIMEOUT_MS = 10_000;
 const CLOSED_STREAM_PROFILE = PROFILES.find((profile) => profile.id === "phone-portrait");
 
@@ -3321,8 +3402,11 @@ async function runClosedStream(browser, engineId, origin) {
     const startedAt = Date.now();
     const target = await pressApp(frame, ".taskbar-item[data-target]");
     releaseHeldSummaries();
+    fixture.holdSummaries = true; // a later refresh is not what draws the Dock below
     await sleep(Math.max(0, LONG_PRESS_HOLD_MS - (Date.now() - startedAt)));
-    const tileRemovedAfterMs = await frame.evaluate(() => window.__smokeTileRemovedAfterMs);
+    const { summaryAfterMs, tileRemovedAfterMs } = await frame.evaluate(() => ({
+      summaryAfterMs: window.__smokeSummaryAfterMs, tileRemovedAfterMs: window.__smokeTileRemovedAfterMs,
+    }));
     await frame.evaluate(() => window.__smokeReleaseLongPress());
     await sleep(SURFACE_SETTLE_MS);
     const menu = await frame.evaluate(() => {
@@ -3334,11 +3418,12 @@ async function runClosedStream(browser, engineId, origin) {
         items: Array.from(node.querySelectorAll(".context-menu-item")).map((row) => row.textContent),
       };
     });
+    const redrawnAfterRelease = await frame.evaluate(() => !window.__smokePressedTile.isConnected);
     const expectedTitle = FIRST_PARTY_APPS.find(([id]) => id === target)?.[1] || "";
     await screenshot(page, dir, "closed-stream-dock-hold");
     const windowsAfter = await frame.locator(".window").count();
     await pressEscape(frame);
-    return { engine: engineId, target, expectedTitle, tileRemovedAfterMs, menu, windowsBefore, windowsAfter };
+    return { engine: engineId, target, expectedTitle, summaryAfterMs, tileRemovedAfterMs, redrawnAfterRelease, menu, windowsBefore, windowsAfter };
   } finally {
     fixture.closeEventStream = false;
     releaseHeldSummaries();
@@ -3348,15 +3433,21 @@ async function runClosedStream(browser, engineId, origin) {
 
 function closedStreamFailures(run) {
   const label = `${run.engine}/phone-portrait/closed-stream`;
-  if (run.tileRemovedAfterMs === null || run.tileRemovedAfterMs >= LONG_PRESS_MS) {
-    return [`${label}: the reconnect's summary refresh must redraw the Dock under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
+  if (run.summaryAfterMs === null || run.summaryAfterMs >= LONG_PRESS_MS) {
+    return [`${label}: the reconnect's summary refresh must reach Home under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
   }
   const failures = [];
+  if (run.tileRemovedAfterMs !== null) {
+    failures.push(`${label}: the held tile must stay under the finger while a refresh lands. Got ${JSON.stringify(run)}`);
+  }
+  if (!run.redrawnAfterRelease) {
+    failures.push(`${label}: the Dock must show what the refresh brought once the finger is up. Got ${JSON.stringify(run)}`);
+  }
   if (!run.menu.open || !run.menu.sheet || run.menu.title !== run.expectedTitle) {
-    failures.push(`${label}: a long-press held through a Dock redraw must open the held app's menu. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: a long-press held through a refresh must open the held app's menu. Got ${JSON.stringify(run)}`);
   }
   if (run.windowsAfter !== run.windowsBefore) {
-    failures.push(`${label}: the release after a long-press held through a Dock redraw must not launch the app. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: the release after a long-press held through a refresh must not launch the app. Got ${JSON.stringify(run)}`);
   }
   return failures;
 }
@@ -4092,6 +4183,9 @@ function shellFailures(run) {
     if (layout?.sharedTheme && layout.formFactor !== EXPECTED_CAPSULE_FORM_FACTOR[run.profile]) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
+    if (run.profile.startsWith("phone") && surface.selectHeight !== undefined && !(surface.selectHeight >= MIN_TARGET_PX)) {
+      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: a choice is ${surface.selectHeight}px high (at least ${MIN_TARGET_PX}px)`);
+    }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
     // The window of a typed-frame app is Home's own page, not an iframe.
     const capsule = FRAME_APPS[surface.target] ? surface : surface.capsule;
@@ -4196,7 +4290,7 @@ try {
       const closedStream = await runClosedStream(browser, engineId, origin);
       report.closedStreamRuns.push(closedStream);
       failures.push(...closedStreamFailures(closedStream));
-      console.log(`[home-phone-layout] ${engineId}/phone-portrait/closed-stream tile_redrawn_after_ms=${closedStream.tileRemovedAfterMs} menu=${closedStream.menu.open ? closedStream.menu.title : "shut"} windows=${closedStream.windowsBefore}->${closedStream.windowsAfter}`);
+      console.log(`[home-phone-layout] ${engineId}/phone-portrait/closed-stream refresh_after_ms=${closedStream.summaryAfterMs} tile_gone_after_ms=${closedStream.tileRemovedAfterMs} redrawn_after_release=${closedStream.redrawnAfterRelease} menu=${closedStream.menu.open ? closedStream.menu.title : "shut"} windows=${closedStream.windowsBefore}->${closedStream.windowsAfter}`);
       if (!closedStreamOnly) {
         const stageReset = await runStageReset(browser, engineId, origin);
         report.stageResetRuns.push(stageReset);

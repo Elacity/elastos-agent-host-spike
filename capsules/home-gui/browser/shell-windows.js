@@ -877,6 +877,9 @@ function removeWindowEntries(entries) {
   if (entries.length === 0) {
     return false;
   }
+  // Who closes a window and presses its icon again wants it back: that press is
+  // no second one of a double press (ignoreRepeatedAction).
+  shellState.recentUiAction = { key: "", at: 0 };
   const removedActiveWindow = entries.some(
     (entry) => shellState.activeWindowId === entry.id,
   );

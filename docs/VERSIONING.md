@@ -382,7 +382,9 @@ statement. The signer adds `agent_apps` to the release: for each marked app an
 `elastos.capsule.agent.v1`, and it prints them before the operator confirms. The
 packaging workers have no key, so the app's own manifest carries no signature.
 Runtime lets an agent run only as a folder that is named there. A Home that does
-not know the list ignores it.
+not know the list ignores it. The signer refuses a release in which a marked app
+is missing, so `scripts/publish-release.sh` packs it with Home's other apps.
+`scripts/check-product-data.mjs` says before a push when it does not.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and

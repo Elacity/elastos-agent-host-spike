@@ -1820,6 +1820,7 @@ mod tests {
         (configured_root_with(&material), material)
     }
 
+    #[cfg(unix)]
     fn configured_root_with(material: &ConfigMaterial) -> tempfile::TempDir {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]

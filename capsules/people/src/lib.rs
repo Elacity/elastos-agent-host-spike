@@ -156,7 +156,7 @@ impl People {
         self.state.who.clear();
         let summary = self.state.summary.as_ref();
         // Nobody is added before Home has answered and there is a Profile.
-        if !summary.is_some_and(|summary| !summary.id.is_empty()) {
+        if summary.is_none_or(|summary| summary.id.is_empty()) {
             return;
         }
         let Some(id) = self.state.wanted.take() else {

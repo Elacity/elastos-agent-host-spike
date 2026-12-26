@@ -253,7 +253,7 @@ export function parsePublishData(shellSource, rustSource) {
     return body.replace(/\/\/[^\n]*/g, "").split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => JSON.parse(entry));
   };
   const lists = {
-    shellDefault: shell("DEFAULT_CAPSULES"), shellRequired: shell("REQUIRED_SUPPORTED_CAPSULES"),
+    shellDefault: shell("DEFAULT_CAPSULES"), shellRequired: shell("REQUIRED_SUPPORTED_CAPSULES"), shellUniversal: shell("UNIVERSAL_APPS"),
     rustHome: rust("HOME_PUBLISH_CAPSULES"),
   };
   for (const [name, values] of Object.entries(lists)) {
@@ -272,6 +272,29 @@ export function validatePublishData(components, manifests, lists) {
   for (const [name, values] of Object.entries(lists)) {
     unique(values, `${name}: publish capsules`);
     for (const capsule of values) assert(Object.hasOwn(manifests, capsule) && !obsolete.includes(capsule), `${name}: unknown or retired publish capsule ${capsule}`);
+  }
+  // The signer refuses a release in which a marked app is missing, and that shows only after all builds.
+  for (const name of agentApps(components)) assert(lists.shellUniversal.includes(name), `shellUniversal: no script packs ${name}, an app for agents, so no release could be signed`);
+  same([...lists.shellUniversal].sort(), Object.keys(components.external).filter((name) => Object.hasOwn(components.external[name].platforms, "*")).sort(),
+    "shellUniversal: a release packs exactly the apps that components.json lists once for all systems");
+}
+
+const agentApps = (components) => Object.keys(components.external).filter((name) => components.external[name].agent_app !== undefined);
+
+// The test installs of the whole Home, each with a list of its own of the apps that it packs. The other test installs that
+// sign a release name their few parts themselves, or take the marked apps from components.json.
+export const testInstalls = {
+  "scripts/setup-source-home.sh": /^APP_CAPSULES=\(\n([\s\S]*?)^\)/m,
+  "scripts/home-frontdoor-smoke.sh": /^browser_capsules = \{\n([\s\S]*?)^\}/m,
+  "scripts/local-carrier-setup-smoke.sh": /^browser_capsules = \{\n([\s\S]*?)^\}/m,
+};
+export function validateTestInstalls(components, read) {
+  const apps = components.profiles.home.components.filter((name) => Object.hasOwn(components.external[name]?.platforms ?? {}, "*"));
+  for (const [path, list] of Object.entries(testInstalls)) {
+    const body = read(path).match(list)?.[1];
+    assert(body !== undefined, `${path}: missing declared list of apps`);
+    const packed = new Set([...body.matchAll(/^    "?([a-z0-9-]+)"?(?::.*)?$/gm)].map((found) => found[1]));
+    for (const name of new Set([...apps, ...agentApps(components)])) assert(packed.has(name), `${path}: does not pack ${name}, which every Home has`);
   }
 }
 
@@ -485,6 +508,7 @@ export function checkProductData(repoRoot = root) {
     readFileSync(resolve(repoRoot, "scripts/publish-release.sh"), "utf8"),
     readFileSync(resolve(repoRoot, "elastos/crates/elastos-server/src/publish.rs"), "utf8"),
   ));
+  validateTestInstalls(components, (path) => readFileSync(resolve(repoRoot, path), "utf8"));
   const pwa = json("capsules/home/browser/manifest.webmanifest");
   same(pwa.display, "standalone", "Home PWA display");
   for (const size of [192, 512]) {

@@ -1567,6 +1567,11 @@ class CliFixtureTests(unittest.TestCase):
             "install_path": "bin/" + name, "platforms": {"darwin-arm64": {"checksum": "sha256:" + observer.digest(support / "bin" / name)}}}
             for name in observer.CLI_NATIVE_SETUP}}
         for name in observer.CLI_WEB_CAPSULES:
+            if marker and name in observer.CLI_OPTIONAL_ON_PREVIOUS:
+                continue  # the published release has no app for agents
+            registry["external"][name] = {"install_path": "capsules/" + name, "platforms": {"*": {
+                "release_path": name + ".tar.gz", "extract_path": name, "install_path": "capsules/" + name}},
+                **({"agent_app": True} if name == "helper" else {})}
             capsule = support / "capsules" / name
             capsule.mkdir(parents=True, exist_ok=True)
             entrypoint = observer.cli_entrypoint(name, bool(marker))  # with a marker this is the published release
@@ -3410,6 +3415,11 @@ class CliFixtureTests(unittest.TestCase):
             self.assertEqual([record["payload"] for record in release["payload"]["capsule_records"]],
                              [records_module.signer().v1_capsule_record_payload(payload) for payload in expected])
             self.assertTrue(actual)
+            # As a real release: Helper is in it with its mark, and the publisher says that an agent may run as it.
+            said = release["payload"]["agent_apps"]
+            self.assertEqual([app["payload"] for app in said],
+                             list(records_module.signer().agent_app_payloads(components, expected, release["signer_did"])))
+            self.assertEqual([app["payload"]["name"] for app in said], ["helper"])
             for record in actual:
                 self.assertEqual(record["signer_did"], release["signer_did"])
                 self.assertEqual(record["payload"]["schema"], "elastos.capsule.record/v2")
@@ -3524,6 +3534,7 @@ class CliFixtureTests(unittest.TestCase):
         # Old is the published release: its Runtime, source, support bytes and installer source.
         publications = generated_manifest["publications"]
         old_components = observer.cli_json(generated / publications["old"]["components"])
+        self.assertNotIn("helper", [*old_components["external"], *old_components["profiles"]["home"]["components"]])
         for name in ("ipfs-provider", "localhost-provider", *observer.CLI_PROTECTED_PROVIDERS):
             self.assertEqual(old_components["external"][name]["platforms"]["darwin-arm64"]["checksum"],
                              "sha256:" + observer.digest(previous / "support/bin" / name))
@@ -5118,12 +5129,33 @@ echo '{"ready":true}'
         for name in observer.CLI_WEB_CAPSULES:
             card = json.loads((Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_text())
             self.assertLessEqual({row["name"] for row in card.get("requires") or []}, registry["external"].keys(), name)
-        for name in observer.CLI_DATA_PROVIDERS:
-            self.assertIn("capsule_metadata", registry["external"][name])
+        # The receipt lists the files of every app folder that the release ships: an update keeps one archive for each.
+        shipped = {place.split("/")[1] for component in registry["external"].values()
+                   for part in (component, component.get("capsule_metadata") or {}) for info in part.get("platforms", {}).values()
+                   for place in [info.get("install_path", part.get("install_path", ""))] if place.startswith("capsules/")}
+        self.assertIn("did-provider", shipped)
+        self.assertEqual({path.split("/")[1] for path in observer.cli_candidate_support(manifest) if path.startswith("capsules/")}, shipped)
+        # The Home that serves the releases has ipfs-provider as the release ships it, or it could not start it.
+        packed = manifest["files"][manifest["setup"]["artifacts"]["ipfs-provider.tar.gz"]]
+        self.assertEqual({target.removeprefix(observer.CLI_DATA + "/") for target in manifest["holder"]["files"] if "/capsules/" in target},
+                         {path for path in observer.cli_candidate_support(manifest) if path.startswith("capsules/ipfs-provider/")}
+                         | {"capsules/ipfs-provider/" + name for name in observer.CLI_HOME_CACHE} | {"capsules/.archives/" + packed["sha256"]})
+        # As release-platform-input.py wants it: beside each helper of the release lie its manifest and its icons.
+        repo = Path(__file__).resolve().parents[1]
+        listed = observer.cli_json(repo / "components.json")["external"]
+        helpers = {name for name in registry["external"] if name in listed
+                   and listed[name].get("provider_runtime", {"runtime_only": True}).get("runtime_only") is not True}
+        self.assertLessEqual({"did-provider", "ipfs-provider", "localhost-provider", "object-provider"}, helpers)
+        for name in sorted(helpers):
+            self.assertIn("capsule_metadata", registry["external"][name], name)
             info = registry["external"][name]["capsule_metadata"]["platforms"]["darwin-arm64"]
+            source = next(folder / name for folder in (repo / "capsules", repo / "elastos/capsules") if (folder / name).is_dir())
             with observer.tarfile.open(root / manifest["setup"]["artifacts"][info["release_path"]]) as archive:
+                # Setup keeps an archive's own rights where the person's umask allows them, and the journey expects these.
+                self.assertEqual({member.mode for member in archive if member.isfile()}, {0o600}, name)
                 raw = archive.extractfile(name + "/capsule.json").read()
-                self.assertEqual(raw, (Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_bytes())
+                for file in ("capsule.json", *(f"icons/icon-{size}.png" for size in (32, 64, 128, 256))):
+                    self.assertEqual(archive.extractfile(name + "/" + file).read(), (source / file).read_bytes(), name + "/" + file)
                 # v2.0.2 setup.rs:2017,4183 parses ProviderAuthority (manifest.rs:955) before transaction.prepare.
                 self.assertEqual(set(json.loads(raw)["authority"]), {"reason", "capabilities", "audit_events"},
                                  f"v2.0.2 rejects {name} authority before cutover")
@@ -5136,6 +5168,10 @@ echo '{"ready":true}'
         # The words of an offer that the smoke waits for, as it imports them.
         seen = Path(__file__).with_name("lib").joinpath("update-hop-seen.mjs").read_text()
         available, = re.findall(r"^export (const AVAILABLE = .*\n)", seen, re.M)
+        # The stand-in below answers with the words of Home's card, so they must be the words that Home shows.
+        card = (Path(__file__).resolve().parents[1] / "capsules/home/browser/home-publisher-trust.js").read_text()
+        for words in ("`Publisher key: ${row.fingerprint}`", '"Trust publisher"', '"Publisher approved. '):
+            self.assertIn(words, card)
         script = available + r"""
 import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -5251,7 +5287,7 @@ const page = { url: () => moved() ? otherUrl : homeUrl,
     if (selector === "#home-publisher-trust-prompt") return {
       getByText: text => ({waitFor: async () => {
         check(!locked, "a locked Home shows no publisher");
-        if (text.startsWith("Fingerprint: ")) check.equal(text, `Fingerprint: ${corrupt === "publisher" ? "other" : "87cb-1b77"}`);
+        if (text.startsWith("Publisher key: ")) check.equal(text, `Publisher key: ${corrupt === "publisher" ? "other" : "87cb-1b77"}`);
         else check.deepEqual([text, trusted], ["Publisher approved.", ["asked"]]);
       }}),
       getByRole: (role, {name}) => ({click: async () => {
@@ -6447,8 +6483,14 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
         self.assertFalse(cleanup["errors"])
 
     def test_actual_runner_orders_fresh_install_plain_check_apply_repeat_and_all_refusals(self):
-        code, calls, result = self.fake_run()
+        cleanup, running = observer.CliProcesses.cleanup, []
+        def observed(manager, **options):
+            running.extend(proc.pid for proc in manager.processes if proc.poll() is None)
+            return cleanup(manager, **options)
+        with patch.object(observer.CliProcesses, "cleanup", observed):
+            code, calls, result = self.fake_run()
         self.assertEqual(code, 0, result)
+        self.assertEqual(running, [], "a publisher that ran to the end was not stopped in order")
         self.assertEqual(result["proof_kind"], "harness-self-test")
         self.assertEqual(result["signer_did"], self.manifest["signer_did"])
         self.assertEqual(result["channel"], self.manifest["channel"])

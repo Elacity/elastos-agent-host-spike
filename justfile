@@ -44,7 +44,7 @@ test-elastos *args: prepare-providers
 
 # The elastos workspace suite (and CI's `cargo test --workspace`) never
 # builds or tests own-workspace capsules; this covers them.
-# Test every capsule that is its own cargo workspace
+# Lint and test every capsule that is its own cargo workspace, as CI's job test-capsules does
 test-capsules:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -59,6 +59,8 @@ test-capsules:
     failed=0
     for lock in capsules/*/Cargo.lock; do
         capsule="$(dirname "$lock")"
+        echo "== linting $capsule =="
+        (cd "$capsule" && cargo clippy --all-targets -- -D warnings) || failed=1
         echo "== testing $capsule =="
         (cd "$capsule" && cargo test --no-fail-fast) || failed=1
     done
@@ -127,6 +129,8 @@ ci-test-capsules:
         failed=0; \
         for lock in capsules/*/Cargo.lock; do \
             capsule=\$(dirname \$lock); \
+            echo \"== linting \$capsule ==\"; \
+            (cd \$capsule && cargo clippy --all-targets -- -D warnings) || failed=1; \
             echo \"== testing \$capsule ==\"; \
             (cd \$capsule && cargo test --no-fail-fast) || failed=1; \
         done; exit \$failed"'

@@ -128,13 +128,18 @@ async function run() {
         return r.json();
       },{path,body});
     }
+    // Chat starts with the list of the person's own chats. Community is the last row there, as in the released Chat.
+    async function openCommunity(home, timeout) {
+      await home.community.locator('[data-conversation-choice="shared"]').click({timeout});
+      await home.community.locator('#message-input:enabled').waitFor({timeout});
+    }
     async function joinCommunity(home) {
       await api(home.community, '/api/apps/chat-room/session/start', {});
-      await home.community.locator('#message-input:enabled').waitFor({timeout:60000});
+      await openCommunity(home, 60000);
     }
     const communityA=a.community=await a.app('chat-room'), communityB=b.community=await b.app('chat-room');
     result.stage='community_post';
-    await communityA.locator('#message-input:enabled').waitFor({timeout:90000});
+    await openCommunity(a, 90000);
     await joinCommunity(b);
     const postText='Two Home Community '+crypto.randomUUID();
     const posted=await api(communityA, '/api/apps/chat-room/objects/send', {request_id:'two-home:'+crypto.randomUUID(),body:postText});

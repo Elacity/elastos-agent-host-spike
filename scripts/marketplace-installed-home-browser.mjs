@@ -49,7 +49,7 @@ try {
   step = "set the Home passphrase";
   await openInstalledHomeKeys(page);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible" });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   // Click the app's icon, as a person does, and take the frame that opens.
   const open = async (target, button) => {

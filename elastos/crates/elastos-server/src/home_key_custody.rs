@@ -1240,7 +1240,7 @@ mod tests {
 
     /// Somebody unlocks Home while a sign-out looks whether its own lock still
     /// goes on. The unlock comes after the closing, so Home stays open for them.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[test]
     fn an_unlock_is_never_between_the_look_and_the_closing_of_a_sign_out() -> Result<()> {
         let home = tempfile::tempdir()?;

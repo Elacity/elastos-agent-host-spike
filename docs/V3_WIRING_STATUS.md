@@ -68,7 +68,7 @@ matrix](V3_TRUTH_IN_LABELING.md#what-five-checks-promise-in-v30) says what comes
 | BUS-2 enforces the Bus v1 cutoff at component admission | wired `enforce_bus_v1_sunset_for_today` at `elastos/crates/elastos-server/src/component.rs:197` | Yes |
 | CC-3 stages a provider for owner approval | wired `stage_provider` at `elastos/crates/elastos-server/src/stage_cmd.rs:258` | Yes. Grant storage requires Unix. |
 | CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:239` | Yes |
-| CC-3 starts approved providers with confinement | wired `spawn_confined` at `elastos/crates/elastos-server/src/provider_install.rs:1997` | Yes on supported hosts |
+| CC-3 starts approved providers with confinement | wired `spawn_confined` at `elastos/crates/elastos-server/src/provider_install.rs:1998` | Yes on supported hosts |
 | CC-3 watches for approvals and replacements while Home runs | wired `watch_updates` at `elastos/crates/elastos-server/src/gateway_cmd.rs:334` | Yes. See also `gateway_cmd.rs:362` and `serve_cmd.rs:164,561`. |
 | CC-4 checks stored publisher revocations before admission | wired `check_bundle_not_revoked` at `elastos/crates/elastos-server/src/bundle_admission.rs:848` | Yes. Launch checks include `runtime.rs:4025,6067,6786`. |
 | CC-4 stores new notices with `record_home_revocations` and stops affected apps | wired `record_home_revocations` at `elastos/crates/elastos-server/src/app_catalog_sync.rs:493` | Yes on Unix. The notices come from a catalog of a publisher the owner approved. |
@@ -117,7 +117,7 @@ matrix](V3_TRUTH_IN_LABELING.md#what-five-checks-promise-in-v30) says what comes
 | BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2486` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
 | Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:285` | Yes |
-| Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2659` | Yes. CARRIER-1 loads them. |
+| Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2660` | Yes. CARRIER-1 loads them. |
 | CARRIER-1 loads the connection module the owner chose, and only that one | wired `open_chosen` at `elastos/crates/elastos-server/src/server_infra.rs:2610` | Yes on macOS. The released Linux program is one static file, cannot load a library and says so in System (`connection_module.rs`, `SUPPORTED`). |
 | CARRIER-1 checks the approved module again at each start | wired `approved_carrier_library` at `elastos/crates/elastos-server/src/connection_module.rs:198` | Yes. The loaded file is a private copy of the checked bytes. |
 | CARRIER-1 saves the choice the owner confirmed in System | wired `choose` at `elastos/crates/elastos-server/src/api/gateway_home_connection.rs:109` | Yes. The way back to the built-in connection needs no passkey. |
@@ -125,7 +125,7 @@ matrix](V3_TRUTH_IN_LABELING.md#what-five-checks-promise-in-v30) says what comes
 | SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:208` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1473` | Yes |
 | UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:411` | Yes |
-| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2362` | Yes |
+| UPG-1 waits for the candidate or restored Home to become ready | wired `supervise_new_generation_until_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2363` | Yes |
 | UPG-1 restores the previous release after a failed candidate start | wired `auto_rollback_failed_generation` at `elastos/crates/elastos-server/src/update.rs:2217` | Yes for controller-managed updates |
 | CC-1 scaffolds a Bus v2 project | wired `init_bus2_capsule_in` at `elastos/crates/elastos-server/src/init_cmd.rs:8` | Yes |
 | CC-2 builds a clean bundle and computes its CID | wired `assemble_clean_bundle` at `elastos/crates/elastos-server/src/build_cmd.rs:291` | Yes. Host path check at `build_cmd.rs:413`. |

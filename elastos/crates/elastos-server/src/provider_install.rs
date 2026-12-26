@@ -1449,6 +1449,7 @@ fn stopped_by_lock() -> std::sync::MutexGuard<'static, BTreeSet<std::path::PathB
 /// Stops every approved provider of a Home that locks, and says whether all have
 /// stopped. The vault is closed already. A start that runs holds the lifecycle,
 /// so it ends first and is stopped here; a later one finds Home locked.
+#[cfg(unix)]
 pub(crate) async fn stop_with_home(data: &Path) -> bool {
     let hosts = lifecycle(data).lock_owned().await;
     let mut cids = Vec::new();

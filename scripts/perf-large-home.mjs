@@ -64,7 +64,7 @@ async function signIn({ origin, keys }) {
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: WAIT / 2 });
   if (keys) await openInstalledHomeKeys(page, keys, WAIT);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible", timeout: WAIT });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", timeout: WAIT });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   await ensured;  // Home starts its app Runtime meanwhile, which would be timed as an app's own
   ({ credentials } = await cdp.send("WebAuthn.getCredentials", { authenticatorId }));

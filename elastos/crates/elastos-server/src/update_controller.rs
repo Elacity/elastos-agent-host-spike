@@ -2064,6 +2064,7 @@ pub(crate) fn has_queued_update(data_dir: &Path) -> Result<bool> {
 /// While a queued update waits for a file move.
 const QUEUED_LOOK: Duration = Duration::from_millis(100);
 /// Home of another version may queue an update without a word.
+#[cfg(unix)]
 const LOOK_ANYWAY: Duration = Duration::from_secs(5);
 
 /// What the controller of a running Home waits for: that Home ends, or that it

@@ -33,7 +33,7 @@ async function openHome(credentials) {
   }
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible" });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   // Home starts its app Runtime after sign-in, for as long as this request of
   // its page lasts. Going on sooner would time that start as an app's, and

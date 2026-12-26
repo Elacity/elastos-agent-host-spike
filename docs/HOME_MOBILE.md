@@ -50,8 +50,9 @@ progress (title-bar swipe, long-press, sheet and Dock handles, Home edit
 drags, window drags) is cancelled through the cancel it registered
 (`registerStageGesture`), input is blocked
 (`body[data-stage-reset="running"]`), fullscreen Spaces are left, every open
-registered layer closes through its own close, the shell's history entry is
-dropped (leaving the phone) or re-armed (entering it), and app frames drop
+registered layer closes through its own close (the first question of a new
+Home stays open, because only the person answers it), the shell's history entry
+is dropped (leaving the phone) or re-armed (entering it), and app frames drop
 their own history before a phone stage arms (`elastos:app-history`). Only
 then is the new class committed (`formFactor()` returns the committed class),
 so Back only ever runs in a stable form factor. App windows stay open.
@@ -544,10 +545,11 @@ The healthy fixture holds the Home event stream open. A separate
 closed-stream run (portrait, both engines) ends the stream at once, so the
 host keeps reconnecting and refreshing its summary, and each refresh
 rebuilds the Dock. It holds the next summary reply until a finger is down on
-a Dock tile, then lets it land: the tile must leave the page before the
-long-press fires (the run fails when the redraw misses that window), the
-held app's menu must open, and the release must launch nothing (screenshot
-`phone-portrait-closed-stream/closed-stream-dock-hold`). The recovery repair
+a Dock tile, then lets it land before the long-press fires (the run fails
+when it misses that window): the tile must stay under the finger, the held
+app's menu must open, and the release must launch nothing (screenshot
+`phone-portrait-closed-stream/closed-stream-dock-hold`). Once the finger is
+up, the Dock must show what the refresh brought. The recovery repair
 itself (a valid poll resets stream retries; a summary refresh can bypass the
 retry delay) has its own owner.
 

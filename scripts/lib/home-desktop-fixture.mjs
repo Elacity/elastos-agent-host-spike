@@ -41,7 +41,7 @@ function summaryFor(state) {
     runtime: { running: true, kind: "local", version: null, running_capsules: [] },
     people: { schema: "elastos.people.contacts/v1", contact_count: 0, contacts: [], service_offer_count: 0, service_offers: [] },
     notifications: state.notifications,
-    desktop_objects: { schema: "elastos.home.desktop-objects/v1", uri: "localhost://fixture/Desktop", objects: [], stale: false },
+    desktop_objects: { schema: "elastos.home.desktop-objects/v1", uri: "localhost://fixture/Desktop", objects: state.objects || [], stale: false },
     targets: APPS.map(([target, title]) => ({ target, title, description: "", route: `/apps/${target}/`,
       attach_kind: "iframe", role: "app", target_kind: "app", icon: [] })),
   };

@@ -33,7 +33,8 @@ export function bindSetupSheet() {
     return;
   }
   bound = true;
-  registerStageLayer("setup-sheet", { selector: "#setup-sheet", close: () => endSetupSheet() });
+  // The window's size is not an answer: this frame can be narrow while it still loads.
+  registerStageLayer("setup-sheet", { selector: "#setup-sheet", close: () => endSetupSheet(), staysOnReset: true });
   closeButton?.addEventListener("click", () => endSetupSheet());
   for (const wish of wishes) {
     wish.addEventListener("click", () => {

@@ -2715,7 +2715,7 @@ async function openOwnerSystem(failName = "u3_home_asks", fresh = false) {
       return open;
     }
   }
-  const menu = shell.locator("#toolbar-home");
+  const menu = shell.locator('body[data-home-status="ready"] #toolbar-home');
   try {
     await menu.waitFor({ state: "visible", timeout: 60000 });
   } catch {

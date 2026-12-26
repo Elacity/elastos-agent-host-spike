@@ -5000,7 +5000,7 @@ async function checkSystemUpdate(page, passkey) {
     assert(existsSync(asked), "The runner did not ask for the publisher's approval");
     const { fingerprint } = JSON.parse(readFileSync(asked, "utf8"));
     const card = page.locator("#home-publisher-trust-prompt");
-    await card.getByText(`Fingerprint: ${fingerprint}`).waitFor({ timeout: 60_000 });
+    await card.getByText(`Publisher key: ${fingerprint}`).waitFor({ timeout: 60_000 });
     await card.getByRole("button", { name: "Trust publisher" }).click();
     await card.getByText("Publisher approved.").waitFor({ timeout: 60_000 });
     await page.locator("#home-publisher-trust-dismiss").click();

@@ -60,7 +60,7 @@ async function openHome(credentials, keys) {
     await openInstalledHomeKeys(page, keys, 120000);
   }
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible" });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   assert((await ensured).running, "Home's app Runtime runs");
   return { context, page, shell, credentials: async () => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials };

@@ -334,7 +334,7 @@ fn now() -> SystemTime {
 }
 
 /// Lets a test say how much later it is, so that it waits for no disk.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn later_for_test(later: std::time::Duration) {
     tests::LATER.set(later);
 }

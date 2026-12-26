@@ -20,6 +20,7 @@ use elastos_common::localhost::{
 };
 
 pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
+#[cfg(any(unix, test))]
 pub(super) const CHAIN_ROUTES_REFUSED: &str = "www_chain_routes_refused";
 
 fn private_storage_operation(op: &str) -> bool {

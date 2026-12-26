@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import runpy
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -234,6 +235,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 checkout.mkdir()
                 operator.mkdir()
                 (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
+                shutil.copyfile(ROOT/'components.json', checkout/'components.json')
                 calls, staged = [], []
                 def stage_helper(cleanup, *, parent):
                     self.assertIn('install', calls)
@@ -260,6 +262,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 def run(command, **kwargs):
                     if command[0] == 'openssl':
                         Path(command[command.index('-keyout')+1]).write_bytes(b'test key')
+                    elif 'scripts/build-component-capsule.sh' in command:
+                        self.assertNotIn('install', calls)
+                        calls.append(Path(command[-1]).relative_to(checkout).as_posix())
                     elif 'scripts/install-source-home-runtime.py' in command:
                         calls.append('install')
                     elif command[0] == 'unshare':
@@ -284,6 +289,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                     else:
                         function([], platform='linux')
                 module.bundle_helper.assert_called_once()
+                self.assertEqual(calls[:2], ['capsules/helper', 'install'])
                 self.assertEqual(calls.count('unshare'), 1 if fail else 4)
                 self.assertFalse(staged[0].exists())
                 self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
@@ -1268,11 +1274,38 @@ class FixtureManifestTests(unittest.TestCase):
             root = Path(temporary).resolve()
             data = root / "data"
             (data / "bin").mkdir(parents=True)
-            binary = root / "checksum-input"
-            binary.write_bytes(b"fixture for hashing only; this is never executed")
-            JOURNEY["prepare_assets"](ROOT, data, binary)
+            programs = root / "programs"
+            programs.mkdir()
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                (programs / name).write_bytes(name.encode() + b" fixture for hashing only; this is never executed")
+            source = root / "source"
+            (source / "capsules").mkdir(parents=True)
+            for name in ("scripts", "components.json"):
+                (source / name).symlink_to(ROOT / name)
+            apps = JOURNEY["agent_apps"](ROOT)
+            self.assertEqual(apps, ("helper",))
+            for name in (*JOURNEY["MESSAGE_CAPSULES"], *apps, "wallet-provider"):
+                shutil.copytree(ROOT / "capsules" / name, source / "capsules" / name,
+                                ignore=shutil.ignore_patterns("target", "*.component.wasm"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                JOURNEY["prepare_assets"](source, data, programs)
+            shutil.rmtree(data)
+            (data / "bin").mkdir(parents=True)
+            for name in apps:
+                (source / "capsules" / name / f"{name}.component.wasm").write_bytes(b"stand-in for the built program")
+            JOURNEY["prepare_assets"](source, data, programs)
             manifest = json.loads((data / "components.json").read_text())
-            self.assertEqual(set(manifest["capsules"]), set(JOURNEY["MESSAGE_CAPSULES"]))
+            self.assertEqual(set(manifest["capsules"]), {*JOURNEY["MESSAGE_CAPSULES"], *apps})
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                self.assertEqual((data / "bin" / name).read_bytes(), (programs / name).read_bytes())
+                self.assertEqual(manifest["external"][name]["platforms"]["linux-amd64"]["checksum"],
+                                 "sha256:" + JOURNEY["digest"](programs / name))
+            self.assertEqual((data / "capsules/wallet-provider/capsule.json").read_bytes(),
+                             (ROOT / "capsules/wallet-provider/capsule.json").read_bytes())
+            # The signer takes this list as it is: each marked app has its files here.
+            self.assertEqual({name for name, row in manifest["external"].items() if "agent_app" in row}, set(apps))
+            for name in apps:
+                self.assertTrue((data / "capsules" / name / f"{name}.component.wasm").is_file())
             INSTALL["validate_source_components"](manifest, "linux-amd64")
             # A stray source capsule from the full catalogue reopens the gap.
             manifest["capsules"]["uninstalled"] = {

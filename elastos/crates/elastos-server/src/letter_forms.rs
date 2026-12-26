@@ -180,6 +180,7 @@ fn written(text: &str, joins: fn(char, bool) -> bool) -> Cow<'_, str> {
 
 /// The text for putting names in order: small letters without their marks, so
 /// "Émile" stands beside "Emil", however its letters are written.
+#[cfg(unix)]
 pub(crate) fn for_order(name: &str) -> String {
     let mut letters = Vec::with_capacity(name.len());
     name.chars()

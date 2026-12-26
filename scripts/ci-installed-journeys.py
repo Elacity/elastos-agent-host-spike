@@ -2891,6 +2891,15 @@ def certificate_spki_sha256(certificate):
 
 # People is left out: it runs in an app worker, which this small Home does not have. Path 17 of the acceptance tests uses it.
 MESSAGE_CAPSULES = ("home", "home-gui", "inbox", "chat-room", "system")
+# A new Home saves its Recovery Kit when it is set up, and Wallet's keys are in the kit.
+MESSAGE_PROGRAMS = ("localhost-provider", "wallet-provider")
+
+
+def agent_apps(root):
+    """The apps for agents in this source's components.json. The signer refuses a release that lists one and lacks its
+    package, so a Home with this list has them, as every Home of a release does."""
+    external = json.loads((root / "components.json").read_text())["external"]
+    return tuple(name for name, component in external.items() if "agent_app" in component)
 
 
 def stage_runtime_input(source, destination):
@@ -2903,21 +2912,23 @@ def stage_runtime_input(source, destination):
     return destination
 
 
-def prepare_assets(root, data, binary):
+def prepare_assets(root, data, programs):
     journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
-    names = MESSAGE_CAPSULES
+    names = (*MESSAGE_CAPSULES, *agent_apps(root))
     manifest = json.loads((root / "components.json").read_text())
-    shutil.copy2(binary, data / "bin/localhost-provider")
-    native = manifest["external"]["localhost-provider"]["platforms"]["linux-amd64"]
-    native["checksum"] = "sha256:" + journey["digest"](binary)
-    native["size"] = binary.stat().st_size
+    for name in MESSAGE_PROGRAMS:
+        shutil.copy2(programs / name, data / "bin" / name)
+        native = manifest["external"][name]["platforms"]["linux-amd64"]
+        native["checksum"] = "sha256:" + journey["digest"](programs / name)
+        native["size"] = (programs / name).stat().st_size
     manifest["capsules"] = {name: entry for name, entry in manifest["capsules"].items() if name in names}
-    manifest["profiles"]["source-home"] = {"components": ["localhost-provider", *names]}
+    manifest["profiles"]["source-home"] = {"components": [*MESSAGE_PROGRAMS, *names]}
     (data / "components.json").write_text(json.dumps(manifest))
     for name in names:
         shutil.copytree(root / "capsules" / name, data / "capsules" / name,
                         ignore=shutil.ignore_patterns("target", "node_modules", ".git", ".DS_Store"))
-    capsule_args = [arg for name in names for arg in ("--capsule", name)]
+    # Wallet's program starts only beside its contract, which source setup installs in the same step.
+    capsule_args = [arg for name in (*names, "wallet-provider") for arg in ("--capsule", name)]
     subprocess.run(["python3", "scripts/stamp-source-home-capsule-metadata.py", "--components", str(data / "components.json"),
                     "--data-dir", str(data), "--root", str(root), "--platform", "linux-amd64",
                     "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
@@ -2973,7 +2984,12 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "elastos/target")))
         if not target.is_absolute():
             target = root / "elastos" / target
-        prepare_assets(root, data, target / "release/localhost-provider")
+        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", "capsules/wallet-provider/Cargo.toml"],
+                       cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True, timeout=600)
+        for name in agent_apps(root):
+            subprocess.run(["bash", "scripts/build-component-capsule.sh", str(root / "capsules" / name)],
+                           cwd=root, check=True, timeout=600)
+        prepare_assets(root, data, target / "release")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
         subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
                         "--built-runtime", str(runtime_input), "--platform", "linux-amd64"], check=True, timeout=60)

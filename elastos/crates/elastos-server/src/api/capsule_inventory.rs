@@ -285,7 +285,7 @@ impl<'a> InstalledApps<'a> {
 static READINGS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// How often the installed apps of this Home were read.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn readings(data_dir: &Path) -> usize {
     let readings = READINGS.lock().unwrap();
     readings.iter().filter(|home| *home == data_dir).count()

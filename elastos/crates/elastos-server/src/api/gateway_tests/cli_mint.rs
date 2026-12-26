@@ -59,7 +59,11 @@ fn cose_es256_public_key() -> String {
     URL_SAFE_NO_PAD.encode(cose)
 }
 
-fn install_credential(data_dir: &std::path::Path, credential_id: &str, public_key: &str) {
+pub(super) fn install_credential(
+    data_dir: &std::path::Path,
+    credential_id: &str,
+    public_key: &str,
+) {
     let mut store = elastos_identity::IdentityStore::new(data_dir).unwrap();
     store.load().unwrap();
     store.add_credential(elastos_identity::StoredCredential {

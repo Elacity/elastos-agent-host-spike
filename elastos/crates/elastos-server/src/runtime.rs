@@ -16414,6 +16414,7 @@ pub(crate) mod tests {
 
     /// Its icon opens Documents without a file. The app says how to open one,
     /// asks for nothing, and may read nothing.
+    #[cfg(unix)]
     #[tokio::test]
     async fn documents_without_a_file_says_how_to_open_one() {
         let principal = "person:local:reader";

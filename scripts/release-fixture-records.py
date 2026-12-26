@@ -21,6 +21,31 @@ def signer():
     return module
 
 
+def complete_helper(name, component, data):
+    """Give an installed helper of this source what a release ships beside its program: its manifest, and the icons that the
+    manifest names. A real release cannot leave them out (publish-release.sh, release-platform-input.py) and Home refuses
+    a helper without them, so no release of a test has less. What is installed stays as it is."""
+    runtime = component.get("provider_runtime")
+    if not isinstance(runtime, dict) or runtime.get("runtime_only") is True:
+        return
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("fixture_integrity", Path(__file__).with_name("components-release-integrity-check.py"))
+    integrity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(integrity)
+    source, folder = integrity.source_capsule_root(root, name), data / "capsules" / name
+    if source is None or not ((data / "bin" / name).is_file() or (folder / "capsule.json").is_file()):
+        return  # a helper of the test itself, or one that this Home does not have
+    folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / "capsule.json").exists():
+        shutil.copyfile(source / "capsule.json", folder / "capsule.json")
+    icons = json.loads((source / "capsule.json").read_bytes())["icon"]
+    (folder / icons).mkdir(parents=True, exist_ok=True)
+    for size in integrity.PROVIDER_ICON_SIZES:
+        icon = f"{icons}/icon-{size}.png"
+        if not (folder / icon).exists():
+            shutil.copyfile(source / icon, folder / icon)
+
+
 def stage_bundle_helper(source, cleanup=None, *, parent=None):
     """Give Cargo output private ownership and modes before signer admission."""
     source = Path(source).resolve(strict=True)
@@ -162,6 +187,8 @@ def installed(data, platform, helper, *, write_manifest=True):
     companions = []
     extracted_files = []
     for name, component in manifest["external"].items():
+        if write_manifest:
+            complete_helper(name, component, data)
         metadata = component.get("capsule_metadata")
         contract_path = f"capsules/{name}"
         contract = data / contract_path / "capsule.json"

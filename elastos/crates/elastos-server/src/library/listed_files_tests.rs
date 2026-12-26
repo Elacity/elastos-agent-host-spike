@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::object_authority::ObjectAuthorityV1;
-use crate::object_store::{take_protected_read_bytes, LibraryObjectStore};
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+use crate::object_store::take_protected_read_bytes;
+use crate::object_store::LibraryObjectStore;
 
 thread_local! {
     /// How much later it is for this test, so that no test waits for a disk.
@@ -332,7 +334,7 @@ fn a_locked_home_is_told_nothing_and_keeps_nothing() {
 
 /// The same with a person's encrypted files, as an installed Home has them:
 /// the record says nothing to somebody who only sees the disk.
-#[cfg(feature = "passphrase-unlock")]
+#[cfg(all(unix, feature = "passphrase-unlock"))]
 #[test]
 fn the_record_of_encrypted_files_is_encrypted_too() {
     let home = tempfile::tempdir().unwrap();
