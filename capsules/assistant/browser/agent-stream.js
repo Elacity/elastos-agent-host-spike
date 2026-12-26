@@ -17,6 +17,14 @@ import {
   abortLiveChatStream,
   detachLiveChatStream,
   selectedLiveOffer,
+  keepingModel,
+  modelKeepWord,
+  modelUnknownWord,
+  KEEPING_MODEL_STATUS,
+  KEEP_FAILED_STATUS,
+  CHECKING_MODELS_STATUS,
+  MODELS_UNREAD_STATUS,
+  MODEL_NOT_READY_STATUS,
   liveDownloadingModel,
   unresolvedModelTurn,
 } from "./agent-live.js";
@@ -1095,6 +1103,10 @@ export function drainFollowUpQueue() {
   if (!ctx.followUpQueue.length || !ctx.active || session?.lastTurn?.error === "approval_required") {
     return;
   }
+  if (!modelReady()) {
+    host.waitingToDraft?.();
+    return;
+  }
   const next = ctx.followUpQueue.shift();
   renderFollowUpQueue();
   if (!next?.text) {
@@ -1125,7 +1137,7 @@ function messagesGoTo(offer) {
  * read, or a chosen model that is unavailable beside others, keeps the usual
  * hero and the model menu path. */
 function paintEmptyModelHint(empty) {
-  const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel();
+  const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel() && !modelUnknownWord();
   empty.querySelector(".agent-harness-empty-sub").textContent = noModel ? NO_MODEL_STATUS : messagesGoTo(selectedLiveOffer());
   let get = empty.querySelector("[data-agent-get-model]");
   if (noModel && !get) {
@@ -1141,8 +1153,11 @@ function paintEmptyModelHint(empty) {
   }
 }
 
-/** The harness calls this when the model list changes. */
+/** The harness calls this when the model list or the choice changes. A word
+    about the model follows it; with a model it goes, and what waited stands ready. */
 export function refreshEmptyModelHint() {
+  const word = document.querySelector("[data-agent-stream-status]")?.textContent;
+  if (MODEL_WORDS.includes(word) && !(word === KEEP_FAILED_STATUS && modelKeepWord() === word)) sayModelWord();
   const empty = document.querySelector(".agent-harness-empty");
   if (empty) paintEmptyModelHint(empty);
 }
@@ -1855,7 +1870,8 @@ export function submitEditUserMessage(msgIndex, nextText) {
   }
   const index = Number(msgIndex);
   const msg = session.messages[index];
-  if (!msg || msg.role !== "user") {
+  // Until this can be sent, the chat and the open editor stay as they are.
+  if (!msg || msg.role !== "user" || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
   keepReplaced(session);
@@ -1887,7 +1903,7 @@ export function regenerateAgentTurn(msgIndex, { confirmed = false } = {}) {
   }
   const reply = msgIndex === undefined ? session.messages.length : Number(msgIndex);
   const asked = session.messages.findLastIndex((message, index) => index < reply && message.role === "user");
-  if (asked < 0) {
+  if (asked < 0 || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
   const later = session.messages.length - reply - 1;
@@ -2015,6 +2031,31 @@ export function canSubmitNewTurn() {
   return false;
 }
 
+const MODEL_WORDS = [NO_MODEL_OFFER_STATUS, CHOOSE_MODEL_STATUS, KEEPING_MODEL_STATUS, KEEP_FAILED_STATUS,
+  CHECKING_MODELS_STATUS, MODELS_UNREAD_STATUS, MODEL_NOT_READY_STATUS];
+
+/** Says above the field why no message can go now, or takes such a word away. */
+function sayModelWord() {
+  const { live, endpointState } = getLiveInferenceState();
+  const word = live ? "" : modelUnknownWord() || (endpointState === "no-model-offers" ? NO_MODEL_OFFER_STATUS : CHOOSE_MODEL_STATUS);
+  setStreamStatus(word, { tone: ["", KEEPING_MODEL_STATUS, CHECKING_MODELS_STATUS].includes(word) ? "idle" : "error" });
+}
+
+/** Whoever closed the menu before Home answered reads it above the field,
+    unless a word about something else stands there. */
+export function sayKeepFailed() {
+  const word = document.querySelector("[data-agent-stream-status]")?.textContent;
+  if (!word || MODEL_WORDS.includes(word)) setStreamStatus(KEEP_FAILED_STATUS, { tone: "error" });
+}
+
+/** Asked before anything is taken from the person. */
+function modelReady() {
+  if (getLiveInferenceState().live) return true;
+  sayModelWord();
+  if (!keepingModel()) void probeLiveInference({ force: true });
+  return false;
+}
+
 /** One decision point (one canonical path): a turn runs on the typed model
  *  contract or it does not run. Nothing here invents a reply. */
 export function startTurnForPrompt(userText) {
@@ -2023,16 +2064,7 @@ export function startTurnForPrompt(userText) {
     if (!ctx.turnBusy) void startLiveTurnForPrompt("", { resumeTurn: session.lastTurn });
     return;
   }
-  if (getLiveInferenceState().live) {
-    void startLiveTurnForPrompt(userText);
-    return;
-  }
-  setStreamStatus(getLiveInferenceState().models.length ? CHOOSE_MODEL_STATUS : NO_MODEL_OFFER_STATUS, { tone: "error" });
-  void probeLiveInference({ force: true }).then(() => {
-    if (getLiveInferenceState().live) {
-      setStreamStatus("");
-    }
-  });
+  if (modelReady()) void startLiveTurnForPrompt(userText);
 }
 
 /** Live-turn renderer: tokens buffer independently of DOM.

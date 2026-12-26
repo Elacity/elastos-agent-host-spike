@@ -223,13 +223,18 @@ async function openHome(browser, origin, options) {
   const page = await context.newPage();
   page.on("pageerror", (error) => errors.push(`page: ${error}`));
   await page.goto(`${origin}/apps/home/`);
+  await homeStands(page);
+  await waitUntil(() => streams.size > 0, "Home opened its event stream");
+  return page;
+}
+
+// Home puts its own cards away until its Desktop is ready, so a card shown before that goes again.
+async function homeStands(page) {
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.querySelector("#active-shell-frame")?.hidden === false, null, { timeout: 15_000 });
   const shell = () => page.frames().find((frame) => frame.url().includes("/apps/home-gui/"));
   await waitUntil(() => shell(), "Home mounted the Desktop shell");
   await shell().waitForFunction(() => document.body?.dataset.homeStatus === "ready", null, { timeout: 15_000 });
-  await waitUntil(() => streams.size > 0, "Home opened its event stream");
-  return page;
 }
 
 const bar = (page) => page.locator("#home-update-bar");
@@ -264,7 +269,7 @@ async function assertOneBar(page, label) {
 async function assertPublisherApprovals(page) {
   publishers = [{ did: "did:key:fixture-publisher", fingerprint: "0123-4567-89ab-cdef" }];
   await page.reload();
-  await page.waitForFunction(() => document.querySelector("#active-shell-root")?.hidden === false);
+  await homeStands(page);
   const manage = page.locator("#home-publisher-trust-manage");
   const panel = page.locator("#home-publisher-trust-prompt");
   async function reachable() {
@@ -283,7 +288,7 @@ async function assertPublisherApprovals(page) {
   await panel.getByRole("button", { name: "Close", exact: true }).click();
   await reachable();
   await page.reload();
-  await page.waitForFunction(() => document.querySelector("#active-shell-root")?.hidden === false);
+  await homeStands(page);
   await reachable();
   for (const overlay of ["#home-unlock", "#shell-host-recovery", "#home-link-prompt"]) {
     const sheet = page.locator(overlay);

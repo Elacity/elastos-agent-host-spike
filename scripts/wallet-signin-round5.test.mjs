@@ -1,4 +1,5 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
@@ -30,7 +31,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
   if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/Rainbow, Trust/);assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*internet address/);}
   await shot(page,name+'-chooser');
   const choice=wallet.locator('.connection-option').filter({hasText:kind});
-  const box=await choice.boundingBox();await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
+  await pressSeen(choice);
   if(kind==='WalletConnect')await pair('add');
   await wallet.getByRole('button',{name:'Sign message',exact:true}).click();
   await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();
@@ -54,7 +55,7 @@ for(const engine of ['chromium','webkit'])test(`round5 cancel new WalletConnect 
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
   await page.frameLocator('iframe[title=system]').locator(ADD_READY).waitFor();await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
-  await page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'}).click();
+  await pressSeen(page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'}));
   await page.locator('.signin-dialog[data-state=pairing]').getByRole('button',{name:'Cancel',exact:true}).click();
   await page.locator('.signin-dialog').waitFor({state:'detached'});assert.equal(await page.locator('iframe[title=WalletConnect]').count(),0);
   await assertEventually(()=>assert(f.state.calls.some(c=>c.path==='/api/auth/wallet/cancel'&&c.status===200)));
@@ -67,7 +68,7 @@ test('round5 a saved sign-in method without a payment connection keeps WalletCon
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
   await page.frameLocator('iframe[title=system]').locator(ADD_READY).waitFor();await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
-  const choice=page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'});assert(await choice.isEnabled());await shot(page,'saved-signin-walletconnect-chooser-1280');await page.setViewportSize({width:390,height:900});await shot(page,'saved-signin-walletconnect-chooser-390');await choice.click();
+  const choice=page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'});assert(await choice.isEnabled());await shot(page,'saved-signin-walletconnect-chooser-1280');await page.setViewportSize({width:390,height:900});await shot(page,'saved-signin-walletconnect-chooser-390');await pressSeen(choice);
   await page.locator('.signin-dialog[data-state=pairing]').getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('.signin-dialog').waitFor({state:'detached'});
   assert.equal(f.state.methods.length,1);assert.equal(f.state.connected.length,0);
  }finally{await context.close();await browser.close();await f.close();}

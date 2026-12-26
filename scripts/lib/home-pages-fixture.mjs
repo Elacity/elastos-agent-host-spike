@@ -38,7 +38,13 @@ export function libraryItem(name, mime, { size = 1024, daysAgo = 0, uri = `${DOC
 /** Presses a button as a person does: when it can be seen. The browser sends a press to what it has drawn. A question that
     came just now is not drawn yet, and one that went just now still is: the press would go to the other page. So the
     pointer moves over the button until the button itself hears of it, also when it is drawn anew meanwhile. */
-export async function pressSeen(button, { timeout = 30_000 } = {}) {
+export async function pressSeen(button, options) {
+  await pointerSeen(button, options);
+  await button.click();
+}
+
+/** Puts the pointer on a button and comes back once the button has heard of it. */
+export async function pointerSeen(button, { timeout = 30_000 } = {}) {
   const until = performance.now() + timeout;
   for (let step = 0; ; step += 1) {
     const at = await button.evaluate((node, first) => {
@@ -53,7 +59,6 @@ export async function pressSeen(button, { timeout = 30_000 } = {}) {
     if (performance.now() > until) throw new Error(`the pointer never reached ${button}`);
     await button.hover({ position: { x: at.x + (step % 2), y: at.y } });
   }
-  await button.click();
 }
 
 /** Starts one browser and one Home. `capsules` may name another copy of the page files. */

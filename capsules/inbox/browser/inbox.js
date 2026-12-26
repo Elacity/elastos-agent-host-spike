@@ -469,9 +469,13 @@
         handleMenuCommand(message.cmd);
       }
       if (message.type === "elastos:shell-layout") {
-        // Home says when this page is on the screen and when it is closed.
-        state.onScreen = message.layout?.visible !== false;
-        markVisibleRead();
+        // Home says when this page is on the screen and when it is closed. What
+        // came while it was on the screen is marked already.
+        const visible = message.layout?.visible !== false;
+        if (visible !== state.onScreen) {
+          state.onScreen = visible;
+          markVisibleRead();
+        }
       }
     });
 

@@ -2597,6 +2597,35 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
         self.assertIsNone(self.child.poll())
         self.assertTrue(self.coords.exists())
 
+    def test_a_clock_put_right_changes_no_identity(self):
+        # A Mac keeps the start as it was written down; there ps says one time only.
+        real, later = subprocess.run, "13" if sys.platform == "linux" else "11"
+        def moved(seconds):
+            def run(*args, **kwargs):
+                result = real(*args, **kwargs)
+                result.stdout = re.sub(r":\d\d (\d{4}) ", f":{seconds} \\1 ", result.stdout)
+                return result
+            return run
+        seen = []
+        for seconds in ("11", later):
+            with mock.patch.object(subprocess, "run", side_effect=moved(seconds)):
+                seen.append(PROCESSES["process_snapshot"](self.child.pid))
+        self.assertIsNotNone(seen[0])
+        self.assertEqual(seen[0], seen[1])
+
+    def test_a_child_that_ends_while_it_is_looked_at_has_ended(self):
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        expected, real = PROCESSES["process_snapshot"](child.pid), subprocess.run
+        def ends_after(*args, **kwargs):
+            result = real(*args, **kwargs)
+            child.kill()
+            timeouts.wait_subprocess(child, timeout=HANG_GUARD_SECONDS)
+            return result
+        with mock.patch.object(subprocess, "run", side_effect=ends_after):
+            PROCESSES["wait_for_descendants"]({child.pid: expected})
+
     def test_foreign_record_preserves_all_processes_and_state(self):
         foreign = self.start_foreign_process()
         other = self.data / "home-runtime-coords.json"

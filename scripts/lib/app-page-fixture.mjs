@@ -203,7 +203,7 @@ export async function openHomeDesktop({ browser, origin, standIns }, { apps, ans
     if (path === "/api/apps/home/events/stream") return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": open\n\n" });
     const known = {
       "/api/auth/passkeys": { passkeys: [] },
-      "/api/auth/sessions/refresh": { home_token: "home-token" },
+      "/api/auth/sessions/refresh": { ...summary.authority, home_token: "home-token" },
       "/api/apps/home/runtime/ensure": { ready: true },
       "/api/apps/home/events": { schema: "elastos.home.events/v1", events: [], cursor: "" },
       "/api/apps/home/summary": summary,

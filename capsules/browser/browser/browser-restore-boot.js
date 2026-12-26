@@ -215,8 +215,8 @@
   }
 
   function waitForReadyAttach(targetPageId, generation) {
-    var deadline = Date.now() + 2500;
-    var missDeadline = Date.now() + 120;
+    var deadline = performance.now() + 2500;
+    var missDeadline = performance.now() + 120;
     var seenPending = false;
     function step(summary) {
       var ready = resultFromSummary(summary, targetPageId, generation);
@@ -231,7 +231,7 @@
       if (pending && pending.state === "failed") {
         return postAttach(targetPageId, generation, pending);
       }
-      var now = Date.now();
+      var now = performance.now();
       if (seenPending && pending && pending.state === "pending" && now < deadline) {
         return delay(40).then(function () { return fetchSummary().then(step); });
       }

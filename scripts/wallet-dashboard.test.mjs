@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -65,6 +66,35 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
     } finally {await f.close();}
   });
 }
+
+test('Wallet offers nothing before it can answer, and says no number before it knows one', windowTestOptions('chromium',30000), async()=>{
+  const fixture=await signinFixture(); let browser;
+  try {
+    fixture.state.connected=[{account_id:'home-address',address:homeAddress,chain_namespace:'eip155:20',proof_type:'managed_evm',label:'Home address'}];
+    browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
+    const page=await browser.newPage(); page.setDefaultTimeout(5000);
+    let run,list; const program=new Promise(done=>{run=done;}), firstList=new Promise(done=>{list=done;});
+    await page.route(/\/apps\/wallet\/wallet\.js/,async route=>{await program;await route.fallback();});
+    await page.route('**/api/apps/wallet/wallet/summary',async route=>{await firstList;await route.fallback();});
+    await page.goto(fixture.origin+'/home/'); await page.waitForFunction(()=>window.fixtureReady);
+    await page.evaluate(()=>{window.showFixtureApps();document.querySelector('#show-wallet').click();});
+    const wallet=page.frameLocator('iframe[title=wallet]');
+    await wallet.locator('#wallet-receive').waitFor();
+    const open=()=>wallet.locator('body').evaluate(()=>[...document.querySelectorAll('button')].filter(button=>button.checkVisibility()&&!button.disabled).map(button=>button.id||button.textContent.trim()));
+    assert.deepEqual(await open(),[],'nobody listens yet');
+    assert.doesNotMatch(await wallet.locator('body').innerText(),/\d address/);
+    run();
+    await wallet.locator('#wallet-privacy:enabled').waitFor();
+    const early=await open();
+    assert(!early.includes('wallet-receive')&&!early.includes('wallet-send'),'without the list there is no address to send from or to');
+    assert.doesNotMatch(await wallet.locator('body').innerText(),/\d address/);
+    list();
+    await wallet.locator('#wallet-receive').click();
+    await wallet.getByRole('heading',{name:'Receive',exact:true}).waitFor();
+    assert.equal(await wallet.locator('#wallet-account-state').textContent(),'1 address');
+    assert.equal(await wallet.locator('#wallet-send').isEnabled(),true);
+  } finally {await browser?.close(); await fixture.close();}
+});
 
 for (const engine of ['chromium','webkit']) {
   test(`restored Wallet keeps ESC and Base balances separate in ${engine}`, windowTestOptions(engine,30000), async()=>{
@@ -176,7 +206,7 @@ for (const engine of ['chromium','webkit']) {
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
       await f.system.getByRole('button',{name:'Add wallet',exact:true}).click();
       const dialog=f.page.locator('.signin-dialog');
-      await dialog.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+      await pressSeen(dialog.locator('.connection-option').filter({hasText:'MetaMask'}));
       await dialog.getByRole('button',{name:'Sign message',exact:true}).click();
       await dialog.getByRole('button',{name:'Approve with passkey',exact:true}).click();
       await f.system.getByText('MetaMask added for sign-in.',{exact:true}).waitFor();

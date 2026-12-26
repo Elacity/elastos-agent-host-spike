@@ -321,7 +321,7 @@ function createHarness({
   const posted = [];
   const statuses = [];
   const renewalRequests = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     BROWSER_WINDOW_CLOSE_REQUEST_TYPE:
       "elastos.browser.window-close.request/v1",
     BROWSER_WINDOW_CLOSE_RESULT_TYPE:
@@ -1468,7 +1468,7 @@ test("Home close deadline covers the complete bounded Runtime retry schedule", (
 });
 
 test("pending Home close blocks creation of a replacement Runtime owner", async () => {
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: {},
@@ -1494,7 +1494,7 @@ test("pending Home close blocks creation of a replacement Runtime owner", async 
 test("viewer denial preserves an existing page before close or open dispatch", async () => {
   const page = { page_id: "page-kept" };
   const loading = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: null,
@@ -1621,7 +1621,7 @@ test("a second Close during the in-flight open or close does not close twice", a
 function openHarness(overrides = {}) {
   const events = [];
   const statuses = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: null,
@@ -1814,7 +1814,7 @@ test("a 60 s open with Close at 1 s keeps Home's request alive, then closes the 
   });
   const posts = [];
   harness.parent.postMessage = (message) => posts.push({ ...message, at: clock.now });
-  harness.context.Date = { now: () => clock.now };
+  harness.context.performance = { now: () => clock.now };
   harness.context.wait = async (ms) => { clock.now += ms; };
   harness.context.fetchJson = async () => clock.now < 60_000
     ? { schema: "elastos.browser.open-status/v1", status: "pending" }
@@ -1852,7 +1852,7 @@ function homeCloseHarness() {
     markBrowserWindowCloseState: (_entry, state) => states.push(state),
     browserWindowCloseContext: () => ({ frameWindow, homeToken: "home-token", browserInstance: "browser-instance" }),
     browserWindowCloseRequestId: () => "request-1",
-    Date: { now: () => clock.now },
+    performance: { now: () => clock.now },
     window: {
       setTimeout: (fn, ms) => { timers.set(++timerId, { fn, at: clock.now + ms }); return timerId; },
       clearTimeout: (id) => timers.delete(id),

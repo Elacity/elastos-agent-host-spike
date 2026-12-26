@@ -82,6 +82,94 @@ for (const [size, visit] of SIZES) {
   });
 }
 
+test("the keyboard and a press stay on their row when Chat draws its list anew", async (t) => {
+  const home = await startHome(t, { friends: [friend("Nora Berg", "Hello", { unread: true }), friend("Ana Duarte", "Good night")] });
+  const view = await home.visit();
+  const chat = await view.open("chat-room");
+  const row = (name) => chat.locator("[data-conversation-choice]", { hasText: name });
+  await row("Nora Berg").getByText("Hello").waitFor();
+  for (const [name, text] of [["Ana Duarte", "Still there?"], ["Community", "Call me"]]) {
+    await row(name).focus();
+    // A friend writes, and the list has their new line.
+    home.friends = [friend("Nora Berg", text, { unread: true }), friend("Ana Duarte", "Good night")];
+    await row("Nora Berg").getByText(text).waitFor();
+    assert.equal(await row(name).evaluate((node) => node === document.activeElement), true, name);
+  }
+  // Whoever went on to something else is not called back.
+  await chat.locator("#chat-invite").focus();
+  home.friends = [friend("Nora Berg", "Bye", { unread: true }), friend("Ana Duarte", "Good night")];
+  await row("Nora Berg").getByText("Bye").waitFor();
+  assert.equal(await chat.evaluate(() => document.activeElement.id), "chat-invite");
+  // The list changes between pressing and letting go.
+  await row("Nora Berg").hover();
+  await view.page.mouse.down();
+  home.friends = [friend("Nora Berg", "One more", { unread: true }), friend("Ana Duarte", "Good night")];
+  await row("Nora Berg").getByText("One more").waitFor();
+  await view.page.mouse.up();
+  await chat.locator("#message-list").getByText("One more").waitFor();
+  view.noErrors();
+});
+
+test("a press beside the list takes the keyboard and the press from the row", async (t) => {
+  const home = await startHome(t, { friends: [friend("Nora Berg", "Hello", { unread: true }), friend("Ana Duarte", "Good night")] });
+  const view = await home.visit();
+  const chat = await view.open("chat-room");
+  const row = (name) => chat.locator("[data-conversation-choice]", { hasText: name });
+  const text = chat.locator("#message-list").getByText("Good night");
+  const writes = async (words) => {
+    home.friends = [friend("Nora Berg", words, { unread: true }), friend("Ana Duarte", "Good night")];
+    await row("Nora Berg").getByText(words).waitFor();
+  };
+  const keyboard = () => chat.evaluate(() => document.activeElement.title || document.activeElement.localName);
+  await row("Ana Duarte").click();
+  assert.equal(await keyboard(), "Ana Duarte");
+  // The words of a chat take no keyboard. The row has lost it all the same.
+  await text.click();
+  assert.equal(await keyboard(), "body");
+  await writes("Still there?");
+  assert.equal(await keyboard(), "body", "the row does not take the keyboard back");
+
+  // A press on a row that ends beside the list is over, also when the list is drawn anew.
+  await row("Nora Berg").hover();
+  await view.page.mouse.down();
+  await text.hover();
+  await view.page.mouse.up();
+  await writes("Call me");
+  await chat.evaluate(() => {
+    window.opened = [];
+    document.addEventListener("click", (event) => { if (event.target.closest("[data-conversation-choice]")) window.opened.push(event.isTrusted); }, true);
+  });
+  // The next one begins on the words of the chat and ends on that row.
+  await text.hover();
+  await view.page.mouse.down();
+  await row("Nora Berg").hover();
+  await view.page.mouse.up();
+  assert.deepEqual(await chat.evaluate(() => window.opened), [], "nobody pressed Nora's row");
+  view.noErrors();
+});
+
+test("a finger opens the chat it is on when Chat draws its list anew", async (t) => {
+  const home = await startHome(t, { friends: [friend("Nora Berg", "Hello", { unread: true }), friend("Ana Duarte", "Good night")] });
+  const view = await home.visit({ phone: true });
+  const chat = await view.open("chat-room");
+  const row = chat.locator("[data-conversation-choice]", { hasText: "Nora Berg" });
+  await row.getByText("Hello").waitFor();
+  await chat.evaluate(() => {
+    window.clicks = [];
+    document.addEventListener("click", (event) => window.clicks.push([event.isTrusted, event.target.closest("[data-conversation-choice]")?.title]), true);
+  });
+  const box = await row.boundingBox();
+  const finger = await view.page.context().newCDPSession(view.page);
+  await finger.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+  home.friends = [friend("Nora Berg", "One more", { unread: true }), friend("Ana Duarte", "Good night")];
+  await row.getByText("One more").waitFor();
+  await finger.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await chat.locator("#message-list").getByText("One more").waitFor();
+  // One click, and it is the finger's own.
+  assert.deepEqual(await chat.evaluate(() => window.clicks), [[true, "Nora Berg"]]);
+  view.noErrors();
+});
+
 test("Just look keeps the person unseen, and Join in the room asks again", async (t) => {
   const home = await startHome(t);
   const view = await home.visit();

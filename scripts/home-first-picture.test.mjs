@@ -37,12 +37,15 @@ const desktopFrame = async (page) => {
 test("a visit asks for each file once, for the session and Home first, and for the apps last", { timeout: 60_000 }, async (t) => {
   const home = await startHome(t);
   const { page } = await home.visit();
-  // The Runtime names the session in this answer; Home compares it with the summary.
-  await page.route("**/api/auth/sessions/refresh", (route) => route.fulfill({ json: { home_token: "fixture-home-token",
-    principal_id: "did:elastos:fixture-desktop", session_id: "fixture-session", proof_binding_id: "fixture-binding" } }));
+  // The first visit still asks when the second begins; what it asks for is not counted here.
+  const url = page.url();
+  await page.goto("about:blank");
   const { seen, files } = watch(page);
-  const summaries = home.summaries;
-  await page.reload();
+  // The page's largest file comes only when both questions are on their way: a page that asks them itself never does.
+  const questions = ["/api/auth/sessions/refresh", "/api/apps/home/summary"];
+  const asked = Promise.all(questions.map((question) => page.waitForRequest(`**${question}`))).catch(() => {});
+  await page.route("**/home-shell-host.js*", async (route) => { await asked; await route.fallback(); });
+  await page.goto(url);
   const desktop = await desktopFrame(page);
   await page.waitForFunction(() => performance.getEntriesByName(new URL("/api/apps/home/runtime/ensure", location).href).length);
   await desktop.waitForFunction(() => document.querySelector(".desktop-backdrop") && [...document.images].every((image) => image.complete));
@@ -52,7 +55,7 @@ test("a visit asks for each file once, for the session and Home first, and for t
   assert.ok(files.length <= 104, `${files.length} files for a visit, 104 is the limit`);
 
   // The two questions are on their way before the large files have come, and boot does not ask them again.
-  for (const question of ["/api/auth/sessions/refresh", "/api/apps/home/summary"]) {
+  for (const question of questions) {
     assert.ok(at(`ask ${question}`) < at("got /apps/home/home-shell-host.js"), `${question} waits for the page`);
   }
   const launch = at("ask /api/apps/home/launch");
@@ -64,7 +67,8 @@ test("a visit asks for each file once, for the session and Home first, and for t
   const second = seen.indexOf("ask /api/apps/home/summary", launch);
   assert.ok(at("ask /api/apps/home/runtime/ensure") > ready, "the start of the apps takes a place from the desktop");
   assert.ok(second === -1 || second > ready, "the second look takes a place from the desktop");
-  assert.ok(home.summaries - summaries <= 3, `${home.summaries - summaries} looks at Home for one visit`);
+  const looks = seen.filter((line) => line === "ask /api/apps/home/summary").length;
+  assert.ok(looks <= 3, `${looks} looks at Home for one visit`);
   assert.deepEqual(home.errors, []);
 });
 

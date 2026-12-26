@@ -52,7 +52,7 @@ function summaryFor(state) {
  * returns `[status, body]`, or nothing for the ordinary answer.
  */
 export async function startHome(t, { layout = savedLayout(), launch = async () => null } = {}) {
-  const home = { loads: {}, saved: [], errors: [], summaries: 0, launch,
+  const home = { loads: {}, saved: [], errors: [], launch,
     state: { layout, notifications: { unread_count: 0, attention_count: 0, entries: [] } } };
   const json = (response, status, value) => response
     .writeHead(status, { "access-control-allow-origin": "*", "cache-control": "no-store", "content-type": "application/json" })
@@ -64,16 +64,13 @@ export async function startHome(t, { layout = savedLayout(), launch = async () =
   };
   const api = {
     "/api/auth/passkeys": (request, response) => json(response, 200, { passkeys: [] }),
-    "/api/auth/sessions/refresh": (request, response) => json(response, 200, { home_token: homeToken }),
+    "/api/auth/sessions/refresh": (request, response) => json(response, 200, { ...summaryFor(home.state).authority, home_token: homeToken }),
     "/api/apps/home/runtime/ensure": (request, response) => json(response, 200, { ready: true }),
     "/api/apps/home/events": (request, response) => json(response, 200, { schema: "elastos.home.events/v1", events: [], cursor: "" }),
     "/api/apps/home/events/stream": (request, response) => response
       .writeHead(200, { "access-control-allow-origin": "*", "cache-control": "no-store", "content-type": "text/event-stream" })
       .write(": open\n\n"),
-    "/api/apps/home/summary": (request, response) => {
-      home.summaries += 1;
-      json(response, 200, summaryFor(home.state));
-    },
+    "/api/apps/home/summary": (request, response) => json(response, 200, summaryFor(home.state)),
     "/api/apps/home/state": async (request, response) => {
       if (request.method === "POST") home.saved.push(await readJson(request));
       json(response, 200, { saved: true });

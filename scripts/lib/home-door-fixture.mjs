@@ -234,7 +234,8 @@ export async function fits(page, locator) {
   return box;
 }
 
-// The mean brightness (0 to 255) of nine spots of the picture on the screen.
+// The mean brightness (0 to 255) of the picture on the screen: its middle and eight spots at its rim,
+// where no sheet lies, however large its letters are on this computer.
 export async function brightness(page) {
   // What is there now. page.screenshot() waits until the page has all its pictures.
   const look = await page.context().newCDPSession(page);
@@ -247,7 +248,7 @@ export async function brightness(page) {
       const canvas = new OffscreenCanvas(image.width, image.height), at = canvas.getContext("2d");
       at.drawImage(image, 0, 0);
       let sum = 0;
-      for (const x of [0.1, 0.5, 0.9]) for (const y of [0.1, 0.5, 0.9]) {
+      for (const x of [0.01, 0.5, 0.99]) for (const y of [0.01, 0.5, 0.99]) {
         const [r, g, b] = at.getImageData(Math.floor(image.width * x), Math.floor(image.height * y), 1, 1).data;
         sum += (r + g + b) / 3;
       }

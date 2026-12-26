@@ -54,6 +54,7 @@ import {
   closeHarnessPage,
   renderHarnessPage,
   openConfigureSection,
+  syncConfigureModels,
 } from "./agent-configure.js";
 import {
   bindAgentStream,
@@ -82,6 +83,7 @@ import {
   setStreamStatus,
   openCodeArtifact,
   refreshEmptyModelHint,
+  sayKeepFailed,
   messageCopyText,
 } from "./agent-stream.js";
 import {
@@ -89,11 +91,15 @@ import {
   probeLiveInference,
   selectLiveOfferForUse,
   selectedLiveOffer,
+  keepingModel,
+  modelKeepWord,
+  modelUnknownWord,
+  selectedModelName,
+  KEEP_FAILED_STATUS,
   liveContentChoice,
   liveContentModels,
   liveDownloadingModel,
   liveMenuOffers,
-  liveCatalogPending,
   watchLiveModels,
 } from "./agent-live.js";
 import {
@@ -252,7 +258,6 @@ bindAgentConfigure(
         /* optional during early boot */
       }
     },
-    syncModelTrigger: () => syncModelTrigger(),
   },
 );
 
@@ -297,6 +302,14 @@ bindAgentStream(
     renderSessions,
     persistAgentWorkspaceSoon,
     renderHarnessPage,
+    // Waiting messages that cannot be sent go back into the field.
+    waitingToDraft: () => {
+      const draft = draftWithWaiting(getComposerDraft(), followUpQueue);
+      followUpQueue = [];
+      renderFollowUpQueue();
+      applyComposerDraft(draft);
+      persistAgentWorkspaceSoon();
+    },
   },
 );
 
@@ -693,8 +706,6 @@ function modelMenuOpen() {
 
 /** Menu can be summoned from the composer trigger or the sidebar Models row. */
 let modelMenuAnchor = null;
-let modelSelectionPending = false;
-let modelSelectionMessage = "";
 
 function closeModelMenu() {
   const menu = modelMenuEl();
@@ -718,6 +729,7 @@ window.addEventListener("assistant:live-models", () => {
   if (!active) return;
   syncModelTrigger();
   refreshEmptyModelHint();
+  syncConfigureModels();
   if (modelMenuOpen()) renderModelMenu();
 });
 
@@ -731,9 +743,9 @@ function syncModelTrigger() {
   const tier = btn.querySelector(".agent-model-tier");
   const liveInference = getLiveInferenceState();
   const offer = selectedLiveOffer();
-  const content = liveContentModels().find(model => model.offerId === offer?.offerId);
   const downloading = offer ? null : liveDownloadingModel();
-  const label = content?.title || offer?.label || liveInference.model ||
+  const unknown = offer ? "" : modelUnknownWord();
+  const label = unknown || selectedModelName() || liveInference.model ||
     (downloading ? `${downloading.title} is downloading` : "No model");
   if (name) {
     name.textContent = label;
@@ -753,8 +765,9 @@ function syncModelTrigger() {
     }
     progress.replaceChildren(createTransferProgress(downloading.download.completed, downloading.download.total, "Model download progress"));
   } else progress?.remove();
-  btn.setAttribute("aria-label", offer ? `Model: ${label}` : "Choose a model");
-  btn.title = offer ? label : "Choose a model";
+  const without = unknown || "Choose a model";
+  btn.setAttribute("aria-label", offer ? `Model: ${label}` : without);
+  btn.title = offer ? label : without;
 }
 
 function optionIdForOffer(host, offerId) {
@@ -779,11 +792,12 @@ function fillOptionFacts(host, facts, expanded) {
 
 function buildInstalledModelRows(host, emptyText) {
   host.replaceChildren();
-  if (modelSelectionPending || modelSelectionMessage) {
+  const keepWord = modelKeepWord();
+  if (keepWord) {
     const status = document.createElement("p");
     status.className = "agent-model-menu-empty";
-    status.setAttribute("role", modelSelectionMessage ? "alert" : "status");
-    status.textContent = modelSelectionMessage || "Keeping this model on this Home…";
+    status.setAttribute("role", keepWord === KEEP_FAILED_STATUS ? "alert" : "status");
+    status.textContent = keepWord;
     host.append(status);
   }
   /* Rows are the advertised model offers — nothing else is inference. An
@@ -792,7 +806,7 @@ function buildInstalledModelRows(host, emptyText) {
   for (const model of liveMenuOffers()) {
     const row = document.createElement("button");
     row.type = "button";
-    row.disabled = modelSelectionPending;
+    row.disabled = keepingModel();
     row.className = "agent-model-option";
     row.id = optionIdForOffer(host, model.offerId);
     row.setAttribute("role", "option");
@@ -819,7 +833,7 @@ function buildInstalledModelRows(host, emptyText) {
   for (const model of liveContentModels()) {
     const row = document.createElement("button");
     row.type = "button";
-    row.disabled = modelSelectionPending;
+    row.disabled = keepingModel();
     row.className = "agent-model-option";
     row.id = optionIdForOffer(host, model.cid || model.offerId);
     row.dataset.liveOfferId = model.offerId;
@@ -842,7 +856,7 @@ function buildInstalledModelRows(host, emptyText) {
   if (!host.children.length) {
     const empty = document.createElement("p");
     empty.className = "agent-model-menu-empty";
-    empty.textContent = liveCatalogPending() ? "Checking models on this Home…" : emptyText;
+    empty.textContent = modelUnknownWord() || emptyText;
     host.append(empty);
   }
   for (const [action, label] of [
@@ -1776,21 +1790,15 @@ export function bindAgentHarness() {
     const liveOpt = event.target.closest?.(".agent-model-option[data-live-offer-id]");
     if (liveOpt?.dataset.liveOfferId) {
       event.preventDefault();
-      if (modelSelectionPending) return;
-      modelSelectionPending = true; modelSelectionMessage = "";
-      const selection = selectLiveOfferForUse(liveOpt.dataset.liveOfferId, liveOpt.dataset.modelCid ?? null);
-      renderModelMenu();
-      void selection.then(changed => {
+      if (keepingModel()) return;
+      void selectLiveOfferForUse(liveOpt.dataset.liveOfferId, liveOpt.dataset.modelCid ?? null).then(changed => {
         if (!changed) return;
         syncTruthStrip();
         renderHarnessPage();
         persistAgentWorkspaceSoon();
         closeModelMenu();
       }).catch(() => {
-        modelSelectionMessage = "Could not keep this model on this Home. Select it again to retry.";
-      }).finally(() => {
-        modelSelectionPending = false;
-        renderModelMenu();
+        if (!modelMenuOpen()) sayKeepFailed();
       });
       return;
     }

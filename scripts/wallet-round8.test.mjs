@@ -1,4 +1,5 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -23,7 +24,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
     const system=page.frameLocator('iframe[title=system]'),wallet=page;
     await system.getByRole('button',{name:'Add wallet',exact:true}).click();
     await wallet.locator('.signin-dialog[data-state=options]').waitFor();
-    await wallet.locator('.connection-option').filter({hasText:kind}).click();
+    await pressSeen(wallet.locator('.connection-option').filter({hasText:kind}));
     if(kind==='WalletConnect'){
       await page.locator('.signin-dialog[data-state=pairing]').waitFor();
       await page.locator('iframe[title=WalletConnect]').evaluate(frame=>frame.contentWindow.postMessage('fixture-pair','*'));

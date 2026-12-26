@@ -295,6 +295,9 @@ export async function disconnectWalletConnectEvm(){}
       res.setHeader('content-type',({'.js':'text/javascript','.mjs':'text/javascript','.html':'text/html','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2','.png':'image/png','.webp':'image/webp'})[extname(file)]||'application/octet-stream');res.end(content);
     }catch(error){res.writeHead(500).end('Fixture failed: '+error.code);}
   });
+  // Client and server share one process. When the machine stands still just after a request was sent, the server would
+  // first let the quiet connection go and never read the request (read ECONNRESET).
+  server.keepAliveTimeout=0;
   await new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));origin=`http://127.0.0.1:${server.address().port}`;
   return {origin,state,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }

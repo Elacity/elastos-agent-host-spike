@@ -918,7 +918,7 @@ function updateFixture(overrides = {}) {
     runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateFeedback: "",
     RUNTIME_UPDATE_RESTART_TEXT: source.match(/RUNTIME_UPDATE_RESTART_TEXT = "([^"]+)"/)?.[1],
     RUNTIME_UPDATE_RESTART_POLLS: Number(source.match(/RUNTIME_UPDATE_RESTART_POLLS = (\d+)/)?.[1]),
-    systemSummaryInFlight: null, homeParentOrigin: "https://home.example",
+    systemSummaryInFlight: null, choices: 0, homeParentOrigin: "https://home.example",
     document: { hidden: false, addEventListener: (type, handler) => listeners.set(`document:${type}`, handler) },
     window: {
       top, crypto: { randomUUID },
@@ -1689,7 +1689,7 @@ function communityFixture(role = "admin") {
   const end = source.indexOf("async function onGuestRegistrationChange", start);
   const fetchStart = source.indexOf("async function fetchRuntimeUpdateJson(");
   const fetchEnd = source.indexOf("async function onRuntimeUpdateApply(", fetchStart);
-  vm.runInContext(`let communityMembership = null; let communityBusy = false; ${source.slice(start, end)} ${source.slice(fetchStart, fetchEnd)}`, context);
+  vm.runInContext(`let communityMembership = null; let communityBusy = false; let choices = 0; ${source.slice(start, end)} ${source.slice(fetchStart, fetchEnd)}`, context);
   context.renderCommunityMembership({ schema: "elastos.community-membership/v1", configured: true, joined: true, detail: "Joined" });
   return { context, section, button, fields, hidden, requests, timers };
 }

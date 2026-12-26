@@ -18,9 +18,13 @@ async function nextDay(t, browser, { time = "08:05", signedIn = false, options =
   const view = await openDoor(t, browser, { ...USED, ...state }, options);
   await ready(view.desktop);
   await view.page.waitForFunction(() => localStorage.getItem("elastos.home.person/v1") === "Maya");
+  // Nobody's page is open in the night. An open one loads itself again when Home is locked behind it.
+  const url = view.page.url();
+  await view.page.route("**/night", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+  await view.page.goto(new URL("/night", url).href);
   Object.assign(view.home, { locked: true, asked: [], ...(signedIn ? {} : { session: "" }) });
   await view.page.clock.setFixedTime(at(time));
-  await view.page.reload();
+  await view.page.goto(url);
   await field(view.page).and(view.page.locator(":focus")).waitFor();
   return view;
 }

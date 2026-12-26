@@ -1,5 +1,5 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { openHomeKeysForRecovery } from "./home-keys.js";
+import { homeLockStatus, openHomeKeysForRecovery } from "./home-keys.js";
 import { isTopQuestion } from "./home-top-question.js";
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-4";
 import {
@@ -1406,7 +1406,7 @@ async function noteLockedRecovery() {
       + " If the passphrase is lost, do not recover here. Stop Home and " + A_NEW_HOME + " and choose “I already have a Home”.";
   };
   note();
-  note((await fetchJson("/api/auth/home/lock-status", { cache: "no-store" }).catch(() => null))?.locked);
+  note((await homeLockStatus().catch(() => null))?.locked);
 }
 
 function clearRecoverySelection() {

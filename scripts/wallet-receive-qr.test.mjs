@@ -24,7 +24,7 @@ function receiveSvg(address) {
 
 for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
   test(`Receive QR size and quiet zone in ${engine} at ${width}`, windowTestOptions(engine,30000), async () => {
-    const fixture = await signinFixture({port:8082});
+    const fixture = await signinFixture();
     let browser, context;
     try {
       browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine==='chromium'?productSmokeLaunchOptions():{})});

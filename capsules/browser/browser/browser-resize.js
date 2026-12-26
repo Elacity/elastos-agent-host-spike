@@ -93,7 +93,7 @@ export function observeBrowserStage({ stage, getOwner, send, onError,
 // which the caller uses once it stops retrying: input then resumes on a frame
 // of one of those geometries, or on any decoded frame when none was known.
 export function createBrowserFrameFence(video, { wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
-  now = Date.now, timeout = 1000 } = {}) {
+  now = () => performance.now(), timeout = 1000 } = {}) {
   let generation = 0, blocked = false, targets = null, uncertain = null;
   const decoded = () => video.videoWidth > 0 && video.videoHeight > 0;
   const shown = () => decoded() && (targets.length === 0 ||

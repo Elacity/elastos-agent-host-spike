@@ -8,7 +8,7 @@ import { registerEscapeHandler } from "./shell-popovers.js";
 import { sendToAgentHarness, stopAgentHarnessStream, abortAgentStreamNow } from "./agent-send.js";
 import { DICTATION_HYPOTHESIS_CAP, cutText } from "./agent-context.js";
 import { copyFromButton, desktopStageId, setActiveStage } from "./harness-host.js";
-import { getLiveInferenceState, selectedLiveOffer } from "./agent-live.js";
+import { getLiveInferenceState, modelUnknownWord, selectedLiveOffer } from "./agent-live.js";
 
 let bound = false;
 let persistComposerDraft = null;
@@ -82,7 +82,7 @@ export function syncAgentSendButton(input = composerInput()) {
   const hasModel = Boolean(selectedLiveOffer());
   btn.disabled = !hasText || !hasModel;
   btn.setAttribute("aria-label", "Send");
-  const without = getLiveInferenceState().models.length ? "Choose a model" : "Get a model to start";
+  const without = modelUnknownWord() || (getLiveInferenceState().models.length ? "Choose a model" : "Get a model to start");
   btn.title = !hasModel ? without : hasText ? "Send" : "Enter a message to send";
 }
 

@@ -97,7 +97,6 @@ export function normalizeLiveSystemPrompt(value) {
 }
 
 let liveState = {
-  live: false,
   checking: false,
   model: "",
   endpointState: "",
@@ -106,6 +105,7 @@ let liveState = {
   /** Live model rows (from advertised model offers). */
   models: [],
   catalogModels: [],
+  catalogRead: false,
 };
 
 let probePromise = null;
@@ -147,8 +147,10 @@ function publishLiveState(next) {
   window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
+/** `live` is asked anew each time. A kept answer stayed "no" for a model chosen
+   while the list was being read, and the message sent to it was dropped. */
 export function getLiveInferenceState() {
-  return { ...liveState, models: liveState.models.slice() };
+  return { ...liveState, live: Boolean(selectedLiveOffer()), models: liveState.models.slice() };
 }
 
 /** Chat offers → model-menu rows. An offer exists only when its backend is
@@ -213,14 +215,38 @@ let selectedLiveOfferId = "";
 let selectedContentCid = null;
 let selectionEpoch = 0;
 
+/* While Home is asked to keep the model just chosen, the one chosen before gets
+   nothing more: no model is selected until Home has answered. */
+export const KEEPING_MODEL_STATUS = "Keeping this model on this Home…";
+export const KEEP_FAILED_STATUS = "Could not keep this model on this Home. Select it again to retry.";
+export const CHECKING_MODELS_STATUS = "Checking models on this Home…";
+export const MODELS_UNREAD_STATUS = "Could not read the models. Try again.";
+export const MODEL_NOT_READY_STATUS = "The model is not ready yet. Try again.";
+let keep = { epoch: -1, word: "" };
+/** How the last wish to keep a model stands; "" once there is a newer choice. */
+export function modelKeepWord() { return keep.epoch === selectionEpoch ? keep.word : ""; }
+export function keepingModel() { return modelKeepWord() === KEEPING_MODEL_STATUS; }
+
+/** Why Assistant cannot say whether the chosen model is there, or "" when it can.
+   Asked where no model is selected: not known is not the same as not there. */
+export function modelUnknownWord() {
+  if (keepingModel()) return KEEPING_MODEL_STATUS;
+  if (!liveState.endpointState) return CHECKING_MODELS_STATUS;
+  if (liveState.endpointState === "unreachable") return MODELS_UNREAD_STATUS;
+  const pending = liveCatalogPending();
+  // After its last look by itself, Assistant checks no more.
+  const looking = liveState.checking || liveRefreshTimer !== null || catalogJoinRetries < CATALOG_JOIN_RETRIES
+    ? CHECKING_MODELS_STATUS : MODEL_NOT_READY_STATUS;
+  if (!liveState.models.length) return pending ? looking : "";
+  if (!liveState.catalogRead && (selectedContentCid != null || pending)) return MODELS_UNREAD_STATUS;
+  return pending && !liveMenuOffers().length && !liveContentModels().length ? looking : "";
+}
+
 export function selectLiveOffer(offerId, modelCid = null) {
   ++selectionEpoch;
   selectedLiveOfferId = typeof offerId === "string" ? offerId : "";
   selectedContentCid = modelCid;
-  if (!liveState.checking) {
-    liveState.live = Boolean(currentChoice(liveState.models, liveState.catalogModels));
-    if (liveState.models.length) liveState.model = choiceLabel(liveState.models, liveState.catalogModels);
-  }
+  if (liveState.models.length) liveState.model = choiceLabel(liveState.models, liveState.catalogModels);
   window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
@@ -233,16 +259,17 @@ export async function selectLiveOfferForUse(offerId, modelCid = null) {
     selectLiveOffer(offerId);
     return true;
   }
-  const failure = () => new Error("Could not keep this model on this Home. Select it again to retry.");
-  if (!local) throw failure();
+  const failure = () => new Error(KEEP_FAILED_STATUS);
   const epoch = selectionEpoch;
   const token = getHomeGuiLaunchToken();
-  if (!token) throw failure();
-  const body = { capsule: "assistant", interface: "elastos.assistant.model", method: "content.retention",
-    request_id: newRequestId(), input: { cid: local.cid, keep: true } };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 35000);
+  keep = { epoch, word: KEEPING_MODEL_STATUS };
+  window.dispatchEvent(new CustomEvent("assistant:live-models"));
   try {
+    if (!local || !token) throw failure();
+    const body = { capsule: "assistant", interface: "elastos.assistant.model", method: "content.retention",
+      request_id: newRequestId(), input: { cid: local.cid, keep: true } };
     const response = await fetch(new URL("/api/capsules/interfaces/invoke", window.location.href).href, {
       method: "POST", headers: { "content-type": "application/json", "x-elastos-home-token": token },
       body: JSON.stringify(body), signal: controller.signal,
@@ -256,8 +283,14 @@ export async function selectLiveOfferForUse(offerId, modelCid = null) {
     selectLiveOffer(offerId, local.cid);
     return true;
   } catch {
+    // A newer choice stands; that this one failed says nothing about it.
+    if (epoch !== selectionEpoch) return false;
+    keep = { epoch, word: KEEP_FAILED_STATUS };
     throw failure();
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+    window.dispatchEvent(new CustomEvent("assistant:live-models"));
+  }
 }
 
 export function liveContentChoice() { return selectedContentCid; }
@@ -297,7 +330,12 @@ export function liveOfferChoice() {
 }
 
 export function selectedLiveOffer() {
-  return currentChoice(liveState.models, liveState.catalogModels) || null;
+  return keepingModel() ? null : currentChoice(liveState.models, liveState.catalogModels) || null;
+}
+/** The chosen model's name as the menu shows it: the catalog's title for a model of this Home. */
+export function selectedModelName() {
+  const offer = selectedLiveOffer();
+  return liveContentModels().find(model => model.offerId === offer?.offerId)?.title || offer?.label || "";
 }
 
 /** Cached offers_list — model menu + Configure panel + probe share it. */
@@ -346,37 +384,39 @@ export async function probeLiveInference({ force = false } = {}) {
         fetchModelOffers({ force: true }),
         fetch(new URL("/api/capsules/catalog", window.location.href).href, {
           headers: { "x-elastos-home-token": getHomeGuiLaunchToken() },
-        }).then(async response => response.ok ? catalogModels(await response.json()) : []).catch(() => []),
+        }).then(async response => {
+          const catalog = response.ok ? await response.json() : null;
+          return catalog?.model_catalog_state === "unavailable" ? null : catalogModels(catalog);
+        }).catch(() => null),
       ]);
       if (epoch !== probeEpoch) return;
       const models = chatOfferRows(offers);
       if (!models.length) {
         publishLiveState({
-          live: false,
           checking: false,
           model: "",
           endpointState: "no-model-offers",
           reason: "no-model-offers",
           checkedAt: Date.now(),
           models: [],
-          catalogModels: content,
+          catalogModels: content || [],
+          catalogRead: Boolean(content),
         });
         return;
       }
       publishLiveState({
-        live: Boolean(currentChoice(models, content)),
         checking: false,
-        model: choiceLabel(models, content),
+        model: choiceLabel(models, content || []),
         endpointState: "model-offers",
         reason: "ready",
         checkedAt: Date.now(),
         models,
-        catalogModels: content,
+        catalogModels: content || [],
+        catalogRead: Boolean(content),
       });
     } catch (error) {
       if (epoch !== probeEpoch) return;
       publishLiveState({
-        live: false,
         checking: false,
         model: "",
         endpointState: "unreachable",
@@ -384,6 +424,7 @@ export async function probeLiveInference({ force = false } = {}) {
         checkedAt: Date.now(),
         models: [],
         catalogModels: [],
+        catalogRead: false,
       });
     } finally {
       if (epoch === probeEpoch) probePromise = null;

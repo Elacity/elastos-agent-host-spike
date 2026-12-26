@@ -3,6 +3,10 @@ import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {walletConnectFixtureRequire as require} from './walletconnect-relay-fixture.mjs';
 const {SignClient} = require('@walletconnect/sign-client');
+// The library numbers each message with the clock and drops one with a number older than the last. A test machine may put
+// its clock right between two of them. The clock of the scripted phone stands still then, and does not go back.
+const clock = Date.now.bind(Date); let latest = 0;
+Date.now = () => latest = Math.max(latest, clock());
 const {generatePrivateKey,privateKeyToAccount} = require('viem/accounts');
 const {keccak256} = require('viem');
 export async function scriptedPhoneWallet({projectId,relayUrl,chains=['eip155:8453'],storage=new Map(),name='Scripted wallet',emitApprovalEvents=false}={}) {
@@ -73,6 +77,12 @@ export async function scriptedPhoneWallet({projectId,relayUrl,chains=['eip155:84
     async pair(uri){if(typeof uri!=='string'||!uri.startsWith('wc:'))throw new Error('Expected copied connection link');await client.pair({uri});},
     async answer(choice){const event=pending.at(-1);if(!event)throw new Error('No waiting request');await answer(event,choice);},
     async deleteConnection(){for(const session of client.session.getAll())await client.disconnect({topic:session.topic,reason:{code:6000,message:'Wallet removed connection'}});pending.length=0;},
-    async stop(){client.core.heartbeat.stop();await client.core.relayer.transportClose();client.removeAllListeners();},
+    async stop(){
+      client.core.heartbeat.stop();
+      // A page that is closed acknowledges nothing any more. The SDK waits five minutes for it, and would keep the process
+      // of a finished test as long.
+      const waits=client.engine.events;for(const name of waits.eventNames())waits.emit(name,{error:new Error('The phone is switched off.')});
+      await client.core.relayer.transportClose();client.removeAllListeners();
+    },
   };
 }

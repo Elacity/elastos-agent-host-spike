@@ -37,8 +37,32 @@
     else ([...list.children].find((row) => row.dataset.conversationChoice === last) || list.querySelector("button"))?.focus();
   }
 
-  // The page program draws the list anew whenever something in it changes.
+  // The page program draws the list anew whenever something in it changes. The
+  // row that the keyboard was on is a new one then, and the keyboard goes along.
+  const rowAt = (event) => event.target.closest?.("[data-conversation-choice]");
+  let held = "";
+  document.addEventListener("focusin", (event) => { held = rowAt(event)?.dataset.conversationChoice || ""; });
+  // A press beside the row takes the keyboard from it, also where nothing else can have it.
+  document.addEventListener("mousedown", (event) => { if (rowAt(event)?.dataset.conversationChoice !== held) held = ""; }, true);
+  function keepPlace() {
+    if (held && document.activeElement === body && document.hasFocus()) {
+      [...list.children].find((row) => row.dataset.conversationChoice === held)?.focus({ preventScroll: true });
+    }
+  }
+  // Chat may not have had the keyboard when the list was drawn.
+  window.addEventListener("focus", keepPlace);
+  // A press of the mouse that began on a row ends on the new one, and the browser makes no click of it. For a finger it
+  // looks for the row when the finger is lifted, and clicks the new one itself.
+  let pressed = null;
+  document.addEventListener("pointerdown", (event) => { pressed = event.pointerType === "mouse" && event.button === 0 ? rowAt(event) : null; }, true);
+  list.addEventListener("pointerup", (event) => {
+    const row = rowAt(event);
+    if (pressed && !pressed.isConnected && row?.dataset.conversationChoice === pressed.dataset.conversationChoice) row.click();
+    pressed = null;
+  });
+
   function syncList() {
+    keepPlace();
     const open = list.querySelector('[aria-current="true"]');
     if (open) last = open.dataset.conversationChoice;
     // While only the list is there, a screen reader hears of no open chat.
@@ -52,7 +76,7 @@
   const invite = () => tellHome({ type: "home:open-target", target: "people", query: {} });
 
   list.addEventListener("click", (event) => {
-    const row = event.target.closest?.("[data-conversation-choice]");
+    const row = rowAt(event);
     if (!row) return;
     // The page program still has this one open and up to date. It would clear
     // it and load everything again.

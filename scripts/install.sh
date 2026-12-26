@@ -587,7 +587,17 @@ def process_snapshot(pid, recorded_at=None):
         if observed_at - age - 1 >= recorded_at:
             raise refuse("Runtime process started after its ownership record; preserved its process and state")
     # Keep the raw birth string for identity checks, independent of elapsed age.
-    return (" ".join(parts[1:6]), parts[8])
+    # On Linux ps works it out from the clock, and it moves each time the clock
+    # is put right. The kernel counts it from the start of the computer.
+    birth = " ".join(parts[1:6])
+    if sys.platform == "linux":
+        try:
+            with open("/proc/" + str(pid) + "/stat", encoding="utf-8", errors="replace") as stat:
+                birth = stat.read().rpartition(")")[2].split()[19]
+        except (FileNotFoundError, ProcessLookupError):
+            # It ended after ps had seen it.
+            return None
+    return (birth, parts[8])
 
 
 def matches_command(snapshot, binary, prefixes=PREFIXES):

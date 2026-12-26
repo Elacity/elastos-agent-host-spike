@@ -235,6 +235,8 @@ test("an answer that goes on after a reload is saved together with what another 
   t.after(() => go());
   await app.page.route("**/runs_get", async route => { await asked; await route.continue(); });
   await app.reload();
+  // Assistant opens the chat that was open last, here or in the other window. This is about the one with the answer.
+  await app.rows.filter({ hasText: "Good night?" }).click();
   await bothWindowsSave(app, phone);
   app.ctl.hold = false;
   go();

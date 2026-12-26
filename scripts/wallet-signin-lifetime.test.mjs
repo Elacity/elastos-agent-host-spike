@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {signinFixture,installSigninProviders,evmAddress,bitcoinAddress} from './lib/wallet-signin-fixture.mjs';
 import {requireProductSmokePlaywright} from './product-smoke-browser.mjs';
@@ -13,16 +14,16 @@ test('Add wallet releases Home and System after list failure, close, or the mana
     fixture.state.methods=[];fixture.state.connected=[];
     await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
     const system=page.frameLocator('iframe[title=system]'),wallet=page,add=system.getByRole('button',{name:'Add wallet',exact:true}),readyAdd=system.locator('#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])');
-    await readyAdd.waitFor();failSummary=true;await add.click();await wallet.locator('.signin-dialog[data-state=list-error]').waitFor();
-    failSummary=false;await wallet.getByRole('button',{name:'Try again',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
-    await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await readyAdd.waitFor();
-    await page.clock.install();await add.click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
+    await readyAdd.waitFor();failSummary=true;await pressSeen(add);await wallet.locator('.signin-dialog[data-state=list-error]').waitFor();
+    failSummary=false;await pressSeen(wallet.getByRole('button',{name:'Try again',exact:true}));await wallet.locator('.signin-dialog[data-state=options]').waitFor();
+    await pressSeen(wallet.getByRole('button',{name:'Cancel',exact:true}));await readyAdd.waitFor();
+    await page.clock.install();await pressSeen(add);await wallet.locator('.signin-dialog[data-state=options]').waitFor();
     assert(await system.locator('#wallet-signin-add').isEnabled(),'a second click can focus the active journey');
     await page.clock.fastForward(walletSigninRequestTimeoutMs-15000);await wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});await readyAdd.waitFor();
-    await add.click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
-    await page.getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('#show-system').evaluate(el=>el.click());await readyAdd.waitFor();
-    await add.click();await page.locator('.signin-dialog[data-state=options]').waitFor();
-    await page.getByRole('button',{name:'Cancel',exact:true}).click();
+    await pressSeen(add);await wallet.locator('.signin-dialog[data-state=options]').waitFor();
+    await pressSeen(page.getByRole('button',{name:'Cancel',exact:true}));await page.locator('#show-system').evaluate(el=>el.click());await readyAdd.waitFor();
+    await pressSeen(add);await page.locator('.signin-dialog[data-state=options]').waitFor();
+    await pressSeen(page.getByRole('button',{name:'Cancel',exact:true}));
   }finally{await context.close();await browser.close();await fixture.close();}
 });
 
@@ -55,7 +56,7 @@ test('a declined extension signature keeps the wallet refusal instead of a disco
     await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
     const system=page.frameLocator('iframe[title=system]');await system.getByRole('button',{name:'Add wallet',exact:true}).click();
     await page.evaluate(()=>window.walletFixture.mode='rejected');
-    await page.locator('.signin-dialog .connection-option').filter({hasText:'MetaMask'}).click();
+    await pressSeen(page.locator('.signin-dialog .connection-option').filter({hasText:'MetaMask'}));
     await page.getByRole('button',{name:'Sign message',exact:true}).click();
     const error=page.locator('.signin-dialog[data-state=error]');await error.waitFor();
     assert.match(await error.innerText(),/Your wallet declined the request/);assert.equal(fixture.state.methods.length,0);
@@ -88,7 +89,7 @@ test('expired address selection retries Add with one proof and zero payment reco
     await page.clock.install();const system=page.frameLocator('iframe[title=system]'),wallet=page;
     await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
     await page.evaluate(()=>window.walletFixture.mode='pending');
-    await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+    await pressSeen(wallet.locator('.connection-option').filter({hasText:'MetaMask'}));
     await wallet.locator('.signin-dialog[data-state=connecting]').waitFor();
     await page.clock.fastForward(180001);fixture.state.clockOffsetMs=180001;
     await wallet.locator('.signin-dialog[data-state=error]').waitFor();

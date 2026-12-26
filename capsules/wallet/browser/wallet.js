@@ -336,6 +336,8 @@ function boot() {
   window.addEventListener("message", onShellMenuCommand);
   window.addEventListener("message", onWalletChromeCommand);
   window.addEventListener("message", onHomeConnectCommand);
+  // From here on somebody hears a press. Send and Receive wait for the first list.
+  for (const button of document.querySelectorAll("[data-wallet-starts]")) button.disabled = false;
   window.addEventListener("pagehide", () => {
     if (activeHomeToken && homeParentOrigin && window.top !== window) {
       window.top.postMessage({type:"home:app-retired", homeToken:activeHomeToken}, homeParentOrigin);

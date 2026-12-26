@@ -102,6 +102,22 @@ async function fixture() {
 // show it is still on its way. Whoever leaves the card first waits for its end.
 const systemRequestEnded = gui => gui.waitForFunction(()=>![...fixture.core.shellState.windows.values()].some(entry=>entry.systemRequest));
 
+// System looks at Home every five seconds, and news that comes during a look waits for the next one. Whoever has
+// news for it at once waits until the look is over.
+function systemLooks(page) {
+  const asked = new Set();
+  page.on("framenavigated", () => asked.clear()); // The page before takes its questions along.
+  page.on("request", request => { if (new URL(request.url()).pathname.startsWith("/api/apps/system/")) asked.add(request); });
+  for (const end of ["requestfinished", "requestfailed"]) page.on(end, request => asked.delete(request));
+  return async () => {
+    const until = performance.now() + 5000;
+    for (let quiet = 0; quiet < 2; quiet = asked.size ? 0 : quiet + 1) {
+      assert.ok(performance.now() < until, `System's look does not end: ${[...asked].map(request => request.url())}`);
+      await page.frameLocator("#system-frame").locator("body").evaluate(() => new Promise(next => setTimeout(next, 20)));
+    }
+  };
+}
+
 const screenshots = process.env.UPDATE_NOTICE_SCREENSHOTS;
 async function screen(page,name,wording=false) {
   if(!screenshots || (process.env.UPDATE_NOTICE_WORDING_ONLY && !wording))return;
@@ -242,7 +258,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       await screen(phone,'phone-system-control-centre');
       await phone.close();
     }
-    const page=await browser.newPage({viewport:{width:390,height:844}});
+    const page=await browser.newPage({viewport:{width:390,height:844}}),lookIsOver=systemLooks(page);
     await page.goto(f.baseUrl+"/fixture?settings=about&focus=unknown");
     const system=page.frameLocator("#system-frame");
     await system.getByRole("switch",{name:copy("SWITCH_LABEL")}).waitFor();
@@ -258,6 +274,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
     await system.getByText(copy("SAVE_ERROR"),{exact:true}).waitFor();
     await screen(page,'phone-save-error',true);
     const writesBeforeRefresh=f.state.writes.length;
+    await lookIsOver();
     f.state.settings=preference(false);
     await page.evaluate(()=>document.querySelector('#system-frame').contentWindow.postMessage({
       type:'elastos:runtime-events',schema:'elastos.home.runtime-events/v1',events:[],
@@ -295,6 +312,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
       await system.getByText(copy('SAVE_ERROR'),{exact:true}).waitFor();
       assert.equal(await system.getByText(initial.message,{exact:true}).count(),1,'a save error keeps the broken-version explanation visible');
       await screen(page,'phone-save-error-and-invalid-version',true);
+      await lookIsOver();
       f.state.settings={...initial,[field]:field==='message'?copy('OFF_TEXT'):!initial[field]};
       await page.evaluate(()=>document.querySelector('#system-frame').contentWindow.postMessage({
         type:'elastos:runtime-events',schema:'elastos.home.runtime-events/v1',events:[],

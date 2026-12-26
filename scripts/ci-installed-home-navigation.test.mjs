@@ -369,8 +369,11 @@ test("installed navigation waits for real Home GUI restoration and preserves app
         });
         let opening;
         try {
-          opening = openInstalledAssistant(page, `${origin}/home/?mode=${mode}`, ["restored", "window_refused"].includes(mode) ? 10000 : 2000);
-          opening.catch(() => {});
+          const url = `${origin}/home/?mode=${mode}`;
+          // The refused launch gives up after two seconds. They are for the launch, so Home is open before they begin.
+          if (mode === "launch_refused") await page.goto(url, { waitUntil: "domcontentloaded" });
+          else opening = openInstalledAssistant(page, url, ["restored", "window_refused"].includes(mode) ? 10000 : 2000);
+          opening?.catch(() => {});
           await page.waitForFunction(() => window.pendingSavedWindows?.some(message => message.target === "marketplace"), null, { timeout: 5000 });
           // Home refreshes its summary on its own timers; one arriving while saved
           // windows still reopen must not mark the Shell ready (#433).
@@ -409,8 +412,10 @@ test("installed navigation waits for real Home GUI restoration and preserves app
               await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout: 5000 });
               assert.equal(await shell.locator("body").getAttribute("data-home-status"), "ready");
             } else if (mode === "launch_refused") {
+              await shell.locator('body[data-home-status="ready"]').waitFor({ timeout: 5000 });
+              opening = openInstalledApp(page, "assistant", 2000);
               await assert.rejects(opening, error => error.name === "TimeoutError");
-              assert.equal(await shell.locator("#assistant-space-error").isVisible(), true);
+              await shell.locator("#assistant-space-error").waitFor({ state: "visible", timeout: 5000 });
               assert.match(await shell.locator("#assistant-space-error-detail").textContent(), /Fixture Assistant launch refused/);
               assert.equal(await shell.locator("#assistant-space-frame").isVisible(), false);
             } else {

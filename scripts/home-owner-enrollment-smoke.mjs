@@ -112,6 +112,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
       Date: class extends Date { static now() { return now; } }, crypto: webcrypto, Uint8Array, ArrayBuffer, TextEncoder, AbortController, AbortSignal, atob, btoa,
       setHomeAuthorityToken(value) {authorityToken=value||"";}, getHomeAuthorityToken() {return authorityToken;}, clearHomeAuthorityToken() {authorityToken="";},
       async openHomeKeysForRecovery() { requests.push({ path: "home-keys" }); },
+      homeLockStatus: () => context.fetchJson("/api/auth/home/lock-status"),
       async fetchJson(path, options = {}) {
         requests.push({ path, options });
         if (path.startsWith("/api/auth/owner-recovery/")) {
@@ -699,7 +700,7 @@ for (const outcome of ["accepted", "rejected"]) {
     people_identity_restore: { status: "restored", profile_did: "original-profile", profile_kept: true, contact_store_kept: true },
     wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } }));
   const recovery = home.api.runOwnerRecovery();
-  for (let i = 0; i < 20; i += 1) await tick();
+  await settle(home);
   const status = home.element("#home-unlock-status").textContent, button = home.element("#home-unlock-primary");
   assert.match(status, /Home kept the Profile and contacts already on it\./);
   assert.equal(button.textContent, "Open Home");

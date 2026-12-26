@@ -564,7 +564,7 @@ export function createBrowserRemoteDisplay({
     inputChannel.bufferedAmountLowThreshold = 0;
     inputChannel.addEventListener("bufferedamountlow", () => {
       if (inputChannel === boundInputChannel) {
-        inputDrainedAt = Date.now();
+        inputDrainedAt = performance.now();
       }
     });
     if (inputChannel.readyState === "open") {

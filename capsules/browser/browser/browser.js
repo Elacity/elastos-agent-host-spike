@@ -1406,19 +1406,19 @@ async function resolveRuntimeOwnershipForWindowClose() {
 // waits for it within the open's own deadline and keeps Home's request alive with a
 // repeated "pending"; the page it yields is then closed and never displayed.
 async function awaitRuntimeOwnershipForWindowClose(message) {
-  let noticeAt = Date.now();
+  let noticeAt = performance.now();
   for (;;) {
     const ownership = await resolveRuntimeOwnershipForWindowClose();
     const settlement = unsettledRuntimeOpen;
     if (
       ownership.state !== "pending" ||
       !["runtime_open_status_pending", "runtime_open_status_unavailable"].includes(ownership.reason) ||
-      !(Date.now() - settlement?.startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS)
+      !(performance.now() - settlement?.startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS)
     ) {
       return ownership;
     }
-    if (Date.now() - noticeAt >= HOME_CLOSE_PENDING_NOTICE_MS) {
-      noticeAt = Date.now();
+    if (performance.now() - noticeAt >= HOME_CLOSE_PENDING_NOTICE_MS) {
+      noticeAt = performance.now();
       for (const request of new Set([message, deferredHomeWindowClose].filter(Boolean))) {
         await postHomeBrowserWindowCloseResult(request, null, ownership);
       }
@@ -1937,7 +1937,7 @@ async function sendBrowserInput(
 }
 
 function noteDatachannelSend() {
-  const now = Date.now();
+  const now = performance.now();
   lastDatachannelInputAt = now;
   datachannelSendDisplay = remoteDisplay;
   datachannelSendGeneration = remoteDisplay?.currentInputChannelGeneration?.() ?? 0;
@@ -1977,9 +1977,9 @@ async function awaitDatachannelInputSettled() {
   if (!lastDatachannelInputAt) {
     return;
   }
-  const deadline = Date.now() + DATACHANNEL_INPUT_BARRIER_TIMEOUT_MS;
+  const deadline = performance.now() + DATACHANNEL_INPUT_BARRIER_TIMEOUT_MS;
   for (;;) {
-    const now = Date.now();
+    const now = performance.now();
     // A closed or rebound channel says nothing about the earlier bytes: refuse
     // rather than treat its empty buffer as delivery.
     if (
@@ -2560,9 +2560,10 @@ async function waitForRuntimeOpen(response, signal = null) {
   ) {
     return response;
   }
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS) {
-    const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+  // Not the clock: it can be put back, and the seconds on the screen with it.
+  const startedAt = performance.now();
+  while (performance.now() - startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS) {
+    const elapsedSeconds = Math.round((performance.now() - startedAt) / 1000);
     showStatus(
       elapsedSeconds >= BROWSER_OPEN_ELAPSED_VISIBLE_SECONDS
         ? `Starting Browser… ${elapsedSeconds}s`
@@ -2699,7 +2700,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
       body: { ...body },
       page: null,
       statusUrl: "",
-      startedAt: Date.now(),
+      startedAt: performance.now(),
     };
     if (networkAbort.signal.aborted) {
       throw new Error("Browser window is closing.");

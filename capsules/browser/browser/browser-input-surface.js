@@ -277,7 +277,7 @@ export function bindBrowserInputSurface({
   }
 
   remoteVideo.addEventListener("click", (event) => {
-    if (Date.now() < suppressSyntheticClickUntil) {
+    if (performance.now() < suppressSyntheticClickUntil) {
       event.preventDefault();
       return;
     }
@@ -286,7 +286,7 @@ export function bindBrowserInputSurface({
   });
 
   renderPanel.addEventListener("click", (event) => {
-    if (Date.now() < suppressSyntheticClickUntil) {
+    if (performance.now() < suppressSyntheticClickUntil) {
       event.preventDefault();
       return;
     }
@@ -355,7 +355,7 @@ export function bindBrowserInputSurface({
       renderPanel.releasePointerCapture?.(event.pointerId);
       const moved = touchPanState.moved;
       touchPanState = null;
-      suppressSyntheticClickUntil = Date.now() + 700;
+      suppressSyntheticClickUntil = performance.now() + 700;
       if (!moved) {
         sendClickFromEvent(event);
       }
@@ -409,7 +409,7 @@ export function bindBrowserInputSurface({
     mouseDragState = null;
     if (!state?.dragging) {
       // A drag refused by the frame fence pressed nothing; its click is not a press either.
-      if (state?.refused) suppressSyntheticClickUntil = Date.now() + 700;
+      if (state?.refused) suppressSyntheticClickUntil = performance.now() + 700;
       return false;
     }
     state.ended = true;
@@ -428,7 +428,7 @@ export function bindBrowserInputSurface({
     } catch (error) {
       showStatus(friendlyOpenError(error), { sticky: true });
     }
-    suppressSyntheticClickUntil = Date.now() + 700;
+    suppressSyntheticClickUntil = performance.now() + 700;
     return true;
   }
 

@@ -85,7 +85,7 @@ for(const engine of ['chromium','webkit']) {
   const clearing=r.holdApi('/api/apps/wallet-walletconnect/storage','DELETE');await r.click('disconnect');await clearing.entered;await r.state('disconnecting');await r.capture('disconnecting');clearing.release();await r.state('disconnected');await r.capture('disconnected');
   assert.doesNotMatch(await r.frame.locator('main').innerText(),/Remove account|funds stay unchanged/,'adding another wallet has no unrelated removal instructions');
   const second=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:r.fixture.origin.replace('http','ws'),chains:['eip155:1','eip155:8453'],name:'Second wallet',emitApprovalEvents:true});t.after(()=>second.stop());
-  await r.click('connect');await r.state('qr-shown');await r.capture('second-wallet-qr');
+  await r.click('connect');await r.qr();await r.capture('second-wallet-qr');
   await r.pair(second);await r.state('linked');
   await r.expectWalletAccounts(2);await r.capture('two-wallets');
   assert.equal(new Set(r.fixture.state.accounts.map(a=>a.address.toLowerCase())).size,2);
@@ -100,7 +100,7 @@ for(const engine of ['chromium','webkit'])test(`add-account reconnect adds a pho
  await r.click('add-account');await r.state('add-account');await r.capture('add-before-code');
  r.peer.selectAccount();
  assert.deepEqual(r.peer.client.session.getAll().map(s=>s.namespaces),oldSessions,'switching in this phone leaves the approved session on the first account');
- const clearing=r.holdApi('/api/apps/wallet-walletconnect/storage','DELETE');await r.click('start-over');await clearing.entered;await r.state('preparing-qr');await r.capture('add-preparing-code');clearing.release();await r.state('qr-shown');await r.capture('add-waiting-for-scan');
+ const clearing=r.holdApi('/api/apps/wallet-walletconnect/storage','DELETE');await r.click('start-over');await clearing.entered;await r.state('preparing-qr');await r.capture('add-preparing-code');clearing.release();await r.qr();await r.capture('add-waiting-for-scan');
  assert.equal(r.fixture.state.accounts.length,1);r.peer.choose({request:'silent'});
  const prompt=once(r.peer.events,'request');await r.pair();await r.state('link-wait');await prompt;await r.capture('add-new-account-signature');
  const verify=r.holdApi('/api/auth/evm/verify');await r.peer.answer('sign');await verify.entered;await r.state('checking-response');await r.capture('add-checking-signature');verify.release();await r.state('linked');
@@ -114,10 +114,10 @@ for(const engine of ['chromium','webkit'])test(`add-account reconnect adds a pho
 for(const engine of ['chromium','webkit']){
  test(`add-account duplicate offers retry without another signature in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await linkedWindow(t,engine);await r.page.setViewportSize({width:1440,height:900});await r.link();
-  const first=r.peer.address;await r.click('add-account');await r.click('start-over');await r.state('qr-shown');await r.pair();await r.state('account-already-linked');assert.equal(await r.frame.locator('[data-action=back-to-connection]').count(),1,'one return control');await r.capture('add-already-linked');
+  const first=r.peer.address;await r.click('add-account');await r.click('start-over');await r.qr();await r.pair();await r.state('account-already-linked');assert.equal(await r.frame.locator('[data-action=back-to-connection]').count(),1,'one return control');await r.capture('add-already-linked');
   assert.equal(r.fixture.state.verified,1);assert.equal(r.peer.trace.filter(e=>e.kind==='request').length,1,'duplicate offers never request ownership again');
   assert.match(await r.frame.locator('main').innerText(),/This address is already in Wallet/);
-  r.peer.selectAccount();await r.click('start-over');await r.state('qr-shown');await r.pair();await r.state('linked');
+  r.peer.selectAccount();await r.click('start-over');await r.qr();await r.pairAndLink();
   await r.expectWalletAccounts(2);
   assert.ok(r.fixture.state.accounts.some(a=>a.address.toLowerCase()===first.toLowerCase()));
  });
@@ -136,7 +136,7 @@ for(const engine of ['chromium','webkit']){
   await r.click('add-account');r.peer.selectAccount();
   const proposal=ending==='connection-declined'?'reject':ending==='qr-expired'?'silent':'approve';
   const request=ending==='link-declined'?'reject':'silent';r.peer.choose({proposal,request});
-  await r.click('start-over');await r.state('qr-shown');
+  await r.click('start-over');await r.qr();
   if(ending==='qr-cancelled')await r.click('cancel');
   else if(ending==='qr-expired'){await r.pair();await r.frame.evaluate(()=>window.expireProposal());}
   else if(ending==='connection-declined')await r.pair();
@@ -159,8 +159,8 @@ for(const engine of ['chromium','webkit']){
   }
   if(['qr-cancelled','qr-expired','connection-declined','link-cancelled'].includes(ending))assert.equal(await r.frame.locator('[data-action=back-to-connection]').count(),0,'a deleted session has no Back to connection');
   if(ending==='link-error')await r.page.unroute('**/api/auth/evm/verify');
-  r.peer.choose({proposal:'approve',request:'sign'});await r.click('start-over');await r.state('qr-shown');
-  await r.capture('add-retry-'+ending);await r.pair();await r.state('linked');
+  r.peer.choose({proposal:'approve',request:'sign'});await r.click('start-over');await r.qr();
+  await r.capture('add-retry-'+ending);await r.pairAndLink();
   await r.expectWalletAccounts(2);
  });
 }
@@ -168,7 +168,7 @@ for(const engine of ['chromium','webkit']){
 for(const engine of ['chromium','webkit'])test(`add-account recognizes the same address on another network in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await fixtureWindow(t,engine,{sourceRef:process.env.WALLETCONNECT_DUPLICATE_BEFORE==='1'?'b8027d77930ff012de1784687bad4c336717ca67':undefined});
  await r.link();r.peer.choose({chains:['eip155:8453']});
- await r.click('add-account');await r.click('start-over');await r.state('qr-shown');await r.pair();
+ await r.click('add-account');await r.click('start-over');await r.qr();await r.pair();
  await r.state('account-already-linked');
  assert.equal(r.fixture.state.accounts.length,1,'a new network offer keeps the one saved account');
  assert.equal(r.fixture.state.verified,1,'a duplicate address requests no additional network proof in Add account');
@@ -178,7 +178,7 @@ for(const engine of ['chromium','webkit'])test(`add-account recognizes the same 
 for(const engine of ['chromium','webkit']){
  for(const add of [false,true])test(`later approval appears normally after ${add?'add-account':'initial link'} in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await linkedWindow(t,engine);await r.link();
-  if(add){await r.click('add-account');r.peer.selectAccount();await r.click('start-over');await r.state('qr-shown');await r.pair();await r.state('linked');}
+  if(add){await r.click('add-account');r.peer.selectAccount();await r.click('start-over');await r.qr();await r.pairAndLink();}
   r.fixture.state.approvals=[{request_id:'later-message',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Review the later message',status:'pending',intent:'credential',proof_type:'siwe',address:r.peer.address,chain_namespace:'eip155:1',expires_at:Math.floor(Date.now()/1000)+600}];
   await r.refresh();await r.state('request-waiting');await r.capture(add?'add-later-request':'initial-later-request');
   await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1,'the later approval completes without View requests');
@@ -191,7 +191,7 @@ for(const engine of ['chromium','webkit']){
   const scoped=await fetch(r.fixture.origin+'/api/apps/wallet-walletconnect/wallet/accounts').then(response=>response.json());
   assert.deepEqual(scoped.accounts,[first],'the real connector endpoint hides other methods');
   if(!sameNetwork)r.peer.choose({chains:['eip155:8453']});
-  await r.refresh();await r.click('add-account');await r.click('start-over');await r.state('qr-shown');await r.pair();await r.state('linked');
+  await r.refresh();await r.click('add-account');await r.click('start-over');await r.qr();await r.pairAndLink();
   assert.equal(r.fixture.state.verified,2,'linking requires a fresh ownership proof');
   assert.equal(r.fixture.state.accounts.length,sameNetwork?2:3,'the provider keeps one record per network and address');
   if(sameNetwork)assert.equal(r.fixture.state.accounts.find(a=>a.address===other.address).connector_id,'wallet-walletconnect','the existing network record now uses WalletConnect');

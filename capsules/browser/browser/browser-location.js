@@ -31,13 +31,13 @@ export function createBrowserLocationController({
     }
     return (
       addressDraftDirty &&
-      Date.now() - addressDraftEditedAt < ADDRESS_EDIT_STALE_MS
+      performance.now() - addressDraftEditedAt < ADDRESS_EDIT_STALE_MS
     );
   }
 
   function markAddressDraftEdited() {
     addressDraftDirty = true;
-    addressDraftEditedAt = Date.now();
+    addressDraftEditedAt = performance.now();
   }
 
   function clearAddressDraft() {

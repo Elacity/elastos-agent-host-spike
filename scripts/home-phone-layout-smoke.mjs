@@ -526,7 +526,7 @@ async function handleApi(req, res, url) {
     return true;
   }
   if (url.pathname === "/api/auth/sessions/refresh" && req.method === "POST") {
-    json(res, 200, { home_token: homeAuthorityToken });
+    json(res, 200, { ...homeSummary().authority, home_token: homeAuthorityToken });
     return true;
   }
   if (url.pathname === "/api/apps/home/summary" && req.method === "GET") {

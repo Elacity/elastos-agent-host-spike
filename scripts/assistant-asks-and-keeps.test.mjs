@@ -342,7 +342,7 @@ test("Regenerate keeps the old answer until the new one has text", async t => {
   await regenerate(app, "Reply 1");
   await app.status.filter({ hasText: "Not enough memory" }).waitFor();
   assert.deepEqual(await app.answers(), ["Reply 1"], "the old answer stands again");
-  await app.saved(document => document.sessions[0].lastTurn.state === "failed", "the failed try");
+  await app.saved(document => document.sessions[0]?.lastTurn?.state === "failed", "the failed try");
   assert.deepEqual(app.chats()[0].messages.map(message => [message.text, message.replaced]), [["Question 1", undefined], ["Reply 1", undefined]]);
 
   // Closed before the new answer has text: the old one is there on return.
@@ -485,10 +485,11 @@ test("a waiting question belongs to its chat and is never sent from another one"
   await until(async () => (await app.answers()).length === 1, "the answer begins");
   await app.send("And next year?");
   await waiting.waitFor();
-  app.ctl.hold = false;
+  // The answer ends only when the person is in the other chat. Here it would take the waiting question along.
   await app.rows.filter({ hasText: "A garden question" }).click();
-  assert.equal(await waiting.count(), 0);
+  await waiting.waitFor({ state: "detached" });
   assert.equal(await app.composer.inputValue(), "");
+  app.ctl.hold = false;
   await app.send("Another garden question", "Reply 3");
   assert.deepEqual(app.creates.map(run => run.input.messages.at(-1).content),
     ["A garden question", "My tax question", "Another garden question"]);
@@ -503,9 +504,9 @@ test("a waiting question belongs to its chat and is never sent from another one"
   await until(async () => (await app.answers()).length === 2, "the answer for next year begins");
   await app.send("And the year after?");
   await waiting.waitFor();
-  await app.saved(document => document.composerDraft?.text === "And the year after?" && document.sessions[0].lastTurn, "the waiting question");
-  app.ctl.hold = false;
+  await app.saved(document => document.composerDraft?.text === "And the year after?" && document.sessions[0].lastTurn?.providerRunId === "run:4", "the waiting question");
   await app.reload();
+  app.ctl.hold = false;
   await app.frame.locator(".agent-msg-agent").filter({ hasText: "Reply 4" }).waitFor({ state: "attached" });
   await app.idle();
   assert.equal(await app.composer.inputValue(), "And the year after?");

@@ -1,4 +1,4 @@
-import { homeKeysChanging, homeKeysWanted, manageHomeKeys } from "./home-keys.js";
+import { homeKeysChanging, homeKeysWanted, homeLockStatus, manageHomeKeys } from "./home-keys.js";
 import { topQuestion } from "./home-top-question.js";
 import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
@@ -918,7 +918,7 @@ async function showHostAuthGate(options = {}) {
 // one field under the person's name. Whether somebody is signed in already
 // decides what the arrow does first. False when Home has something else to say.
 async function askKeysOnFace() {
-  const status = await fetchJson("/api/auth/home/lock-status", { cache: "no-store", signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  const status = await homeLockStatus().catch(() => null);
   if (status?.locked !== true || status.kek_backend !== "passphrase-argon2id" || !unlockFaceVisible()) return false;
   const signedIn = hasHomeAuthorityToken();
   if (signedIn) clearUnlockStatus();

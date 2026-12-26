@@ -314,6 +314,9 @@ export async function startSystemFixtureServer({
       );
     }
   });
+  // Client and server share one process. When the machine stands still just after a request was sent, the server would
+  // first let the quiet connection go and never read the request (read ECONNRESET).
+  server.keepAliveTimeout = 0;
   await new Promise((resolvePromise) =>
     server.listen(0, "127.0.0.1", resolvePromise),
   );
@@ -331,6 +334,7 @@ export async function startSystemFixtureServer({
           }
           resolvePromise();
         });
+        server.closeAllConnections();
       });
     },
   };

@@ -140,7 +140,9 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
     const path = url.pathname;
     const by = whose(request);
     if (path === "/api/auth/passkeys") return json(response, { passkeys: [] });
-    if (path === "/api/auth/sessions/refresh") return json(response, { home_token: homeToken });
+    // The Runtime always names the person and the session. Without them each renewal is somebody else's sign-in, and
+    // Home refuses what was asked for before it.
+    if (path === "/api/auth/sessions/refresh") return json(response, { ...summary().authority, home_token: homeToken });
     if (path === "/api/auth/passkey-step-up/begin") {
       const id = `ceremony-${home.stepUps.length + 1}`;
       home.stepUps.push({ id, token: `proof-${id}`, by: home.launches.get(input.app_token) || "", operation: input.operation, request: input.request });

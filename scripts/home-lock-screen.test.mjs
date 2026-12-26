@@ -119,8 +119,10 @@ const picture = (page) => page.locator("#home-unlock-person");
 const keys = (page) => page.getByRole("dialog", { name: "Home keys" });
 
 // A browser whose own passkey sheet, no part of this page, says yes at once.
+// `t` is the step itself: its pages end with it. Left open, each goes on asking its Home for news beside all later steps.
 async function start(t, browser, options = {}) {
   const fixture = await serve(t), context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...options });
+  t.after(() => context.close());
   await context.addInitScript(() => {
     const bytes = new Uint8Array(8).buffer;
     navigator.credentials.get = async () => ({ id: "one", rawId: bytes, type: "public-key",
@@ -176,7 +178,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   t.after(() => browser.close());
 
-  await t.test("Home offers what works, and nothing that only shows something made up", async () => {
+  await t.test("Home offers what works, and nothing that only shows something made up", async (t) => {
     const { address, context } = await start(t, browser), page = await openDesktop(context, address), home = desktop(page);
     await home.getByRole("button", { name: "ElastOS menu" }).click();
     await home.getByRole("menuitem", { name: "Shortcuts" }).waitFor();
@@ -186,7 +188,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     assert.deepEqual([...madeUp, ...apps.filter((target) => target !== "documents")], []);
   });
 
-  await t.test("a reload and a new tab ask for the passkey", async () => {
+  await t.test("a reload and a new tab ask for the passkey", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     await lockScreen(page);
     await picture(page).waitFor();
@@ -200,7 +202,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     assert.equal(sessionAtPicture, "", "the session is over when the sign-in picture is shown");
   });
 
-  await t.test("an open window is asked about first, and comes back after sign-in", async () => {
+  await t.test("an open window is asked about first, and comes back after sign-in", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     const note = await writeNote(page);
     await lockScreen(page);
@@ -225,7 +227,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     assert.equal(home.session, "auth:2");
   });
 
-  await t.test("a Home with a passphrase asks for it after the passkey, then opens as before", async () => {
+  await t.test("a Home with a passphrase asks for it after the passkey, then opens as before", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     home.passphrase = true;
     await writeNote(page);
@@ -245,7 +247,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     assert.equal(home.session, "auth:2");
   });
 
-  await t.test("Home says so when it could not end the session", async () => {
+  await t.test("Home says so when it could not end the session", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     home.unreachable = true;
     await lockScreen(page);
@@ -255,7 +257,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     assert.equal(await picture(page).isVisible(), false, "the sign-in picture would say that Home is locked");
   });
 
-  await t.test("a sign-in that has ended is not called open, whatever Home could not do after it", async () => {
+  await t.test("a sign-in that has ended is not called open, whatever Home could not do after it", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     home.failsLate = true;
     await page.evaluate(() => {
@@ -270,20 +272,23 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
 
   const unfinished = "Home is locked and gives out no keys, but an app or the wallet may still be running. Home keeps trying to stop it. To be sure, stop Home.";
   for (const [entry, leave] of [["Lock Screen", lockScreen], ["Sign Out", signOut]]) {
-    await t.test(`after ${entry} the sign-in picture says what Home still stops`, async () => {
+    await t.test(`after ${entry} the sign-in picture says what Home still stops`, async (t) => {
       const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
       home.unfinished = unfinished;
+      const loads = [];
+      page.on("request", (request) => { if (request.isNavigationRequest() && request.url().includes("/apps/home-gui/")) loads.push(request.url()); });
       await leave(page);
       await picture(page).waitFor();
       await page.locator("#home-unlock-face-status").getByText(unfinished, { exact: true }).waitFor();
       if (process.env.SMOKE_SCREENSHOTS) await page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/unfinished-${entry.replace(" ", "-")}.png`, animations: "disabled" });
+      assert.deepEqual(loads, [], "the desktop of the session that ended does not load again");
       await press(page, picture(page));
       await desktop(page).locator('body[data-home-status="ready"]').waitFor();
       await page.locator("#home-unlock").waitFor({ state: "hidden" });
     });
   }
 
-  await t.test("the passphrase prompt says what Home still stops, and nothing says it twice", async () => {
+  await t.test("the passphrase prompt says what Home still stops, and nothing says it twice", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     Object.assign(home, { passphrase: true, unfinished });
     await lockScreen(page);
@@ -291,7 +296,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     await page.locator("#home-unlock-face-status").waitFor({ state: "hidden" });
   });
 
-  await t.test("a guest reads whom to ask, and an owner goes on with what was typed", async () => {
+  await t.test("a guest reads whom to ask, and an owner goes on with what was typed", async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
     Object.assign(home, { passphrase: true, role: "guest" });
     await lockScreen(page);
@@ -309,7 +314,7 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
   });
 
-  await t.test("a passkey prompt ends before the page follows a Home that somebody else opened", async () => {
+  await t.test("a passkey prompt ends before the page follows a Home that somebody else opened", async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const page = await openDesktop(context, address);
@@ -341,7 +346,7 @@ test("Home locked behind an open desktop shows the unlock prompt without a tab s
     ["the check every ten seconds", [updates], 10_000],
     ["the renewal every ten minutes", [updates, check], 10 * 60_000],
     ["the live updates", [check], 0],
-  ]) await t.test(way, async () => {
+  ]) await t.test(way, async (t) => {
     const { home, address, context } = await start(t, browser);
     for (const path of silent) await context.route(path, () => {});
     await context.clock.install();
@@ -359,7 +364,7 @@ test("Home locked behind an open desktop shows the unlock prompt without a tab s
     assert.equal(await field.inputValue(), "half a passphrase");
   });
 
-  await t.test("a prompt that opened after sign-in on this page stays too", async () => {
+  await t.test("a prompt that opened after sign-in on this page stays too", async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const page = await openDesktop(context, address);
@@ -390,7 +395,7 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   t.after(() => browser.close());
   const TICK = 10_000;
-  const twoTabs = async (openSecond) => {
+  const twoTabs = async (t, openSecond) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const first = await openDesktop(context, address);
@@ -412,8 +417,8 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
   const ready = (page) => desktop(page).locator('body[data-home-status="ready"]').waitFor();
 
   for (const [name, openSecond] of [["a tab that was locked", openDesktop], ["a tab that opened at the sign-in picture", openHome]]) {
-    await t.test(name, async () => {
-      const { home, context, first, other } = await twoTabs(openSecond);
+    await t.test(name, async (t) => {
+      const { home, context, first, other } = await twoTabs(t, openSecond);
       const note = await signInAndWrite(first);
       await context.clock.fastForward(TICK);
       await ready(other);
@@ -427,8 +432,8 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
     });
   }
 
-  await t.test("a tab that comes into view looks at once", async () => {
-    const { first, other } = await twoTabs(openDesktop);
+  await t.test("a tab that comes into view looks at once", async (t) => {
+    const { first, other } = await twoTabs(t, openDesktop);
     await signInAndWrite(first);
     const asked = other.waitForRequest((request) => request.url().endsWith("/api/apps/home/summary"), { timeout: 5_000 });
     await other.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -436,8 +441,8 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
     await ready(other);
   });
 
-  await t.test("a tab with an open passkey prompt is left alone", async () => {
-    const { context, first, other } = await twoTabs(openDesktop);
+  await t.test("a tab with an open passkey prompt is left alone", async (t) => {
+    const { context, first, other } = await twoTabs(t, openDesktop);
     await other.evaluate(() => { navigator.credentials.get = () => new Promise(() => {}); });
     await press(other, picture(other));
     await other.getByText("Choose your passkey.").first().waitFor();
@@ -448,7 +453,7 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
     assert.equal(await other.locator("#active-shell-frame").isVisible(), false);
   });
 
-  await t.test("the sign-in that the lock closed does not open it", async () => {
+  await t.test("the sign-in that the lock closed does not open it", async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const page = await openDesktop(context, address);
@@ -473,7 +478,7 @@ test("the sign-in picture says why the windows are gone", { timeout: 120_000 }, 
     ["after a night with a text", true, 13 * HOUR, `${over}, so Home closed your windows. Text you had not saved or sent is lost.`],
     ["after a night without a window", false, 13 * HOUR, `${over}.`],
     ["not after somebody ended the sign-in earlier", true, 10_000, ""],
-  ]) await t.test(name, async () => {
+  ]) await t.test(name, async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const page = await openDesktop(context, address);

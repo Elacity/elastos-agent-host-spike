@@ -1232,13 +1232,12 @@ export function bindHomeGuiInteractions(options = {}) {
 
   toolbarSignOutButton?.addEventListener("click", () => {
     document.body.dataset.homeStatus = "booting";
-    signOut()
-      .catch((error) => {
-        console.error("home-gui sign out failed", error);
-      })
-      .finally(() => {
-        window.location.reload();
-      });
+    // Home takes this desktop away. Loaded again by itself it has no launch and does not start, and the desktop of the
+    // next sign-in would not start either: its address differs only behind the "#".
+    signOut().catch((error) => {
+      console.error("home-gui sign out failed", error);
+      document.body.dataset.homeStatus = "ready";
+    });
   });
 
   document.querySelector("#toolbar-spotlight")?.addEventListener("click", () => {

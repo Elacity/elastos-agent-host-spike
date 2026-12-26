@@ -34,7 +34,13 @@ async function serve(entries) {
     if (pathname === "/api/apps/inbox/summary") {
       return send(200, "application/json", JSON.stringify({ wallet_session: false, notifications: { entries } }));
     }
-    if (pathname === "/api/apps/inbox/actions") return send(200, "application/json", "{}");
+    // Like Home, it has noted what was read before it answers.
+    if (pathname === "/api/apps/inbox/actions") {
+      let body = ""; for await (const part of request) body += part;
+      const id = JSON.parse(body).action_id.replace(/^notification-read:/, "");
+      for (const entry of entries) if (entry.id === id) entry.read = true;
+      return send(200, "application/json", "{}");
+    }
     if (pathname === "/asked") return send(200, "text/plain", "");
     try {
       const [, app, name] = pathname.match(/^\/apps\/([a-z-]+)\/(.*)$/);
@@ -63,15 +69,20 @@ test("a message that arrives while the Inbox panel is closed stays unread until 
       && request.url().endsWith("/api/apps/inbox/actions") && request.postDataJSON().action_id === `notification-read:direct-message:${name}`);
     const first = marked("alma");
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    await first;
-    entries[0].read = true;
+    await (await first).response();
     const home = page.frames().find((frame) => frame.url().endsWith("/home"));
     const inbox = page.frames().find((frame) => frame.url().includes("/apps/inbox/"));
 
     await home.evaluate(() => { document.querySelector("#inbox-rail").hidden = true; });
+    // Inbox has heard of it once Home has answered this.
+    await inbox.evaluate(() => new Promise((heard) => {
+      addEventListener("message", (event) => { if (event.data?.type === "elastos:shell-layout" && !event.data.layout.visible) heard(); });
+      window.parent.postMessage({ type: "elastos:shell-layout", request: true }, "*");
+    }));
     entries.unshift(message("bob", 2));
     await page.evaluate(() => window.frames[0].frames[0].postMessage({ type: "elastos:runtime-events", events: [{ kind: "inbox.changed" }] }, "*"));
-    await inbox.waitForFunction(() => document.querySelector("#entry-rows").textContent.includes("bob"));
+    // A page in a closed panel draws no pictures, and the usual wait looks only when one is drawn.
+    await inbox.waitForFunction(() => document.querySelector("#entry-rows").textContent.includes("bob"), null, { polling: 50 });
     // The page asks for this after everything it asked for while it drew the card.
     await inbox.evaluate(() => fetch("/asked"));
     assert.deepEqual(read, ["notification-read:direct-message:alma"], "nobody saw the message from bob");

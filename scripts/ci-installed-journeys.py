@@ -1415,13 +1415,22 @@ def engine_receipt(data):
             "receipt_sha256": digest(path), "executable_sha256": digest(bundle / binary)}
 
 
+def process_birth(pid, printed):
+    # On Linux the start that ps prints moves each time the clock is put right.
+    # The kernel counts it from the start of the computer.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+    except OSError:
+        return printed
+
+
 def process_rows():
     output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
         if len(fields) == 8:
-            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": " ".join(fields[2:7]),
+            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": process_birth(fields[0], " ".join(fields[2:7])),
                                    "command": fields[7]}
     return rows
 

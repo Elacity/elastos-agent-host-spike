@@ -16,7 +16,8 @@ for (const summaryFails of [false, true]) {
     `password Kit keeps Profile confirmation and updates setup in place (summary failure ${summaryFails})`,
     { timeout: 90_000 },
     async () => {
-  let exported = false, saved = false, exports = 0, summaryReads = 0;
+  let exported = false, saved = false, exports = 0, summaryReads = 0, release;
+  const held = new Promise(done => { release = done; });
   const server = await startSystemFixtureServer({
     title: 'Recovery download regression',
     hostScript: `addEventListener('message', event => {
@@ -27,6 +28,7 @@ for (const summaryFails of [false, true]) {
     onApiRequest: async ({ request, response, url }) => {
       if (url.pathname === '/api/apps/system/summary') {
         summaryReads++;
+        if (exported) await held;
         if (exported && summaryFails) { jsonResponse(response, {}, 503); return true; }
         const summary = makeSystemSummary(makeAppearanceRecord());
         summary.identity.profile_readiness.status = exported ? 'ready' : 'setup_required';
@@ -86,6 +88,10 @@ for (const summaryFails of [false, true]) {
     const cancelled = page.waitForEvent('download');
     await frame.locator('#recovery-download').click();
     await (await cancelled).cancel();
+    // While System still works on this one, nobody is asked what they could not answer.
+    await frame.locator('[data-field="recovery-status"]', { hasText: 'Not saved yet' }).waitFor();
+    assert.equal(await frame.locator('#recovery-saving').isVisible(), false);
+    release();
     await question.filter({ hasText: 'Your browser is saving elastos-recovery-person-fixture.json. Do you have the file?' }).waitFor();
     await frame.locator('[data-field="recovery-status"]', { hasText: 'Not saved yet' }).waitFor();
     assert.doesNotMatch(await frame.locator('body').innerText(), /Recovery Kit (downloaded|saved)/);
@@ -119,7 +125,7 @@ for (const summaryFails of [false, true]) {
   } catch (error) {
     if (server.requestFailures.length) error.message += `\nfixture request failures: ${JSON.stringify(server.requestFailures)}`;
     throw error;
-  } finally { await browser.close(); await server.close(); }
+  } finally { release(); await browser.close(); await server.close(); }
 });
 }
 

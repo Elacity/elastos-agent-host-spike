@@ -39,6 +39,7 @@ const LOCKED_LOOK_MS = 10_000;
 // sign-in picture. There somebody can type before they are signed in: the arrow
 // then signs them in first, and the question goes on when Home calls again.
 let signedInOnFace = null;
+const SILENT = "Home did not respond. Reopen Home keys to check its state.";
 
 export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, face = null, role = "" } = {}) {
   const dialog = document.querySelector("#home-keys");
@@ -47,6 +48,8 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     if (face?.signedIn) signedInOnFace?.(role);
     return;
   }
+  // A browser can tell of a closing late, when the next question is open.
+  dialog.onclose?.();
   document.querySelector(face ? "#home-unlock-keys" : ".home-host-shell").append(dialog);
   dialog.classList.toggle("keys-face", Boolean(face));
   const part = id => dialog.querySelector(id);
@@ -155,7 +158,7 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     const withKit = saveKit && kek_backend === "none";
     kit.hidden = part("#keys-away").hidden = !withKit;
     part("#keys-title").textContent = setup ? "Keep your Home safe" : "Home keys";
-    if (!setup && kek_backend !== "passphrase-argon2id") return void (info.textContent = "Home keys are unavailable.");
+    if (!setup && kek_backend !== "passphrase-argon2id") return button.hidden = true, onlySay("Home keys are unavailable.");
     show(accept, false);
     show(field, setup || locked);
     offer(setup && !own ? made : "");
@@ -228,6 +231,12 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     opened = signedIn;
     finish();
   }, LOCKED_LOOK_MS);
+  const orLater = words => {
+    button.textContent = words;
+    later.textContent = "Later";
+    button.disabled = later.hidden = false;
+    button.focus();
+  };
   // Home is open. Whoever does not save the kit now is reminded of it (shell-setup-sheet.js).
   const keepKit = async () => {
     onlySay("Your fingerprint, face or PIN saves the kit.");
@@ -242,19 +251,13 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     if (!shown.live()) return;
     if (given) return askForTheFile(given);
     info.textContent = "Your passphrase is set. The kit is not saved yet.";
-    button.textContent = "Save the kit";
-    later.textContent = "Later";
-    button.disabled = later.hidden = false;
-    button.focus();
+    orLater("Save the kit");
     form.onsubmit = event => { event.preventDefault(); void keepKit(); };
   };
   // A page never learns if the browser kept the file, so it asks. The kit counts when the owner has it.
   const askForTheFile = given => {
     info.textContent = `Your browser is saving ${given.name}. Do you have the file?`;
-    button.textContent = "I have the file";
-    later.textContent = "Later";
-    button.disabled = later.hidden = false;
-    button.focus();
+    orLater("I have the file");
     form.onsubmit = async event => {
       event.preventDefault();
       button.disabled = true;
@@ -332,7 +335,7 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
           return notIt();
         }
         const why = status?.lock_unfinished || error.message;
-        info.textContent = error.status ? elastosSheet.clean(why) : "Home did not respond. Reopen Home keys to check its state.";
+        info.textContent = error.status ? elastosSheet.clean(why) : SILENT;
         // What Cancel means, now that it is there.
         if (setup && !updated) info.append(" Without a passphrase you cannot create your Profile or save a kit. Home asks again when you reload.");
         if (!status) button.disabled = true;
@@ -367,6 +370,8 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
   const leave = new AbortController();
   addEventListener("pagehide", () => form.reset(), { signal: leave.signal });
   dialog.onclose = () => {
+    if (dialog.open) return;
+    dialog.onclose = null;
     shut = false;
     changes -= told;
     told = 0;
@@ -386,8 +391,8 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
   };
   onlySay("");
   lockTheKit(false);
-  later.hidden = button.hidden = false;
-  button.disabled = true;
+  later.hidden = !!face;
+  button.hidden = button.disabled = true;
   if (face) {
     signedInOnFace = person => {
       const before = guest();
@@ -405,20 +410,22 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
   catch (error) {
     if (!shown.live()) return;
     // Home says what is wrong, for example which key file is missing.
-    info.textContent = error?.status ? error.message : "Home did not respond. Reopen Home keys to check its state.";
+    info.textContent = error?.status ? error.message : SILENT;
+    later.hidden = false;
   }
 }
 
+export const homeLockStatus = () => fetchJson("/api/auth/home/lock-status", { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+
 export async function homeKeysClosed() {
-  const status = await fetchJson("/api/auth/home/lock-status", { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-  return status?.locked === true || status?.kek_backend === "none";
+  const { locked, kek_backend } = await homeLockStatus() || {};
+  return locked === true || kek_backend === "none";
 }
 
 // An updated Home asks once. After "Later", Inbox reminds the owner.
 export async function homeKeysWanted() {
-  const status = await fetchJson("/api/auth/home/lock-status", { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-  return status?.locked === true || status?.kek_backend === "none"
-    || (status?.kek_backend === "legacy-plaintext" && status.later !== true);
+  const { locked, kek_backend, later } = await homeLockStatus() || {};
+  return locked === true || kek_backend === "none" || (kek_backend === "legacy-plaintext" && later !== true);
 }
 
 // Runtime stores a recovered account under the Home key, so recovery opens Home first.

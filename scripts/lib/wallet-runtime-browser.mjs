@@ -160,6 +160,8 @@ export async function runtimeView(t, app, state = {}) {
   await page.goto("https://runtime.test/");
   const frame = page.frameLocator("#app");
   await frame.locator(app === "inbox" ? "#inbox-shell" : ".wallet-shell").waitFor();
+  // Inbox shows its frame before it has read its list. Until then it has neither a request nor a button.
+  if (app === "inbox") await frame.locator(".entry-row, .entry-rail-card, #empty-state:not(.hidden)").first().waitFor();
   return { page, frame, calls, state, errors, async capture(name) {
     if (!process.env.WALLET_RUNTIME_SCREENS) return;
     checkProofSource();

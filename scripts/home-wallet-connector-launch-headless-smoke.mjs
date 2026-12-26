@@ -71,6 +71,7 @@ const state = {
   },
   connectorEffects: 0,
   approvalRequests: [],
+  approvalAnswers: {},
   walletAccounts: connectReturn ? [
     {account_id:'fixture-home',address:'0x'+'34'.repeat(20),chain_namespace:'eip155:20',proof_type:'managed_evm',label:'Home address'},
     {account_id:'fixture-bitcoin',address:bitcoinAddress,chain_namespace:'bip122:000000000019d6689c085ae165831e93',proof_type:'bip322_simple',connector_id:'wallet-unisat',wallet_display_name:'UniSat'},
@@ -405,6 +406,7 @@ async function handleApi(req, res, url) {
         return true;
       }
       json(res, 200, { approval_requests: state.approvalRequests.filter(request => request.connector_id === target) });
+      state.approvalAnswers[target] = (state.approvalAnswers[target] || 0) + 1;
       return true;
     }
   }
@@ -1192,6 +1194,8 @@ try {
     assert(Math.abs(content.width-connectorWindow.rect.width)<1&&Math.abs(connectorWindow.rect.height-content.height-38)<1,
       `${target} keeps Home's title bar outside its content`,{content,rect:connectorWindow.rect});
     if (target === "wallet-metamask") {
+      // Its Connect button is there before it has read its list.
+      await waitFor(() => state.approvalAnswers[target], 15_000, "the list of the original MetaMask window");
       state.approvalRequests = [{request_id:"metamask-second",capsule_id:"browser",address:"0x3333333333333333333333333333333333333333",connector_id:target,proof_type:"siwe",intent:"browser_personal_sign",status:"pending",reason:"Second MetaMask request",chain_namespace:"eip155:20",expires_at:Math.floor(Date.now()/1000)+600}];
       // Wallet's real request card opens the second request while the first connector stays open.
       await homeGui.evaluate(() => document.querySelector('.window[data-target="wallet"] iframe').contentWindow.postMessage({type:'elastos:wallet-refresh'},'*'));

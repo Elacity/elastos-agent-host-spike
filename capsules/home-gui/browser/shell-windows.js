@@ -1163,7 +1163,7 @@ function handleBrowserWindowCloseResult(event) {
 // "pending" from the frame, and never later than BROWSER_WINDOW_CLOSE_CAP_MS.
 function armBrowserWindowCloseTimeout(record) {
   window.clearTimeout(record.timeout);
-  const remaining = record.startedAt + BROWSER_WINDOW_CLOSE_CAP_MS - Date.now();
+  const remaining = record.startedAt + BROWSER_WINDOW_CLOSE_CAP_MS - performance.now();
   record.timeout = window.setTimeout(() => {
     settleBrowserWindowClose(record, false);
   }, Math.max(0, Math.min(BROWSER_WINDOW_CLOSE_TIMEOUT_MS, remaining)));
@@ -1190,7 +1190,7 @@ function requestBrowserWindowClose(entry) {
     requestId,
     resolve: resolveRequest,
     timeout: 0,
-    startedAt: Date.now(),
+    startedAt: performance.now(),
   };
   armBrowserWindowCloseTimeout(record);
   entry.browserCloseRequest = record;

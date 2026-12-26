@@ -3,6 +3,7 @@ import { historicalTestSource } from './historical-test-source.mjs';
 import assert from 'node:assert/strict';
 import {readFile, mkdir, writeFile} from 'node:fs/promises';
 import {extname} from 'node:path';
+import {once} from 'node:events';
 import {windowFixture, observeWindowErrors, walletWindowLifetime} from './walletconnect-phone-window-fixture.mjs';
 import {scriptedPhoneWallet} from './walletconnect-phone-wallet.mjs';
 import {importProductSmokePlaywright, productSmokeLaunchOptions} from '../product-smoke-browser.mjs';
@@ -83,8 +84,21 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  if(!holdWalletRead)try{await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}catch(error){throw new Error('Wallet boot: '+await wallet.locator('main').innerText()+'; reads='+JSON.stringify(walletReads)+'; failed='+JSON.stringify(walletFailures),{cause:error});}
  async function state(name){try{await frame.locator(`[data-state="${name}"]`).waitFor();}catch(error){throw new Error(`Expected ${name}: ${await frame.locator('main').innerText()}`,{cause:error});}}
  const click=action=>frame.locator(`[data-action="${action}"]`).click();
- async function link(){await state('internet-ready');await click('connect');await state('qr-shown');await pair();await state('linked');}
- async function pair(wallet=peer){await page.evaluate(()=>window.copied='');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await wallet.pair(await page.evaluate(()=>window.copied));}
+ async function link(){await state('internet-ready');await click('connect');await qr();await pairAndLink();}
+ // The window, the relay and the phone take turns, and each turn takes as long as it takes. A step waits for the turn
+ // before it, so that a page wait measures the page alone. The end of the test ends these waits.
+ const happens=(emitter,name)=>{const event=once(emitter,name,{signal:t.signal});event.catch(()=>{});return event;};
+ // A new code is there once the window has offered its connection to the relay.
+ let offers=0;
+ async function qr(){while(!t.signal.aborted&&fixture.methods.filter(name=>name==='wc_proposeSession').length<=offers)await new Promise(next=>setTimeout(next,25));offers+=1;await state('qr-shown');}
+ async function pair(wallet=peer){
+  await page.evaluate(()=>window.copied='');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));
+  const proposal=happens(wallet.events,'proposal'),session=happens(wallet.events,'session');
+  await wallet.pair(await page.evaluate(()=>window.copied));await proposal;
+  if(wallet.trace.findLast(event=>event.kind==='proposal').decision==='approve')await session;
+ }
+ // The phone signs for its account, and Home takes the proof.
+ async function pairAndLink(){const answered=happens(peer.events,'response');await pair();await answered;await state('linked');}
  async function refresh(){await frame.evaluate(()=>window.dispatchEvent(new Event('focus')));}
  async function reopen(){await settle(frame);const loaded=page.waitForEvent('framenavigated',f=>f.parentFrame()===page.mainFrame()&&f.url().includes('/apps/wallet-walletconnect/'));await page.locator('#wallet').evaluate((node,src)=>node.src=src,nodeURL());frame=await loaded;await frame.locator('main[data-state]').waitFor();}
  function nodeURL(){return fixture.origin+'/apps/wallet-walletconnect/?home_origin='+encodeURIComponent(fixture.origin)+'#home_token=fixture-wallet';}
@@ -125,5 +139,5 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  async function reopenWallet(){const navigated=page.waitForEvent('framenavigated',f=>f.url().includes('/apps/wallet/'));await page.getByRole('button',{name:'Reload Wallet',exact:true}).click();await navigated;await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}
  if(sourceRef?.startsWith('0db7'))await page.evaluate(()=>{const button=document.createElement('button');button.textContent='Reload Wallet';button.style='position:absolute;top:0;right:0';button.onclick=()=>{const wallet=document.querySelector('#accounts');wallet.src=wallet.src;};document.body.append(button);});
  await state('internet-ready');
- return {fixture,peer,page,wallet,expectWalletAccounts,holdApi,waitWalletRead,releaseWalletRead,get frame(){return frame;},state,click,link,pair,refresh,reopen,reopenWallet,openFromWallet,capture,idle,settle:()=>settle(frame)};
+ return {fixture,peer,page,wallet,expectWalletAccounts,holdApi,waitWalletRead,releaseWalletRead,get frame(){return frame;},state,click,link,qr,pair,pairAndLink,refresh,reopen,reopenWallet,openFromWallet,capture,idle,settle:()=>settle(frame)};
 }

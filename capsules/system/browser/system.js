@@ -30,9 +30,12 @@ const communitySection = document.querySelector("#community-membership");
 const communityButton = document.querySelector("#community-toggle");
 let communityMembership = null;
 let communityBusy = false;
+// How often a choice of the person has begun or ended. An answer asked for before is out of date.
+let choices = 0;
 const communityPresenceRow = document.querySelector("#community-presence-row");
 const communityPresenceOptions = [...document.querySelectorAll("#community-presence [data-presence-mode]")];
 let communityPresenceBusy = false;
+let guestRegistrationBusy = false;
 const themeSegment = document.querySelector("#theme-segment");
 const accentPickerNode = document.querySelector("#accent-picker");
 const accentCustomPopover = document.querySelector("#accent-custom-popover");
@@ -183,17 +186,6 @@ const BACKGROUND_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const BACKGROUND_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const BACKGROUND_OVERLAY_OPACITY_DEFAULT = 0.55;
 const BACKGROUND_OVERLAY_OPACITY_MAX = 0.8;
-const CHAIN_NAMESPACE_LABELS = new Map([
-  ["bip122:000000000019d6689c085ae165831e93", "Bitcoin"],
-  ["eip155:1", "Ethereum"],
-  ["eip155:10", "Optimism"],
-  ["eip155:20", "Elastos Smart Chain"],
-  ["eip155:56", "BNB Chain"],
-  ["eip155:137", "Polygon"],
-  ["eip155:8453", "Base"],
-  ["eip155:42161", "Arbitrum"],
-  ["eip155:43114", "Avalanche"],
-]);
 const READABLE_CHAIN_KINDS = new Set([
   "evm_json_rpc",
   "mainchain_rest",
@@ -506,8 +498,12 @@ async function refreshSystemSummary() {
   if (systemSummaryInFlight) return systemSummaryInFlight;
   systemSummaryInFlight = (async () => {
     let systemSummary;
+    const before = choices;
     try {
       systemSummary = await fetchRuntimeUpdateJson({ headers: shellHeaders() });
+      if (before !== choices && systemSummary?.access) {
+        systemSummary.access.guest_registration_enabled = currentAccess.guest_registration_enabled;
+      }
     } catch (error) {
       if (runtimeUpdateActive && !homeEndsUpdate(error)) showCommunityUnavailable(error);
       throw error;
@@ -859,7 +855,8 @@ function configureGuestAccess() {
   if (!guestRegistrationInput) {
     return;
   }
-  guestRegistrationInput.disabled = !hasShellAccess();
+  // Nobody knows yet how it stands. Home's first answer opens it.
+  guestRegistrationInput.disabled = true;
   if (hasShellAccess()) {
     guestRegistrationInput.addEventListener("change", onGuestRegistrationChange);
   }
@@ -886,11 +883,14 @@ function renderCommunityMembership(membership) {
 
 async function refreshCommunityMembership() {
   if (communityBusy) return;
+  const before = choices;
   try {
-    renderCommunityMembership(await fetchRuntimeUpdateJson({ headers: shellHeaders() }, "/api/apps/system/community"));
+    const membership = await fetchRuntimeUpdateJson({ headers: shellHeaders() }, "/api/apps/system/community");
+    if (before !== choices) return;
+    renderCommunityMembership(membership);
     setHiddenFields("community-status", true);
   } catch (error) {
-    showCommunityUnavailable(error);
+    if (before === choices) showCommunityUnavailable(error);
   }
 }
 
@@ -907,6 +907,7 @@ function showCommunityUnavailable(error) {
 async function updateCommunityMembership() {
   if (communityBusy || !communityMembership?.configured || currentAccess.role !== "admin" || !hasShellAccess()) return;
   communityBusy = true;
+  choices += 1;
   renderCommunityMembership(communityMembership);
   setHiddenFields("community-status", true);
   try {
@@ -923,6 +924,7 @@ async function updateCommunityMembership() {
     setHiddenFields("community-status", false);
   } finally {
     communityBusy = false;
+    choices += 1;
     renderCommunityMembership(communityMembership);
   }
 }
@@ -932,6 +934,8 @@ async function onGuestRegistrationChange() {
     return;
   }
   clearGuestRegistrationStatus();
+  guestRegistrationBusy = true;
+  choices += 1;
   guestRegistrationInput.disabled = true;
   try {
     const intent = { enabled: guestRegistrationInput.checked };
@@ -946,9 +950,10 @@ async function onGuestRegistrationChange() {
     setAccessPolicy(access);
     showGuestRegistrationStatus(access.guest_registration_enabled ? "Guest creation on." : "Guest creation off.", "success");
   } catch (error) {
-    guestRegistrationInput.checked = currentAccess.guest_registration_enabled === true;
     showGuestRegistrationStatus(String(error.message || error), "error");
   } finally {
+    guestRegistrationBusy = false;
+    choices += 1;
     setGuestRegistrationControlState();
   }
 }
@@ -990,10 +995,14 @@ function renderCommunityPresence(presence) {
 async function refreshCommunityPresence() {
   if (communityPresenceBusy || communityPresenceOptions.length === 0) return;
   if (communityMembership?.configured === false) return;
+  const before = choices;
   try {
-    renderCommunityPresence(await fetchRuntimeUpdateJson({ headers: shellHeaders() }, "/api/apps/system/community/presence"));
+    const presence = await fetchRuntimeUpdateJson({ headers: shellHeaders() }, "/api/apps/system/community/presence");
+    if (before !== choices) return;
+    renderCommunityPresence(presence);
     setHiddenFields("community-presence-status", true);
   } catch (error) {
+    if (before !== choices) return;
     setCommunityPresenceOptions(null, true);
     if (communitySection) communitySection.hidden = false;
     if (communityPresenceRow) communityPresenceRow.hidden = false;
@@ -1006,6 +1015,7 @@ async function updateCommunityPresence(mode) {
   if (communityPresenceBusy || !hasShellAccess()) return;
   const previous = communityPresenceOptions.find((option) => option.getAttribute("aria-checked") === "true");
   communityPresenceBusy = true;
+  choices += 1;
   setCommunityPresenceOptions(mode, true);
   setHiddenFields("community-presence-status", true);
   try {
@@ -1018,9 +1028,11 @@ async function updateCommunityPresence(mode) {
       body: JSON.stringify(intent),
     }, "/api/apps/system/community/presence");
     communityPresenceBusy = false;
+    choices += 1;
     renderCommunityPresence(presence);
   } catch (error) {
     communityPresenceBusy = false;
+    choices += 1;
     setCommunityPresenceOptions(previous?.dataset.presenceMode ?? null, !hasShellAccess());
     setTextFields("community-presence-status", publicSystemError(error, "Community setting could not be changed."));
     setHiddenFields("community-presence-status", false);
@@ -3579,6 +3591,8 @@ async function onRecoveryDownload(options = {}) {
   }
   clearRecoveryPending();
   recoveryExportBusy = true;
+  // Its buttons do nothing until this is done, so the question about the file waits.
+  if (recoverySavingNode) recoverySavingNode.hidden = true;
   // The button says what the person agrees to when they press it. Home's own setup
   // starts a save too, and it always asks for the whole kit.
   const agreed = /^Save kit without (.+)$/.exec(recoveryDownloadButton.textContent);
@@ -3626,6 +3640,7 @@ async function onRecoveryDownload(options = {}) {
     return false;
   } finally {
     recoveryExportBusy = false;
+    if (recoverySavingNode) recoverySavingNode.hidden = !recoveryKitGiven;
     if (recoveryProfileName) recoveryProfileName.readOnly = false;
     setRecoveryButton(recoveryDownloadButton.textContent, recoveryProfileStatus === "unavailable");
   }
@@ -3633,7 +3648,7 @@ async function onRecoveryDownload(options = {}) {
 
 function askForRecoveryKitFile(kit) {
   recoveryKitGiven = kit;
-  if (recoverySavingNode) recoverySavingNode.hidden = !kit;
+  if (recoverySavingNode) recoverySavingNode.hidden = !kit || recoveryExportBusy;
   if (recoverySavingTextNode) {
     recoverySavingTextNode.textContent = kit
       ? `Your browser is saving ${kit.fileName}. Do you have the file? Until you say so, Home keeps asking for a kit.`
@@ -4481,21 +4496,6 @@ function networkLabel(network) {
   return symbol ? `${name} (${symbol})` : name;
 }
 
-function chainLabel(namespace) {
-  const value = readText(namespace);
-  if (CHAIN_NAMESPACE_LABELS.has(value)) {
-    return CHAIN_NAMESPACE_LABELS.get(value);
-  }
-  if (value.startsWith("eip155:")) {
-    const chainId = value.slice("eip155:".length);
-    return chainId ? `EVM ${chainId}` : "EVM";
-  }
-  if (value.startsWith("bip122:")) {
-    return "Bitcoin";
-  }
-  return value;
-}
-
 function chainIconLabel(network) {
   const id = readText(network.id).toLowerCase();
   const symbol = readText(network.native_symbol).toUpperCase();
@@ -4550,8 +4550,9 @@ function setGuestRegistrationControlState() {
     return;
   }
   const isAdmin = currentAccess.role === "admin";
-  guestRegistrationInput.checked = currentAccess.guest_registration_enabled === true;
-  guestRegistrationInput.disabled = !hasShellAccess() || !isAdmin;
+  // While Home works on the person's change, the switch stands as they left it.
+  if (!guestRegistrationBusy) guestRegistrationInput.checked = currentAccess.guest_registration_enabled === true;
+  guestRegistrationInput.disabled = guestRegistrationBusy || !hasShellAccess() || !isAdmin;
   setPasskeyButtonsDisabled(false);
 }
 

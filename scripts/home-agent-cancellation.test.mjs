@@ -200,6 +200,13 @@ test("explicit local model selection awaits Keep while restore and nonlocal choi
   live.selectLiveOffer("operator");
   reply.resolve(ack(calls.at(-1)));
   assert.equal(await stale, false, "a late Keep acknowledgement preserves newer restored selection");
+  live.selectLiveOffer("hosted"); reply = defer();
+  const staleFailure = live.selectLiveOfferForUse("local", cid);
+  assert.equal(live.selectedLiveOffer(), null, "nothing goes to the earlier model while Keep is pending");
+  live.selectLiveOffer("operator");
+  assert.equal(live.selectedLiveOffer().offerId, "operator");
+  reply.reject(new Error("private failure"));
+  assert.equal(await staleFailure, false, "a late failure says nothing about a newer choice");
   const count = calls.length;
   for (const id of ["hosted", "remote:grant:local", "operator"]) {
     assert.equal(await live.selectLiveOfferForUse(id), true);
@@ -244,6 +251,7 @@ test("explicit admitted model selection requires its catalog mapping after refre
   for (const previous of otherIds) {
     assert.equal(await live.selectLiveOfferForUse(previous), true);
     await assert.rejects(live.selectLiveOfferForUse(localId), /Select it again to retry/);
+    assert.equal(live.modelKeepWord(), live.KEEP_FAILED_STATUS);
     assert.equal(live.liveOfferChoice(), previous, "failed local selection preserves the previous choice");
     assert.equal(live.liveContentChoice(), null);
   }
@@ -258,6 +266,35 @@ test("explicit admitted model selection requires its catalog mapping after refre
   assert.equal(await live.selectLiveOfferForUse(localId), true);
   assert.deepEqual(calls.map(call => call.input), [{ cid, keep: true }]);
   assert.equal(live.liveContentChoice(), cid);
+});
+
+test("a model that Home could not look up is unknown, not gone", async t => {
+  t.after(() => live.selectLiveOffer(""));
+  const cid = `bafybei${"a".repeat(52)}`;
+  const localId = `model:${"b".repeat(64)}`;
+  const offer = id => ({ id, title: id, operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"] });
+  const verified = ready => ({ schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{
+    source: "signed-model-catalog", role: "content", installed: false, launchable: false, cid, title: "Local",
+    signature_state: "catalog-signature-verified", model_runtime: { admitted: true, dispatch_ready: ready, offer_id: ready ? localId : null } }] });
+  const none = { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [] };
+  live.selectLiveOffer(localId, cid);
+  for (const [name, offers, catalog, word] of [
+    ["known", [localId], verified(true), ""],
+    ["not joined yet, and nothing else to choose", [localId], verified(false), live.CHECKING_MODELS_STATUS],
+    ["not joined yet beside another", [localId, "hosted"], verified(false), ""],
+    ["the catalog cannot be read", [localId, "hosted"], null, live.MODELS_UNREAD_STATUS],
+    ["Home says so itself", [localId, "hosted"], { ...none, model_catalog_state: "unavailable" }, live.MODELS_UNREAD_STATUS],
+    ["no model at all", [], null, ""],
+    ["the list cannot be read", null, none, live.MODELS_UNREAD_STATUS],
+  ]) {
+    globalThis.fetch = async url => {
+      const answer = new URL(url).pathname === "/api/capsules/catalog" ? catalog : offers && { offers: offers.map(offer) };
+      return { ok: Boolean(answer), status: answer ? 200 : 503, json: async () => answer };
+    };
+    await live.probeLiveInference({ force: true });
+    assert.equal(live.modelUnknownWord(), word, name);
+    assert.equal(Boolean(live.selectedLiveOffer()), name === "known", name);
+  }
 });
 
 test("a ready local model is listed by its catalog title, never by its raw offer name", async t => {
@@ -366,6 +403,45 @@ test("an open Assistant follows download through activation before selecting the
   const failedReads = reads;
   t.mock.timers.tick(60000);
   assert.equal(reads, failedReads, "a settled activation failure stops polling");
+});
+
+test("Assistant says that it checks only as long as it looks again by itself", async t => {
+  t.after(() => { live.watchLiveModels(false); live.selectLiveOffer(""); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  live.selectLiveOffer("");
+  const cid = `bafybei${"a".repeat(52)}`;
+  const localId = `model:${"a".repeat(64)}`;
+  const offer = { id: localId, title: "raw", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"] };
+  // One of the two lists has the model and the other never gets it.
+  for (const [name, first, ready] of [["ready and not offered", [], true], ["offered and not ready", [offer], false]]) {
+    let offers = first, runtime = { admitted: true, dispatch_ready: ready, offer_id: ready ? localId : null }, reads = 0;
+    globalThis.fetch = async url => ({ ok: true, json: async () => {
+      if (new URL(url).pathname !== "/api/capsules/catalog") return { offers };
+      reads++;
+      return { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{
+        source: "signed-model-catalog", role: "content", installed: false, launchable: false, cid,
+        title: "Local", signature_state: "catalog-signature-verified", model_runtime: runtime }] };
+    } });
+    live.watchLiveModels(true);
+    await live.probeLiveInference({ force: true });
+    for (let more = true; more;) {
+      assert.equal(live.modelUnknownWord(), live.CHECKING_MODELS_STATUS, `${name}, look ${reads}`);
+      const before = reads;
+      t.mock.timers.tick(3000);
+      await live.probeLiveInference();
+      more = live.modelUnknownWord() === live.CHECKING_MODELS_STATUS;
+      assert.equal(reads, before + 1, `${name}: the word stands for a look that comes`);
+    }
+    const last = reads;
+    t.mock.timers.tick(60000);
+    assert.equal(reads, last, name);
+    assert.equal(live.modelUnknownWord(), live.MODEL_NOT_READY_STATUS, `${name}: both lists were read`);
+    offers = [offer];
+    runtime = { admitted: true, dispatch_ready: true, offer_id: localId };
+    await live.probeLiveInference({ force: true });
+    assert.equal(live.modelUnknownWord(), "", name);
+    assert.equal(live.selectedModelName(), "Local", name);
+  }
 });
 
 test("an in-flight offers refresh keeps the current offer selectable", async t => {
