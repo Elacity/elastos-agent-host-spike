@@ -271,6 +271,22 @@ jobs:
           path: ${{ runner.temp }}/browser-status-screenshots/
           if-no-files-found: ignore
 
+  # The branch protection requires a check named exactly test-behaviour, and the rows above
+  # report test-behaviour (1/2) and (2/2). always(): a skipped required check counts as passed.
+  test-behaviour-both:
+    name: test-behaviour
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: always()
+    needs: test-behaviour
+    steps:
+      - name: both rows of the behaviour suite passed
+        env:
+          RESULT: ${{ needs.test-behaviour.result }}
+        run: |
+          echo "test-behaviour rows: ${RESULT:-no result}"
+          [ "$RESULT" = success ]
+
   # Every tracked Cargo.lock against the current RustSec database. Reviewed
   # exceptions live only in elastos/.cargo/audit.toml, which cargo-audit
   # reads from its working directory. No cache: the binary is a checksummed
@@ -3778,7 +3794,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
+    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
     steps:
       - name: every job passed or was skipped by its own guard
         env:

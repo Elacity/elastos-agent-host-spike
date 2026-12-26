@@ -110,13 +110,16 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 # source-gate and its two parts that have a clock of their own.
 GATES = ("source-gate", "release-proofs", "production-callers")
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "test-behaviour-both", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
                   "cc2-macos-paths", "cc2-repro-macos",
                   "engine-box-static")
+# The check names that GitHub's branch protection requires (read there on 26 Dec 2026). A name that
+# no job reports never arrives, and GitHub then refuses the merge queue without a red check.
+PROTECTED_CHECKS = ("lint", "required", "test-behaviour")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -353,6 +356,21 @@ def job_runs(job, context, workflow_jobs=JOBS):
 def matrix_rows(block):
     rows = re.match(r"(?:          .*\n)+", block.split("        include:\n", 1)[1])[0]
     return [dict(re.findall(r"(\w+): (\S+)", row)) for row in re.split(r"(?m)^          - ", rows)[1:]]
+
+
+def check_names(workflow_jobs):
+    """The check names the jobs report. A matrix name is expanded over the lists it names; one that
+    cannot be expanded keeps its ${{ }} and so equals no required name."""
+    names = []
+    for block in workflow_jobs.values():
+        expanded = [re.search(r"(?m)^    name: (.+)$", block)[1]]
+        for key in dict.fromkeys(re.findall(r"\$\{\{ matrix\.(\w+) \}\}", expanded[0])):
+            values = re.search(rf"(?m)^        {key}: \[([^\]\n]+)\]$", block)
+            if values:
+                expanded = [name.replace("${{ matrix.%s }}" % key, value.strip(" \"'"))
+                            for name in expanded for value in values[1].split(",")]
+        names += expanded
+    return names
 
 
 def custody_should_run(source, context, paths):
@@ -2267,7 +2285,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("\n  schedule:\n", triggers)
         context = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
         for job in JOBS:
-            if job in ("cancel-on-failure", "fork-gate", "required"):
+            if job in ("cancel-on-failure", "fork-gate", "required", "test-behaviour-both"):
                 continue
             guard = re.search(r"(?m)^    if: (.*)$", JOBS[job])
             if job == "release-upstream-assets":
@@ -3862,6 +3880,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-elastos-agents": ("test-elastos-agents", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour (${{ matrix.part }})", "ubuntu-24.04"),
+            "test-behaviour-both": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "page-layouts": ("page-layouts (${{ matrix.part }})", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -3942,7 +3961,7 @@ class ReleasePolicyTests(unittest.TestCase):
         # The other long jobs wait for fork-gate, which holds them only on a fork pull request.
         expected = {
             "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
-            "test-behaviour": "fork-gate",
+            "test-behaviour": "fork-gate", "test-behaviour-both": "test-behaviour",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate", "page-layouts": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
@@ -3957,7 +3976,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
-            "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+            "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
@@ -4323,6 +4342,43 @@ class ReleasePolicyTests(unittest.TestCase):
         # Every other release job waits for admit, so none of them starts without the check.
         for job in set(release_jobs) - {"admit"}:
             self.assertIn("admit", re.findall(r"[\w-]+", field(release_jobs[job], "needs")), job)
+
+    def test_every_check_the_branch_protection_requires_is_given_by_one_job(self):
+        def not_given_once(source):
+            names = check_names(jobs(source))
+            return [name for name in PROTECTED_CHECKS if names.count(name) != 1]
+
+        self.assertEqual(not_given_once(SOURCE), [])
+        # The matrix names are expanded: its rows are there, and none of them is the required name.
+        self.assertEqual([name for name in check_names(JOBS) if name.startswith("test-behaviour")],
+                         ["test-behaviour (1/2)", "test-behaviour (2/2)", "test-behaviour"])
+        for name in PROTECTED_CHECKS:
+            line = f"\n    name: {name}\n"
+            self.assertEqual(not_given_once(SOURCE.replace(line, f"\n    name: {name} (${{{{ matrix.part }}}})\n")), [name])
+        # A check must come in both runs that the protection looks at: no filter on the triggers,
+        # and no guard of its job that is false there.
+        triggers = SOURCE.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        for event in ("pull_request", "merge_group"):
+            self.assertIn(f"\n  {event}:\n", triggers)
+        self.assertNotRegex(triggers, r"(?m)^    paths(?:-ignore)?:")
+        for block in JOBS.values():
+            if field(block, "name") in PROTECTED_CHECKS:
+                self.assertIn(re.findall(r"(?m)^    if: (.+)$", block), ([], ["always()"]), field(block, "name"))
+
+    def test_the_behaviour_check_is_green_only_when_both_rows_passed(self):
+        job = JOBS["test-behaviour-both"]
+        self.assertEqual(re.findall(r"(?m)^    if: (.+)$", job), ["always()"])
+        self.assertEqual(field(job, "timeout-minutes"), "5")
+        self.assertNotIn("continue-on-error:", job)
+        self.assertNotIn("continue-on-error:", JOBS["test-behaviour"])
+        step, = steps("test-behaviour-both")
+        self.assertNotRegex(step, r"(?m)^        if:")
+        self.assertEqual(field(step, "RESULT"), "${{ needs.test-behaviour.result }}")
+        script = textwrap.dedent(re.match(r"(?: {10}[^\n]*\n)+", step.split("        run: |\n", 1)[1])[0])
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, timeout=30,
+                                 env={**os.environ, "RESULT": result})
+            self.assertEqual(run.returncode == 0, result == "success", result)
 
     def test_every_job_is_in_required(self):
         # A job added to ci.yml must join required's needs; only the run controller stays out.
