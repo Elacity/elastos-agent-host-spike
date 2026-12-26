@@ -12355,7 +12355,7 @@ fn linux_seccomp_launch_refuses_each_failed_install() {
     let fixture = tempfile::tempdir().expect("temporary launch fixture");
     let fixture = resolved(fixture.path());
     let program = fixture.join("requested-program");
-    fs::copy(Path::new(PROVIDER_BINARY), &program).expect("the fixture copy must be writable");
+    copy_program(Path::new(PROVIDER_BINARY), &program);
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -12457,7 +12457,7 @@ fn linux_seccomp_launcher_runs_the_requested_program() {
         let fixture = resolved(fixture.path());
         let original = resolved(Path::new(PROVIDER_BINARY));
         let requested = fixture.join("requested-program");
-        fs::copy(&original, &requested).expect("the fixture copy must be writable");
+        copy_program(&original, &requested);
         assert_eq!(
             fs::read(&requested).expect("the copy must be readable"),
             fs::read(&original).expect("the provider binary must be readable"),
@@ -12474,6 +12474,18 @@ fn linux_seccomp_launcher_runs_the_requested_program() {
             "the launcher must run the program it is given and no other"
         );
     }
+}
+
+/// Copies a program that is to be started, in a child. A file that this process
+/// holds open for writing is also open in every program another test starts at
+/// that moment, and until that program runs its own code Linux refuses to start
+/// the copy (Text file busy).
+fn copy_program(from: &Path, to: &Path) {
+    let status = Command::new("/bin/cp")
+        .args([from, to])
+        .status()
+        .expect("cp must start");
+    assert!(status.success(), "the fixture copy must be writable");
 }
 
 /// The pids whose own `/proc/<pid>/exe` names `program`. It reads `/proc` and

@@ -343,26 +343,34 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         );
         let notice = revocations.get(&(app.publisher_did.clone(), app.active_cid.clone()));
         let revoked = notice.is_some();
+        let update_withdrawn = app.update_withdrawn(&revocations);
         let trusted = accepted(&app.publisher_did);
         row.launchable = !revoked && trusted;
         if let Some((withdrawal, _)) = notice {
             row.description = format!("Revoked by publisher: {}", withdrawal.reason);
         } else if !trusted {
             row.description =
-                "You no longer approve this app's publisher. Approve the publisher again to open it."
+                "You no longer approve this app's publisher. To open it, approve the publisher again on this app's page in Marketplace."
                     .into();
         } else {
             row.launch_target = Some(app.app_name);
             row.route = Some(String::new());
             if let Some(update) = &app.pending_update {
-                row.description = format!(
-                    "Review the permissions for version {} in Inbox.",
-                    update.version
-                );
+                row.description = if update_withdrawn {
+                    format!(
+                        "The publisher withdrew version {}. You keep {}.",
+                        update.version, app.active_version
+                    )
+                } else {
+                    format!(
+                        "Review the permissions for version {} in Inbox.",
+                        update.version
+                    )
+                };
             }
         }
         row.revoked = Some(revoked);
-        row.update_pending = Some(app.pending_update.is_some());
+        row.update_pending = Some(app.pending_update.is_some() && !update_withdrawn);
         row.install_number = Some(app.install_number);
         row.active_cid = Some(app.active_cid.clone());
         row.cid = Some(app.active_cid);
@@ -469,6 +477,7 @@ fn catalog_capsule_summary(
         model_content: manifest.model_content,
         model_runtime: None,
         model_memory_fit: None,
+        model_start_blocked_by: None,
         publisher_did: None,
         content_size_bytes: None,
         active_cid: None,
@@ -1194,6 +1203,9 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) model_memory_fit:
         Option<elastos_common::host_memory::ModelMemoryFit>,
+    /// What on this computer keeps a downloaded model from starting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api::gateway) model_start_blocked_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) publisher_did: Option<String>,
     /// The short form of the key that signed an app from another publisher.

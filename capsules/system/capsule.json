@@ -75,7 +75,7 @@
         },
         {
           "id": "content.retention",
-          "description": "Keep or release a model on this device",
+          "description": "Keep or release a model on this Home",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
@@ -84,7 +84,7 @@
         },
         {
           "id": "content.reclaim",
-          "description": "Remove a model from this device",
+          "description": "Remove a model from this Home",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",

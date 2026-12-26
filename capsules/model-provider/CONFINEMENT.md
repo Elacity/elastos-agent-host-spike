@@ -564,7 +564,7 @@ The model's Linux half is the model caller of the shared seccomp journey in
 `linux_model_journey_runs_under_the_seccomp_allow_list` drives all nine model
 operations under the model allow list: `init` and `status` first, then
 `offers_list`, `runs_create`, `runs_get`, `runs_events`, `runs_cancel`, one
-unsupported operation and `shutdown` last. Like the current Linux launcher,
+unsupported operation and `shutdown` last. Unlike Runtime,
 this test omits `runtime_hosted_socket` from init. The provider refuses
 hosted dispatch before it opens a socket, so
 `runs_create` stores a run that answers `terminal.error` `context_rejected`

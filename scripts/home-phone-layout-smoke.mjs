@@ -526,7 +526,7 @@ async function handleApi(req, res, url) {
     return true;
   }
   if (url.pathname === "/api/auth/sessions/refresh" && req.method === "POST") {
-    json(res, 200, { home_token: homeAuthorityToken });
+    json(res, 200, { ...homeSummary().authority, home_token: homeAuthorityToken });
     return true;
   }
   if (url.pathname === "/api/apps/home/summary" && req.method === "GET") {
@@ -637,6 +637,11 @@ async function handleApi(req, res, url) {
       objects: uri === LIBRARY_FIXTURE_ROOTS[0].uri ? [PHONE_DOCUMENT, PHONE_ARCHIVE] : [],
       object: root ? { ...root, kind: "directory" } : null,
     } });
+    return true;
+  }
+  if (fixture.documents && url.pathname === "/api/provider/documents/summary" && req.method === "POST") {
+    await readBody(req);
+    json(res, 200, { status: "ok", data: { documents: [], files: [] } });
     return true;
   }
   // Stand-in for the Runtime link check (gateway_home_external_link.rs): the
@@ -874,8 +879,8 @@ const LONG_PRESS_HOLD_MS = 700;
 // pointerdown on the first visible match, then (on release) the pointerup and
 // the click a release produces. A touch pointer is captured by the pressed
 // tile, so the release goes to that tile, or to the element under the finger
-// when a redraw removed it. Records when the pressed tile left the page.
-// Returns the app the icon opens.
+// when a redraw removed it. Records when the pressed tile left the page and
+// when Home's next summary arrived. Returns the app the icon opens.
 async function pressApp(frame, selector) {
   return frame.evaluate((selector) => {
     const tile = Array.from(document.querySelectorAll(selector)).find((node) => {
@@ -902,9 +907,16 @@ async function pressApp(frame, selector) {
       }
     });
     removal.observe(document.body, { childList: true, subtree: true });
+    window.__smokePressedTile = tile;
+    window.__smokeSummaryAfterMs = null;
+    const arrival = ({ data }) => {
+      if (data?.type === "home:shell-summary") window.__smokeSummaryAfterMs ??= Math.round(performance.now() - pressedAt);
+    };
+    window.addEventListener("message", arrival);
     tile.dispatchEvent(new PointerEvent("pointerdown", init));
     window.__smokeReleaseLongPress = () => {
       removal.disconnect();
+      window.removeEventListener("message", arrival);
       const releasedOn = tile.isConnected ? tile : document.elementFromPoint(init.clientX, init.clientY);
       releasedOn?.dispatchEvent(new PointerEvent("pointerup", init));
       releasedOn?.dispatchEvent(new MouseEvent("click", init));
@@ -1013,6 +1025,9 @@ async function measureCapsuleFrame(page, target) {
 
 // The Dock tile, else the phone Home grid icon, else the launcher card.
 async function openWindow(frame, target) {
+  // On a tablet the held press on the first Dock app has opened that app
+  // already, and a press on its icon would put the window away.
+  if (await frame.locator(`.window[data-target="${target}"]:visible`).count()) return;
   const dockButton = frame.locator(`.taskbar-item[data-target="${target}"]:visible`);
   const homeButton = frame.locator(`.phone-home-app[data-target="${target}"]:visible`);
   if (await dockButton.count()) {
@@ -1198,19 +1213,17 @@ async function probePromptTouchClose(frame, target = "library") {
   return { target, guardLeftMs, closed };
 }
 
-// Welcome to Home with every step shown: on a short screen the card scrolls
+// The first question with every wish shown: on a short screen the card scrolls
 // within the viewport (the page does not), so its last action stays reachable.
 async function probeWelcomeReach(frame) {
   await frame.evaluate(() => {
     const sheet = document.querySelector("#setup-sheet");
-    window.__welcomeBefore = { sheet: sheet.hidden, yielded: sheet.classList.contains("is-yielded"),
-      goals: [...sheet.querySelectorAll("[data-setup-goal]")].map((step) => step.hidden) };
-    sheet.classList.remove("is-yielded");
-    for (const step of sheet.querySelectorAll("[data-setup-goal]")) step.hidden = false;
-    sheet.hidden = false;
+    window.__welcomeBefore = { sheet: sheet.hidden, wishes: [...sheet.querySelectorAll("[data-setup-wish]")].map((wish) => wish.hidden) };
+    for (const wish of sheet.querySelectorAll("[data-setup-wish]")) wish.hidden = false;
+    sheet.hidden = sheet.inert = false;
   });
   await sleep(SHEET_SETTLE_MS);
-  const last = frame.locator("#setup-sheet .setup-sheet-goal:last-child button");
+  const last = frame.locator("#setup-sheet .setup-sheet-card > button").last();
   const state = await last.evaluate((button) => {
     const card = button.closest(".setup-sheet-card");
     button.scrollIntoView({ block: "nearest" });
@@ -1235,9 +1248,8 @@ async function probeWelcomeReach(frame) {
     const sheet = document.querySelector("#setup-sheet");
     const before = window.__welcomeBefore;
     sheet.querySelector(".setup-sheet-card").scrollTop = 0;
-    sheet.hidden = before.sheet;
-    sheet.classList.toggle("is-yielded", before.yielded);
-    sheet.querySelectorAll("[data-setup-goal]").forEach((step, index) => { step.hidden = before.goals[index]; });
+    sheet.hidden = sheet.inert = before.sheet;
+    sheet.querySelectorAll("[data-setup-wish]").forEach((wish, index) => { wish.hidden = before.wishes[index]; });
   });
   return { ...state, clickable };
 }
@@ -1247,8 +1259,8 @@ function welcomeReachFailures(run) {
   if (!probe) {
     return [];
   }
-  const ok = probe.label === "Open Updates" && probe.cardInView && probe.buttonInView && probe.hit && probe.clickable;
-  return ok ? [] : [`${run.engine}/${run.profile}/welcome-reach: the welcome card must fit the screen and its last action (Open Updates) must be reachable and clickable. Got ${JSON.stringify(probe)}`];
+  const ok = probe.label === "Just look around" && probe.cardInView && probe.buttonInView && probe.hit && probe.clickable;
+  return ok ? [] : [`${run.engine}/${run.profile}/welcome-reach: the welcome card must fit the screen and its last action (Just look around) must be reachable and clickable. Got ${JSON.stringify(probe)}`];
 }
 
 function promptCloseFailures(run) {
@@ -2212,6 +2224,59 @@ function resetOwnerReportFailures(label, probe) {
   return failures;
 }
 
+// Another window size is not an answer: the first question waits, with the
+// keyboard where it was, until the person answers. Only then does Home keep it.
+async function probeQuestionAcrossStages(browser, origin) {
+  const context = await browser.newContext({ viewport: STAGE_RESET_DESKTOP, reducedMotion: "reduce" });
+  const answers = [];
+  context.on("request", (request) => {
+    if (new URL(request.url()).pathname !== "/api/apps/home/state" || request.method() !== "POST") return;
+    const due = request.postDataJSON()?.layout?.firstWishDue;
+    if (due !== undefined) answers.push(due);
+  });
+  try {
+    const { page, frame } = await bootHome(context, origin, { answer: false });
+    const look = async () => ({
+      ...await frame.evaluate(() => ({
+        open: !document.querySelector("#setup-sheet").hidden,
+        keyboard: document.activeElement?.dataset.setupWish || document.activeElement?.tagName || null,
+      })),
+      answered: answers.includes(false),
+    });
+    await frame.locator('#setup-sheet [data-setup-wish="library"]').focus();
+    const steps = [await look()];
+    const resets = [];
+    for (const [size, factor] of [[STAGE_RESET_PHONE, "phone"], [STAGE_RESET_DESKTOP, "desktop"], [STAGE_RESET_PHONE, "phone"]]) {
+      resets.push(await resizeAcrossBoundary(page, frame, size, factor));
+      steps.push(await look());
+    }
+    if (!steps.at(-1).open) {
+      return { steps, resets, after: null };
+    }
+    await frame.locator("#setup-sheet-close").click();
+    await frame.locator("#setup-sheet").waitFor({ state: "hidden" });
+    await waitFor(() => answers.includes(false), BOOT_TIMEOUT_MS, "Home keeping the answer to the first question");
+    resets.push(await resizeAcrossBoundary(page, frame, STAGE_RESET_DESKTOP, "desktop"));
+    return { steps, resets, after: await look() };
+  } finally {
+    await context.close();
+  }
+}
+
+function questionAcrossStagesFailures(label, { steps, resets, after }) {
+  const failures = [];
+  if (resets.some((reset) => reset.runs !== 1)) {
+    failures.push(`${label}: each resize across the phone boundary must run one stage reset. Got ${JSON.stringify(resets)}`);
+  }
+  if (steps.some((step) => !step.open || step.keyboard !== "library" || step.answered)) {
+    failures.push(`${label}: the first question must stay open and unanswered, with the keyboard where it was. Got ${JSON.stringify(steps)}`);
+  }
+  if (after && (after.open || !after.answered)) {
+    failures.push(`${label}: an answered question must not come back. Got ${JSON.stringify(after)}`);
+  }
+  return failures;
+}
+
 // A fine-pointer desktop window that a person narrows to a phone and widens
 // again: its own context, so no profile's stage is disturbed.
 async function runStageReset(browser, engineId, origin) {
@@ -2228,7 +2293,8 @@ async function runStageReset(browser, engineId, origin) {
     const fullscreenToPhone = await probeFullscreenToPhone(page, frame);
     const libraryAcrossStages = await probeLibraryAcrossStages(page, frame);
     const ownerReports = await probeResetOwnerReports(page, frame);
-    return { engine: engineId, bootFactor, fullscreenToPhone, libraryAcrossStages, ownerReports };
+    const question = await probeQuestionAcrossStages(browser, origin);
+    return { engine: engineId, bootFactor, fullscreenToPhone, libraryAcrossStages, ownerReports, question };
   } finally {
     await context.close();
   }
@@ -2265,6 +2331,7 @@ function stageResetFailures(run) {
   }
 
   failures.push(...resetOwnerReportFailures(`${label}/owner-reports`, run.ownerReports));
+  failures.push(...questionAcrossStagesFailures(`${label}/first-question`, run.question));
 
   const library = run.libraryAcrossStages;
   if (!library) {
@@ -2349,7 +2416,7 @@ async function screenshot(page, dir, name) {
   await page.screenshot({ path, fullPage: false });
 }
 
-async function bootHome(context, origin) {
+async function bootHome(context, origin, { answer = true } = {}) {
   const bootConsoleErrors = [];
   if (process.env.HOME_PHONE_FRAME_TRACE) {
     await context.addInitScript(() => {
@@ -2431,6 +2498,15 @@ async function bootHome(context, origin) {
   if (process.env.HOME_PHONE_FRAME_TRACE) {
     console.log("FRAME_TRACE writes", JSON.stringify(await page.evaluate(() => window.__phoneFrameWrites)));
   }
+  // The first desktop asks what the person would like to do first. The probes
+  // are about the desktop behind it, so somebody looks around here. The
+  // question comes with the summary, which can be later than the Dock.
+  const question = frame.locator("#setup-sheet");
+  await question.waitFor({ state: "visible", timeout: BOOT_TIMEOUT_MS });
+  if (answer) {
+    await question.locator("#setup-sheet-close").click();
+    await question.waitFor({ state: "hidden" });
+  }
   await sleep(SHEET_SETTLE_MS);
   return { page, frame };
 }
@@ -2499,6 +2575,20 @@ async function recordPointerEvents(frame) {
         window.phoneSmokePointerEvents.splice(0, window.phoneSmokePointerEvents.length - 8);
       }, true);
     }
+  });
+}
+
+// System's choices stand on pages this layout run does not open. One more of
+// the same kind, put on the open page, takes the height that all of them have.
+function systemSelectHeight(page) {
+  const system = page.frames().find((candidate) => candidate.url().includes("/apps/system/"));
+  return system.evaluate(() => {
+    const select = document.querySelector("select.pc2-input").cloneNode(true);
+    select.hidden = false;
+    document.querySelector(".settings-content").append(select);
+    const { height } = select.getBoundingClientRect();
+    select.remove();
+    return height;
   });
 }
 
@@ -2595,6 +2685,9 @@ async function runProfile(browser, engineId, profile, origin) {
       const shell = await measure(frame, "window");
       shell.target = target;
       Object.assign(shell, await measureCapsuleFrame(page, target));
+      if (target === "system") {
+        shell.selectHeight = await systemSelectHeight(page);
+      }
       surfaces.push(shell);
       await screenshot(page, dir, `window-${target}`);
       if (target === "browser") {
@@ -2876,9 +2969,9 @@ function phoneSpotlightFailures(run) {
 const LINK_DOT_MIN_GAP_PX = 8;
 
 async function probeHomeLink(page, frame, dir) {
-  const post = (reachable) => page.evaluate((message) => {
+  const post = (reachable, stopped) => page.evaluate((message) => {
     document.getElementById("active-shell-frame").contentWindow.postMessage(message, "*");
-  }, { type: "home:link-status", reachable });
+  }, { type: "home:link-status", reachable, stopped });
   const read = () => frame.evaluate(() => {
     const banner = document.querySelector(".notification-center-link");
     const dot = document.querySelector(".toolbar-link-status-dot").getBoundingClientRect();
@@ -2886,6 +2979,7 @@ async function probeHomeLink(page, frame, dir) {
       link: document.body.dataset.homeLink || "",
       bar: document.querySelector("#toolbar-link-status-text")?.textContent || "",
       banner: banner ? getComputedStyle(banner).display : "missing",
+      barWidth: Math.round(document.querySelector("#toolbar-link-status-text").getBoundingClientRect().width),
       dotGap: Math.round(dot.left - document.querySelector("#toolbar-home").getBoundingClientRect().right),
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
@@ -2899,16 +2993,19 @@ async function probeHomeLink(page, frame, dir) {
   await sleep(KEYBOARD_SETTLE_MS);
   const down = await read();
   await screenshot(page, dir, "notifications-reconnecting");
+  await post(false, true);
+  await frame.waitForFunction(() => document.body?.dataset.homeLink === "stopped");
+  const stopped = await read();
   await post(true);
   await sleep(KEYBOARD_SETTLE_MS);
-  return { spoofed, down, up: await read() };
+  return { spoofed, down, stopped, up: await read() };
 }
 
 function phoneLinkFailures(run) {
   if (!run.link) {
     return [];
   }
-  const { spoofed, down, up } = run.link;
+  const { spoofed, down, stopped, up } = run.link;
   const label = `${run.engine}/${run.profile}/link`;
   const failures = [];
   if (spoofed.link !== "" || spoofed.bar !== "") {
@@ -2919,6 +3016,10 @@ function phoneLinkFailures(run) {
   }
   if (down.dotGap < LINK_DOT_MIN_GAP_PX) {
     failures.push(`${label}: the bar's Reconnecting dot must stand clear of the brand. Got ${JSON.stringify(down)}`);
+  }
+  // The phone bar hides its words. How to start Home must still be readable.
+  if (stopped.link !== "stopped" || !stopped.bar.endsWith("elastos home --browser") || stopped.barWidth < 200 || stopped.overflow) {
+    failures.push(`${label}: a Home that stays silent must show in full how to start it. Got ${JSON.stringify(stopped)}`);
   }
   if (up.link !== "" || up.bar !== "" || up.banner !== "none") {
     failures.push(`${label}: a reachable message must clear the bar and the explanation. Got ${JSON.stringify(up)}`);
@@ -2967,11 +3068,15 @@ function phoneHomeFailures(run) {
   const home = run.home;
   const label = `${run.engine}/${run.profile}/home`;
   const failures = [];
-  const expected = FIRST_PARTY_APPS.map(([target]) => target);
+  // Documents opens a file and has no icon to start it from.
+  const expected = FIRST_PARTY_APPS.map(([target]) => target).filter((target) => target !== "documents");
   const inDock = [...home.dockApps, ...(home.assistantTile ? ["assistant"] : [])];
   const placed = [...home.gridApps, ...inDock];
   if (!home.gridShown || expected.some((target) => !placed.includes(target))) {
     failures.push(`${label}: every app must be on the Home grid or in the Dock. Got ${JSON.stringify(home)}`);
+  }
+  if (placed.includes("documents")) {
+    failures.push(`${label}: Documents opens a file and must have no icon of its own. Got ${JSON.stringify(home)}`);
   }
   if (home.gridApps.some((target) => inDock.includes(target))) {
     failures.push(`${label}: an app in the Dock must not also be on the Home grid. Got ${JSON.stringify(home)}`);
@@ -3268,9 +3373,9 @@ function phoneTouchMenuFailures(run) {
 
 // Closed event stream on a portrait phone: the host keeps reconnecting and
 // refreshing its summary, and each refresh rebuilds the Dock. A finger holds a
-// Dock tile while the next refresh lands; the redraw must come before the
-// long-press fires, and the release must open that app's menu and launch
-// nothing.
+// Dock tile while the next refresh lands, before the long-press fires. The tile
+// must stay under the finger, the release must open that app's menu and launch
+// nothing, and only then does the Dock show what the refresh brought.
 const CLOSED_STREAM_REFRESH_TIMEOUT_MS = 10_000;
 const CLOSED_STREAM_PROFILE = PROFILES.find((profile) => profile.id === "phone-portrait");
 
@@ -3297,8 +3402,11 @@ async function runClosedStream(browser, engineId, origin) {
     const startedAt = Date.now();
     const target = await pressApp(frame, ".taskbar-item[data-target]");
     releaseHeldSummaries();
+    fixture.holdSummaries = true; // a later refresh is not what draws the Dock below
     await sleep(Math.max(0, LONG_PRESS_HOLD_MS - (Date.now() - startedAt)));
-    const tileRemovedAfterMs = await frame.evaluate(() => window.__smokeTileRemovedAfterMs);
+    const { summaryAfterMs, tileRemovedAfterMs } = await frame.evaluate(() => ({
+      summaryAfterMs: window.__smokeSummaryAfterMs, tileRemovedAfterMs: window.__smokeTileRemovedAfterMs,
+    }));
     await frame.evaluate(() => window.__smokeReleaseLongPress());
     await sleep(SURFACE_SETTLE_MS);
     const menu = await frame.evaluate(() => {
@@ -3310,11 +3418,12 @@ async function runClosedStream(browser, engineId, origin) {
         items: Array.from(node.querySelectorAll(".context-menu-item")).map((row) => row.textContent),
       };
     });
+    const redrawnAfterRelease = await frame.evaluate(() => !window.__smokePressedTile.isConnected);
     const expectedTitle = FIRST_PARTY_APPS.find(([id]) => id === target)?.[1] || "";
     await screenshot(page, dir, "closed-stream-dock-hold");
     const windowsAfter = await frame.locator(".window").count();
     await pressEscape(frame);
-    return { engine: engineId, target, expectedTitle, tileRemovedAfterMs, menu, windowsBefore, windowsAfter };
+    return { engine: engineId, target, expectedTitle, summaryAfterMs, tileRemovedAfterMs, redrawnAfterRelease, menu, windowsBefore, windowsAfter };
   } finally {
     fixture.closeEventStream = false;
     releaseHeldSummaries();
@@ -3324,15 +3433,21 @@ async function runClosedStream(browser, engineId, origin) {
 
 function closedStreamFailures(run) {
   const label = `${run.engine}/phone-portrait/closed-stream`;
-  if (run.tileRemovedAfterMs === null || run.tileRemovedAfterMs >= LONG_PRESS_MS) {
-    return [`${label}: the reconnect's summary refresh must redraw the Dock under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
+  if (run.summaryAfterMs === null || run.summaryAfterMs >= LONG_PRESS_MS) {
+    return [`${label}: the reconnect's summary refresh must reach Home under the held tile before the long-press fires (${LONG_PRESS_MS} ms). Got ${JSON.stringify(run)}`];
   }
   const failures = [];
+  if (run.tileRemovedAfterMs !== null) {
+    failures.push(`${label}: the held tile must stay under the finger while a refresh lands. Got ${JSON.stringify(run)}`);
+  }
+  if (!run.redrawnAfterRelease) {
+    failures.push(`${label}: the Dock must show what the refresh brought once the finger is up. Got ${JSON.stringify(run)}`);
+  }
   if (!run.menu.open || !run.menu.sheet || run.menu.title !== run.expectedTitle) {
-    failures.push(`${label}: a long-press held through a Dock redraw must open the held app's menu. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: a long-press held through a refresh must open the held app's menu. Got ${JSON.stringify(run)}`);
   }
   if (run.windowsAfter !== run.windowsBefore) {
-    failures.push(`${label}: the release after a long-press held through a Dock redraw must not launch the app. Got ${JSON.stringify(run)}`);
+    failures.push(`${label}: the release after a long-press held through a refresh must not launch the app. Got ${JSON.stringify(run)}`);
   }
   return failures;
 }
@@ -3490,10 +3605,7 @@ async function probePhoneBack(frame) {
   // The welcome sheet in front of the room: Back takes the sheet first.
   await frame.evaluate(() => {
     const welcome = document.querySelector("#setup-sheet");
-    if (welcome) {
-      welcome.classList.remove("is-yielded");
-      welcome.hidden = false;
-    }
+    if (welcome) welcome.hidden = false;
   });
   await sleep(SHEET_SETTLE_MS);
   const welcomeBefore = await read();
@@ -3558,10 +3670,10 @@ async function probePhoneBack(frame) {
     layers.push({ id, selector, present: true, opener: true, before, after: { ...after, windows: settled.windows } });
   }
 
-  // Two layers at once: the yielded welcome card under Mission Control. Back
-  // closes Mission Control, the one on top, and leaves the card alone.
+  // Two layers at once: the first question under Mission Control. Back closes
+  // Mission Control, the one on top, and leaves the question alone.
   await openTarget(frame, "library");
-  await setWelcome(frame, { open: true, yielded: true });
+  await setWelcome(frame, { open: true });
   await callShellModule(frame, "shell-expose.js", "openExpose");
   await sleep(SHEET_SETTLE_MS);
   const overviewBefore = { overview: await readLayer(frame, "mission-control"), welcome: await readLayer(frame, "setup-sheet") };
@@ -3670,15 +3782,14 @@ async function waitLayerClosed(frame, id) {
 }
 const LAYER_CLOSE_WAIT_MS = 2500;
 
-function setWelcome(frame, { open, yielded = false }) {
-  return frame.evaluate(({ open, yielded }) => {
+function setWelcome(frame, { open }) {
+  return frame.evaluate((open) => {
     const sheet = document.querySelector("#setup-sheet");
     if (!sheet) {
       return;
     }
-    sheet.classList.toggle("is-yielded", Boolean(open && yielded));
     sheet.hidden = !open;
-  }, { open, yielded });
+  }, open);
 }
 
 async function callShellModule(frame, file, call) {
@@ -3700,6 +3811,24 @@ const LAYER_OPENERS = Object.freeze({
   "setup-sheet": { open: (frame) => setWelcome(frame, { open: true }) },
   spotlight: { open: (frame) => callShellModule(frame, "shell-spotlight.js", "showSpotlight") },
   shortcuts: { open: (frame) => callShellModule(frame, "shell-keyboard.js", "toggleShortcutsOverlay") },
+  // Both need a keyboard; a phone with one attached must still get Back right.
+  "quick-look": {
+    open: (frame) => frame.evaluate(async () => {
+      const core = await import(new URL("./shell-core.js?v=home-20261101d", location.href).href);
+      const peek = await import(new URL("./shell-quicklook.js?v=home-20261101d", location.href).href);
+      core.shellState.selectedDesktopTargetId = "system";
+      peek.showQuickLook();
+      core.shellState.selectedDesktopTargetId = null;
+    }),
+  },
+  "window-switcher": {
+    open: async (frame) => {
+      await openTarget(frame, "system");
+      await frame.evaluate(() => document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", altKey: true, bubbles: true, cancelable: true })));
+    },
+    cleanup: (frame) => closeWindow(frame, "system"),
+  },
   about: { open: (frame) => frame.evaluate(() => document.querySelector("#identity-menu-about")?.click()) },
   "identity-menu": { open: (frame) => frame.evaluate(() => document.querySelector("#toolbar-home")?.click()) },
   "mission-control": { creates: true, open: (frame) => callShellModule(frame, "shell-expose.js", "openExpose") },
@@ -3922,8 +4051,8 @@ async function probePhoneDock(frame, page, dir) {
 
 // Idle pill height on phone: --taskbar-h. The hidden launcher and Assistant
 // face stay in flow (display: flex, collapsed) so any column gap on
-// .taskbar-inner shows up as dead space above the icons.
-const DOCK_IDLE_HEIGHT_PX = 72;
+// .taskbar-inner shows up as dead space above the icons and their names.
+const DOCK_IDLE_HEIGHT_PX = 88;
 
 function phoneDockFailures(run) {
   if (!run.dock) {
@@ -4054,6 +4183,9 @@ function shellFailures(run) {
     if (layout?.sharedTheme && layout.formFactor !== EXPECTED_CAPSULE_FORM_FACTOR[run.profile]) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
+    if (run.profile.startsWith("phone") && surface.selectHeight !== undefined && !(surface.selectHeight >= MIN_TARGET_PX)) {
+      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: a choice is ${surface.selectHeight}px high (at least ${MIN_TARGET_PX}px)`);
+    }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
     // The window of a typed-frame app is Home's own page, not an iframe.
     const capsule = FRAME_APPS[surface.target] ? surface : surface.capsule;
@@ -4158,7 +4290,7 @@ try {
       const closedStream = await runClosedStream(browser, engineId, origin);
       report.closedStreamRuns.push(closedStream);
       failures.push(...closedStreamFailures(closedStream));
-      console.log(`[home-phone-layout] ${engineId}/phone-portrait/closed-stream tile_redrawn_after_ms=${closedStream.tileRemovedAfterMs} menu=${closedStream.menu.open ? closedStream.menu.title : "shut"} windows=${closedStream.windowsBefore}->${closedStream.windowsAfter}`);
+      console.log(`[home-phone-layout] ${engineId}/phone-portrait/closed-stream refresh_after_ms=${closedStream.summaryAfterMs} tile_gone_after_ms=${closedStream.tileRemovedAfterMs} redrawn_after_release=${closedStream.redrawnAfterRelease} menu=${closedStream.menu.open ? closedStream.menu.title : "shut"} windows=${closedStream.windowsBefore}->${closedStream.windowsAfter}`);
       if (!closedStreamOnly) {
         const stageReset = await runStageReset(browser, engineId, origin);
         report.stageResetRuns.push(stageReset);

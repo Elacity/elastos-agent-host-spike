@@ -17,19 +17,22 @@ assert.equal(metadata.name, "playwright-core");
 assert.equal(metadata.version, "1.59.1");
 const { chromium } = withBrowserLaunchRecovery(await import(pathToFileURL(resolve(sdkPath, "index.mjs")).href));
 const serverSecret = "provider-secret-sk-session-start-fixture";
-const boundedStartFailure = "Chat session bootstrap failed. Reopen Chat from Home.";
-async function fixture(t, direct = false, { startFault = null, communityHistory = false } = {}) {
+const boundedStartFailure = "Home is not answering. Chat keeps trying.";
+async function fixture(t, direct = false, { startFault = null, silent = false, communityHistory = false } = {}) {
   checkArtifacts(); // Execute the committed WASM only when its source stamp matches.
-  const state = { now: 0, tokenExpiry: 60, roomExpiry: 60, fault: null, startFault,
-    polls: [], faults: 0, accepted: 0, starts: 0, renewals: 0, errors: [] };
+  const state = { now: 0, tokenExpiry: 60, roomExpiry: 60, fault: null, startFault, silent, held: 0,
+    polls: [], faults: 0, accepted: 0, starts: 0, renewals: 0, errors: [], online: [] };
   const transport = { configured: true, available: true, community_joined: true };
   const poll = () => ({ room_slug: "chat-room", display_name: "Owner", latest_seq: 41,
-    participants: [], objects: communityHistory ? [{seq:41, message_id:"message:retained-community",
+    // Their Homes give a sign of life all the time.
+    participants: state.online.map(name => ({ card:{participant_ref:`participant:${name}`, relationship:"none", can_add_contact:true, active_now:true},
+      display_name:name, profile_verified:true, device_label:"", last_seen_at:1000 + state.now })), objects: communityHistory ? [{seq:41, message_id:"message:retained-community",
       conversation_id:"community", sender:"Fixture friend", sender_profile_verified:true, from_current_session:false,
       kind:"text", body:"Retained Community post before the link was lost", created_at:1}] : [], transport });
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const json = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+    const hold = () => { state.held++; res.on("close", () => { state.held--; }); };
     if (url.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html" });
       res.end(`<iframe src="/apps/chat-room/?home_origin=${encodeURIComponent(origin)}${direct ? "&conversation_id=direct:fixture" : ""}#home_token=old-frame"></iframe>
@@ -68,8 +71,10 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
         state.roomExpiry = state.now + 60; json(200, { poll: poll(), expires_at: state.roomExpiry }); return;
       }
       if (url.pathname.endsWith("/summary")) {
+        if (state.silent) { hold(); return; } // Home is still starting: no answer at all.
         json(200, { room_slug: "chat-room", pending_count: 0, active_session_count: 1, transport }); return;
       }
+      if (url.pathname.endsWith("/conversations") && state.silent) { hold(); return; }
       if (url.pathname.endsWith("/conversations")) { json(200, { conversations: direct ? [{ conversation_id: "direct:fixture", display_name: "Contact" }] : [], community_unread: false }); return; }
       json(200, {}); return;
     }
@@ -109,18 +114,13 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
   page.on("pageerror", error => state.errors.push(error.message));
   await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.clock.install({ time: new Date(0) });
+  const firstRead = page.waitForRequest(request => request.url().includes("/direct/conversations"));
   await page.goto(origin);
   const frame = page.frames().find(frame => frame.url().includes("/apps/chat-room/"));
-  if (startFault) {
-    await frame.waitForFunction(() => document.body.textContent.includes("session bootstrap") || document.body.textContent.includes("provider-secret"));
-    return { state, page, frame };
-  }
-  if (direct) await frame.getByText("Kept history", { exact: true }).waitFor();
-  else await frame.waitForSelector('body[data-room-session-active="true"]', { state: "attached", timeout: 10000 });
-  await frame.locator("#message-input").fill("Keep this draft");
   // Real HTTP between virtual timer ticks: wait until both windows have read
-  // every answer. An answer can start the next request through the other
-  // window, so both must be quiet twice. Then Chat draws.
+  // every answer that comes; the server says how many it holds back. An answer
+  // can start the next request through the other window, so both must be quiet
+  // twice. Then Chat draws.
   const settled = async () => {
     for (let quiet = 0; quiet < 2;) {
       const open = await Promise.all([page.mainFrame(), frame].map(target => target.evaluate(() => new Promise(resolve => {
@@ -128,7 +128,7 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
         channel.port1.onmessage = () => resolve(window.openRequests);
         channel.port2.postMessage(null);
       }))));
-      quiet = open.some(Boolean) ? 0 : quiet + 1;
+      quiet = open[0] + open[1] > state.held ? 0 : quiet + 1;
     }
     await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   };
@@ -139,6 +139,20 @@ async function fixture(t, direct = false, { startFault = null, communityHistory 
       await settled();
     }
   };
+  if (silent) {
+    await firstRead;
+    return { state, page, frame, tick };
+  }
+  if (startFault) {
+    await frame.waitForFunction(expected => document.body.textContent.includes(expected) || document.body.textContent.includes("provider-secret"), boundedStartFailure);
+    return { state, page, frame };
+  }
+  if (direct) await frame.locator("#message-list").getByText("Kept history", { exact: true }).waitFor();
+  else await frame.waitForSelector('body[data-room-session-active="true"]', { state: "attached", timeout: 10000 });
+  // Chat starts with the list. The person opens Community. (The page's own clock stands still, so a real click would
+  // wait for a frame that never comes.)
+  if (!direct) await frame.locator('[data-conversation-choice="shared"]').dispatchEvent("click");
+  await frame.locator("#message-input").fill("Keep this draft");
   await tick(2);
   assert.ok(state.polls.length > 0, "the actual WASM is polling before the fault");
   if (!direct) assert.equal(state.polls.at(-1).since, 41);
@@ -192,6 +206,46 @@ for (const width of [375, 1280]) {
     assert.equal(await frame.locator("#message-input").inputValue(),"Keep this draft");
     assert.equal(await retained.count(),1);
     assert.deepEqual(state.errors,[]);
+  });
+}
+
+test("Marked text in Community stays marked while people are online", { timeout: 30000 }, async t => {
+  const { state, frame, tick } = await fixture(t, false, { communityHistory: true });
+  const message = frame.getByText("Retained Community post before the link was lost", { exact: true });
+  await message.evaluate(node => {
+    window.markedNode = node;
+    getSelection().selectAllChildren(node);
+  });
+  const marked = () => frame.evaluate(() => [getSelection().toString(), window.markedNode.isConnected]);
+  const kept = ["Retained Community post before the link was lost", true];
+  assert.deepEqual(await marked(), kept);
+  for (const online of [["Fixture friend"], ["Fixture friend", "Second friend"]]) {
+    state.online = online;
+    const accepted = state.accepted;
+    await tick(5);
+    assert.ok(state.accepted > accepted + 1, "Chat read the room more than once");
+    assert.equal(await frame.locator("#participant-list").getByText("Home online").count(), online.length);
+    assert.deepEqual(await marked(), kept, `${online.length} online`);
+  }
+  assert.deepEqual(state.errors, []);
+});
+
+for (const direct of [false, true]) {
+  test(`${direct ? "A chosen conversation" : "Community"} opens without a press when Home answers late`, { timeout: 30000 }, async t => {
+    const { state, frame, tick } = await fixture(t, direct, { silent: true });
+    // Each first read waits ten seconds for its answer.
+    await tick(25);
+    assert.equal(await frame.locator("#error-text").textContent(), boundedStartFailure);
+    assert.equal(await frame.locator("#reconnect-button").isVisible(), true);
+    assert.equal(await frame.locator("#message-input").isDisabled(), true);
+    state.silent = false;
+    await tick(35); // More than the longest wait between two tries, and nobody presses anything.
+    assert.equal(await frame.locator("body").getAttribute("data-room-session-active"), "true");
+    assert.equal(await frame.locator("#reconnect-button").isVisible(), false);
+    assert.equal(await frame.locator("#error-text").isVisible(), false);
+    assert.equal(await frame.locator("#message-input").isDisabled(), false);
+    if (direct) assert.equal(await frame.locator("#message-list").getByText("Kept history", { exact: true }).count(), 1, "the chosen conversation opened");
+    assert.deepEqual(state.errors, []);
   });
 }
 
@@ -260,7 +314,7 @@ for (const direct of [false, true]) for (const failure of (direct
     if (!direct) assert.equal(observation.active, "true");
     assert.equal(observation.draft, "Keep this draft");
     if (!direct) assert.equal(state.polls.at(-1).since, 41, "recovery keeps the cursor");
-    else assert.equal(await frame.getByText("Kept history", { exact: true }).count(), 1, "recovery keeps history without duplicates");
+    else assert.equal(await frame.locator("#message-list").getByText("Kept history", { exact: true }).count(), 1, "recovery keeps history without duplicates");
     if (failure === "frame expiry") assert.ok(state.renewals > 0);
     if (failure === "room expiry") assert.ok(state.starts > 1);
   });

@@ -237,6 +237,7 @@ async fn stage_bundle_observed(
     let _lifecycle = crate::app_install::wait_for_signature_lock(data_dir)
         .await
         .map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    let _no_update = hold_off_updates(data_dir)?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
@@ -274,6 +275,57 @@ async fn stage_bundle_observed(
     })
 }
 
+/// An update of Home checks that everything under `capsules/` is the same before
+/// and after it changes the files of the release, and this store is a part of
+/// it. So an update that is open keeps the store as it is, and while a bundle is
+/// stored no update begins. Another writer may hold the lock for a moment.
+fn hold_off_updates(
+    data_dir: &Path,
+) -> Result<Option<crate::install_transaction::InstallationGuard>, BundleRefusal> {
+    use crate::install_transaction::{acquire_installed_writer_within, WriterUnavailable};
+    let wait = std::time::Duration::from_secs(1);
+    acquire_installed_writer_within(data_dir, wait).map_err(|error| {
+        if error.is::<WriterUnavailable>() {
+            return BundleRefusal::HomeIsUpdating;
+        }
+        BundleRefusal::Store(format!("{error:#}"))
+    })
+}
+
+/// Stored files of `cid` that were changed since go into a folder of their own
+/// beside the slot. An install calls this when it has got the app from its
+/// publisher and checked it, so that [`stage_bundle`] can store it again.
+/// Whatever else is wrong with the slot is for staging to say.
+pub(crate) async fn set_changed_aside(
+    data_dir: &Path,
+    cid: &LabCid,
+    signer: &str,
+) -> Result<(), BundleRefusal> {
+    let slot = bundle_slot(data_dir, cid);
+    if fs::symlink_metadata(&slot).is_err() {
+        return Ok(());
+    }
+    let _lifecycle = crate::app_install::wait_for_signature_lock(data_dir)
+        .await
+        .map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    let _no_update = hold_off_updates(data_dir)?;
+    let changed =
+        |why: &anyhow::Error| matches!(why.downcast_ref(), Some(BundleRefusal::SlotDiffers { .. }));
+    if !stored_whole(data_dir, cid, signer).is_err_and(|why| changed(&why)) {
+        return Ok(());
+    }
+    let store_dir = parent_of(&slot)?;
+    let aside = tempfile::Builder::new()
+        .prefix(".changed-")
+        .tempdir_in(store_dir)
+        .map_err(store)?
+        .keep();
+    fs::rename(&slot, aside.join(cid.to_string())).map_err(store)?;
+    #[cfg(unix)]
+    crate::setup::sync_path(store_dir).map_err(store)?;
+    Ok(())
+}
+
 /// Whether the store already holds `cid` whole. Refuses what no approval of
 /// `signer` changes: files that are installed from another publisher, and a
 /// slot that holds something else. Writes nothing.
@@ -284,7 +336,7 @@ pub(crate) fn stored_whole(data_dir: &Path, cid: &LabCid, signer: &str) -> anyho
         return Ok(false);
     }
     // A slot is written whole, once, under its own name. One that does
-    // not recompute to that name is not repaired and not replaced.
+    // not recompute to that name is not repaired and not replaced here.
     let found = match checked_bundle_within(&slot, STAGING_BUNDLE_WALK_BUDGET) {
         Ok(found) if found.cid() == *cid => return Ok(true),
         Ok(found) => found.cid().to_string(),

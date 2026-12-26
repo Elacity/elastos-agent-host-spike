@@ -11,7 +11,7 @@ pub(super) const RESOURCE: &str = "localhost://browser/internet";
 pub(super) const GRANT_OPERATION: &str = "browser.internet.grant";
 pub(super) const REVOKE_OPERATION: &str = "browser.internet.revoke";
 pub(super) const CONSENT_TEXT: &str =
-    "Browser opens websites using this computer's internet connection, or another connection you chose in Browser settings. Websites can see that connection's address. You can turn this off at any time here in Inbox.";
+    "Browser opens websites from this computer, or through another connection you chose in Browser settings. Websites can see the address they are opened from. You can turn this off at any time here in Inbox.";
 const RECORD: &str = "browser-internet.json";
 const TOKEN: &str = "browser-internet-token.json";
 const REQUEST_TTL: u64 = 1800;
@@ -504,11 +504,14 @@ pub(super) async fn notification(
                 id: "browser-internet:permission".into(),
                 source_app: BROWSER_CAPSULE_ID.into(),
                 kind: "browser_internet_request".into(),
-                title: "Allow Browser to use the internet?".into(),
+                title: "Let Browser open websites?".into(),
                 body: CONSENT_TEXT.into(),
                 severity: "attention".into(),
                 read: false,
                 created_at: *at,
+                // With shared browsing there is a second answer. Only Inbox
+                // has both.
+                asked_in: shared_at.is_none().then_some(BROWSER_CAPSULE_ID),
                 action_ref: Some(HomeNotificationActionSummary {
                     app: INBOX_CAPSULE_ID.into(),
                     action_id: format!("browser-internet-allow:{request_id}"),
@@ -622,13 +625,13 @@ async fn check_for_words(
     .await
 }
 
-/// A current token for the saved permission, when it has the earlier form and its owner may
-/// still give it. The two files can disagree after a stop between them, so the ids are not
-/// compared here: the token itself names the person and what it allows.
+/// The saved token and a current one for it, when it has the earlier form or is from ahead of
+/// the clock and its owner may still give it. The two files can disagree after a stop between
+/// them, so the ids are not compared here: the token itself names the person and what it allows.
 async fn renew(
     state: &GatewayState,
     owner: &InternetOwner,
-) -> anyhow::Result<Option<CapabilityToken>> {
+) -> anyhow::Result<Option<(CapabilityToken, CapabilityToken)>> {
     let Some(manager) = state.browser_internet.manager.as_ref() else {
         return Ok(None);
     };
@@ -649,7 +652,8 @@ async fn renew(
         Action::Execute,
         &ResourceId::new(RESOURCE),
     )
-    .await?)
+    .await?
+    .map(|renewed| (token, renewed)))
 }
 
 pub(super) async fn effect_for_authority(
@@ -697,7 +701,7 @@ pub(super) async fn effect(
     else {
         anyhow::bail!("Browser internet permission is required");
     };
-    if let Some(renewed) = renew(state, &owner).await? {
+    if let Some((replaced, renewed)) = renew(state, &owner).await? {
         token_id = renewed.id().to_string();
         let record = Consent::Granted {
             request_id,
@@ -708,6 +712,9 @@ pub(super) async fn effect(
         // The record first: until the token follows, the next read renews again.
         save(&state.data_dir, &record)?;
         save_token(&state.data_dir, &renewed)?;
+        if let Some(manager) = &state.browser_internet.manager {
+            crate::saved_permission::retire(manager, &replaced).await;
+        }
     }
     let checked = async {
         owner.validate(&state.data_dir)?;
@@ -921,23 +928,38 @@ pub(super) async fn end_instance(state: &GatewayState, launch: &str) -> anyhow::
     Ok(())
 }
 
+/// Only an owner can ask for Browser, so anybody else reads whom to ask.
+#[derive(Debug)]
+struct AskTheOwner;
+impl std::fmt::Display for AskTheOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ask the owner of this Home to allow Browser.")
+    }
+}
+
 pub(super) fn refusal(error: anyhow::Error) -> Response {
     tracing::debug!(%error, "Browser internet operation refused");
+    let (code, message) = if error.is::<AskTheOwner>() {
+        ("browser_internet_owner_required", AskTheOwner.to_string())
+    } else {
+        ("browser_internet_grant_required", "Browser needs permission to use this computer's internet connection. Review the request in Inbox.".into())
+    };
     (StatusCode::FORBIDDEN, Json(serde_json::json!({
-        "schema":"elastos.browser.open-error/v1", "ok":false, "code":"browser_internet_grant_required", "http_status":403,
-        "message":"Browser needs permission to use this computer's internet connection. Review the request in Inbox.",
+        "schema":"elastos.browser.open-error/v1", "ok":false, "code":code, "http_status":403,
+        "message":message,
         "outcome":{"schema":"elastos.browser.open-outcome/v1","state":"terminal_pre_effect_failure","effects":{"page_acquired":false,"vm_acquired":false,"stream_acquired":false}}
     }))).into_response()
 }
 
 pub(super) async fn summary(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    if let Err(error) = require_runtime_wallet_authority(
+    let authority = match require_runtime_wallet_authority(
         &state.data_dir,
         &headers,
         &[BROWSER_CAPSULE_ID, INBOX_CAPSULE_ID],
     ) {
-        return refusal(error);
-    }
+        Ok(authority) => authority,
+        Err(error) => return refusal(error),
+    };
     // Reads, including restored windows and polls, cannot create or renew a request.
     // Explicit Browser actions use the existing owner-checked request action.
     match load(&state.data_dir) {
@@ -946,6 +968,10 @@ pub(super) async fn summary(State(state): State<GatewayState>, headers: HeaderMa
             if matches!(record, Some(Consent::Revoked { .. })) {
                 let activity = state.browser_internet.activity.lock().await;
                 value["stop_pending"] = serde_json::json!(activity.stop_pending());
+            }
+            // Inbox shows the request to owners only.
+            if ensure_admin_context(&state.data_dir, &authority.home_launch_context()).is_err() {
+                value["ask_owner"] = serde_json::json!(true);
             }
             Json(value).into_response()
         }
@@ -994,7 +1020,8 @@ async fn action_inner(
         end_instance(state, &launch.launch_id).await?;
         return Ok(serde_json::json!({"status":"ended"}));
     }
-    ensure_admin_context(&state.data_dir, &launch.context)?;
+    ensure_admin_context(&state.data_dir, &launch.context)
+        .map_err(|error| error.context(AskTheOwner))?;
     if input.action == "request" {
         let activity = state.browser_internet.activity.lock().await;
         let record = load(&state.data_dir)?;

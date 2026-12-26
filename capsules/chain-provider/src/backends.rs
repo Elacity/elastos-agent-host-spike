@@ -1,3 +1,4 @@
+use super::named_addresses::MadeUpAddress;
 use super::*;
 
 /// A chain fault names the network, never the configured RPC URL: a URL may
@@ -8,8 +9,16 @@ fn chain_fault_message(network: &ChainNetwork, code: &str) -> String {
     format!("chain {what} for {}", network.id)
 }
 
-fn chain_fault(network: &ChainNetwork, code: &str) -> Response {
+pub(super) fn chain_fault(network: &ChainNetwork, code: &str) -> Response {
     Response::error(code, &chain_fault_message(network, code))
+}
+
+/// No answer came. Where a VPN app hides the address, the owner reads that.
+fn unreachable_fault(error: reqwest::Error, message: &str) -> Response {
+    if MadeUpAddress::caused(&error) {
+        return Response::error(MadeUpAddress::CODE, MadeUpAddress::TEXT);
+    }
+    Response::error("upstream_unreachable", message)
 }
 
 /// The most calls one JSON-RPC batch may carry.
@@ -329,7 +338,7 @@ impl ChainProvider {
             }
             let response = request
                 .send()
-                .map_err(|_| Response::error("upstream_unreachable", unreachable))?;
+                .map_err(|error| unreachable_fault(error, unreachable))?;
             let status = response.status();
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 if retry < EVM_RPC_RATE_LIMIT_RETRIES {
@@ -464,10 +473,11 @@ impl ChainProvider {
     ) -> Result<Value, Response> {
         let url = backend_url(network, path)?;
         let response = self
-            .client
-            .get(url)
+            .within_plain_read(self.client.get(url))
             .send()
-            .map_err(|_| chain_fault(network, "upstream_unreachable"))?;
+            .map_err(|error| {
+                unreachable_fault(error, &chain_fault_message(network, "upstream_unreachable"))
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(Response::error(
@@ -487,10 +497,11 @@ impl ChainProvider {
     ) -> Result<String, Response> {
         let url = backend_url(network, path)?;
         let response = self
-            .client
-            .get(url)
+            .within_plain_read(self.client.get(url))
             .send()
-            .map_err(|_| chain_fault(network, "upstream_unreachable"))?;
+            .map_err(|error| {
+                unreachable_fault(error, &chain_fault_message(network, "upstream_unreachable"))
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(Response::error(
@@ -503,13 +514,24 @@ impl ChainProvider {
             .map_err(|_| chain_fault(network, "upstream_invalid_text"))
     }
 
+    /// A request ends with the plain read it belongs to.
+    fn within_plain_read(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match self.plain_read {
+            Some(read) => request.timeout(read.remaining()),
+            None => request,
+        }
+    }
+
     pub(super) fn evm_rpc(
         &self,
         network: &ChainNetwork,
         method: &str,
         params: Value,
     ) -> Result<Value, Response> {
-        self.evm_rpc_within(network, method, params, None)
+        self.evm_rpc_within(network, method, params, self.plain_read)
     }
 
     /// [`Self::evm_rpc`] for one step of a read bounded by `deadline`.
@@ -675,9 +697,9 @@ impl ChainProvider {
         ) {
             request = request.basic_auth(user, Some(password));
         }
-        let response = request
-            .send()
-            .map_err(|_| chain_fault(network, "upstream_unreachable"))?;
+        let response = self.within_plain_read(request).send().map_err(|error| {
+            unreachable_fault(error, &chain_fault_message(network, "upstream_unreachable"))
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(Response::error(

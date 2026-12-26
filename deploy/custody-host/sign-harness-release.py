@@ -163,6 +163,14 @@ def main():
                   if args.bundle_cid_bin else fixture.bundle_helper(cleanup=cleanup.callback))
         manifest = fixture.installed(data_root, platforms[args.platform], helper, write_manifest=False)
         installed = {path.name: path for path in (data_root / "bin").iterdir() if path.name != "elastos"}
+        # A custody host has programs and no apps. An app for agents leaves this release whole, never only its mark: a row
+        # without the mark would say that no agent may run as it.
+        apps = {name for name, component in manifest["external"].items()
+                if name not in installed and isinstance(component, dict) and "agent_app" in component}
+        for name in apps:
+            del manifest["external"][name]
+        for profile in (manifest.get("profiles") or {}).values():
+            profile["components"] = [name for name in profile["components"] if name not in apps]
         for name, component in manifest["external"].items():
             if not isinstance(component, dict):
                 continue

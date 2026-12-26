@@ -311,6 +311,8 @@ pub(crate) async fn serve_gateway(
     let local_control_registry = provider_registry.clone();
     let contacts = collaboration.discovery_service.clone();
     let agent_providers = provider_registry.clone();
+    let local_control_carrier = collaboration.carrier_endpoint.clone();
+    let withdrawals_carrier = collaboration.carrier_endpoint.clone();
     let gateway_api_url = trusted_gateway_api_url(&addr)?;
     super::gateway_frontdoor::GatewayFrontDoor::load(&data_dir, &gateway_api_url)?;
     let browser_internet = browser_internet_service(&collaboration);
@@ -353,6 +355,7 @@ pub(crate) async fn serve_gateway(
         );
     } else {
         super::sweep_on_gateway_start(&data_dir);
+        crate::disk_reserve::keep(&data_dir);
         // A failed append is logged and the Home still starts. The next start
         // reads the chain again and settles whatever is still open.
         if let Err(error) =
@@ -398,6 +401,7 @@ pub(crate) async fn serve_gateway(
             registry,
             contacts,
             home_url.clone(),
+            local_control_carrier,
         )
         .await
         {
@@ -514,6 +518,7 @@ pub(crate) async fn serve_gateway(
     let withdrawals = (!files_refused).then(|| {
         tokio::spawn(crate::app_catalog_sync::watch_withdrawals(
             data_dir.clone(),
+            withdrawals_carrier,
             crate::app_catalog_sync::WITHDRAWALS_EVERY,
         ))
     });
@@ -681,7 +686,10 @@ pub(crate) fn advertised_gateway_urls(addr: &str) -> Vec<String> {
 
 fn detect_advertisable_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+    if let Ok(output) = std::process::Command::new("/bin/hostname")
+        .arg("-I")
+        .output()
+    {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for part in stdout.split_whitespace() {
@@ -1694,22 +1702,24 @@ mod trusted_gateway_tests {
         std::fs::create_dir_all(&left).unwrap();
         std::fs::write(left.join("payload.bin"), b"plain").unwrap();
         // On Linux a stopped Home listens in no copy of its socket. Elsewhere a
-        // program that another test starts keeps a copy until its own code runs:
-        // wait until that copy is gone too.
+        // program that another test starts keeps a copy until its own code runs.
+        // That is short; the gateway itself let go.
         #[cfg(not(target_os = "linux"))]
-        tokio::time::timeout(Duration::from_secs(20), async {
-            for address in tokio::net::lookup_host(&addr).await.unwrap() {
-                while let Err(error) = TcpListener::bind(address).await {
-                    if error.kind() != io::ErrorKind::AddrInUse {
-                        assert!(ipv6_unavailable(&error), "{error}");
-                        break;
+        {
+            use crate::api::gateway::gateway_tests;
+            let limit = Duration::from_millis(250);
+            let let_go = gateway_tests::comes_without_a_later_look(limit, async || {
+                for address in tokio::net::lookup_host(&addr).await.unwrap() {
+                    match TcpListener::bind(address).await {
+                        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return false,
+                        Err(error) => assert!(ipv6_unavailable(&error), "{error}"),
+                        Ok(_) => {}
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }
-        })
-        .await
-        .expect("the stopped gateway still has its port");
+                true
+            });
+            assert!(let_go.await, "the stopped gateway still has its port");
+        }
         // Reusing both the address and data root proves listener/reconciler cleanup.
         start_gateway_server_with_shutdown(
             &addr,

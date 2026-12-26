@@ -16,7 +16,9 @@ export function walletConnectRelayFixture(server) {
       if (rpc.token) {socket.send('{"ready":true}');return;}
       if (!rpc.method) return;methods.push(rpc.method);
       let result = true;
-      if (rpc.method.endsWith('batchSubscribe') || rpc.method.endsWith('subscribe')) {
+      // Who leaves a topic hears nothing more of it.
+      if (rpc.method.endsWith('_unsubscribe')) subscriptions.get(rpc.params.topic)?.delete(socket);
+      if (rpc.method.endsWith('_batchSubscribe') || rpc.method.endsWith('_subscribe')) {
         const topics = rpc.params.topics || [rpc.params.topic];
         for (const topic of topics) {if(!subscriptions.has(topic))subscriptions.set(topic,new Set());subscriptions.get(topic).add(socket);}
         result = rpc.method.endsWith('batchSubscribe') ? topics.map(topic=>`fixture-${topic}`) : `fixture-${topics[0]}`;

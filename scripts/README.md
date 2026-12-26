@@ -4,6 +4,9 @@ The `scripts/` root contains commands that developers or operators invoke
 directly. Subdirectories contain implementation helpers. A root script is not
 automatically a stable end-user command.
 
+A new script needs a job, a gate or another script that runs it. The ones that
+have none are on `scripts-without-a-job.txt`, which only gets shorter.
+
 ## Main entry points
 
 - `build.sh` builds Runtime and capsules.
@@ -434,7 +437,8 @@ receipt-output argument.
 `ELASTOS_HOME_TOKEN`, a Cookie header, or a cookie jar. Export also requires a
 fresh request-bound passkey token in
 `ELASTOS_FRESH_PASSKEY_HOME_TOKEN`. Import into the same root is opt-in through
-`ELASTOS_RECOVERY_KIT_IMPORT=1`.
+`ELASTOS_RECOVERY_KIT_IMPORT=1` and needs an approval of its own in
+`ELASTOS_IMPORT_STEP_UP_TOKEN`.
 
 `custody-harness-ci-smoke.sh` is the CI-safe machinery rehearsal for the
 protected-content dKMS ceremony and custody harness: it builds the
@@ -575,8 +579,12 @@ response rechecks its held file against the recorded digest and serves the
 verified bytes retained at admission. Each artifact response checks the signed
 digest while reading into a size-limited buffer, before sending the HTTP body.
 Thus a same-size, same-mtime edit to the requested file is refused even when
-ctime also stays the same. A failed check keeps that cache entry refused until
-the receipt content or the receipt/final-head identity changes.
+ctime also stays the same. A check that finds a difference keeps that cache
+entry refused until the receipt content or the receipt/final-head identity
+changes. A check that could not read (no free file descriptor, no memory, a disk
+error) refuses its own request only. The first check of a release is then
+repeated once at once, and after that at most once per 60 seconds. The log names
+each cause, the same one at most once per 60 seconds.
 
 The first request after a 60-second interval reserves one full-set content
 check. Admission and interval scans run outside the request gate and cache

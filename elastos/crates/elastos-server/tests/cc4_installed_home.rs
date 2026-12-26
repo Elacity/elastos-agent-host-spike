@@ -279,7 +279,7 @@ struct Lab {
     consumer_home: tempfile::TempDir,
     remote: PathBuf,
     dir: PathBuf,
-    _publisher: Held,
+    _publisher: Option<Held>,
     did: String,
     cid: String,
 }
@@ -372,7 +372,7 @@ async fn lab() -> Result<Lab> {
         consumer_home,
         remote,
         dir,
-        _publisher: publisher,
+        _publisher: Some(publisher),
         did,
         cid: entry.bundle_cid,
     })
@@ -1183,7 +1183,9 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     ensure!(status == 200, "{status} {body}");
     let (status, body) = install(&origin, dir, &wide).await?;
     ensure!(
-        status == 403 && body["error"] == "bundle_revoked",
+        status == 403
+            && body["code"] == "bundle_revoked"
+            && body["error"] == "The publisher withdrew this app. It was not installed.",
         "{status} {body}"
     );
     Ok(())
@@ -1211,7 +1213,7 @@ async fn app_request(origin: &str, lab: &Lab, action: &str) -> Result<String> {
     // The key of the publisher that signed the app, from that publisher's Home.
     let signer = open_publisher_key(&lab.remote)?;
     let expected = format!(
-        "\"notes-app\" (publisher key {}) asks to {action} \"note.txt\" in its own folder.",
+        "\"notes-app\" (publisher key {}) asks to {action} \"note.txt\" in its own folder. This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.",
         signer.fingerprint()
     );
     let start = Instant::now();
@@ -1354,6 +1356,42 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     let id = launch_ok(&origin, dir, "notes-app", &next).await?;
     allow(&origin, &lab, "read").await?;
     shows(&origin, dir, &id, "first note").await?;
+    Ok(())
+}
+
+/// The publisher's Home has a new address, and the owner's Home knows it. The
+/// withdrawal arrives with the command while Home runs. Without a running Home
+/// the command says what to do.
+#[tokio::test]
+async fn the_refresh_command_reads_a_withdrawal_from_a_new_address() -> Result<()> {
+    let mut lab = lab().await?;
+    let sources = elastos_server::sources::load_trusted_sources(&lab.dir)?;
+    let old = elastos_server::carrier::source_carrier_addrs(&sources.sources[0]).remove(0);
+    let receipt = lab.remote.join("dev-carrier.json");
+    lab._publisher = None;
+    let _ = fs::remove_file(&receipt);
+    // The new start cannot get the old address again.
+    let _old = std::net::UdpSocket::bind(&old)?;
+    let publisher = start_gateway(lab.publisher_home.path(), &lab.remote)?;
+    let place = wait_file(&receipt, &publisher)?;
+    lab._publisher = Some(publisher);
+    lab.revoke(&lab.cid)?;
+    let reason = lab.refresh_fails()?;
+    let advice = "Start Home, then run this command again.";
+    ensure!(reason.contains(advice), "{reason}");
+
+    let ticket = place["connect_ticket"].as_str().context("ticket")?;
+    let device = elastos_identity::load_or_create_did(&lab.remote)?.1;
+    run(elastos(lab.consumer_home.path())
+        .args(["node", "peer", "add", "--json", "--did", &device])
+        .args(["--ticket", ticket]))?;
+    let gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
+    lab.refresh(2)?;
+    let (status, body) = install(&bind_url(&gateway), &lab.dir, &lab.cid).await?;
+    ensure!(
+        status == 403 && body["code"] == "bundle_revoked",
+        "{status} {body}"
+    );
     Ok(())
 }
 

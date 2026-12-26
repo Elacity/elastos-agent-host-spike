@@ -246,6 +246,19 @@ def browser_log_tail(path, roots=()):
     return [redact(line, roots)[:BROWSER_LOG_TAIL_LINE_CHARS] for line in lines]
 
 
+PAGE_TEXT_CHARS = 1500
+
+
+def record_browser_failure(record, control, roots=()):
+    """The browser's own error, and the text that stood on each of its pages, redacted."""
+    if (control / "error.private.txt").exists():
+        record["browser_failure"] = redact((control / "error.private.txt").read_text(), roots)[:1200]
+    if (control / "pages.private.json").exists():
+        for page, text in zip(record["pages_at_failure"], json.loads((control / "pages.private.json").read_text())):
+            # No text is a page that did not answer, not an empty one.
+            page["text"] = None if text is None else redact(text, roots)[:PAGE_TEXT_CHARS]
+
+
 # Repair control answers name only these reasons. Paths and process details stay private.
 REPAIR_CONTROL_REASONS = {
     "repair journey engine deadline": "no_engine",
@@ -1402,13 +1415,22 @@ def engine_receipt(data):
             "receipt_sha256": digest(path), "executable_sha256": digest(bundle / binary)}
 
 
+def process_birth(pid, printed):
+    # On Linux the start that ps prints moves each time the clock is put right.
+    # The kernel counts it from the start of the computer.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+    except OSError:
+        return printed
+
+
 def process_rows():
     output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
         if len(fields) == 8:
-            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": " ".join(fields[2:7]),
+            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": process_birth(fields[0], " ".join(fields[2:7])),
                                    "command": fields[7]}
     return rows
 
@@ -2813,8 +2835,8 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
             for name, exchange in observed.pop("exchanges", {}).items():
                 record["transitions"].setdefault(name, {}).update(exchange)
             record.update(observed)
-            if browser.returncode and (control / "error.private.txt").exists():
-                record["browser_failure"] = redact((control / "error.private.txt").read_text(), [str(root)])[:1200]
+            if browser.returncode:
+                record_browser_failure(record, control, [str(root)])
             assert browser.returncode == 0, "installed two-Home browser journey failed"
             require_running()
             assert all(record["results"].get(name) == "passed" for name in (
@@ -2891,6 +2913,15 @@ def certificate_spki_sha256(certificate):
 
 # People is left out: it runs in an app worker, which this small Home does not have. Path 17 of the acceptance tests uses it.
 MESSAGE_CAPSULES = ("home", "home-gui", "inbox", "chat-room", "system")
+# A new Home saves its Recovery Kit when it is set up, and Wallet's keys are in the kit.
+MESSAGE_PROGRAMS = ("localhost-provider", "wallet-provider")
+
+
+def agent_apps(root):
+    """The apps for agents in this source's components.json. The signer refuses a release that lists one and lacks its
+    package, so a Home with this list has them, as every Home of a release does."""
+    external = json.loads((root / "components.json").read_text())["external"]
+    return tuple(name for name, component in external.items() if "agent_app" in component)
 
 
 def stage_runtime_input(source, destination):
@@ -2903,21 +2934,23 @@ def stage_runtime_input(source, destination):
     return destination
 
 
-def prepare_assets(root, data, binary):
+def prepare_assets(root, data, programs):
     journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
-    names = MESSAGE_CAPSULES
+    names = (*MESSAGE_CAPSULES, *agent_apps(root))
     manifest = json.loads((root / "components.json").read_text())
-    shutil.copy2(binary, data / "bin/localhost-provider")
-    native = manifest["external"]["localhost-provider"]["platforms"]["linux-amd64"]
-    native["checksum"] = "sha256:" + journey["digest"](binary)
-    native["size"] = binary.stat().st_size
+    for name in MESSAGE_PROGRAMS:
+        shutil.copy2(programs / name, data / "bin" / name)
+        native = manifest["external"][name]["platforms"]["linux-amd64"]
+        native["checksum"] = "sha256:" + journey["digest"](programs / name)
+        native["size"] = (programs / name).stat().st_size
     manifest["capsules"] = {name: entry for name, entry in manifest["capsules"].items() if name in names}
-    manifest["profiles"]["source-home"] = {"components": ["localhost-provider", *names]}
+    manifest["profiles"]["source-home"] = {"components": [*MESSAGE_PROGRAMS, *names]}
     (data / "components.json").write_text(json.dumps(manifest))
     for name in names:
         shutil.copytree(root / "capsules" / name, data / "capsules" / name,
                         ignore=shutil.ignore_patterns("target", "node_modules", ".git", ".DS_Store"))
-    capsule_args = [arg for name in names for arg in ("--capsule", name)]
+    # Wallet's program starts only beside its contract, which source setup installs in the same step.
+    capsule_args = [arg for name in (*names, "wallet-provider") for arg in ("--capsule", name)]
     subprocess.run(["python3", "scripts/stamp-source-home-capsule-metadata.py", "--components", str(data / "components.json"),
                     "--data-dir", str(data), "--root", str(root), "--platform", "linux-amd64",
                     "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
@@ -2973,7 +3006,12 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "elastos/target")))
         if not target.is_absolute():
             target = root / "elastos" / target
-        prepare_assets(root, data, target / "release/localhost-provider")
+        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", "capsules/wallet-provider/Cargo.toml"],
+                       cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True, timeout=600)
+        for name in agent_apps(root):
+            subprocess.run(["bash", "scripts/build-component-capsule.sh", str(root / "capsules" / name)],
+                           cwd=root, check=True, timeout=600)
+        prepare_assets(root, data, target / "release")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
         subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
                         "--built-runtime", str(runtime_input), "--platform", "linux-amd64"], check=True, timeout=60)
@@ -3003,20 +3041,21 @@ def two_home_message_matrix(arguments, platform=sys.platform):
                         "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                         "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                         "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "stage", "browser_failure",
-                        "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                        "failed_step", "pages_at_failure", "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
                     if result.returncode == 0:
                         assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                         if arrangement != "same-host":
                             assert record["relay_selection"] == "compiled_release_default"
                 records[arrangement] = record
-                if result.returncode:
-                    raise RuntimeError("installed message journey failed: " + arrangement)
                 if args.evidence_dir:
                     destination = args.evidence_dir.resolve() / arrangement
                     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                    failed = [path.name for path in sorted(evidence.glob("failed-*.png"))]
+                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png", *failed):
                         if (evidence / name).is_file():
                             shutil.copy2(evidence / name, destination / name)
+                if result.returncode:
+                    raise RuntimeError("installed message journey failed: " + arrangement)
                 print("installed message journey: PASS " + arrangement, flush=True)
         if args.evidence_dir:
             summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}

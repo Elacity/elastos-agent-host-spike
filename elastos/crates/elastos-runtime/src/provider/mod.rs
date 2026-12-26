@@ -87,12 +87,14 @@ pub use bridge::{
 };
 pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 #[cfg(unix)]
-pub use chain_resolver::ChainHelper;
+pub use chain_resolver::{ChainHelper, RestartFailure};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
 #[cfg(target_os = "macos")]
 pub use checked_executable::CheckedCopy;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
+#[cfg(unix)]
+pub use elastos_provider_fence::ProcessEnd;
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _};
 use base64::Engine as _;
-use elastos_common::held_path::{HeldName, NameKind};
+use elastos_common::held_path::{HeldEntry, HeldName, NameKind};
 use elastos_common::localhost::rooted_localhost_fs_path;
 use elastos_runtime::provider::{
     Provider, ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderRegistry,
@@ -96,6 +96,9 @@ pub(crate) const RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE: &str =
 /// not verify `executable_actor`. See [`LibraryRequestRoute`].
 pub(crate) const RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE: &str =
     "Runtime custody viewer operations require the verified viewer gateway route";
+
+mod listed_files;
+use listed_files::{FileHead, ListedFiles};
 
 static LIBRARY_EVENT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
@@ -220,6 +223,10 @@ struct LibraryTrashRecord {
     /// Where a restore puts this. It is written before anything moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_to: Option<String>,
+    /// Only in the note of a folder that is renamed or moved: which folder that
+    /// is. Another one with its name later has a note of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +274,14 @@ enum ObjectProviderRequest {
         principal_id: String,
         #[serde(default)]
         uri: Option<String>,
+        /// Library lists its places before the person opens them. A folder
+        /// that has to be read for longer is left for later then.
+        #[serde(default)]
+        ahead: bool,
+        /// Only what a row of the list shows and offers. The long description
+        /// comes with `stat`, for the one file that is looked at.
+        #[serde(default)]
+        rows: bool,
     },
     Stat {
         principal_id: String,
@@ -880,6 +895,19 @@ struct LoadedRuntimeCustodyPublishInput {
     pool_did: Option<String>,
 }
 
+/// When Home starts, it takes away what a stop left of a save in a person's
+/// folders. A large Library does not hold up the start.
+pub fn clear_cut_saves_at_start(data_dir: &Path) {
+    let (data_dir, start) = (data_dir.to_owned(), SystemTime::now());
+    tokio::task::spawn_blocking(move || {
+        match crate::auth::reads::remove_cut_saves(&data_dir, start) {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "removed what a stop left of a save"),
+            Err(error) => tracing::warn!(%error, "what a stop left of a save stays"),
+        }
+    });
+}
+
 /// Both the HTTP gateway and the resource bridge use this registration.
 /// Keep file access in the confined helper and coordinate its record writes
 /// with the Runtime's Publish, Repair, Chat attach and Unpublish.
@@ -887,36 +915,82 @@ pub fn installed_object_provider(
     bridge: Arc<elastos_runtime::provider::ProviderBridge>,
     data_dir: &Path,
 ) -> Arc<dyn Provider> {
-    Arc::new(InstalledObject(
-        Arc::new(elastos_runtime::provider::CapsuleProvider::with_scheme(
-            bridge, "object",
-        )),
-        data_dir.to_owned(),
-    ))
+    let helper = elastos_runtime::provider::CapsuleProvider::with_scheme(bridge, "object");
+    installed_object_provider_through(Arc::new(helper), data_dir)
 }
 
-struct InstalledObject(Arc<elastos_runtime::provider::CapsuleProvider>, PathBuf);
+/// The same for a helper that is reached in another way, as through the
+/// `OwnHelper` that starts it again when it has ended.
+pub fn installed_object_provider_through(
+    helper: Arc<dyn Provider>,
+    data_dir: &Path,
+) -> Arc<dyn Provider> {
+    Arc::new(InstalledObject::new(helper, data_dir))
+}
+
+struct InstalledObject {
+    helper: Arc<dyn Provider>,
+    data_dir: PathBuf,
+    /// The helper does one thing at a time. Every request shares this until the
+    /// helper has answered; what Home asks for its own screens needs it alone.
+    at_work: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl InstalledObject {
+    fn new(helper: Arc<dyn Provider>, data_dir: &Path) -> Self {
+        Self {
+            helper,
+            data_dir: data_dir.to_owned(),
+            at_work: Arc::default(),
+        }
+    }
+}
+
+tokio::task_local! {
+    static ASKED_FOR_HOME: ();
+}
+
+const HELPER_AT_WORK: &str = "the file helper is at work";
+/// Long enough for the short requests of an open page to end.
+const HOME_WAITS_FOR_HELPER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ask about files for Home's own screens. `None` means that the file helper is
+/// at work on something longer; Home then goes on without the answer.
+pub(crate) async fn ask_for_home(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    request: &Value,
+) -> Option<Result<Value, ProviderError>> {
+    let answer = ASKED_FOR_HOME.scope((), registry.send_raw("object", request));
+    match answer.await {
+        Err(ProviderError::Provider(why)) if why == HELPER_AT_WORK => None,
+        answer => Some(answer.map(|mut answer| {
+            fill_fenced_library_fields(data_dir, &mut answer);
+            answer
+        })),
+    }
+}
 
 #[async_trait::async_trait]
 impl Provider for InstalledObject {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        self.0.handle(request).await
+        self.helper.handle(request).await
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        self.0.schemes()
+        self.helper.schemes()
     }
 
     fn name(&self) -> &'static str {
-        self.0.name()
+        self.helper.name()
     }
 
     fn scheme_refusal(&self) -> Option<&'static str> {
-        self.0.scheme_refusal()
+        self.helper.scheme_refusal()
     }
 
     async fn shutdown(&self) -> Result<(), ProviderError> {
-        self.0.shutdown().await
+        self.helper.shutdown().await
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
@@ -932,7 +1006,8 @@ impl Provider for InstalledObject {
         request: &Value,
         fence: Option<elastos_runtime::provider::dispatch::DispatchFence>,
     ) -> Result<Value, ProviderError> {
-        if !matches!(
+        use tracing::{instrument::WithSubscriber as _, Instrument as _};
+        let changes_records = matches!(
             request["op"].as_str(),
             Some(
                 "share"
@@ -943,28 +1018,53 @@ impl Provider for InstalledObject {
                     | "delete_permanently"
                     | "empty_trash"
             )
-        ) {
-            return self.0.send_raw_fenced(request, fence).await;
-        }
+        );
         // PUBLICATIONS precedes bridge I/O and the dispatch fence. No nested
         // deadline. Only one admitted write can own the guard. If the caller
         // leaves, keep it until the helper has finished and the reply drains.
-        let writer = PUBLICATIONS.lock().await;
-        let (provider, data_dir) = (self.0.clone(), self.1.clone());
+        let writer = match changes_records {
+            true => Some(PUBLICATIONS.lock().await),
+            false => None,
+        };
+        let at_work = self.at_work.clone();
+        let alone = match ASKED_FOR_HOME.try_with(|_| ()) {
+            Ok(()) => {
+                let free = at_work.clone().write_owned();
+                let free = tokio::time::timeout(HOME_WAITS_FOR_HELPER, free).await;
+                Some(free.map_err(|_| ProviderError::Provider(HELPER_AT_WORK.into()))?)
+            }
+            Err(_) => None,
+        };
+        let (provider, data_dir) = (self.helper.clone(), self.data_dir.clone());
         let request = request.clone();
-        tokio::spawn(async move {
+        let asked = async move {
             let _writer = writer;
+            // The helper is at work until it has answered, also when the
+            // caller has left.
+            let _at_work = match alone {
+                Some(alone) => alone.downgrade(),
+                None => at_work.read_owned().await,
+            };
+            let asked = ObjectProviderRequest::deserialize(&request).ok();
+            if let Some(Err(refusal)) = asked
+                .as_ref()
+                .map(|asked| refuse_moving_published_document(&data_dir, asked))
+            {
+                return Ok(provider_error_from("library_error", &refusal));
+            }
             let mut answer = provider.send_raw_fenced(&request, fence).await?;
+            log_failure_cause(&mut answer);
             if answer["data"].get(LEFT_LINKS).is_some() {
                 let done = answer["status"] == "ok";
-                let asked = ObjectProviderRequest::deserialize(&request).ok();
                 let moves = asked.filter(|_| done).as_ref().and_then(LinksMove::asked);
                 place_moved_links(&data_dir, moves, &mut answer["data"]);
             }
             Ok(answer)
-        })
-        .await
-        .map_err(|err| ProviderError::Provider(format!("object provider task failed: {err}")))?
+        };
+        let asked = asked.instrument(tracing::Span::current());
+        tokio::spawn(asked.with_current_subscriber())
+            .await
+            .map_err(|err| ProviderError::Provider(format!("object provider task failed: {err}")))?
     }
 }
 
@@ -1846,7 +1946,9 @@ async fn handle_library_webspace_request(
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
     match request {
-        ObjectProviderRequest::List { principal_id, uri } => {
+        ObjectProviderRequest::List {
+            principal_id, uri, ..
+        } => {
             let uri = clean_webspace_uri(uri.as_deref().unwrap_or("localhost://WebSpaces"))?;
             webspace_try_refresh_index_from_adapter(data_dir, registry, &uri).await?;
             let data = webspace_provider_data(
@@ -1861,10 +1963,12 @@ async fn handle_library_webspace_request(
             .await?;
             let entries: Vec<WebSpaceDirEntry> = serde_json::from_value(data)
                 .context("webspace-provider list response has invalid entries")?;
-            let mut objects = entries
-                .into_iter()
-                .map(|entry| webspace_entry_object(data_dir, &uri, entry))
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut objects = {
+                let offers = HomeOffers::new(data_dir);
+                let object = |entry| webspace_entry_object(&offers, &uri, entry);
+                let objects = entries.into_iter().map(object);
+                objects.collect::<anyhow::Result<Vec<_>>>()?
+            };
             if uri == "localhost://WebSpaces" {
                 objects.push(localhost_space_pointer_object(data_dir, &principal_id)?);
                 sort_spaces_root_objects(&mut objects);
@@ -1984,12 +2088,16 @@ async fn handle_library_webspace_request(
             uri,
             data,
             if_revision: _,
+            create_only,
             ..
         } => {
             let uri = clean_webspace_uri(&uri)?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data.trim())
                 .context("library WebSpace write data must be base64")?;
+            if create_only && webspace_name_is_taken(registry, &uri).await? {
+                bail!(DESTINATION_EXISTS);
+            }
             let receipt = webspace_write_bytes(registry, &uri, &bytes).await?;
             Ok(json!({
                 "object": webspace_stat_object(data_dir, registry, &uri).await?,
@@ -2053,6 +2161,8 @@ fn handle_library_request_in_context(
         ObjectProviderRequest::List {
             principal_id: _,
             uri,
+            ahead,
+            rows,
         } => {
             let root = context.root().to_string();
             let uri = uri.unwrap_or_else(|| root.clone());
@@ -2074,8 +2184,18 @@ fn handle_library_request_in_context(
                 Some(NameKind::Link) => return Err(linked_object_refusal()),
                 Some(_) => bail!("library list target must be a directory"),
             }
-            let mut objects = Vec::new();
-            for (name, _) in folder_entries(data_dir, &target)? {
+            let entries = held_entries(data_dir, &target)?;
+            let mut listing = Listing::begin(data_dir, context, &target, &entries);
+            listing.rows = rows;
+            if let Some(files) = listing
+                .files
+                .take_if(|files| ahead && files.takes_long(&entries))
+            {
+                files.leave_for_later();
+                return Ok(json!({ "uri": target.uri, "objects": [], "later": true }));
+            }
+            let mut objects = Vec::with_capacity(entries.len());
+            for (name, entry) in &entries {
                 if target.uri == root && (name == ".AppData" || name == ".Trash") {
                     continue;
                 }
@@ -2089,16 +2209,22 @@ fn handle_library_request_in_context(
                     continue;
                 }
                 // An app's folder is left out the same way.
-                if crate::app_data::in_an_apps_folder(&child_uri, &target.path.join(&name)) {
+                if crate::app_data::in_an_apps_folder(&child_uri, &target.path.join(name)) {
                     continue;
                 }
-                objects.push(library_object_in_context(data_dir, context, &child_uri)?);
+                let one = Some((name.as_str(), entry));
+                objects.push(library_object(
+                    data_dir,
+                    context,
+                    &child_uri,
+                    &mut listing,
+                    one,
+                )?);
             }
-            objects.sort_by(|a, b| {
-                a.kind
-                    .cmp(b.kind)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
+            if let Some(files) = listing.files {
+                files.close(data_dir, context);
+            }
+            objects.sort_by_cached_key(|object| (object.kind, object.name.to_lowercase()));
             Ok(json!({ "uri": target.uri, "objects": objects }))
         }
         ObjectProviderRequest::Stat {
@@ -2145,7 +2271,7 @@ fn handle_library_request_in_context(
             context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
-            let extracted_uri = extract_library_archive(data_dir, context, &target)?;
+            let (extracted_uri, note) = extract_library_archive(data_dir, context, &target)?;
             let object = library_object_in_context(data_dir, context, &extracted_uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2160,6 +2286,7 @@ fn handle_library_request_in_context(
             Ok(json!({
                 "object": object,
                 "source_uri": target.uri,
+                "note": note,
             }))
         }
         ObjectProviderRequest::ArchiveEntries {
@@ -2297,8 +2424,8 @@ fn handle_library_request_in_context(
             if crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri) {
                 bail!("This folder holds an agent's signing key and cannot be renamed");
             }
-            let left =
-                move_library_object_in_context(data_dir, context, &target.uri, &new_uri, None)?;
+            let note = folder_move_note(data_dir, context, &target)?;
+            let left = move_or_finish(data_dir, context, &target, &new_uri, note)?;
             let object = left.moved_object(data_dir, context, &target.uri, &new_uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2342,13 +2469,16 @@ fn handle_library_request_in_context(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
-            let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            let note = folder_move_note(data_dir, context, &target)?;
+            let new_uri = match begun_in(data_dir, context, note.as_ref(), &target, &parent)? {
+                Some(begun) => begun,
+                None => unique_child_uri_in_context(data_dir, context, &parent.uri, name)?,
+            };
             refuse_signing_custody_library_destination(
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be moved",
             )?;
-            let left =
-                move_library_object_in_context(data_dir, context, &target.uri, &new_uri, None)?;
+            let left = move_or_finish(data_dir, context, &target, &new_uri, note)?;
             let object = left.moved_object(data_dir, context, &target.uri, &new_uri)?;
             append_library_event_in_context(
                 data_dir,
@@ -2405,6 +2535,9 @@ fn handle_library_request_in_context(
                 &new_uri,
                 "This folder holds an agent's signing key and cannot be copied",
             )?;
+            if object_kind(data_dir, &target)? == Some(NameKind::Folder) {
+                every_file_opens_in_context(data_dir, context, &target, ("copied", "copy"))?;
+            }
             let left_out =
                 copy_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
             let object = library_object_in_context(data_dir, context, &new_uri)?;
@@ -2450,7 +2583,12 @@ fn handle_library_request_in_context(
             // A delete moves a folder file by file, and this helper moves no
             // link, so the record names the links that it will leave.
             let left_links = match object_kind(data_dir, &target)? {
-                Some(NameKind::Folder) => every_file_opens_in_context(data_dir, context, &target)?,
+                Some(NameKind::Folder) => every_file_opens_in_context(
+                    data_dir,
+                    context,
+                    &target,
+                    ("moved to Trash", "delete"),
+                )?,
                 Some(NameKind::Link) => vec![String::new()],
                 _ => Vec::new(),
             };
@@ -2464,15 +2602,20 @@ fn handle_library_request_in_context(
                 trashed_at: now_ts(),
                 left_links,
                 restored_to: None,
+                folder: None,
             };
-            write_trash_record_in_context(data_dir, context, &record)?;
+            let says_what_helps = |error: anyhow::Error| match is_full_disk(&error) {
+                true => error.context(TRASH_ON_A_FULL_DISK_MESSAGE),
+                false => error,
+            };
+            write_trash_record_in_context(data_dir, context, &record).map_err(says_what_helps)?;
             let moved =
                 move_library_object_in_context(data_dir, context, &target.uri, &trash_uri, None);
             let in_trash = library_target_in_context(data_dir, context, &trash_uri)?;
             if moved.is_err() && object_kind(data_dir, &in_trash)?.is_none() {
                 remove_trash_record_in_context(data_dir, context, &trash_uri)?;
             }
-            let left = moved?;
+            let left = moved.map_err(says_what_helps)?;
             // A link that came or went meanwhile.
             let links = left.places_in(&target.uri);
             if links != record.left_links {
@@ -3607,20 +3750,46 @@ fn prepare_publication_replacement(
             .as_ref()
             .filter(|_| old.availability["copy_released"] != true)
         {
-            let key = hex::encode(Sha256::digest(root.as_bytes()));
-            let owner = context.root();
-            let uri = format!("{owner}/{LIBRARY_RUNTIME_DIR}/Retained/{key}.json");
-            let failed = |_| {
-                library_refusal(
-                    "copy_record_failed",
-                    "Home could not save the previous stored copy record.",
-                )
-            };
-            write_runtime_json_with_root_in_context(data_dir, context, &uri, old)
-                .map_err(failed)?;
+            note_stored_copy(data_dir, context, &retained_note_uri(context, root), old)?;
         }
     }
     Ok(previous)
+}
+
+/// Notes of stored copies that no active record names, or not yet: `Retained`
+/// for a copy whose place is known, `Storing` for one that is being made. Each
+/// start releases what is left here.
+#[cfg(unix)]
+const COPY_NOTE_FOLDERS: [&str; 2] = ["Retained", "Storing"];
+
+fn retained_note_uri(context: &LibraryContext<'_>, stored_root: &str) -> String {
+    let key = hex::encode(Sha256::digest(stored_root.as_bytes()));
+    format!(
+        "{}/{LIBRARY_RUNTIME_DIR}/Retained/{key}.json",
+        context.root()
+    )
+}
+
+fn note_stored_copy(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    note_uri: &str,
+    record: &LibraryPublishRecord,
+) -> anyhow::Result<()> {
+    write_runtime_json_with_root_in_context(data_dir, context, note_uri, record).map_err(|_| {
+        library_refusal(
+            "copy_record_failed",
+            "Home could not save the previous stored copy record.",
+        )
+    })
+}
+
+/// An active record names the copy again. A note that cannot be removed now is
+/// removed at the next start.
+fn drop_copy_note(data_dir: &Path, note_uri: &str) {
+    if let Err(error) = remove_runtime_file(data_dir, note_uri) {
+        tracing::warn!(%error, "library: the note of a stored copy stays until the next start");
+    }
 }
 
 async fn publish_plain_locked(
@@ -3664,9 +3833,34 @@ async fn publish_plain_locked(
         });
     }
     let publication_id = publication_id.unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()));
+    let mut record = LibraryPublishRecord {
+        schema: "elastos.library.publish-record/v1".to_string(),
+        object_uri: target.uri.clone(),
+        cid: String::new(),
+        published_at: now_ts(),
+        unpublished_at: None,
+        shared_at: None,
+        share_policy: None,
+        share_grants: Vec::new(),
+        content_security: published_content_security(data_dir, context, target)?,
+        receipt: Value::Null,
+        availability: json!({"status": "storing"}),
+        listing_uri: None,
+        revision: Some(revision),
+        publication_id: Some(publication_id.clone()),
+        stored_root: None,
+        size_bytes: Some(size_bytes),
+    };
     // Pin first, then record. Peers are served only CIDs an active record
     // lists, so a crash in between leaves a pinned CID that is not served,
-    // even when the same bytes were published and withdrawn before.
+    // even when the same bytes were published and withdrawn before. The note
+    // names that copy until the record does, and the next start releases it.
+    let note_uri = format!(
+        "{}/{LIBRARY_RUNTIME_DIR}/Storing/{publication_id}.json",
+        context.root()
+    );
+    write_runtime_json_with_root_in_context(data_dir, context, &note_uri, &record)
+        .map_err(|_| library_refusal("unavailable", PUBLISH_UNAVAILABLE))?;
     let publish_request = json!({
         "op": "publish",
         "kind": "file",
@@ -3707,34 +3901,19 @@ async fn publish_plain_locked(
     }) else {
         return Err(library_refusal("unavailable", PUBLISH_UNAVAILABLE));
     };
-    let receipt = data
+    record.receipt = data
         .get("receipt")
         .cloned()
         .unwrap_or_else(|| json!({"status": "not_provided"}));
-    let availability = data
+    record.availability = data
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    let content_security = published_content_security(data_dir, context, target)?;
-    let record = LibraryPublishRecord {
-        schema: "elastos.library.publish-record/v1".to_string(),
-        object_uri: target.uri.clone(),
-        cid: cid.clone(),
-        published_at: now_ts(),
-        unpublished_at: None,
-        shared_at: None,
-        share_policy: None,
-        share_grants: Vec::new(),
-        content_security,
-        receipt,
-        availability,
-        listing_uri: None,
-        revision: Some(revision),
-        publication_id: Some(publication_id.clone()),
-        stored_root: data["stored_root"].as_str().map(str::to_owned),
-        size_bytes: Some(size_bytes),
-    };
+    record.cid = cid.clone();
+    record.published_at = now_ts();
+    record.stored_root = data["stored_root"].as_str().map(str::to_owned);
     write_publish_record_in_context(data_dir, context, &record)?;
+    drop_copy_note(data_dir, &note_uri);
     drop(pin_and_record);
     let object = library_object_in_context(data_dir, context, &target.uri)?;
     append_library_event_in_context(
@@ -4347,22 +4526,29 @@ async fn stored_copy_result(
     record: &mut LibraryPublishRecord,
 ) -> &'static str {
     const SHARED: &str = "Home kept the stored copy because another item uses it.";
+    const OLDER: &str = "An older copy of this file stays on this computer.";
+    const UNVERIFIED: &str = "Home kept the stored copy because it could not verify who needs it.";
     const UNKNOWN: &str = "Home could not confirm deletion of the stored copy.";
     let Ok(active) = published_cids(data_dir) else {
         return UNKNOWN;
     };
-    let shared = active.contains(&record.cid);
-    let legacy = "Home kept the stored copy because it could not verify who needs it.";
-    let (Some(root), Some(id)) = (&record.stored_root, &record.publication_id) else {
-        return if shared { SHARED } else { legacy };
-    };
     let cid = &record.cid;
+    let shared = active.contains(cid);
+    let content =
+        crate::content::ContentProvider::new(data_dir.to_owned(), Arc::downgrade(registry));
+    let (Some(root), Some(id)) = (&record.stored_root, &record.publication_id) else {
+        return if shared {
+            SHARED
+        } else if content.pinned_by_an_older_share(cid).await == Some(true) {
+            OLDER
+        } else {
+            UNVERIFIED
+        };
+    };
     let released = registry.remove_stored_copy(root, cid, id, shared).await;
     record.availability["copy_released"] = json!(released.is_ok());
     match released {
         Ok(true) => {
-            let content =
-                crate::content::ContentProvider::new(data_dir.to_owned(), Arc::downgrade(registry));
             let owner = context.principal_id();
             let request = json!({"object_did": record.object_uri, "publisher_did": owner});
             if let Err(error) = content.record_withdrawal(&request, cid) {
@@ -4370,9 +4556,142 @@ async fn stored_copy_result(
             }
             "Home deleted the stored copy."
         }
-        Ok(false) => SHARED,
+        Ok(false) if shared => SHARED,
+        Ok(false) => match content.pinned_by_an_older_share(cid).await {
+            Some(true) => OLDER,
+            Some(false) => SHARED,
+            None => UNVERIFIED,
+        },
         Err(_) => UNKNOWN,
     }
+}
+
+/// Removes, at start, the records of shares whose file is gone, and releases
+/// the stored copies that no active record names: those a stop left before
+/// their record, and those an earlier Stop sharing could not release. A Home
+/// that is locked does it once it is open.
+#[cfg(unix)]
+pub fn release_leftover_copies(data_dir: &Path, registry: &Arc<ProviderRegistry>) {
+    let runtime = tokio::runtime::Handle::current();
+    let registry = Arc::downgrade(registry);
+    let result = crate::home_key_custody::HomeKeyVault::run_startup(
+        data_dir,
+        crate::home_key_custody::StartupTask::LeftoverCopies,
+        move |data_dir| {
+            if matches!(
+                crate::HomeKeyVault::inspect(data_dir)?,
+                crate::home_key_custody::HomeKeyState::LockedWrapped(_)
+            ) {
+                return Err(crate::home_key_custody::HomeLockedError.into());
+            }
+            if let Some(registry) = registry.upgrade() {
+                let data_dir = data_dir.to_path_buf();
+                runtime.spawn(async move { settle_copy_notes(&data_dir, &registry).await });
+            }
+            Ok(())
+        },
+    );
+    if let Err(error) = result {
+        tracing::warn!(%error, "library: leftover stored copies not released");
+    }
+}
+
+/// Starts no store while there is no note.
+#[cfg(unix)]
+async fn settle_copy_notes(data_dir: &Path, registry: &Arc<ProviderRegistry>) {
+    let principals = match crate::auth::list_passkey_principals(data_dir) {
+        Ok(principals) => principals,
+        Err(error) => {
+            tracing::warn!(%error, "library: leftover stored copies not released");
+            return;
+        }
+    };
+    for principal in principals {
+        let Ok(context) = LibraryContext::existing(data_dir, &principal.principal_id) else {
+            continue;
+        };
+        {
+            // No share and no move comes between the look and the removal.
+            let _serialized = PUBLICATIONS.lock().await;
+            if let Err(error) = remove_records_without_a_file(data_dir, &context) {
+                tracing::warn!(%error, "library: the record of an ended share stays for now");
+            }
+        }
+        for folder in COPY_NOTE_FOLDERS {
+            let folder = format!("{}/{LIBRARY_RUNTIME_DIR}/{folder}", context.root());
+            for name in runtime_json_names(data_dir, &folder).unwrap_or_default() {
+                let note_uri = format!("{folder}/{name}");
+                // One lock per note: a share or a move never waits for all.
+                let _serialized = PUBLICATIONS.lock().await;
+                match copy_note_is_settled(data_dir, registry, &context, &note_uri).await {
+                    Ok(true) => drop_copy_note(data_dir, &note_uri),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "library: a leftover stored copy stays for now")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether nothing is left to do for the note at `note_uri`: an active record
+/// names its copy, or the copy is released. It waits while the record of an
+/// ended share is still there. Caller holds `PUBLICATIONS`.
+#[cfg(unix)]
+async fn copy_note_is_settled(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    context: &LibraryContext<'_>,
+    note_uri: &str,
+) -> anyhow::Result<bool> {
+    let mut note: LibraryPublishRecord =
+        read_runtime_json_with_root_in_context(data_dir, context, note_uri)?;
+    let id = record_publication_id(&note);
+    // One record that cannot be read could be the one that names the copy.
+    let records = format!("{}/{LIBRARY_RUNTIME_DIR}/Published", context.root());
+    for name in runtime_json_names(data_dir, &records)? {
+        let record: LibraryPublishRecord =
+            read_runtime_json_with_root_in_context(data_dir, context, &format!("{records}/{name}"))
+                .context("a publication record is unreadable")?;
+        if record_is_published(&record) && record_publication_id(&record) == id {
+            return Ok(!share_lost_its_file(data_dir, &record)?);
+        }
+    }
+    let Some(root) = note.stored_root.clone() else {
+        // Home stopped before the store answered. The store looks the copy up
+        // by its publication, and answers also when it never got one.
+        return Ok(registry
+            .remove_stored_copy("", "", &id, false)
+            .await
+            .is_ok());
+    };
+    stored_copy_result(data_dir, registry, context, &mut note).await;
+    if note.availability["copy_released"] == true {
+        return Ok(true);
+    }
+    // Gone already: Home stopped between the release and this note.
+    Ok(crate::carrier::local_cid_pinned(registry, &root).await == Some(false))
+}
+
+/// The names of the `.json` files in one of Library's own folders.
+#[cfg(unix)]
+fn runtime_json_names(data_dir: &Path, dir_uri: &str) -> anyhow::Result<Vec<String>> {
+    let dir = rooted_localhost_fs_path(data_dir, dir_uri)
+        .ok_or_else(|| anyhow!("invalid Library path"))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".json") {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// Admitted like `library_publish_in_context`.
@@ -4580,7 +4899,7 @@ async fn webspace_stat_object(
     .await?;
     let stat: WebSpaceFileStat =
         serde_json::from_value(data).context("webspace-provider stat response is invalid")?;
-    webspace_stat_to_object(data_dir, uri, stat)
+    webspace_stat_to_object(&HomeOffers::new(data_dir), uri, stat)
 }
 
 async fn webspace_download_bytes(
@@ -5086,11 +5405,24 @@ async fn webspace_name_is_taken(registry: &ProviderRegistry, uri: &str) -> anyho
         .any(|entry| uri.rsplit('/').next() == Some(&entry.name)))
 }
 
+/// All files of a writable Space lie in one table, which is written whole at
+/// each change.
+const MAX_SPACE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Whether a file of this size can go to this place. Said before it is sent.
+pub(crate) fn refuse_large_space_file(uri: &str, size: u64) -> anyhow::Result<()> {
+    if is_webspace_uri(uri) && size > MAX_SPACE_FILE_BYTES {
+        bail!("Files up to 8 MB can be saved in a Space. This file was not saved.");
+    }
+    Ok(())
+}
+
 async fn webspace_write_bytes(
     registry: &ProviderRegistry,
     uri: &str,
     bytes: &[u8],
 ) -> anyhow::Result<Value> {
+    refuse_large_space_file(uri, bytes.len() as u64)?;
     webspace_provider_data(
         registry,
         json!({
@@ -5137,13 +5469,13 @@ async fn webspace_delete_permanently(
 }
 
 fn webspace_entry_object(
-    data_dir: &Path,
+    offers: &HomeOffers<'_>,
     parent_uri: &str,
     entry: WebSpaceDirEntry,
 ) -> anyhow::Result<LibraryObject> {
     let uri = child_uri(parent_uri, &entry.name)?;
     webspace_stat_to_object(
-        data_dir,
+        offers,
         &uri,
         WebSpaceFileStat {
             path: uri.clone(),
@@ -5170,7 +5502,7 @@ fn webspace_entry_object(
 }
 
 fn webspace_stat_to_object(
-    data_dir: &Path,
+    offers: &HomeOffers<'_>,
     uri: &str,
     stat: WebSpaceFileStat,
 ) -> anyhow::Result<LibraryObject> {
@@ -5200,7 +5532,7 @@ fn webspace_stat_to_object(
     let viewers = if is_dir {
         Vec::new()
     } else {
-        viewer_options_for_name(data_dir, &name)
+        offers.viewers(&name)
     };
     let viewer = viewers.first().map(|viewer| viewer.id.clone());
     let mime = if is_dir {
@@ -5634,7 +5966,6 @@ fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRec
     try_publish_records(data_dir, principal_id).unwrap_or_default()
 }
 
-/// Start-up reconciliation admits each stored principal here, one context each.
 fn try_publish_records(
     data_dir: &Path,
     principal_id: &str,
@@ -5736,6 +6067,18 @@ fn library_target_from_root(
     localhost_root: &str,
     uri: &str,
 ) -> anyhow::Result<LibraryTarget> {
+    let target = library_target_by_name(data_dir, localhost_root, uri)?;
+    refuse_linked_folders(data_dir, &target)?;
+    Ok(target)
+}
+
+/// Where an object is by its name. Nothing is opened there before
+/// [`refuse_linked_folders`].
+fn library_target_by_name(
+    data_dir: &Path,
+    localhost_root: &str,
+    uri: &str,
+) -> anyhow::Result<LibraryTarget> {
     let uri = clean_library_uri(localhost_root, uri)?;
     let rooted = uri
         .strip_prefix("localhost://")
@@ -5747,18 +6090,22 @@ fn library_target_from_root(
     if crate::app_data::in_an_apps_folder(&uri, &path) {
         bail!(crate::app_data::NOT_ITS_FOLDER);
     }
-    // Library works in the person's own folders, never through a link to
-    // another place. The object itself may be a link: it can be deleted.
-    if let Some(parent) = path.parent() {
-        if crate::auth::ensure_no_symlink_components(data_dir, parent).is_err() {
-            return Err(linked_object_refusal());
-        }
-    }
     Ok(LibraryTarget {
         localhost_root: localhost_root.to_string(),
         uri,
         path,
     })
+}
+
+/// Library works in the person's own folders, never through a link to
+/// another place. The object itself may be a link: it can be deleted.
+fn refuse_linked_folders(data_dir: &Path, target: &LibraryTarget) -> anyhow::Result<()> {
+    if let Some(parent) = target.path.parent() {
+        if crate::auth::ensure_no_symlink_components(data_dir, parent).is_err() {
+            return Err(linked_object_refusal());
+        }
+    }
+    Ok(())
 }
 
 fn linked_object_refusal() -> anyhow::Error {
@@ -5816,6 +6163,14 @@ fn folder_entries(
     data_dir: &Path,
     folder: &LibraryTarget,
 ) -> anyhow::Result<Vec<(String, NameKind)>> {
+    let entries = held_entries(data_dir, folder)?.into_iter();
+    Ok(entries.map(|(name, entry)| (name, entry.kind)).collect())
+}
+
+fn held_entries(
+    data_dir: &Path,
+    folder: &LibraryTarget,
+) -> anyhow::Result<Vec<(String, HeldEntry)>> {
     #[cfg(test)]
     crate::auth::principal_object_io::record_raw_read(&folder.path);
     let folder = held(data_dir, &folder.path)?;
@@ -5824,7 +6179,7 @@ fn folder_entries(
     }
     let entries = folder.entries()?.into_iter();
     Ok(entries
-        .map(|entry| (entry.name.to_string_lossy().to_string(), entry.kind))
+        .map(|entry| (entry.name.to_string_lossy().to_string(), entry))
         .collect())
 }
 
@@ -5881,40 +6236,43 @@ pub(crate) fn file_picker_target(
     Ok((target.uri, target.path))
 }
 
+/// One page of a folder, folders first and then by name. A name that the picker
+/// cannot share is listed without a `uri`, so its owner reads why it is missing.
 pub(crate) fn file_picker_entries(
     data_dir: &Path,
     principal: &str,
     relative: &str,
     start: u16,
 ) -> anyhow::Result<Value> {
+    const PAGE: usize = 16;
     let (_, folder) = file_picker_target(data_dir, principal, relative)?;
     #[cfg(test)]
     crate::auth::principal_object_io::record_raw_read(&folder);
-    let folder = held(data_dir, &folder)?.entries()?;
-    let mut entries = Vec::new();
-    let mut next = None;
-    for (index, entry) in folder.into_iter().enumerate().skip(usize::from(start)) {
-        if index - usize::from(start) == 256 || entries.len() == 16 {
-            next = u16::try_from(index).ok();
-            break;
-        }
-        let Ok(name) = entry.name.into_string() else {
-            continue;
+    let mut entries: Vec<_> = held(data_dir, &folder)?
+        .entries()?
+        .into_iter()
+        .filter(|entry| matches!(entry.kind, NameKind::File | NameKind::Folder))
+        .filter_map(|entry| Some((entry.kind == NameKind::File, entry.name.into_string().ok()?)))
+        .filter(|(_, name)| !name.starts_with('.'))
+        .collect();
+    entries.sort_by_cached_key(|(file, name)| (*file, name.to_lowercase(), name.clone()));
+    let start = usize::from(start);
+    let next = Some(start + PAGE)
+        .filter(|next| *next < entries.len())
+        .and_then(|next| u16::try_from(next).ok());
+    let page = entries.into_iter().skip(start).take(PAGE);
+    let page = page.map(|(file, name)| {
+        let uri = match relative {
+            "" => name.clone(),
+            folder => format!("{folder}/{name}"),
         };
-        let uri = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
-        if matches!(entry.kind, NameKind::File | NameKind::Folder) && valid_picker_name(&uri) {
-            entries.push((entry.kind == NameKind::File, name, uri));
-        }
+        json!({ "name": name, "uri": valid_picker_name(&uri).then_some(uri), "directory": !file })
+    });
+    let mut answer = json!({ "entries": page.collect::<Vec<_>>(), "next": next });
+    if start > 0 {
+        answer["previous"] = start.saturating_sub(PAGE).into();
     }
-    entries.sort();
-    Ok(
-        json!({ "entries": entries.into_iter().map(|(file, name, uri)|
-        json!({ "name": name, "uri": uri, "directory": !file })).collect::<Vec<_>>(), "next": next }),
-    )
+    Ok(answer)
 }
 
 /// Documents launch uses Library visible places and raw-file viewer routing.
@@ -6247,28 +6605,97 @@ fn library_object_in_context(
     context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<LibraryObject> {
+    library_object(data_dir, context, uri, &mut Listing::of_one(data_dir), None)
+}
+
+/// What the objects of one listing share.
+struct Listing<'a> {
+    offers: HomeOffers<'a>,
+    files: Option<ListedFiles>,
+    /// The names of the publication records there are. `None` asks for each.
+    records: Option<BTreeSet<String>>,
+    rows: bool,
+}
+
+impl<'a> Listing<'a> {
+    fn of_one(data_dir: &'a Path) -> Self {
+        Self {
+            offers: HomeOffers::new(data_dir),
+            files: None,
+            records: None,
+            rows: false,
+        }
+    }
+
+    fn begin(
+        data_dir: &'a Path,
+        context: &LibraryContext<'_>,
+        folder: &LibraryTarget,
+        entries: &[(String, HeldEntry)],
+    ) -> Self {
+        let files = ListedFiles::open(data_dir, context, folder, entries);
+        // A small folder asks for each of its records, as one object does.
+        let records = (files.as_ref())
+            .is_some_and(ListedFiles::is_large)
+            .then(|| publish_record_names(data_dir, context));
+        Self {
+            offers: HomeOffers::new(data_dir),
+            files,
+            records: records.flatten(),
+            rows: false,
+        }
+    }
+
+    fn has_record(&self, context: &LibraryContext<'_>, uri: &str) -> bool {
+        self.records.as_ref().is_none_or(|records| {
+            let record = publish_record_uri(context.root(), uri);
+            record
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| records.contains(name))
+        })
+    }
+}
+
+fn library_object(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+    listing: &mut Listing<'_>,
+    entry: Option<(&str, &HeldEntry)>,
+) -> anyhow::Result<LibraryObject> {
     let localhost_root = context.root();
-    let target = library_target_from_root(data_dir, localhost_root, uri)?;
-    if object_kind(data_dir, &target)? == Some(NameKind::Link) {
-        return library_link_object(data_dir, &target, &target);
+    let target = library_target_by_name(data_dir, localhost_root, uri)?;
+    // Nothing is opened for a file that is known.
+    let known = (listing.files.as_mut().zip(entry))
+        .and_then(|(files, (name, entry))| files.known(name, entry));
+    if known.is_none() {
+        refuse_linked_folders(data_dir, &target)?;
+        if object_kind(data_dir, &target)? == Some(NameKind::Link) {
+            return library_link_object(data_dir, &target, &target);
+        }
     }
     // A place with no directory yet is the empty folder `list` already shows;
     // its times are unknown (0).
-    let metadata = match object_metadata(data_dir, &target.path) {
-        Ok(metadata) => Some(metadata),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if library_roots_in_context(data_dir, context)?
-                .iter()
-                .any(|root| root.uri == target.uri)
-            {
-                None
-            } else {
-                return Err(err.into());
+    let metadata = if known.is_some() {
+        None
+    } else {
+        match object_metadata(data_dir, &target.path) {
+            Ok(metadata) => Some(metadata),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if library_roots_in_context(data_dir, context)?
+                    .iter()
+                    .any(|root| root.uri == target.uri)
+                {
+                    None
+                } else {
+                    return Err(err.into());
+                }
             }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) => return Err(err.into()),
     };
-    let is_dir = metadata.as_ref().is_none_or(fs::Metadata::is_dir);
+    let is_dir = known.is_none() && metadata.as_ref().is_none_or(fs::Metadata::is_dir);
     let file_len = metadata.as_ref().map_or(0, fs::Metadata::len);
     let name = if target.uri == target.localhost_root {
         "Home".to_string()
@@ -6281,13 +6708,17 @@ fn library_object_in_context(
             .unwrap_or("object")
             .to_string()
     };
-    let (modified_at, created_at) = match &metadata {
-        Some(metadata) => {
+    let (modified_at, created_at) = match (&metadata, &known) {
+        (Some(metadata), _) => {
             let modified_at = system_time_secs(metadata.modified().ok()).unwrap_or_else(now_ts);
             let created_at = system_time_secs(metadata.created().ok()).unwrap_or(modified_at);
             (modified_at, created_at)
         }
-        None => (0, 0),
+        (None, Some((created_at, _))) => {
+            let modified_at = entry.and_then(|(_, entry)| entry.modified);
+            (modified_at.unwrap_or(*created_at), *created_at)
+        }
+        (None, None) => (0, 0),
     };
     let metadata_only = context.store.metadata_only(&context.authority);
     let mut blocked_reason = metadata_only.then(|| "home_locked".to_string());
@@ -6299,12 +6730,18 @@ fn library_object_in_context(
         )
     } else if metadata_only {
         blocked_object_projection(&target.uri, file_len, modified_at)
+    } else if let Some((_, head)) = &known {
+        // The request must be admitted to the content, as for reading it.
+        context.guard_mutation()?;
+        (head.size, head.revision(), Some(head.content_cid()?))
     } else {
         match read_library_file_bytes_in_context(data_dir, context, &target) {
             Ok(bytes) => {
-                let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
-                let content_cid = raw_sha256_cid(&bytes)?;
-                (bytes.len() as u64, revision, Some(content_cid))
+                let head = FileHead::of(&bytes);
+                if let Some((files, (name, entry))) = listing.files.as_mut().zip(entry) {
+                    files.keep(data_dir, &target, name, entry, created_at, &head);
+                }
+                (head.size, head.revision(), Some(head.content_cid()?))
             }
             Err(err) if is_unencrypted_principal_root_object(&err) => {
                 blocked_reason = Some("protected_principal_root_object_not_encrypted".to_string());
@@ -6317,7 +6754,7 @@ fn library_object_in_context(
             Err(err) => return Err(err),
         }
     };
-    let record = if metadata_only {
+    let record = if metadata_only || !listing.has_record(context, &target.uri) {
         None
     } else {
         read_publish_record_in_context(data_dir, context, &target.uri).ok()
@@ -6334,7 +6771,10 @@ fn library_object_in_context(
         active_record,
         !metadata_only,
     );
-    let capabilities = if blocked_reason.is_some() {
+    let capabilities = if blocked_reason.is_some() && in_trash && !metadata_only {
+        // Home cannot open it, so it cannot go back either.
+        vec!["delete_permanently", "properties"]
+    } else if blocked_reason.is_some() {
         vec!["properties"]
     } else if is_trash_root {
         vec!["open", "list", "empty_trash", "properties"]
@@ -6380,14 +6820,24 @@ fn library_object_in_context(
         if is_extractable_archive_name(&name) {
             capabilities.push("extract_archive");
         }
-        if active_record.is_none()
-            && crate::protected_content_runtime::protected_content_enabled(data_dir)
-        {
+        if active_record.is_none() && listing.offers.protects() {
             capabilities.push("protect");
         }
         capabilities
     };
-    let mut local_metadata = if is_dir {
+    let mut local_metadata = if listing.rows {
+        let mut metadata = json!({
+            "schema": "elastos.library.object-metadata/v1",
+            "visibility": {
+                "placement": visibility["placement"],
+                "effective_access": visibility["effective_access"],
+            },
+        });
+        if let Some(archive_support) = archive_support_for_name(&name).filter(|_| !is_dir) {
+            metadata["archive_support"] = archive_support;
+        }
+        metadata
+    } else if is_dir {
         json!({
             "schema": "elastos.library.object-metadata/v1",
             "visibility": visibility,
@@ -6431,7 +6881,7 @@ fn library_object_in_context(
         }
     }
     let local_metadata = Some(local_metadata);
-    let viewers = viewer_options_for_name(data_dir, uri);
+    let viewers = listing.offers.viewers(uri);
     let viewer = viewers.first().map(|viewer| viewer.id.clone());
     let availability = if blocked_reason.is_some() {
         "blocked".to_string()
@@ -6528,9 +6978,8 @@ fn is_public_uri(localhost_root: &str, uri: &str) -> bool {
     uri == public_root || uri.starts_with(&format!("{public_root}/"))
 }
 
-fn raw_sha256_cid(bytes: &[u8]) -> anyhow::Result<String> {
-    let digest = Sha256::digest(bytes);
-    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, &digest)
+fn raw_content_cid(digest: &[u8]) -> anyhow::Result<String> {
+    let multihash = cid::multihash::Multihash::<64>::wrap(0x12, digest)
         .map_err(|err| anyhow!("failed to build raw content CID: {err}"))?;
     Ok(cid::Cid::new_v1(0x55, multihash).to_string())
 }
@@ -6885,7 +7334,7 @@ fn archive_library_directory_tar_gz(
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
-    let archive_root = PathBuf::from(safe_archive_name(
+    let archive_root = PathBuf::from(archived_name(
         target
             .uri
             .rsplit('/')
@@ -6905,7 +7354,7 @@ fn archive_library_directory_zip(
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let archive_root = PathBuf::from(safe_archive_name(
+    let archive_root = PathBuf::from(archived_name(
         target
             .uri
             .rsplit('/')
@@ -7021,7 +7470,7 @@ fn archive_library_selection_tar_gz(
             data_dir,
             context,
             target,
-            &PathBuf::from(safe_archive_name(name)),
+            &PathBuf::from(archived_name(name)),
         )?;
     }
     let encoder = builder.into_inner()?;
@@ -7046,7 +7495,7 @@ fn archive_library_selection_zip(
             data_dir,
             context,
             target,
-            &PathBuf::from(safe_archive_name(name)),
+            &PathBuf::from(archived_name(name)),
         )?;
     }
     Ok(writer.finish()?.into_inner())
@@ -7069,7 +7518,7 @@ fn archive_library_single_zip(
         data_dir,
         context,
         target,
-        &PathBuf::from(safe_archive_name(name)),
+        &PathBuf::from(archived_name(name)),
     )?;
     Ok(writer.finish()?.into_inner())
 }
@@ -7135,6 +7584,7 @@ fn archive_entries_for_object(
         bail!("library archive listing only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
     let lower_name = archive_name.to_ascii_lowercase();
+    let note = older_zip_names_note(archive_name, &bytes);
     let (entries, truncated) = if lower_name.ends_with(".zip") {
         list_zip_archive_entries(bytes)?
     } else {
@@ -7147,6 +7597,7 @@ fn archive_entries_for_object(
         "uri": uri,
         "family": archive_family_for_name(archive_name).unwrap_or("archive"),
         "entries": entries,
+        "note": note,
         "limits": {
             "max_entries": MAX_ARCHIVE_LIST_ENTRIES,
             "returned_entries": returned_entries,
@@ -7452,7 +7903,7 @@ fn list_zip_archive_entries(bytes: Vec<u8>) -> anyhow::Result<(Vec<Value>, bool)
                     Some(file.size()),
                     Some(file.compressed_size()),
                     None,
-                    err.to_string(),
+                    zip_name_refusal(file.name_raw(), err).to_string(),
                 ));
                 continue;
             }
@@ -7485,6 +7936,31 @@ fn list_zip_archive_entries(bytes: Vec<u8>) -> anyhow::Result<(Vec<Value>, bool)
 }
 
 const UNSAFE_ARCHIVE_ENTRY_PATH: &str = "library archive entry path must be relative and safe";
+
+const OLDER_ZIP_NAMES: &str = "This ZIP writes its names in an older way that Home cannot read.";
+const OLDER_ZIP_NAMES_NOTE: &str =
+    "This ZIP writes its names in an older way, so some letters may look wrong.";
+
+/// An older ZIP program writes names in the letters of its own country and does
+/// not say which. The ZIP library reads them as the letters of the first PCs,
+/// where half of a Japanese or Chinese letter can look like a `\`.
+fn zip_name_refusal(raw_name: &[u8], refused: anyhow::Error) -> anyhow::Error {
+    match std::str::from_utf8(raw_name) {
+        Ok(_) => refused,
+        Err(_) => anyhow!(OLDER_ZIP_NAMES),
+    }
+}
+
+fn older_zip_names_note(archive_name: &str, bytes: &[u8]) -> Option<&'static str> {
+    if !archive_name.to_ascii_lowercase().ends_with(".zip") {
+        return None;
+    }
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let older = |file: zip::read::ZipFile<'_, _>| std::str::from_utf8(file.name_raw()).is_err();
+    (0..archive.len())
+        .any(|index| archive.by_index_raw(index).is_ok_and(older))
+        .then_some(OLDER_ZIP_NAMES_NOTE)
+}
 
 /// The one rule for an archive entry name. Every Library archive reader
 /// passes each entry name through it: list, preview, selected extract and
@@ -7662,6 +8138,8 @@ struct ArchiveExtractOutcome {
     skipped: Vec<Value>,
     blocked: Vec<Value>,
     processed_entries: usize,
+    /// For [`archive_file_place`].
+    respelled: BTreeSet<String>,
 }
 
 impl ArchiveExtractOutcome {
@@ -7673,6 +8151,7 @@ impl ArchiveExtractOutcome {
             skipped: Vec::new(),
             blocked: Vec::new(),
             processed_entries: 0,
+            respelled: BTreeSet::new(),
         }
     }
 
@@ -7821,7 +8300,7 @@ fn extract_archive_entries_to_local_destination_in_context(
     rule.folder(&destination.uri)?;
     make_folders(data_dir, &destination.path)?;
     // Each selected entry is written as it is read: one file in memory.
-    read_selected_archive_entries(
+    let read = read_selected_archive_entries(
         request.archive_name,
         bytes,
         None,
@@ -7837,7 +8316,34 @@ fn extract_archive_entries_to_local_destination_in_context(
                 outcome,
             )
         },
-    )?;
+    );
+    if let Err(err) = read {
+        if outcome.written.is_empty() {
+            return Err(err);
+        }
+        // What was written before this stays; the answer and open windows say so.
+        let files = outcome.written.iter().filter(|it| it["kind"] == "file");
+        let files = files.count();
+        let _ = append_library_event_in_context(
+            data_dir,
+            context,
+            "archive_extract_entries",
+            &destination.uri,
+            json!({
+                "source_uri": request.source_uri,
+                "destination_uri": destination.uri,
+                "receipt": { "status": "stopped", "progress": { "written_entries": files } },
+            }),
+        );
+        bail!(
+            "Extraction stopped: {}. Files extracted before this: {files}, in {}.",
+            err.to_string().trim_end_matches('.'),
+            crate::auth::principal_root_home_relative_path(
+                &destination.localhost_root,
+                &destination.uri,
+            ),
+        );
+    }
     outcome.finish_missing();
     let status = if outcome.blocked.is_empty() {
         "completed"
@@ -7909,6 +8415,7 @@ fn read_selected_archive_entries(
         None => ArchiveExpansion::new(&archive),
     };
     if name.to_ascii_lowercase().ends_with(".zip") {
+        check_selected_zip_entries(&archive, &bytes, outcome)?;
         read_selected_zip_entries(&mut expansion, bytes, outcome, sink)
     } else {
         // A tar's entry count and sizes are known only by passing over it,
@@ -7916,6 +8423,36 @@ fn read_selected_archive_entries(
         check_selected_tar_entries(name, &archive, &bytes, outcome)?;
         read_selected_tar_entries(name, &mut expansion, &bytes, outcome, sink)
     }
+}
+
+/// The entry count and expansion of a selected ZIP extraction, by the sizes
+/// the ZIP declares, checked before anything is written.
+fn check_selected_zip_entries(
+    archive_display: &str,
+    bytes: &[u8],
+    outcome: &ArchiveExtractOutcome,
+) -> anyhow::Result<()> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|err| anyhow!("invalid ZIP archive: {err}"))?;
+    if archive.len() > MAX_ARCHIVE_EXTRACT_ENTRIES {
+        return Err(too_many_archive_entries(archive_display));
+    }
+    let mut expansion = ArchiveExpansion::new(archive_display);
+    for index in 0..archive.len() {
+        let file = archive
+            .by_index(index)
+            .map_err(|err| anyhow!("invalid ZIP archive entry: {err}"))?;
+        let name = file
+            .name()
+            .map_err(|err| anyhow!("invalid ZIP archive entry: {err}"))?;
+        let selected = normalized_archive_entry_path(&name)
+            .ok()
+            .filter(|path| file.is_file() && outcome.is_selected(path));
+        if let Some(path) = selected {
+            expansion.admit(&crate::auth::printable_text(&path), file.size())?;
+        }
+    }
+    Ok(())
 }
 
 /// The entry count and expansion of a selected tar extraction, read without
@@ -7990,7 +8527,7 @@ fn read_selected_tar_entries(
         }
         if !entry_type.is_file() {
             outcome.blocked.push(json!({
-                "path": normalized,
+                "path": crate::auth::printable_text(&normalized),
                 "reason": "library archive selected extraction rejects non-file archive entries",
             }));
             expansion.pass_over(size)?;
@@ -8034,7 +8571,7 @@ fn read_selected_zip_entries(
             Err(err) => {
                 outcome.blocked.push(json!({
                     "path": archive_entry_display_name(&raw_name, index),
-                    "reason": err.to_string(),
+                    "reason": zip_name_refusal(file.name_raw(), err).to_string(),
                 }));
                 continue;
             }
@@ -8051,7 +8588,7 @@ fn read_selected_zip_entries(
         }
         if !file.is_file() {
             outcome.blocked.push(json!({
-                "path": normalized,
+                "path": crate::auth::printable_text(&normalized),
                 "reason": "library archive selected extraction rejects non-file archive entries",
             }));
             continue;
@@ -8071,6 +8608,16 @@ fn read_selected_zip_entries(
     Ok(())
 }
 
+/// Whether a place below the person's root is in Trash or in the folders where
+/// Home and the apps keep their own files. A chosen file may still be added
+/// beside those folders; it replaces none that is there. From a whole archive
+/// nothing goes there: its list may not show every entry.
+fn in_homes_own_folders(place: &str, whole_archive: bool) -> bool {
+    let names: Vec<_> = place.split('/').skip(1).map(str::trim).collect();
+    let is = |own| crate::provider_resource::folds_to_segment(names.first().unwrap_or(&""), own);
+    is(".trash") || is(".appdata") && (whole_archive || names.len() > 2)
+}
+
 /// One selected entry lands where the start walk allows; one that would not
 /// is listed as blocked, with its path, and nothing is written for it.
 fn apply_selected_archive_write_to_local(
@@ -8087,15 +8634,13 @@ fn apply_selected_archive_write_to_local(
         ArchiveExtractWrite::File { path, .. } => (path, false),
     };
     let uri = archive_entry_uri(&destination.uri, Path::new(path))?;
-    // The list may not show every entry of a whole archive, so none of them
-    // goes into Home's own folders unseen.
-    let own = uri[destination.localhost_root.len()..].split('/').nth(1);
-    let own = own.is_some_and(|name| {
-        [".appdata", ".trash"]
-            .iter()
-            .any(|it| crate::provider_resource::folds_to_segment(name.trim(), it))
-    });
-    let allowed = if own && outcome.requested.contains("") {
+    let whole_archive = outcome.requested.contains("");
+    let place = &uri[destination.localhost_root.len()..];
+    let allowed = if in_homes_own_folders(place, whole_archive) {
+        // A chosen place that Library may not use at all refuses the request.
+        if !whole_archive {
+            library_target_from_root(data_dir, context.root(), &uri)?;
+        }
         Err(anyhow!("Archive entries do not go into Home's own folders"))
     } else if folder {
         rule.folder(&uri)
@@ -8342,6 +8887,46 @@ fn create_selected_archive_directory(
     Ok(())
 }
 
+/// Where a file of an archive goes on this disk. A Mac finds `Photos/sea.jpg`
+/// also as `photos/Sea.jpg`, but a file opens only at the place it was saved
+/// for. So it goes into its folder as the disk writes that. `true` when the
+/// file that is there has its name in other letters: that is another one.
+/// `respelled` keeps the places of this extract that differ from their entry.
+fn archive_file_place(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    destination_uri: &str,
+    path: &str,
+    respelled: &mut BTreeSet<String>,
+) -> anyhow::Result<(String, bool)> {
+    let on_disk = |uri: &str| -> anyhow::Result<Option<String>> {
+        let target = library_target_from_root(data_dir, context.root(), uri)?;
+        let held = HeldName::hold(data_dir, target.path.strip_prefix(data_dir)?);
+        // Nothing is there yet, or a link is on the way, which the write refuses.
+        let Ok(name) = held.and_then(|held| held.name_on_disk()) else {
+            return Ok(None);
+        };
+        child_uri(library_uri_parent(uri)?, &name.to_string_lossy()).map(Some)
+    };
+    // Whole letters, so a disk that compares bytes meets its own folders too.
+    let path = crate::letter_forms::composed(path);
+    let path = path.as_ref();
+    let asked = archive_entry_uri(destination_uri, Path::new(path))?;
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut folder = destination_uri.trim_end_matches('/').to_string();
+    for name in folders.split('/').filter(|name| !name.is_empty()) {
+        let next = child_uri(&folder, name)?;
+        folder = on_disk(&next)?.unwrap_or(next);
+    }
+    let file = child_uri(&folder, name)?;
+    let there = on_disk(&file)?;
+    let in_other_letters = there.is_some_and(|there| there != asked || respelled.contains(&there));
+    if !in_other_letters && file != asked {
+        respelled.insert(file.clone());
+    }
+    Ok((file, in_other_letters))
+}
+
 fn write_selected_archive_file(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -8351,11 +8936,17 @@ fn write_selected_archive_file(
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<()> {
-    let candidate_uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
+    let (candidate_uri, in_other_letters) = archive_file_place(
+        data_dir,
+        context,
+        &destination.uri,
+        normalized_path,
+        &mut outcome.respelled,
+    )?;
     let target_uri = selected_archive_conflict_uri(
         data_dir,
         context,
-        &candidate_uri,
+        (&candidate_uri, in_other_letters),
         normalized_path,
         policy,
         outcome,
@@ -8378,14 +8969,15 @@ fn write_selected_archive_file(
 fn selected_archive_conflict_uri(
     data_dir: &Path,
     context: &LibraryContext<'_>,
-    candidate_uri: &str,
+    (candidate_uri, in_other_letters): (&str, bool),
     normalized_path: &str,
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     let ancestor = crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri);
-    if object_kind(data_dir, &target)?.is_none() {
+    let there = object_kind(data_dir, &target)?;
+    if there.is_none() {
         // Creating a file on the ancestor path would occupy the folder that
         // holds the signing key. Skip and KeepBoth only apply once it exists.
         // Test `library_archive_skip_and_keep_both_preserve_signing_key_ancestors`
@@ -8398,6 +8990,7 @@ fn selected_archive_conflict_uri(
     if ancestor && matches!(policy, ArchiveConflictPolicy::Replace) {
         bail!("This folder holds an agent's signing key and cannot be replaced");
     }
+    let place = &target.uri[target.localhost_root.len()..];
     match policy {
         ArchiveConflictPolicy::Skip => {
             outcome.skipped.push(json!({
@@ -8407,15 +9000,31 @@ fn selected_archive_conflict_uri(
             }));
             Ok(None)
         }
-        ArchiveConflictPolicy::Replace => {
-            held(data_dir, &target.path)?.remove()?;
+        ArchiveConflictPolicy::Replace if in_homes_own_folders(place, true) => {
+            outcome.blocked.push(json!({
+                "path": crate::auth::printable_text(normalized_path),
+                "reason": "What is beside Home's own folders stays as it is",
+            }));
+            Ok(None)
+        }
+        // The old file stays until the new one takes its name, in one step.
+        ArchiveConflictPolicy::Replace if !in_other_letters && there == Some(NameKind::File) => {
             Ok(Some(candidate_uri.to_string()))
         }
-        ArchiveConflictPolicy::KeepBoth => {
+        ArchiveConflictPolicy::Replace if !in_other_letters => {
+            outcome.blocked.push(json!({
+                "path": crate::auth::printable_text(normalized_path),
+                "reason": "A folder or a link has this name and stays as it is",
+            }));
+            Ok(None)
+        }
+        ArchiveConflictPolicy::Replace | ArchiveConflictPolicy::KeepBoth => {
             let (parent_uri, name) = candidate_uri
                 .rsplit_once('/')
                 .ok_or_else(|| anyhow!("archive selected extraction target has no parent"))?;
-            unique_child_uri_in_context(data_dir, context, parent_uri, name).map(Some)
+            // The free name has whole letters too, as the first one has.
+            let name = crate::letter_forms::composed(name);
+            unique_child_uri_in_context(data_dir, context, parent_uri, &name).map(Some)
         }
     }
 }
@@ -8465,11 +9074,12 @@ fn archive_extract_entries_response(input: ArchiveExtractResponseInput<'_>) -> V
     })
 }
 
+/// The new folder, and what the person should know about its names.
 fn extract_library_archive(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     target: &LibraryTarget,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, Option<&'static str>)> {
     if object_kind(data_dir, target)? != Some(NameKind::File) {
         bail!("library archive extraction target must be a file");
     }
@@ -8506,6 +9116,7 @@ fn extract_library_archive(
         archive: &archive_display,
         destination: &destination,
         rule: &rule,
+        respelled: Default::default(),
     };
     // The first pass checks every entry against every rule (name, kind,
     // depth, count, expanded size) and writes nothing, so a refused archive
@@ -8544,7 +9155,7 @@ fn extract_library_archive(
             ),
         );
     }
-    Ok(destination.uri)
+    Ok((destination.uri, older_zip_names_note(name, &bytes)))
 }
 
 #[cfg(test)]
@@ -8570,6 +9181,8 @@ struct WholeArchiveExtract<'a> {
     archive: &'a str,
     destination: &'a LibraryTarget,
     rule: &'a StartWalkRule,
+    /// For [`archive_file_place`].
+    respelled: std::cell::RefCell<BTreeSet<String>>,
 }
 
 impl WholeArchiveExtract<'_> {
@@ -8626,6 +9239,9 @@ impl WholeArchiveExtract<'_> {
             } else {
                 ArchiveEntryKind::Other
             };
+            if let Err(err) = archive_entry_path(&raw_name) {
+                return Err(zip_name_refusal(file.name_raw(), err));
+            }
             let size = file.size();
             self.entry(&mut expansion, &raw_name, kind, size, &mut file, write)?;
         }
@@ -8657,6 +9273,7 @@ impl WholeArchiveExtract<'_> {
             _ if !write => expansion.admit(&shown, size)?,
             _ => {
                 let entry_bytes = expansion.read(&shown, size, reader)?;
+                let entry_target = self.place(&entry_target)?;
                 make_parent_folders(self.data_dir, &entry_target.path)?;
                 self.context.write(
                     self.data_dir,
@@ -8668,6 +9285,22 @@ impl WholeArchiveExtract<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Where a file goes on this disk. One whose name the disk has already in
+    /// other letters is another file and gets a free name.
+    fn place(&self, entry: &LibraryTarget) -> anyhow::Result<LibraryTarget> {
+        let (data_dir, context) = (self.data_dir, self.context);
+        let folder = &self.destination.uri;
+        let path = entry.uri[folder.len()..].trim_start_matches('/');
+        let respelled = &mut self.respelled.borrow_mut();
+        let (mut uri, in_other_letters) =
+            archive_file_place(data_dir, context, folder, path, respelled)?;
+        if in_other_letters {
+            let name = uri.rsplit('/').next().unwrap_or_default();
+            uri = unique_child_uri_in_context(data_dir, context, library_uri_parent(&uri)?, name)?;
+        }
+        library_target_from_root(data_dir, context.root(), &uri)
     }
 
     /// Where an entry is written, after every rule; `None` for the archive
@@ -8972,7 +9605,8 @@ fn archive_entry_uri(destination_uri: &str, path: &Path) -> anyhow::Result<Strin
                 let name = name
                     .to_str()
                     .ok_or_else(|| anyhow!("library archive entry path must be UTF-8"))?;
-                uri = child_uri(&uri, name)?;
+                // A Mac writes "ä" in an archive as an "a" and a mark.
+                uri = child_uri(&uri, &crate::letter_forms::composed(name))?;
             }
             _ => bail!("library archive entry path must be relative and safe"),
         }
@@ -9087,7 +9721,7 @@ fn append_library_archive_entry(
             }
             let child_uri = format!("{}/{}", target.uri, name);
             let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
-            let child_archive_path = archive_path.join(safe_archive_name(&name));
+            let child_archive_path = archive_path.join(archived_name(&name));
             append_library_archive_entry(
                 builder,
                 data_dir,
@@ -9129,7 +9763,7 @@ fn append_library_zip_entry(
             }
             let child_uri = format!("{}/{}", target.uri, name);
             let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
-            let child_archive_path = archive_path.join(safe_archive_name(&name));
+            let child_archive_path = archive_path.join(archived_name(&name));
             append_library_zip_entry(
                 writer,
                 data_dir,
@@ -9218,19 +9852,24 @@ fn zip_archive_entry_name(path: &Path, directory: bool) -> anyhow::Result<String
     Ok(name)
 }
 
-fn safe_archive_name(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
+/// A name inside an archive. Dots at its ends are part of it: `.env` is not `env`.
+fn archived_name(name: &str) -> String {
+    name.chars()
         .map(|ch| match ch {
             '/' | '\\' | ':' | '\0' => '_',
             _ => ch,
         })
-        .collect();
-    let sanitized = sanitized.trim().trim_matches('.').to_string();
+        .collect()
+}
+
+/// The name of an archive itself.
+fn safe_archive_name(name: &str) -> String {
+    let sanitized = archived_name(name);
+    let sanitized = sanitized.trim().trim_matches('.');
     if sanitized.is_empty() {
         "Library".to_string()
     } else {
-        sanitized
+        sanitized.to_string()
     }
 }
 
@@ -10398,12 +11037,9 @@ fn place_moved_links(data_dir: &Path, moves: Option<LinksMove>, answer: &mut Val
         for rest in &folders {
             at(&format!("{from}{rest}"))?.remove_empty_folder()?;
         }
-        if is_trash_child_uri(root, &from) {
-            let record = trash_record_uri(root, &from);
-            let record = rooted_localhost_fs_path(data_dir, &record).context("no record path")?;
-            remove_if_there(data_dir, &record)?;
-        }
-        Ok(())
+        let record = trash_record_uri(root, &from);
+        let record = rooted_localhost_fs_path(data_dir, &record).context("no record path")?;
+        remove_if_there(data_dir, &record)
     };
     if let Err(error) = place() {
         tracing::warn!(%error, "Library left links of a moved folder at their old place");
@@ -10506,6 +11142,90 @@ fn finishes_a_move(
     Ok((record.restored_to.as_ref() == Some(&to.uri)
         || (record.original_uri == to.uri && only_left_links(data_dir, to, left)?))
         && nothing_is_in_the_way(data_dir, context, from, to)?)
+}
+
+/// Which folder this is: its number on the disk and the moment it was made.
+/// `None` where the disk does not know that moment.
+fn folder_itself(data_dir: &Path, folder: &LibraryTarget) -> anyhow::Result<Option<String>> {
+    let metadata = object_metadata(data_dir, &folder.path)?;
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let number = 0;
+    let made = metadata.created().ok();
+    let made = made.and_then(|made| made.duration_since(UNIX_EPOCH).ok());
+    Ok(made.map(|made| format!("{number}:{}", made.as_nanos())))
+}
+
+/// The note of a rename or move of a folder, which goes file by file. Every file
+/// opens before the first one moves. The new place is written into the note
+/// first, so that the same request finishes what a stop left.
+fn folder_move_note(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    from: &LibraryTarget,
+) -> anyhow::Result<Option<LibraryTrashRecord>> {
+    if object_kind(data_dir, from)? != Some(NameKind::Folder) {
+        return Ok(None);
+    }
+    every_file_opens_in_context(data_dir, context, from, ("moved", "move"))?;
+    let folder = folder_itself(data_dir, from)?;
+    let noted = read_trash_record_in_context(data_dir, context, &from.uri).ok();
+    let noted = noted.filter(|note| folder.is_some() && note.folder == folder);
+    Ok(Some(noted.unwrap_or_else(|| LibraryTrashRecord {
+        schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
+        trash_uri: from.uri.clone(),
+        original_uri: from.uri.clone(),
+        original_name: from.uri.rsplit('/').next().unwrap_or_default().to_string(),
+        trashed_at: now_ts(),
+        left_links: Vec::new(),
+        restored_to: None,
+        folder,
+    })))
+}
+
+/// Where in `parent` a stopped move of this folder began to put it.
+fn begun_in(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    note: Option<&LibraryTrashRecord>,
+    from: &LibraryTarget,
+    parent: &LibraryTarget,
+) -> anyhow::Result<Option<String>> {
+    let Some(place) = note.and_then(|note| note.restored_to.as_ref()) else {
+        return Ok(None);
+    };
+    let place = library_target_in_context(data_dir, context, place)?;
+    let begun = library_uri_parent(&place.uri)? == parent.uri
+        && finishes_a_move(data_dir, context, note, from, &place)?;
+    Ok(begun.then_some(place.uri))
+}
+
+fn move_or_finish(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    from: &LibraryTarget,
+    to_uri: &str,
+    note: Option<LibraryTrashRecord>,
+) -> anyhow::Result<LeftLinks> {
+    let moved = move_library_object_in_context(data_dir, context, &from.uri, to_uri, note.as_ref());
+    let Some(note) = note else {
+        return moved;
+    };
+    let nothing_moved = || -> anyhow::Result<bool> {
+        let to = library_target_in_context(data_dir, context, to_uri)?;
+        Ok(note.restored_to.is_none() && object_kind(data_dir, &to)?.is_none())
+    };
+    // The note is needed again when the links do not come along.
+    let over = match &moved {
+        Ok(left) => left.links.is_empty(),
+        Err(_) => nothing_moved()?,
+    };
+    if over {
+        // One that stays names a folder that is gone, so it is never used.
+        let _ = remove_trash_record_in_context(data_dir, context, &from.uri);
+    }
+    moved
 }
 
 fn move_library_object_in_context(
@@ -10669,13 +11389,15 @@ fn move_library_directory_in_context(
     Ok(())
 }
 
-/// A delete moves a folder file by file. A file that Home cannot open stops it
-/// before the first one moves. A link is not followed and not opened: it goes
-/// along as it is. The answer is the place of each link, in the order of the move.
+/// A folder is deleted, moved and copied file by file. A file that Home cannot
+/// open stops that before the first one. A link is not followed and not opened:
+/// it goes along as it is. The answer is the place of each link, in the order of
+/// the move. `words` say what is done, as in "moved" and "move".
 fn every_file_opens_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     folder: &LibraryTarget,
+    words: (&str, &str),
 ) -> anyhow::Result<Vec<String>> {
     let mut links = Vec::new();
     for (name, kind) in folder_entries(data_dir, folder)? {
@@ -10685,7 +11407,7 @@ fn every_file_opens_in_context(
         match kind {
             NameKind::Link => links.push(place),
             NameKind::Folder => links.extend(
-                every_file_opens_in_context(data_dir, context, &child)?
+                every_file_opens_in_context(data_dir, context, &child, words)?
                     .into_iter()
                     .map(|below| format!("{place}{below}")),
             ),
@@ -10693,9 +11415,10 @@ fn every_file_opens_in_context(
                 read_library_file_bytes_in_context(data_dir, context, &child).with_context(
                     || {
                         let shown = child.uri[context.root().len()..].trim_start_matches('/');
+                        let (done, does) = words;
                         format!(
-                            "Home cannot open {}, so nothing in this folder was moved to Trash. You can \
-                             still delete the other files one by one.",
+                            "Home cannot open {}, so nothing in this folder was {done}. You can \
+                             still {does} the other files one by one.",
                             crate::auth::printable_text(shown)
                         )
                     },
@@ -10903,9 +11626,27 @@ fn remove_trash_record_in_context(
     remove_if_there(data_dir, &record_path)
 }
 
+fn publish_records_uri(localhost_root: &str) -> String {
+    format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Published")
+}
+
 fn publish_record_uri(localhost_root: &str, object_uri: &str) -> String {
     let digest = hex::encode(Sha256::digest(object_uri.as_bytes()));
-    format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Published/{digest}.json")
+    format!("{}/{digest}.json", publish_records_uri(localhost_root))
+}
+
+/// The file names of this person's publication records, or `None` when their
+/// folder cannot be read.
+fn publish_record_names(data_dir: &Path, context: &LibraryContext<'_>) -> Option<BTreeSet<String>> {
+    let uri = publish_records_uri(context.root());
+    let folder = library_target_from_root(data_dir, context.root(), &uri).ok()?;
+    match object_kind(data_dir, &folder).ok()? {
+        None => Some(BTreeSet::new()),
+        Some(_) => {
+            let entries = folder_entries(data_dir, &folder).ok()?.into_iter();
+            Some(entries.map(|(name, _)| name).collect())
+        }
+    }
 }
 
 fn read_publish_record_in_context(
@@ -10983,6 +11724,11 @@ struct PublishedEntry {
     /// When that document was last read for its cover (0: never).
     #[serde(default)]
     cover_checked_at: u64,
+    /// The file of a Library publication; two when a move of an earlier
+    /// version stopped between its records. Contacts are served only while one
+    /// is in its place, and Home looks each time one asks.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    file_uris: BTreeSet<String>,
 }
 
 impl PublishedEntry {
@@ -10998,7 +11744,16 @@ impl PublishedEntry {
                 .unwrap_or_else(|| record_shared_cids(data_dir, record)),
             any_peer: record_is_runtime_custody(record),
             cover_checked_at: 0,
+            file_uris: (!record_is_runtime_custody(record))
+                .then(|| record.object_uri.clone())
+                .into_iter()
+                .collect(),
         }
+    }
+
+    fn has_its_file(&self, data_dir: &Path) -> bool {
+        let there = |uri: &String| library_file_is_there(data_dir, uri).unwrap_or(false);
+        self.file_uris.is_empty() || self.file_uris.iter().any(there)
     }
 }
 
@@ -11113,6 +11868,24 @@ fn load_published_index(data_dir: &Path) -> anyhow::Result<PublishedIndex> {
     }
 }
 
+/// Library's helper moves files and the Runtime begins and ends shares, each in
+/// a process of its own. Without this lock one of them could write back a share
+/// that the other had just ended. It ends when the file is dropped.
+#[cfg(unix)]
+fn hold_published_index(data_dir: &Path) -> anyhow::Result<std::fs::File> {
+    let path = published_index_path(data_dir).with_extension("lock");
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn update_published_index(
     data_dir: &Path,
     change: impl FnOnce(&mut PublishedIndex),
@@ -11120,6 +11893,8 @@ fn update_published_index(
     let _guard = PUBLISHED_INDEX_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(unix)]
+    let _held = hold_published_index(data_dir)?;
     let mut index = load_published_index(data_dir)?;
     change(&mut index);
     crate::auth::atomic_write(
@@ -11265,7 +12040,8 @@ fn set_published_index_entry(
 }
 
 /// Who may read `cid` from this Home: `None` when no active publication
-/// lists it, or the index cannot be read.
+/// lists it, its file is gone or cannot be looked for, or the index cannot be
+/// read.
 pub(crate) struct PublishedAudience {
     pub(crate) any_peer: bool,
     /// The people whose publications list it; their contacts may read it.
@@ -11284,7 +12060,7 @@ pub(crate) fn published_cid_audience(data_dir: &Path, cid: &str) -> Option<Publi
     for entry in index
         .publications
         .values()
-        .filter(|entry| entry.cids.contains(cid))
+        .filter(|entry| entry.cids.contains(cid) && entry.has_its_file(data_dir))
     {
         audience.any_peer |= entry.any_peer;
         audience.principals.insert(entry.principal_id.clone());
@@ -11370,14 +12146,23 @@ fn rebuild_published_cids(data_dir: &Path) -> anyhow::Result<()> {
         .into_iter()
         .map(|principal| principal.principal_id)
         .collect();
-    let mut publications = std::collections::BTreeMap::new();
+    let mut publications = std::collections::BTreeMap::<_, PublishedEntry>::new();
     for principal in &principals {
-        for record in try_publish_records(data_dir, principal)? {
+        let context = match LibraryContext::existing(data_dir, principal) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(%error, "library: skipping unresolved publish-record principal");
+                continue;
+            }
+        };
+        for record in publish_records_in_context(data_dir, &context)? {
             if record_is_published(&record) {
-                publications.insert(
-                    published_index_key(principal, &record),
-                    PublishedEntry::of(data_dir, principal, &record),
-                );
+                let mut entry = PublishedEntry::of(data_dir, principal, &record);
+                let key = published_index_key(principal, &record);
+                if let Some(mut other) = publications.remove(&key) {
+                    entry.file_uris.append(&mut other.file_uris);
+                }
+                publications.insert(key, entry);
             }
         }
     }
@@ -11399,6 +12184,7 @@ pub(crate) fn publish_cid_for_test(data_dir: &Path, cid: &str) {
                 any_peer: true,
                 metadata_cid: None,
                 cover_checked_at: 0,
+                file_uris: BTreeSet::new(),
             },
         );
     })
@@ -11418,6 +12204,7 @@ pub(crate) fn publish_cid_for_contacts_for_test(data_dir: &Path, principal_id: &
                 any_peer: false,
                 metadata_cid: None,
                 cover_checked_at: 0,
+                file_uris: BTreeSet::new(),
             },
         );
     })
@@ -11442,11 +12229,52 @@ fn remove_publish_record_in_context(
     remove_runtime_file(data_dir, &publish_record_uri(&root, object_uri))
 }
 
+/// Whether the file of a plain share is gone, as when Home stopped between a
+/// move and the new record. Library has no file there to stop sharing, so that
+/// share has ended, whatever version or program took the file away. A
+/// protected publication does not depend on its file.
+#[cfg(unix)]
+fn share_lost_its_file(data_dir: &Path, record: &LibraryPublishRecord) -> anyhow::Result<bool> {
+    Ok(!record_is_runtime_custody(record) && !library_file_is_there(data_dir, &record.object_uri)?)
+}
+
+fn library_file_is_there(data_dir: &Path, uri: &str) -> anyhow::Result<bool> {
+    let path =
+        rooted_localhost_fs_path(data_dir, uri).ok_or_else(|| anyhow!("invalid Library path"))?;
+    Ok(path.try_exists()?)
+}
+
+/// Each of these files leaves the served list before its record, so a new file
+/// at its place is not shared. Without a note the stored copy stays: it can
+/// hold the only bytes of a file that is gone. Caller holds `PUBLICATIONS`.
+#[cfg(unix)]
+fn remove_records_without_a_file(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+) -> anyhow::Result<()> {
+    for record in publish_records_in_context(data_dir, context)? {
+        if record_is_published(&record)
+            && matches!(share_lost_its_file(data_dir, &record), Ok(true))
+        {
+            update_published_index(data_dir, |index| {
+                index.publications.retain(|_, entry| {
+                    !entry.file_uris.remove(&record.object_uri) || !entry.file_uris.is_empty()
+                });
+            })?;
+            remove_publish_record_in_context(data_dir, context, &record.object_uri)?;
+        }
+    }
+    Ok(())
+}
+
 /// A plain publication moves with its file on rename and move, so Unpublish
 /// keeps control of it. Protected publications keep their records as before.
 ///
 /// Only active records must leave the old index before the new write.
 /// A withdrawn record can safely stay until the destination is durable.
+/// Between the two records a note names the stored copy, so the next start
+/// releases it when Home stops there. Contacts are served nothing from before
+/// the file moves until its new record is there.
 fn move_publish_record_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -11461,10 +12289,28 @@ fn move_publish_record_in_context(
         return move_file();
     }
     prepare_publication_replacement(data_dir, context, to_uri)?;
-    move_file()?;
     let active = record_is_published(&record);
+    let note_uri = record
+        .stored_root
+        .as_ref()
+        .filter(|_| active)
+        .map(|root| retained_note_uri(context, root));
+    if let Some(note_uri) = &note_uri {
+        note_stored_copy(data_dir, context, note_uri, &record)?;
+    }
     if active {
         set_published_index_entry(data_dir, context.principal_id(), &record, false)?;
+    }
+    if let Err(error) = move_file() {
+        if active {
+            let owner = context.principal_id();
+            if let Err(error) = set_published_index_entry(data_dir, owner, &record, true) {
+                tracing::warn!(%error, "library: a share is served again after the next start");
+            }
+        }
+        return Err(error);
+    }
+    if active {
         remove_publish_record_in_context(data_dir, context, from_uri)?;
     }
     stop_before_new_publish_record()?;
@@ -11475,6 +12321,9 @@ fn move_publish_record_in_context(
     write_publish_record_in_context(data_dir, context, &record)?;
     if !active {
         remove_publish_record_in_context(data_dir, context, from_uri)?;
+    }
+    if let Some(note_uri) = &note_uri {
+        drop_copy_note(data_dir, note_uri);
     }
     Ok(())
 }
@@ -11552,6 +12401,31 @@ fn refuse_deleting_published_in_context(
 ) -> anyhow::Result<()> {
     context.guard_mutation()?;
     refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context)?)
+}
+
+/// A document that an earlier release published from Documents keeps its name
+/// and place until it is unpublished: Library shows Unpublish on that file. The
+/// Runtime checks this, because the object helper cannot read what Documents keeps.
+fn refuse_moving_published_document(
+    data_dir: &Path,
+    request: &ObjectProviderRequest,
+) -> anyhow::Result<()> {
+    let (ObjectProviderRequest::Rename { uri, .. }
+    | ObjectProviderRequest::Move { uri, .. }
+    | ObjectProviderRequest::Trash { uri, .. }) = request
+    else {
+        return Ok(());
+    };
+    let principal_id = request.principal_id();
+    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
+    let uri = clean_library_uri(root.localhost_root(), uri)?;
+    if crate::documents::published_document_in(data_dir, principal_id, &uri)? {
+        return Err(library_refusal(
+            "document_published",
+            "This document is still published. Unpublish it before you rename, move or delete it.",
+        ));
+    }
+    Ok(())
 }
 
 fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyhow::Result<()> {
@@ -11835,11 +12709,60 @@ fn mime_for_name(name: &str) -> &'static str {
     }
 }
 
+/// What this Home has installed and switched on for files. To find it out,
+/// Home reads the description of every installed app. One answer asks once,
+/// however many files are in it.
+struct HomeOffers<'a> {
+    data_dir: &'a Path,
+    apps: std::cell::OnceCell<Vec<crate::api::browser_capsules::LaunchableBrowserCapsule>>,
+    protects: std::cell::OnceCell<bool>,
+}
+
+impl<'a> HomeOffers<'a> {
+    fn new(data_dir: &'a Path) -> Self {
+        Self {
+            data_dir,
+            apps: Default::default(),
+            protects: Default::default(),
+        }
+    }
+
+    fn viewers(&self, name: &str) -> Vec<LibraryViewerOption> {
+        viewer_ids_for_name(name)
+            .into_iter()
+            .filter_map(|id| self.viewer(id))
+            .collect()
+    }
+
+    fn viewer(&self, id: &str) -> Option<LibraryViewerOption> {
+        let installed = || {
+            #[cfg(test)]
+            APP_LISTS_READ.set(APP_LISTS_READ.get() + 1);
+            crate::api::browser_capsules::list_launchable_browser_capsules(self.data_dir)
+        };
+        (self.apps.get_or_init(installed).iter())
+            .find(|app| app.name == id && app.role == elastos_common::CapsuleRole::Viewer)
+            .map(|app| LibraryViewerOption {
+                id: app.name.clone(),
+                label: viewer_label(&app.name).to_string(),
+                description: app.description.clone(),
+                default: true,
+            })
+    }
+
+    fn protects(&self) -> bool {
+        let read = || crate::protected_content_runtime::protected_content_enabled(self.data_dir);
+        *self.protects.get_or_init(read)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static APP_LISTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn viewer_options_for_name(data_dir: &Path, name: &str) -> Vec<LibraryViewerOption> {
-    viewer_ids_for_name(name)
-        .into_iter()
-        .filter_map(|id| installed_viewer_option(data_dir, id))
-        .collect()
+    HomeOffers::new(data_dir).viewers(name)
 }
 
 /// The fence test writes this key. That file does not spell the product name.
@@ -11858,25 +12781,26 @@ pub(crate) use crate::protected_content_runtime::ENABLED_CONFIG_KEY as PROTECT_H
 /// `blocked_reason`, `content_cid`, `published_cid`, `metadata`, `published`,
 /// `publication`, `shared`, and the capabilities the helper already computed.
 pub fn fill_fenced_library_fields(data_dir: &Path, value: &mut Value) {
+    fill_fenced_fields(&HomeOffers::new(data_dir), value);
+}
+
+fn fill_fenced_fields(offers: &HomeOffers<'_>, value: &mut Value) {
     match value {
         Value::Array(items) => {
             for item in items {
-                fill_fenced_library_fields(data_dir, item);
+                fill_fenced_fields(offers, item);
             }
         }
         Value::Object(map) => {
             match map.get("schema").and_then(Value::as_str) {
-                Some(LIBRARY_OBJECT_SCHEMA) => fill_one_fenced_library_object(data_dir, map),
+                Some(LIBRARY_OBJECT_SCHEMA) => fill_one_fenced_library_object(offers, map),
                 Some(LIBRARY_ARCHIVE_PREVIEW_ENTRY_SCHEMA) => {
-                    fill_archive_preview_viewers(data_dir, map);
+                    fill_archive_preview_viewers(offers, map);
                 }
                 _ => {}
             }
-            let nested: Vec<String> = map.keys().cloned().collect();
-            for key in nested {
-                if let Some(child) = map.get_mut(&key) {
-                    fill_fenced_library_fields(data_dir, child);
-                }
+            for child in map.values_mut() {
+                fill_fenced_fields(offers, child);
             }
         }
         _ => {}
@@ -11893,21 +12817,24 @@ fn write_viewer_fields(map: &mut serde_json::Map<String, Value>, viewers: &[Libr
     }
 }
 
-fn fill_archive_preview_viewers(data_dir: &Path, map: &mut serde_json::Map<String, Value>) {
+fn fill_archive_preview_viewers(offers: &HomeOffers<'_>, map: &mut serde_json::Map<String, Value>) {
     let path = map
         .get("entry")
         .and_then(|entry| entry.get("path"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let viewers = viewer_options_for_name(data_dir, &path);
+    let viewers = offers.viewers(&path);
     if let Some(entry) = map.get_mut("entry").and_then(Value::as_object_mut) {
         // The unfenced preview always has `viewers`, including an empty list.
         entry.insert("viewers".to_string(), json!(viewers));
     }
 }
 
-fn fill_one_fenced_library_object(data_dir: &Path, map: &mut serde_json::Map<String, Value>) {
+fn fill_one_fenced_library_object(
+    offers: &HomeOffers<'_>,
+    map: &mut serde_json::Map<String, Value>,
+) {
     let name = map
         .get("uri")
         .and_then(Value::as_str)
@@ -11916,7 +12843,7 @@ fn fill_one_fenced_library_object(data_dir: &Path, map: &mut serde_json::Map<Str
     if is_webspace_uri(name.trim_end_matches('/')) {
         return;
     }
-    let viewers = viewer_options_for_name(data_dir, &name);
+    let viewers = offers.viewers(&name);
     write_viewer_fields(map, &viewers);
     let file = map.get("kind").and_then(Value::as_str) == Some("file");
     let published = map.get("published").and_then(Value::as_bool) == Some(true);
@@ -11925,12 +12852,7 @@ fn fill_one_fenced_library_object(data_dir: &Path, map: &mut serde_json::Map<Str
         .get("capabilities")
         .and_then(Value::as_array)
         .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("publish")));
-    if file
-        && !published
-        && !blocked
-        && can_publish
-        && crate::protected_content_runtime::protected_content_enabled(data_dir)
-    {
+    if file && !published && !blocked && can_publish && offers.protects() {
         if let Some(caps) = map.get_mut("capabilities").and_then(Value::as_array_mut) {
             if !caps.iter().any(|cap| cap.as_str() == Some("protect")) {
                 caps.push(json!("protect"));
@@ -11950,18 +12872,6 @@ fn viewer_ids_for_name(name: &str) -> Vec<&'static str> {
     } else {
         Vec::new()
     }
-}
-
-fn installed_viewer_option(data_dir: &Path, id: &str) -> Option<LibraryViewerOption> {
-    crate::api::browser_capsules::list_launchable_browser_capsules(data_dir)
-        .into_iter()
-        .find(|capsule| capsule.name == id && capsule.role == elastos_common::CapsuleRole::Viewer)
-        .map(|capsule| LibraryViewerOption {
-            id: capsule.name.clone(),
-            label: viewer_label(&capsule.name).to_string(),
-            description: capsule.description,
-            default: true,
-        })
 }
 
 fn viewer_label(id: &str) -> &str {
@@ -11993,6 +12903,24 @@ fn provider_error(code: &str, message: &str) -> Value {
 const LIBRARY_INTERNAL_ERROR_MESSAGE: &str =
     "Library request failed on this Runtime; the Runtime log has the cause";
 
+/// The cause of a failure, from the confined helper to Home. The helper has no
+/// log of its own.
+const FAILURE_CAUSE: &str = "_failure_cause";
+const MAX_FAILURE_CAUSE_CHARS: usize = 2_000;
+
+/// Writes the helper's cause to the Runtime log, on one line, and takes it out
+/// of the answer, so no caller receives it.
+fn log_failure_cause(answer: &mut Value) {
+    let cause = answer
+        .as_object_mut()
+        .and_then(|answer| answer.remove(FAILURE_CAUSE));
+    if let Some(cause) = cause.as_ref().and_then(Value::as_str) {
+        let cause: String = cause.chars().take(MAX_FAILURE_CAUSE_CHARS).collect();
+        let cause = crate::auth::printable_text(&cause);
+        tracing::warn!("Library request failed: {cause}");
+    }
+}
+
 /// Error envelope for a failed provider request. `message` is the outermost
 /// error's own sentence, with the refusal code and reason when there is one.
 /// When that sentence names an absolute local path, or is itself a raw OS or
@@ -12006,20 +12934,39 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     let refusal = find_library_refusal(error);
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
-    if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
-    }
-    let message = if hidden {
+    let message = if hidden && is_full_disk(error) {
+        FULL_DISK_MESSAGE
+    } else if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
     } else {
         text.as_str()
     };
     let mut response = provider_error(refusal.map_or(code, |refusal| refusal.code), message);
+    if hidden || error.chain().nth(1).is_some() {
+        if elastos_identity::object_helper_process() {
+            response[FAILURE_CAUSE] = Value::String(format!("{error:#}"));
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
+    }
     attach_typed_library_error(&mut response, error);
     if let Some(reason) = refusal.and_then(|refusal| refusal.reason) {
         response["reason"] = Value::String(reason.to_string());
     }
     response
+}
+
+/// For every request. It does not name Trash: what a person restores is there.
+const FULL_DISK_MESSAGE: &str = "The disk of this Home is full. Make room on it, then try again.";
+
+/// What goes to Trash is saved there anew before the old file is removed.
+const TRASH_ON_A_FULL_DISK_MESSAGE: &str = "The disk of this Home is full. Moving something to \
+     Trash needs room for it too. Empty Trash or delete smaller files first, then try again.";
+
+fn is_full_disk(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
+    causes.any(|io: &std::io::Error| matches!(io.kind(), StorageFull | QuotaExceeded))
 }
 
 /// Whether the outermost error is itself a file system or parse error, whose
@@ -12354,6 +13301,58 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+
+    /// Forty files and a folder, over three pages: in the order of their names,
+    /// forwards and back. A name that cannot be shared is there and says so.
+    #[cfg(unix)]
+    #[test]
+    fn home_file_picker_pages_through_a_folder_in_the_order_of_names() {
+        use super::{file_picker_entries, file_picker_target};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "did:key:z6MkPickerPages";
+        crate::auth::store_test_human_principal(dir.path(), owner);
+        let (_, root) = file_picker_target(dir.path(), owner, "").unwrap();
+        let documents = root.join("Documents");
+        std::fs::create_dir_all(documents.join("zoo")).unwrap();
+        // Neither made in the order of their names nor all in small letters.
+        let mut names: Vec<String> = (0..38).map(|n| format!("note {n:02}.txt")).collect();
+        names.extend(["Invoice #12.pdf".into(), "Zebra.txt".into()]);
+        for name in names.iter().rev() {
+            std::fs::write(documents.join(name), name).unwrap();
+        }
+        std::fs::write(documents.join(".hidden"), "hidden").unwrap();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.insert(0, "zoo".into());
+
+        let (mut shown, mut starts, mut start) = (Vec::new(), Vec::new(), Some(0));
+        while let Some(at) = start {
+            let page = file_picker_entries(dir.path(), owner, "Documents", at).unwrap();
+            let before = page["previous"].as_u64();
+            assert_eq!(before, starts.last().map(|at| u64::from(*at)), "{page}");
+            starts.push(at);
+            shown.extend(page["entries"].as_array().unwrap().clone());
+            start = page["next"].as_u64().map(|next| next as u16);
+        }
+        assert_eq!(starts, [0, 16, 32]);
+        let listed: Vec<_> = shown
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, names);
+        for row in shown {
+            let name = row["name"].as_str().unwrap();
+            let shared = format!("Documents/{name}");
+            let can = file_picker_target(dir.path(), owner, &shared).is_ok();
+            assert_eq!(can, !name.contains('#'), "{name}");
+            assert_eq!(row["uri"], serde_json::json!(can.then_some(shared)));
+            assert_eq!(row["directory"], name == "zoo");
+        }
+        // The folder became smaller meanwhile: an empty page still leads back.
+        let page = file_picker_entries(dir.path(), owner, "Documents", 64).unwrap();
+        assert_eq!(page["entries"], serde_json::json!([]));
+        assert_eq!(page["previous"], 48);
+        assert!(page["next"].is_null(), "{page}");
     }
 
     /// A minted item must land on the shelf its own kind lives on, and every
@@ -14511,7 +15510,7 @@ mod tests {
 
     one_of_every_request! {
         Roots { principal_id: at() },
-        List { principal_id: at(), uri: maybe() },
+        List { principal_id: at(), uri: maybe(), ahead: false, rows: false },
         Stat { principal_id: at(), uri: at() },
         Read { principal_id: at(), uri: at() },
         Download { principal_id: at(), uri: at() },
@@ -14687,6 +15686,189 @@ mod tests {
                 "no stop after the move"
             );
         }
+    }
+
+    /// Home may stop at any moment of a rename or a move of a folder, also
+    /// between the move and the answer. The same request then finishes it: one
+    /// folder holds everything, and what is beside it stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_rename_or_move_stopped_anywhere_is_whole_again() {
+        let principal_id = "did:key:z6MkStoppedRename";
+        let files = ["/photo.txt", "/inner/note.txt"];
+        for (moves, linked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut finished = 0;
+            for steps in 0.. {
+                assert!(steps < 1_000, "the move never ends");
+                let case = format!("moves {moves}, links {linked}, {steps}");
+                let dir = tempfile::tempdir().unwrap();
+                crate::auth::store_test_human_principal(dir.path(), principal_id);
+                let root = crate::auth::principal_localhost_root(principal_id);
+                let place = |below: &str| {
+                    rooted_localhost_fs_path(dir.path(), &format!("{root}/{below}")).unwrap()
+                };
+                let run = |mut request: Value| {
+                    request["principal_id"] = json!(principal_id);
+                    let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                    handle_library_request(dir.path(), request)
+                };
+                let tour = format!("{root}/Documents/tour");
+                for file in files {
+                    let uri = format!("{tour}{file}");
+                    run(json!({"op": "write", "uri": uri, "data": "eA=="})).unwrap();
+                }
+                let links: &[&str] = match linked {
+                    true => &["/way", "/inner/way", "/only/way"],
+                    false => &[],
+                };
+                for link in links {
+                    let link = place(&format!("Documents/tour{link}"));
+                    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                    std::os::unix::fs::symlink("elsewhere", link).unwrap();
+                }
+                // The move finds this name taken and takes another one.
+                std::fs::create_dir_all(place("Pictures/tour")).unwrap();
+                std::fs::write(place("Pictures/tour/other.txt"), b"another").unwrap();
+                let request = match moves {
+                    true => json!({
+                        "op": "move", "uri": tour, "target_parent_uri": format!("{root}/Pictures"),
+                    }),
+                    false => json!({"op": "rename", "uri": tour, "name": "tour 2025"}),
+                };
+
+                STOP_AFTER.with(|left| left.set(Some(steps)));
+                let first = run(request.clone());
+                let stopped = STOP_AFTER.with(|left| left.replace(None)) == Some(0);
+                if place("Documents/tour").exists() {
+                    assert!(stopped, "{case}: {first:?}");
+                    let second = run(request).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                    assert!(second.get("links_left_behind").is_none(), "{case}");
+                    finished += 1;
+                }
+                assert!(!place("Documents/tour").exists(), "{case}");
+                let new = match moves {
+                    true => {
+                        let folders = std::fs::read_dir(place("Pictures")).unwrap();
+                        let mut names: Vec<_> = folders
+                            .map(|folder| folder.unwrap().file_name().into_string().unwrap())
+                            .collect();
+                        names.sort();
+                        assert_eq!(names.len(), 2, "{case}: {names:?}");
+                        assert_eq!(names[0], "tour", "{case}");
+                        format!("Pictures/{}", names[1])
+                    }
+                    false => "Documents/tour 2025".to_string(),
+                };
+                for file in files {
+                    let file = place(&format!("{new}{file}"));
+                    assert_eq!(std::fs::read(file).unwrap(), b"x", "{case}");
+                }
+                for link in links {
+                    let link = std::fs::read_link(place(&format!("{new}{link}"))).unwrap();
+                    assert_eq!(link, Path::new("elsewhere"), "{case}");
+                }
+                let other = std::fs::read(place("Pictures/tour/other.txt")).unwrap();
+                assert_eq!(other, b"another", "{case}");
+                if !stopped {
+                    break;
+                }
+            }
+            assert!(
+                finished > 10,
+                "moves {moves}: only {finished} stops in the middle"
+            );
+        }
+    }
+
+    /// Only the folder whose rename stopped may join the new name. A later folder
+    /// with the old name is another one, and so is any folder without a stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_joins_no_folder_that_it_did_not_begin() {
+        let dir = tempfile::tempdir().unwrap();
+        let principal_id = "did:key:z6MkRenameJoinsNothing";
+        crate::auth::store_test_human_principal(dir.path(), principal_id);
+        let root = crate::auth::principal_localhost_root(principal_id);
+        let tour = format!("{root}/Documents/tour");
+        let run = |mut request: Value| {
+            request["principal_id"] = json!(principal_id);
+            let request = ObjectProviderRequest::deserialize(&request).unwrap();
+            handle_library_request(dir.path(), request)
+        };
+        let save = |uri: String| run(json!({"op": "write", "uri": uri, "data": "eA=="})).unwrap();
+        let rename = || run(json!({"op": "rename", "uri": tour, "name": "tour 2025"}));
+        save(format!("{tour}/first.txt"));
+        let target = library_target(dir.path(), principal_id, &tour).unwrap();
+        let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
+        let note = folder_move_note(dir.path(), &context, &target).unwrap();
+        rename().unwrap();
+        // As a stop leaves it when only the note was not taken away yet.
+        let mut note = note.unwrap();
+        note.restored_to = Some(format!("{root}/Documents/tour 2025"));
+        write_trash_record(dir.path(), principal_id, &note).unwrap();
+
+        save(format!("{tour}/second.txt"));
+        let refused = rename().unwrap_err().to_string();
+        assert_eq!(refused, "library destination already exists");
+        for file in ["tour/second.txt", "tour 2025/first.txt"] {
+            let uri = format!("{root}/Documents/{file}");
+            run(json!({"op": "stat", "uri": uri})).unwrap();
+        }
+    }
+
+    /// A file that Home cannot open stops a rename, a move and a copy of its
+    /// folder before anything is in a new place.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_a_damaged_file_stays_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let principal_id = "did:key:z6MkDamagedFolder";
+        let protection =
+            crate::auth::store_test_principal_root_protection(dir.path(), principal_id);
+        let root = protection.localhost_root;
+        let tour = format!("{root}/Documents/tour");
+        let ask = |mut request: Value| {
+            request["principal_id"] = json!(principal_id);
+            admitted_local_request(dir.path(), &request)
+        };
+        for name in ["a.txt", "b.txt"] {
+            let saved =
+                ask(json!({"op": "write", "uri": format!("{tour}/{name}"), "data": "eA=="}));
+            assert_eq!(saved["status"], "ok", "{saved}");
+        }
+        let damaged = rooted_localhost_fs_path(dir.path(), &format!("{tour}/b.txt")).unwrap();
+        let bytes = std::fs::read(&damaged).unwrap();
+        std::fs::write(&damaged, &bytes[..bytes.len() - 9]).unwrap();
+        let pictures = format!("{root}/Pictures");
+        for (request, words) in [
+            (
+                json!({"op": "rename", "uri": tour, "name": "tour 2025"}),
+                ("moved", "move"),
+            ),
+            (
+                json!({"op": "move", "uri": tour, "target_parent_uri": pictures}),
+                ("moved", "move"),
+            ),
+            (
+                json!({"op": "copy", "uri": tour, "target_parent_uri": pictures}),
+                ("copied", "copy"),
+            ),
+        ] {
+            let (done, does) = words;
+            let answer = ask(request);
+            assert_eq!(
+                answer["message"],
+                format!(
+                    "Home cannot open Documents/tour/b.txt, so nothing in this folder was {done}. \
+                     You can still {does} the other files one by one."
+                )
+            );
+            for place in ["Documents/tour 2025", "Pictures/tour"] {
+                let place = rooted_localhost_fs_path(dir.path(), &format!("{root}/{place}"));
+                assert!(!place.unwrap().exists());
+            }
+        }
+        assert!(damaged.with_file_name("a.txt").exists());
     }
 
     /// The place of a stopped restore is joined only where nothing is in the way:
@@ -16379,6 +17561,94 @@ pub(crate) mod publish_tests {
         assert!(home.requests("unpublish").is_empty());
     }
 
+    /// Home 2.0.2 pinned the shared file itself, and its record names no
+    /// directory. That pin stays, and the answer names it for what it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_share_names_the_older_copy_and_no_other_item() {
+        const OLDER: &str = "An older copy of this file stays on this computer.";
+        let mut home = home("did:key:z6MkOlderCopy").await;
+        let dir = home.dir.path().to_owned();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, &dir).await;
+        let ipfs = crate::carrier::tests::register_shared_content_receiver(&registry, &dir).await;
+        home.registry = registry;
+        let content = |request: Value| {
+            let registry = home.registry.clone();
+            async move {
+                let reply = registry.send_raw("content", &request).await.unwrap();
+                assert_eq!(reply["status"], "ok", "{reply}");
+                reply["data"]["cid"].as_str().unwrap().to_string()
+            }
+        };
+        // The publish of 2.0.2 had no `copy_id`.
+        let stored = |bytes: &[u8], publisher: Option<&str>| {
+            json!({
+                "op": "publish", "kind": "file", "filename": "photo.jpg", "pin": true,
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "availability_policy": crate::content::LOCAL_PIN_AVAILABILITY_POLICY,
+                "publisher_did": publisher,
+            })
+        };
+        let stopped = |path: &'static str| {
+            let request = json!({ "uri": home.uri(path) });
+            let home = &home;
+            async move {
+                let result = home.call("unpublish", request).await;
+                assert_eq!(result["status"], "ok", "{result}");
+                result["data"]["availability"]["note"].clone()
+            }
+        };
+
+        for (path, bytes, app) in [
+            ("Documents/one.jpg", b"first photo", true),
+            ("Documents/two.jpg", b"other photo", false),
+        ] {
+            home.write(path, bytes).await;
+            let cid = content(stored(bytes, Some(home.principal))).await;
+            let record = json!({
+                "schema": "elastos.library.publish-record/v1",
+                "object_uri": home.uri(path), "cid": cid, "published_at": 1,
+                "receipt": {}, "availability": { "status": "local_pinned" },
+                "publication_id": "a".repeat(32),
+            });
+            let record: LibraryPublishRecord = serde_json::from_value(record).unwrap();
+            write_publish_record(&dir, home.principal, &record).unwrap();
+            // Shared in 2.0.2 and stopped now; then shared and stopped now.
+            assert_eq!(stopped(path).await, OLDER);
+            assert_eq!(home.publish(path).await["data"]["cid"], cid);
+            let shared = read_publish_record(&dir, home.principal, &home.uri(path)).unwrap();
+            assert_eq!(shared.stored_root.as_deref(), Some("fixture-root"));
+            assert_eq!(stopped(path).await, OLDER);
+            assert_eq!(ipfs.added.lock().unwrap()[&cid], bytes);
+
+            // A real other item keeps its own answer: the cover of an app's
+            // listing, or a copy that this Home holds for somebody else.
+            let other = if app {
+                stored(bytes, None)
+            } else {
+                json!({ "op": "ensure", "cid": cid })
+            };
+            assert_eq!(content(other).await, cid);
+            home.publish(path).await;
+            assert_eq!(
+                stopped(path).await,
+                "Home kept the stored copy because another item uses it."
+            );
+        }
+
+        // Receipts that Home cannot read name nobody.
+        home.publish("Documents/one.jpg").await;
+        let receipts = dir.join("ElastOS/SystemServices/Content/availability-receipts.jsonl");
+        let mut damaged = fs::read(&receipts).unwrap();
+        damaged.extend_from_slice(b"cut line\n");
+        fs::write(&receipts, damaged).unwrap();
+        assert_eq!(
+            stopped("Documents/one.jpg").await,
+            "Home kept the stored copy because it could not verify who needs it."
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn another_persons_unpublish_never_affects_a_publication_it_cannot_see_or_read() {
@@ -16694,6 +17964,9 @@ pub(crate) mod publish_tests {
             }
         }))
         .unwrap();
+        for file in ["Documents/a.txt", "Documents/b.txt", "Documents/c.txt"] {
+            home.write(file, b"moved").await;
+        }
         write_publish_record(home.dir.path(), home.principal, &record).unwrap();
 
         arm_move_gap(1);
@@ -16719,6 +17992,506 @@ pub(crate) mod publish_tests {
         assert!(cid_is_published_here(home.dir.path(), "cid-move-order"));
     }
 
+    /// This Home's file store at the next start: it answers each release.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct CopyStore {
+        released: Mutex<Vec<Value>>,
+        down: AtomicBool,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for CopyStore {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("raw requests only".into()))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+        fn name(&self) -> &'static str {
+            "copy-store"
+        }
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(ProviderError::Provider("the store is down".into()));
+            }
+            // Whoever stops an older share asks if the store still holds the file.
+            if request["op"] == "pin_status" {
+                return Ok(json!({"status": "ok", "data": {"pinned": true}}));
+            }
+            assert_eq!(request["op"], "runtime_remove_stored_copy", "{request}");
+            self.released.lock().unwrap().push(request.clone());
+            Ok(json!({"status": "ok", "data": true}))
+        }
+    }
+
+    #[cfg(unix)]
+    async fn home_that_starts_again(principal: &'static str) -> (Home, Arc<CopyStore>) {
+        let home = home(principal).await;
+        crate::collaboration_discovery_runtime::tests::fixture_passkey_proof_binding(
+            home.dir.path(),
+            principal,
+            "copies",
+        );
+        *home.content.copy_home.lock().unwrap() =
+            Some((home.dir.path().to_owned(), principal, String::new()));
+        let store = Arc::new(CopyStore::default());
+        home.registry
+            .register_sub_provider("ipfs", store.clone())
+            .await
+            .unwrap();
+        (home, store)
+    }
+
+    #[cfg(unix)]
+    fn copy_notes(home: &Home) -> Vec<String> {
+        COPY_NOTE_FOLDERS
+            .iter()
+            .flat_map(|folder| {
+                let folder = home.uri(&format!("{LIBRARY_RUNTIME_DIR}/{folder}"));
+                runtime_json_names(home.dir.path(), &folder).unwrap()
+            })
+            .collect()
+    }
+
+    /// Home stops while it renames a shared file. The next start releases the
+    /// stored copy that no share names any more, and leaves every other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_releases_the_copy_that_a_stopped_rename_left() {
+        for stop in [
+            "",
+            "before the file",
+            "after the file",
+            "between the records",
+        ] {
+            let (home, store) = home_that_starts_again("did:key:z6MkStoppedRename").await;
+            let dir = home.dir.path();
+            let (from, to) = ("Documents/a.txt", "Documents/b.txt");
+            home.write(from, b"shared").await;
+            home.publish(from).await;
+            let record = read_publish_record(dir, home.principal, &home.uri(from)).unwrap();
+            assert!(copy_notes(&home).is_empty());
+
+            if stop == "between the records" {
+                arm_move_gap(1);
+            }
+            let context = LibraryContext::existing(dir, home.principal).unwrap();
+            let place = |path| library_target(dir, home.principal, &home.uri(path)).unwrap();
+            let moved = move_publish_record_in_context(
+                dir,
+                &context,
+                &home.uri(from),
+                &home.uri(to),
+                || {
+                    if stop != "before the file" {
+                        let rule = StartWalkRule::new(dir, &home.root);
+                        let (from, to) = (place(from), place(to));
+                        copy_library_file_in_context(dir, &context, &rule, &from, &to)?;
+                        std::fs::remove_file(&from.path)?;
+                    }
+                    // Wherever Home stops, a contact is served nothing.
+                    assert!(!cid_is_published_here(dir, &record.cid), "{stop}");
+                    anyhow::ensure!(!stop.ends_with("the file"), "Home stopped here");
+                    Ok(())
+                },
+            );
+            assert_eq!(moved.is_ok(), stop.is_empty(), "{stop}: {moved:?}");
+            assert_eq!(copy_notes(&home).is_empty(), stop.is_empty(), "{stop}");
+            // A move that failed left the file and its share where they were.
+            let released = ["after the file", "between the records"].contains(&stop);
+            assert_eq!(cid_is_published_here(dir, &record.cid), !released, "{stop}");
+
+            reconcile_published_cids(dir);
+            assert_eq!(cid_is_published_here(dir, &record.cid), !released, "{stop}");
+            if stop == "after the file" {
+                // The old record is still there, so its note stays.
+                let note = retained_note_uri(&context, "fixture-root");
+                let settled = copy_note_is_settled(dir, &home.registry, &context, &note).await;
+                assert!(!settled.unwrap());
+            }
+            // A store that does not answer leaves the note for a later start.
+            store.down.store(true, Ordering::SeqCst);
+            settle_copy_notes(dir, &home.registry).await;
+            assert_eq!(copy_notes(&home).len(), usize::from(released), "{stop}");
+            store.down.store(false, Ordering::SeqCst);
+            settle_copy_notes(dir, &home.registry).await;
+
+            assert!(copy_notes(&home).is_empty(), "{stop}");
+            assert_eq!(cid_is_published_here(dir, &record.cid), !released, "{stop}");
+            let asked = std::mem::take(&mut *store.released.lock().unwrap());
+            if released {
+                assert_eq!(asked.len(), 1, "{stop}: {asked:?}");
+                assert_eq!(asked[0]["root"], "fixture-root", "{stop}");
+                assert_eq!(asked[0]["cid"], record.cid, "{stop}");
+                assert_eq!(asked[0]["id"], record.publication_id.unwrap(), "{stop}");
+                // The file is there, and the person can share it again.
+                assert_eq!(home.publish(to).await["status"], "ok", "{stop}");
+            } else {
+                assert!(asked.is_empty(), "{stop}: {asked:?}");
+                let shared = if stop.is_empty() { to } else { from };
+                assert!(record_is_published(
+                    &read_publish_record(dir, home.principal, &home.uri(shared)).unwrap()
+                ));
+            }
+        }
+    }
+
+    /// Starts Home's services, and answers whether contacts were served `cid`
+    /// at the moment Carrier starts.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn served_when_home_starts(home: &Home, cid: &str) -> anyhow::Result<bool> {
+        let dir = home.dir.path();
+        let served = std::cell::Cell::new(None);
+        let started = crate::server_infra::setup_home_services(
+            dir,
+            crate::collaboration_startup::load_and_accept_collaboration_startup_configuration(dir)?,
+            async {
+                served.set(Some(cid_is_published_here(dir, cid)));
+                bail!("Carrier starts here")
+            },
+            home.registry.clone(),
+            None,
+        );
+        assert!(Box::pin(started).await.is_err());
+        served.get().context("Carrier did not start")
+    }
+
+    /// Home stops after a rename took a shared file away and before the new
+    /// record. No contact is served from the moment Carrier starts, and the
+    /// person can share the file at once. A Home that starts locked reads no
+    /// note and starts no store; it does so once it is open. A share that an
+    /// earlier version made ends in the same way, and its copy stays.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_start_ends_the_share_of_a_stopped_rename_before_a_contact_asks() -> anyhow::Result<()>
+    {
+        for (locked, earlier) in [(false, false), (true, false), (false, true)] {
+            let (home, store) = home_that_starts_again("person:local:publisher").await;
+            let dir = home.dir.path();
+            let (from, to) = ("Documents/a.txt", "Documents/b.txt");
+            home.write(from, b"shared").await;
+            assert_eq!(home.publish(from).await["status"], "ok");
+            if locked {
+                crate::HomeKeyVault::unlock_for_test(dir)?;
+            }
+            let (from, to_uri) = (home.uri(from), home.uri(to));
+            let mut old = read_publish_record(dir, home.principal, &from)?;
+            if earlier {
+                old.stored_root = None;
+                write_publish_record(dir, home.principal, &old)?;
+            }
+            let context = LibraryContext::existing(dir, home.principal)?;
+            let stopped = move_publish_record_in_context(dir, &context, &from, &to_uri, || {
+                let rule = StartWalkRule::new(dir, &home.root);
+                let from = library_target(dir, home.principal, &from)?;
+                let to = library_target(dir, home.principal, &to_uri)?;
+                copy_library_file_in_context(dir, &context, &rule, &from, &to)?;
+                std::fs::remove_file(&from.path)?;
+                bail!("Home stopped here")
+            });
+            assert_eq!(stopped.unwrap_err().to_string(), "Home stopped here");
+            if locked {
+                crate::HomeKeyVault::lock(dir);
+            }
+
+            assert!(
+                !served_when_home_starts(&home, &old.cid).await?,
+                "locked: {locked}, earlier: {earlier}"
+            );
+            if locked {
+                tokio::task::yield_now().await;
+                assert!(store.released.lock().unwrap().is_empty());
+                assert_eq!(copy_notes(&home).len(), 1);
+                crate::HomeKeyVault::unlock_for_test(dir)?;
+            }
+            assert!(!cid_is_published_here(dir, &old.cid), "locked: {locked}");
+
+            assert_eq!(home.stat(to).await["published_cid"], Value::Null);
+            assert_eq!(home.publish(to).await["status"], "ok");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !copy_notes(&home).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let released = store.released.lock().unwrap().clone();
+            let asked: Vec<_> = released.iter().map(|copy| copy["id"].clone()).collect();
+            let expected = (!earlier).then(|| json!(old.publication_id));
+            assert_eq!(asked, Vec::from_iter(expected), "locked: {locked}");
+            assert!(cid_is_published_here(dir, &old.cid), "locked: {locked}");
+            crate::HomeKeyVault::lock(dir);
+        }
+        Ok(())
+    }
+
+    /// An earlier version moved the file of a share first and its record later,
+    /// left no note, and kept the share in the served list. It stopped before
+    /// the new record, or before the old one was gone. The start serves a share
+    /// only with its file, and the old folder is free again.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_start_ends_a_share_that_an_earlier_version_left_without_its_file(
+    ) -> anyhow::Result<()> {
+        for new_record in [false, true] {
+            let (home, store) = home_that_starts_again("person:local:publisher").await;
+            let dir = home.dir.path();
+            let (from, to) = ("Documents/Old/a.txt", "Documents/b.txt");
+            let folder = home.call(
+                "mkdir",
+                json!({"parent_uri": home.uri("Documents"), "name": "Old"}),
+            );
+            assert_eq!(folder.await["status"], "ok");
+            home.write(from, b"shared").await;
+            assert_eq!(home.publish(from).await["status"], "ok");
+            let mut record = read_publish_record(dir, home.principal, &home.uri(from))?;
+            record.stored_root = None;
+            write_publish_record(dir, home.principal, &record)?;
+            let context = LibraryContext::existing(dir, home.principal)?;
+            let place = |path| library_target(dir, home.principal, &home.uri(path));
+            let rule = StartWalkRule::new(dir, &home.root);
+            copy_library_file_in_context(dir, &context, &rule, &place(from)?, &place(to)?)?;
+            std::fs::remove_file(home.path(from))?;
+            if new_record {
+                record.object_uri = home.uri(to);
+                write_publish_record(dir, home.principal, &record)?;
+            }
+            assert!(copy_notes(&home).is_empty());
+            assert!(published_cids(dir)?.contains(&record.cid));
+
+            let served = served_when_home_starts(&home, &record.cid).await?;
+            assert_eq!(served, new_record);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while read_publish_record(dir, home.principal, &home.uri(from)).is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("the old record is still there")?;
+            // The place is free: a new file there is not shared.
+            assert_eq!(cid_is_published_here(dir, &record.cid), new_record);
+            home.write(from, b"new file").await;
+            assert_eq!(home.stat(from).await["published_cid"], Value::Null);
+            assert_eq!(cid_is_published_here(dir, &record.cid), new_record);
+            let trash = home.call("trash", json!({"uri": home.uri("Documents/Old")}));
+            assert_eq!(trash.await["status"], "ok");
+            assert!(store.released.lock().unwrap().is_empty());
+
+            // Library offers what fits the file, and the start does not undo it.
+            let cid = json!(record.cid);
+            let shown = home.stat(to).await["published_cid"].clone();
+            assert_eq!(shown, if new_record { cid } else { Value::Null });
+            if !new_record {
+                assert_eq!(home.publish(to).await["status"], "ok");
+                assert!(served_when_home_starts(&home, &record.cid).await?);
+            }
+            let stopped = home.call("unpublish", json!({"uri": home.uri(to)}));
+            assert_eq!(stopped.await["status"], "ok");
+            assert!(!served_when_home_starts(&home, &record.cid).await?);
+        }
+        Ok(())
+    }
+
+    /// Only a file that is certainly gone ends its share. While Home cannot
+    /// look into the folder, no contact is served. Once Home can, or a move
+    /// brings the file back at that moment, the share is served again at once,
+    /// as Library shows it, and no new start is needed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_keeps_a_share_whose_file_can_still_be_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, _store) = home_that_starts_again("did:key:z6MkFileStillThere").await;
+        let dir = home.dir.path();
+        home.write("Documents/a.txt", b"shared").await;
+        let published = home.publish("Documents/a.txt").await;
+        let cid = published["data"]["cid"].as_str().unwrap();
+        let (file, folder) = (home.path("Documents/a.txt"), home.path("Documents"));
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let served = || cid_is_published_here(dir, cid);
+
+        allow(0o000);
+        reconcile_published_cids(dir);
+        let while_starting = served();
+        settle_copy_notes(dir, &home.registry).await;
+        let after_the_start = served();
+        allow(0o700);
+        assert!(!while_starting && !after_the_start);
+        assert_eq!(home.stat("Documents/a.txt").await["published_cid"], cid);
+        assert!(served(), "Library shows it as shared");
+        reconcile_published_cids(dir);
+        assert!(served());
+
+        let aside = folder.join("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        reconcile_published_cids(dir);
+        assert!(!served());
+        {
+            let moving = PUBLICATIONS.lock().await;
+            let mut settling = std::pin::pin!(settle_copy_notes(dir, &home.registry));
+            assert!(futures_util::poll!(settling.as_mut()).is_pending());
+            std::fs::rename(&aside, &file).unwrap();
+            drop(moving);
+            settling.await;
+        }
+        assert_eq!(home.stat("Documents/a.txt").await["published_cid"], cid);
+        assert!(served(), "Library shows it as shared");
+        reconcile_published_cids(dir);
+        assert!(served());
+
+        // A move that fails while Home cannot look leaves the share as it was.
+        let context = LibraryContext::existing(dir, home.principal).unwrap();
+        let (from, to) = (home.uri("Documents/a.txt"), home.uri("Documents/b.txt"));
+        let failed = move_publish_record_in_context(dir, &context, &from, &to, || {
+            allow(0o000);
+            bail!("the folder cannot be opened")
+        });
+        let while_failed = served();
+        allow(0o700);
+        assert!(failed.is_err() && !while_failed);
+        assert_eq!(home.stat("Documents/a.txt").await["published_cid"], cid);
+        assert!(served(), "Library shows it as shared");
+    }
+
+    /// A move of an earlier version stopped between its two records, and this
+    /// start cannot look into either folder. The share is served once Home can
+    /// look into the folder that has the file, whichever of the two it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_serves_a_share_with_two_records_from_the_place_that_has_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for has_file in ["Documents/a.txt", "Pictures/a.txt"] {
+            let (home, _store) = home_that_starts_again("did:key:z6MkTwoRecords").await;
+            let dir = home.dir.path();
+            for file in ["Documents/a.txt", "Pictures/a.txt"] {
+                home.write(file, b"shared").await;
+            }
+            let published = home.publish("Documents/a.txt").await;
+            assert_eq!(published["status"], "ok", "{published}");
+            let mut record =
+                read_publish_record(dir, home.principal, &home.uri("Documents/a.txt")).unwrap();
+            record.object_uri = home.uri("Pictures/a.txt");
+            write_publish_record(dir, home.principal, &record).unwrap();
+            for file in ["Documents/a.txt", "Pictures/a.txt"] {
+                if file != has_file {
+                    std::fs::remove_file(home.path(file)).unwrap();
+                }
+            }
+            let allow = |mode| {
+                for folder in ["Documents", "Pictures"] {
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(home.path(folder), mode).unwrap();
+                }
+            };
+
+            allow(0o000);
+            reconcile_published_cids(dir);
+            settle_copy_notes(dir, &home.registry).await;
+            let without_a_look = cid_is_published_here(dir, &record.cid);
+            allow(0o700);
+            assert!(!without_a_look, "{has_file}");
+            assert_eq!(home.stat(has_file).await["published_cid"], record.cid);
+            assert!(cid_is_published_here(dir, &record.cid), "{has_file}");
+
+            // The next start removes the other record, and the share stays.
+            settle_copy_notes(dir, &home.registry).await;
+            assert_eq!(publish_records(dir, home.principal).len(), 1, "{has_file}");
+            assert!(cid_is_published_here(dir, &record.cid), "{has_file}");
+        }
+    }
+
+    /// Library's helper moves a file while the Runtime ends another share. The
+    /// helper reads the list only after that, so the ended share stays ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_waits_for_the_list_and_brings_no_ended_share_back() {
+        let (home, _store) = home_that_starts_again("did:key:z6MkTwoWriters").await;
+        let dir = home.dir.path();
+        home.write("Documents/a.txt", b"shared").await;
+        let published = home.publish("Documents/a.txt").await;
+        assert_eq!(published["status"], "ok", "{published}");
+        let from = home.uri("Documents/a.txt");
+        let cid = read_publish_record(dir, home.principal, &from).unwrap().cid;
+        publish_cid_for_test(dir, "ended");
+
+        // The other process has read the list and not written it yet.
+        let other = hold_published_index(dir).unwrap();
+        let mut list = load_published_index(dir).unwrap();
+        std::thread::scope(|scope| {
+            let (done, moved) = std::sync::mpsc::channel();
+            let to = home.uri("Documents/b.txt");
+            let (from, principal) = (&from, home.principal);
+            scope.spawn(move || {
+                let context = LibraryContext::existing(dir, principal).unwrap();
+                let place = |uri: &str| rooted_localhost_fs_path(dir, uri).unwrap();
+                let result = move_publish_record_in_context(dir, &context, from, &to, || {
+                    Ok(std::fs::rename(place(from), place(&to))?)
+                });
+                done.send(result).unwrap();
+            });
+            let early = moved.recv_timeout(std::time::Duration::from_millis(300));
+            list.publications.remove("test:ended");
+            let list = serde_json::to_vec_pretty(&list).unwrap();
+            crate::auth::atomic_write(&published_index_path(dir), &list).unwrap();
+            drop(other);
+            assert!(early.is_err(), "the move did not wait");
+            moved.recv().unwrap().unwrap();
+        });
+        assert!(!cid_is_published_here(dir, "ended"));
+        assert!(cid_is_published_here(dir, &cid));
+    }
+
+    /// Home stops after the store has the copy and before the share has its
+    /// record. The next start asks the store for it by the share's own id.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_releases_the_copy_that_a_stopped_share_left() {
+        let (home, store) = home_that_starts_again("did:key:z6MkStoppedShare").await;
+        let dir = home.dir.path();
+        home.write("Documents/a.txt", b"shared").await;
+        let records = home.uri(&format!("{LIBRARY_RUNTIME_DIR}/Published"));
+        let records = rooted_localhost_fs_path(dir, &records).unwrap();
+        let allow = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&records, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fs::create_dir_all(&records).unwrap();
+        allow(0o500);
+        let stopped = home.publish("Documents/a.txt").await;
+        allow(0o700);
+        assert_eq!(stopped["status"], "error", "{stopped}");
+        assert_eq!(home.requests("publish").len(), 1);
+        assert_eq!(copy_notes(&home).len(), 1);
+
+        // A share record that Home cannot read could be the one of this copy.
+        fs::write(records.join("other.json"), b"not a record").unwrap();
+        settle_copy_notes(dir, &home.registry).await;
+        assert!(store.released.lock().unwrap().is_empty());
+        assert_eq!(copy_notes(&home).len(), 1);
+        fs::remove_file(records.join("other.json")).unwrap();
+
+        release_leftover_copies(dir, &home.registry);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !copy_notes(&home).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let asked = store.released.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["id"], home.requests("publish")[0]["copy_id"]);
+        assert_eq!(
+            (&asked[0]["root"], &asked[0]["cid"]),
+            (&json!(""), &json!(""))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wallet_signin_library_recipient_proof_preserves_runtime_source_and_recipient() {
@@ -16729,6 +18502,125 @@ pub(crate) mod publish_tests {
         assert!(
             validate_shared_access_recipient_proof("person:local:alice", Some(&proof)).is_err()
         );
+    }
+
+    /// A stored ZIP whose entries carry these exact name bytes. The writer takes
+    /// text only, so each name goes in as letters of its length first.
+    #[cfg(unix)]
+    fn zip_with_raw_names(names: &[&[u8]]) -> Vec<u8> {
+        use std::io::Write as _;
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (at, name) in names.iter().enumerate() {
+            let place = (b'A' + at as u8) as char;
+            let holder = place.to_string().repeat(name.len());
+            writer.start_file(holder, options).unwrap();
+            writer.write_all(b"inside").unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        for (at, name) in names.iter().enumerate() {
+            let holder = vec![b'A' + at as u8; name.len()];
+            while let Some(found) = memchr::memmem::find(&bytes, &holder) {
+                bytes[found..found + name.len()].copy_from_slice(name);
+            }
+        }
+        bytes
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_zip_with_names_of_an_older_way_says_so() {
+        // 予定表.xlsx on Japanese, 成功.txt on Taiwanese and Отчёт.docx on Russian Windows.
+        let japanese: &[u8] = b"\x97\x5c\x92\xe8\x95\x5c.xlsx";
+        let taiwanese: &[u8] = b"\xa6\xa8\xa5\x5c.txt";
+        let russian: &[u8] = b"\x8e\xe2\xe7\xf1\xe2.docx";
+        let home = home("person:local:older-zip").await;
+        for (archive, name, readable) in [
+            ("Japan.zip", japanese, false),
+            ("Taiwan.zip", taiwanese, false),
+            ("Russia.zip", russian, true),
+        ] {
+            let archive = format!("Documents/{archive}");
+            home.write(&archive, &zip_with_raw_names(&[name, b"plain.txt"]))
+                .await;
+            let ask = json!({ "uri": home.uri(&archive) });
+            let listed = home.call("archive_entries", ask.clone()).await;
+            let entry = &listed["data"]["entries"][0];
+            assert_eq!(listed["data"]["note"], OLDER_ZIP_NAMES_NOTE, "{archive}");
+            let extracted = home.call("extract_archive", ask).await;
+            if readable {
+                assert_eq!(entry["kind"], "file", "{entry}");
+                assert_eq!(extracted["status"], "ok", "{extracted}");
+                assert_eq!(extracted["data"]["note"], OLDER_ZIP_NAMES_NOTE);
+            } else {
+                assert_eq!(entry["safety"]["reason"], OLDER_ZIP_NAMES, "{entry}");
+                assert_eq!(extracted["status"], "error", "{extracted}");
+                assert_eq!(extracted["message"], OLDER_ZIP_NAMES, "{extracted}");
+                let some = home
+                    .call(
+                        "archive_extract_entries",
+                        json!({ "uri": home.uri(&archive), "destination_uri": home.uri("Documents/Some"),
+                            "entries": ["/"] }),
+                    )
+                    .await;
+                let some = &some["data"];
+                assert_eq!(some["blocked"][0]["reason"], OLDER_ZIP_NAMES, "{some}");
+                assert_eq!(some["written"][0]["path"], "plain.txt", "{some}");
+            }
+        }
+        // A `\` in a plain name stays what it was: unsafe.
+        home.write("Documents/Bad.zip", &zip_with_raw_names(&[b"a\\b.txt"]))
+            .await;
+        let ask = json!({ "uri": home.uri("Documents/Bad.zip") });
+        let listed = home.call("archive_entries", ask.clone()).await["data"].clone();
+        assert_eq!(listed["note"], Value::Null);
+        assert_eq!(
+            listed["entries"][0]["safety"]["reason"],
+            UNSAFE_ARCHIVE_ENTRY_PATH
+        );
+        let extracted = home.call("extract_archive", ask).await;
+        assert_eq!(extracted["message"], UNSAFE_ARCHIVE_ENTRY_PATH);
+    }
+
+    /// A ZIP made on a Mac holds "ä" as an "a" and a mark. What comes out of it
+    /// has the name a person types, and meets a file of that name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_from_a_mac_archive_get_whole_letters() {
+        let home = home("person:local:mac-zip").await;
+        let apart = "Bu\u{308}ro/Ma\u{308}rz.pdf";
+        home.write(
+            "Documents/Mac.zip",
+            &zip_with_raw_names(&[apart.as_bytes()]),
+        )
+        .await;
+        let ask = json!({ "uri": home.uri("Documents/Mac.zip") });
+        let extracted = home.call("extract_archive", ask).await;
+        assert_eq!(extracted["status"], "ok", "{extracted}");
+        assert_eq!(extracted["data"]["note"], Value::Null);
+        let names = |folder: &str| -> Vec<String> {
+            fs::read_dir(home.path(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(names("Documents/Mac"), ["Büro"]);
+        assert_eq!(names("Documents/Mac/Büro"), ["März.pdf"]);
+
+        // The file is there already, so a selected extraction keeps both.
+        let again = home
+            .call(
+                "archive_extract_entries",
+                json!({ "uri": home.uri("Documents/Mac.zip"), "destination_uri": home.uri("Documents/Mac"),
+                    "entries": [apart] }),
+            )
+            .await;
+        assert_eq!(again["status"], "ok", "{again}");
+        let mut both = names("Documents/Mac/Büro");
+        both.sort();
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both.iter().all(|name| name.starts_with("März")), "{both:?}");
     }
 }
 
@@ -16833,6 +18725,8 @@ mod r5a_tests {
             ObjectProviderRequest::List {
                 principal_id: r4_fixture::AGENT_ID.into(),
                 uri: None,
+                ahead: false,
+                rows: false,
             },
         );
         assert!(
@@ -16847,6 +18741,8 @@ mod r5a_tests {
             ObjectProviderRequest::List {
                 principal_id: r4_fixture::ID.into(),
                 uri: None,
+                ahead: false,
+                rows: false,
             },
         )
         .unwrap();
@@ -16862,6 +18758,8 @@ mod r5a_tests {
             ObjectProviderRequest::List {
                 principal_id: r4_fixture::ID.into(),
                 uri: None,
+                ahead: false,
+                rows: false,
             },
         );
         assert!(
@@ -16965,6 +18863,7 @@ mod r5a_tests {
                 trashed_at: 1,
                 left_links: Vec::new(),
                 restored_to: None,
+                folder: None,
             },
         )
         .unwrap();
@@ -17029,6 +18928,7 @@ mod r5a_tests {
                 trashed_at: 1,
                 left_links: Vec::new(),
                 restored_to: None,
+                folder: None,
             },
         )
         .unwrap();
@@ -17216,6 +19116,7 @@ mod r5a_tests {
             trashed_at: 1,
             left_links: Vec::new(),
             restored_to: None,
+            folder: None,
         }
     }
 
@@ -17631,6 +19532,8 @@ mod r5a_tests {
             ObjectProviderRequest::List {
                 principal_id: r4_fixture::AGENT_ID.into(),
                 uri: Some(dir_uri.into()),
+                ahead: false,
+                rows: false,
             },
         )
         .unwrap();
@@ -19073,6 +20976,108 @@ mod r5a_tests {
         .unwrap();
         assert_eq!(std::fs::read(&sibling_path).unwrap(), b"archive sibling");
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    /// A ZIP of small stored files, one of them changed by `change`, in the
+    /// person's Documents, and the answer to extracting all of it there.
+    #[cfg(unix)]
+    fn extract_changed_zip(
+        names: &[&str],
+        change: impl Fn(&mut Vec<u8>),
+    ) -> (Value, Vec<String>, Vec<Value>) {
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let principal = "person:local:library-chosen-zip";
+        crate::auth::store_test_human_principal(dir.path(), principal);
+        let root =
+            crate::auth::store_test_principal_root_protection(dir.path(), principal).localhost_root;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for name in names {
+            writer.start_file(*name, options).unwrap();
+            writer
+                .write_all(format!("body of {name}").as_bytes())
+                .unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        change(&mut bytes);
+        let request = |mut body: Value| {
+            body["principal_id"] = json!(principal);
+            super::test_object_request(dir.path(), &body)
+        };
+        let uri = format!("{root}/Documents/Photos.zip");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let planted = request(json!({ "op": "write", "uri": uri, "data": encoded }));
+        assert_eq!(planted["status"], "ok", "{planted}");
+        let place = format!("{root}/Documents");
+        let reply = request(json!({ "op": "archive_extract_entries", "uri": uri,
+            "destination_uri": place, "entries": ["/"] }));
+        let listed = request(json!({ "op": "list", "uri": place }));
+        let mut there: Vec<String> = listed["data"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|object| object["name"].as_str().unwrap().to_string())
+            .filter(|name| name != "Photos.zip")
+            .collect();
+        there.sort();
+        let events = request(json!({ "op": "events", "uri": place }));
+        let events = events["data"]["events"].as_array().unwrap().clone();
+        (reply, there, events)
+    }
+
+    /// The offset of the record of `name` that begins with `signature`; the
+    /// name lies `name_at` bytes after it.
+    #[cfg(unix)]
+    fn zip_record(bytes: &[u8], signature: &[u8; 4], name_at: usize, name: &str) -> usize {
+        (0..bytes.len() - name_at - name.len())
+            .find(|&at| {
+                bytes[at..].starts_with(signature)
+                    && bytes[at + name_at..].starts_with(name.as_bytes())
+            })
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_with_a_file_that_is_too_large_is_refused_before_anything_is_written() {
+        let (reply, there, _) = extract_changed_zip(&["one.jpg", "two.jpg", "film.mov"], |bytes| {
+            // The directory at the end says how large the film would be.
+            let at = zip_record(bytes, b"PK\x01\x02", 46, "film.mov");
+            bytes[at + 24..at + 28].copy_from_slice(&(150 * 1024 * 1024u32).to_le_bytes());
+        });
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert_eq!(
+            reply["message"],
+            "film.mov in Photos.zip would be more than 100 MiB once extracted; Library extracts \
+             files of up to 100 MiB from an archive.",
+        );
+        assert_eq!(there, Vec::<String>::new(), "{reply}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_that_stops_on_the_way_says_how_many_files_are_where() {
+        let (reply, there, events) =
+            extract_changed_zip(&["one.jpg", "two.jpg", "three.jpg"], |bytes| {
+                let at = zip_record(bytes, b"PK\x03\x04", 30, "three.jpg");
+                bytes[at + 30 + "three.jpg".len()] ^= 1;
+            });
+        assert_eq!(reply["status"], "error", "{reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.starts_with("Extraction stopped: "), "{message}");
+        assert!(
+            message.ends_with(". Files extracted before this: 2, in Documents."),
+            "{message}"
+        );
+        assert_eq!(there, ["one.jpg", "two.jpg"], "{reply}");
+        // An open Library window reads the folder again.
+        let last = events.last().unwrap();
+        assert_eq!(last["op"], "archive_extract_entries", "{last}");
+        assert_eq!(last["details"]["receipt"]["status"], "stopped", "{last}");
     }
 
     #[test]

@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SETTLE_SECONDS = 5
 HELPER = "elastos-component-worker"
+TERMINAL = "home-cli"
 GATE = "scripts/perf-gate.py"
 PARTS = ("scripts/perf-gate-home.mjs", "elastos/perf-budgets.json")
 ROUNDS = 5
@@ -166,14 +167,13 @@ def home_memory(root, names=None):
 
 
 def standard_parts():
-    """The names a standard Home has, by components.json: its page apps and its component apps from this source. An app
-    for the terminal (home-cli) has a program of its own, which no browser starts; it is left out."""
+    """The names a standard Home has, by components.json: its page apps and its component apps from this source."""
     shipped = json.loads((ROOT / "components.json").read_text())
     pages, components = [], []
     for name in shipped["profiles"]["home"]["components"]:
         card = ROOT / "capsules" / name / "capsule.json"
         entry = shipped["external"].get(name, {})
-        if not card.is_file() or entry.get("provider_runtime") or entry.get("install_path") == f"bin/{name}":
+        if not card.is_file() or entry.get("provider_runtime"):
             continue
         manifest = json.loads(card.read_text())
         if manifest.get("execution") == "component":
@@ -194,6 +194,9 @@ def install(v3home, folder, components):
                 raise RuntimeError(f"{name} could not be built: {done.stderr[-300:]}")
             entrypoint = json.loads((app / "capsule.json").read_text())["entrypoint"]
             shutil.copy2(ROOT / "capsules" / name / entrypoint, app / entrypoint)
+            if name == TERMINAL:  # a release packs the program of `elastos home` into this app, so it is weighed too
+                (app / "bin").mkdir(exist_ok=True)
+                shutil.copy2(Path(os.environ["V3_BIN"]) / name, app / "bin" / name)
     home = v3home.Home(folder).install(build)
     named = {}
     for name in components:
@@ -225,9 +228,8 @@ def home_round(v3home, folder, components):
     browser = None
     try:
         home.start()
-        browser = subprocess.Popen([node(), str(ROOT / "scripts/perf-gate-home.mjs"), home.origin],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                   env=dict(os.environ, HOME=os.environ["V3_REAL_HOME"]))
+        browser = subprocess.Popen([os.environ["V3_NODE"], str(ROOT / "scripts/perf-gate-home.mjs"), home.origin],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=browser_settings())
 
         def step(name):
             for line in browser.stdout:
@@ -263,9 +265,20 @@ def home_round(v3home, folder, components):
         home.stop()
 
 
-def node():
-    real = os.environ.get("V3_REAL_HOME", "")
-    return shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin") or "node"
+def find_browser(run):
+    """The node and the browser library that run.py --ready found before the build. The browser half never looks for
+    others: it would learn after the whole build that they are missing."""
+    for name, found in (("V3_NODE", run.node_program()), ("ELASTOS_PLAYWRIGHT_MODULE", run.browser_module(ROOT))):
+        if not found:
+            raise SystemExit(f"this machine has no node or no browser library ({name}), so nothing can be measured")
+        os.environ[name] = found
+
+
+def browser_settings():
+    """As run.py gives them to its tests: without this computer's screen. The browser has no window, and a screen server
+    that never answers would leave the page without a single drawn frame."""
+    kept = {name: value for name, value in os.environ.items() if name not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    return dict(kept, HOME=os.environ["V3_REAL_HOME"])
 
 
 def main():
@@ -277,6 +290,7 @@ def main():
                          "V3_BUILD=shipped V3_START=home scripts/v3-installed-binary-acceptance.sh --perf")
     sys.path.insert(0, str(ROOT / "scripts/v3-acceptance"))
     import run
+    find_browser(run)
     commit = run.source(ROOT)
     if commit != os.environ["V3_COMMIT"] or commit.startswith("unknown") or commit.endswith("-dirty"):
         raise SystemExit(f"the programs come from {os.environ['V3_COMMIT']} and this source is {commit}: commit first")

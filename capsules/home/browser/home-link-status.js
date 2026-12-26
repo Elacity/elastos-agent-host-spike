@@ -8,6 +8,9 @@
 
 export const LINK_STATUS_MESSAGE = "home:link-status";
 export const LINK_RETRY_MS = 3_000;
+// A Home that restarts answers sooner. After this long the shell also says how
+// a person starts Home, because Home does not start with its computer.
+export const LINK_STOPPED_MS = 30_000;
 // A proxy in front of the gateway answering for it while it is gone.
 const GATEWAY_GONE_STATUSES = new Set([502, 503, 504]);
 
@@ -30,11 +33,14 @@ export function createHomeLinkStatus({
   retryMs = LINK_RETRY_MS,
   setTimer = (callback, ms) => window.setTimeout(callback, ms),
   clearTimer = (timer) => window.clearTimeout(timer),
+  now = () => performance.now(),
 }) {
   let reachable = true;
+  let stopped = false;
+  let downSince = 0;
   let retryTimer = null;
 
-  const announce = () => post({ type: LINK_STATUS_MESSAGE, reachable });
+  const announce = () => post({ type: LINK_STATUS_MESSAGE, reachable, ...(stopped ? { stopped } : {}) });
   const cancelRetry = () => {
     if (retryTimer !== null) {
       clearTimer(retryTimer);
@@ -45,6 +51,7 @@ export function createHomeLinkStatus({
     cancelRetry();
     if (!reachable) {
       reachable = true;
+      stopped = false;
       announce();
     }
   };
@@ -63,6 +70,10 @@ export function createHomeLinkStatus({
       }
       if (reachable) {
         reachable = false;
+        downSince = now();
+        announce();
+      } else if (!stopped && now() - downSince >= LINK_STOPPED_MS) {
+        stopped = true;
         announce();
       }
       cancelRetry();

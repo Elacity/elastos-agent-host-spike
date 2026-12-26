@@ -20,6 +20,11 @@ including after each actor rebuild. This preserves direct route discovery while
 excluding unapproved relays. Retire this patch when upstream exposes an equivalent
 received-address filter and the regression test passes against that source.
 
+`Builder::shared_addr_filter` filters this endpoint's own addresses before Join,
+ForwardJoin and Shuffle messages carry them to other peers. With a meeting point,
+Runtime shares only public addresses, as in the tickets that it exports. Retire it
+with the received-address filter, on the same terms.
+
 One existing optional-writer condition uses `is_none_or` for the pinned toolchain's Clippy check; its meaning is unchanged. The packaged simulator target also has a configuration-input unit test.
 
 The standalone workspace keeps intermediates in its own target directory. Its

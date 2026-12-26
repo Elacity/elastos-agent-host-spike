@@ -4,6 +4,13 @@ What is new is in [ElastOS 3.0](RELEASE_3.0.md).
 
 ## Before the update
 
+**On Linux, check your system first.** 3.0 needs Linux 6.2 or newer, and 2.0.2 did
+not. `uname -r` shows your version. Debian 12 and the Jetson images with Linux 5.10
+or 5.15 are too old. Stay on 2.0.2 there until you have a newer Linux. If you
+update in **System** anyway, 3.0 ends its first start and 2.0.2 comes back by
+itself. After `elastos update` in a terminal nothing comes back by itself: files,
+Wallet and apps stay closed until this computer has a newer Linux.
+
 1. **Save a Recovery Kit.** Open **System > Security** and choose **Download
    Recovery Kit**. Each person with an account on this Home does this.
 2. **Let your own apps save their files again.** Did you write an app for 2.0.2?
@@ -41,6 +48,11 @@ What is new is in [ElastOS 3.0](RELEASE_3.0.md).
    did not save again. If there are any, move the copy and do not delete it. Other
    backups from before you set the passphrase open in the same way.
 
+Is 2.0.2 back, with "The update could not start"? On a slow line, 3.0 can need
+more time than 2.0.2 gives it. Home keeps what already arrived, so choose **Update
+and restart Home** again. Or stop Home and update in a terminal, which has no such
+limit: run `elastos update`, then `elastos home --browser`.
+
 Did the update stop halfway? Run `elastos home --browser`. If it tells you to run
 `elastos update`, do that, then run `elastos home --browser` again.
 
@@ -54,6 +66,21 @@ changes nothing. Use your copy. What you did after the copy is not in it.
 2. Copy `elastos-2.0.2` and `elastos-2.0.2-program` back to the two old places,
    each under the old name `elastos`. Use `cp -Rp` as above.
 3. Run `elastos home --browser` and reload the page.
+
+## If a policy file answered for you
+
+In 2.0.2, a list in `policy.json` could allow the requests of programs under
+`elastos serve`. 3.0 does not read this file any more, nor the settings
+`ELASTOS_POLICY_FILE` and `ELASTOS_SHELL_MODE`. What was on the list is not
+allowed now. A person answers each request:
+
+- In Home, answer it in **Inbox**.
+- For a preview in the browser, from `elastos open` or from `elastos serve` with
+  a web app, use a second terminal. `elastos inbox` lists the requests, and
+  `elastos inbox --approve ID` allows one.
+- Under `elastos serve` without a web app nobody can answer. The request ends
+  after 5 minutes and the program does not get what it asked for. Open the app in
+  Home instead.
 
 ## If you made an app for 2.0.2
 

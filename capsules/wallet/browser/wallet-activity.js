@@ -1,25 +1,54 @@
-import { readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20260523a";
+import { chainLabel, readText, relativeTime, requestTitle, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261225a";
+import { coinAmount } from "./transaction-text.js?v=transaction-text-1";
+
+const ROWS = 12;
 
 export function createWalletActivity({ activityNode, textNode }) {
+  let shown = ROWS;
+
   function renderActivity(requests) {
+    const top = activityNode.scrollTop;
     activityNode.replaceChildren();
     if (requests.length === 0) {
       activityNode.append(textNode("p", "No wallet activity yet.", "wallet-state"));
       return;
     }
-    const recent = [...requests].sort((a, b) => activityTime(b) - activityTime(a)).slice(0, 12);
-    for (const request of recent) {
+    const recent = [...requests].sort((a, b) => activityTime(b) - activityTime(a));
+    for (const request of recent.slice(0, shown)) {
       const row = document.createElement("article");
       row.className = "wallet-activity-row";
       row.innerHTML = `<span class="wallet-activity-icon">${activityIcon(request)}</span>`;
       const body = document.createElement("div");
+      const payment = activityPayment(request);
+      const hash = activityHash(request);
       body.append(
         textNode("strong", activityTitle(request)),
+        ...(payment ? [textNode("p", payment, "wallet-activity-payment")] : []),
         textNode("small", activitySubtitle(request)),
       );
+      if (hash) {
+        const copy = textNode("button", "Copy transaction hash", "wallet-copy-button");
+        copy.type = "button";
+        copy.dataset.walletCopyAddress = hash;
+        body.append(copy);
+      }
       row.append(body);
       activityNode.append(row);
     }
+    if (recent.length > shown) {
+      const more = textNode("button", "Show more", "wallet-button wallet-button-secondary");
+      more.type = "button";
+      more.addEventListener("click", () => {
+        const next = shown;
+        shown += ROWS;
+        renderActivity(requests);
+        // The keyboard goes on at the first row that is new.
+        activityNode.children[next].tabIndex = -1;
+        activityNode.children[next].focus({ preventScroll: true });
+      });
+      activityNode.append(more);
+    }
+    activityNode.scrollTop = top;
   }
 
   return { renderActivity };
@@ -45,6 +74,11 @@ function decisionWasDismissed(request) {
 // became of it.
 function signedOnly(request) {
   return readText(request.status) === "completed" && request.intent === "transaction_intent" && !request.transaction_hash && request.wallet_outcome !== "number_used";
+}
+
+/** The chain has not said yet what became of this payment. */
+export function unconfirmedPayment(request) {
+  return signedOnly(request) && request.wallet_outcome !== "number_used";
 }
 
 export function activityIcon(request) {
@@ -88,20 +122,48 @@ export function activityTitle(request) {
   return `${capsule} · ${requestTitle(request)}`;
 }
 
+/** The hash that finds this payment on its chain, or "". */
+function activityHash(request) {
+  return readText(request.transaction_hash)
+    || (signedOnly(request) ? readText(request.signed_transaction_hash) : "");
+}
+
+/** How much a payment sent, on which chain and to whom, or "" until the chain or
+ * another wallet said that it was sent. */
+export function activityPayment(request) {
+  // The row that this page adds right after Send has Home's own record.
+  const transaction = request.transaction_hash && request.intent === "transaction_intent" && (request.review?.transaction || request.payload);
+  if (!transaction) return "";
+  try {
+    const chain = `eip155:${transaction.chain_id}`;
+    const amount = coinAmount(BigInt(transaction.value), chain);
+    const to = readText(transaction.to);
+    if (!to) return "";
+    return transaction.data === "0x"
+      ? `${amount} on ${chainLabel(chain)} to ${to}`
+      : `Instruction to the contract ${to} on ${chainLabel(chain)}, sent with ${amount}`;
+  } catch (_) {
+    return "";
+  }
+}
+
+function activityDate(value) {
+  const ago = relativeTime(value);
+  return ago && `${new Date(value * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })} (${ago})`;
+}
+
 export function activitySubtitle(request) {
   const parts = [];
   if (request.address) {
     parts.push(shortAddress(request.address));
   }
-  if (request.transaction_hash) {
-    const dismissed = request.status === "rejected" && decisionWasDismissed(request);
-    parts.push(`Transaction hash: ${dismissed ? readText(request.transaction_hash) : shortAddress(request.transaction_hash)}`);
-  } else if (signedOnly(request) && request.signed_transaction_hash) {
-    parts.push(`Transaction hash: ${readText(request.signed_transaction_hash)}`);
+  const hash = activityHash(request);
+  if (hash) {
+    parts.push(`Transaction hash: ${hash}`);
   } else if (request.reason) {
     parts.push(readText(request.reason));
   }
-  const when = relativeTime(activityTime(request));
+  const when = activityDate(activityTime(request));
   if (when) {
     parts.push(when);
   }

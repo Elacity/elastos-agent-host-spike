@@ -91,16 +91,37 @@ p {
   line-height: 1.45;
 }
 
-/* How much Home keeps, above an open direct conversation. */
-.direct-keeps {
-  display: none;
+/* How much Home keeps, folded below the list. */
+.chat-keeps {
   flex: 0 0 auto;
-  padding: 0.45rem 0.85rem 0;
+  padding: 0.35rem 0.55rem 0;
+  color: var(--muted);
   font-size: 0.72rem;
   line-height: 1.4;
 }
 
-body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
+.chat-keeps summary {
+  cursor: pointer;
+}
+
+.direct-keeps {
+  padding-top: 0.35rem;
+}
+
+/* Only while the person can be read by Community, not in a direct conversation
+   and not in a room that stays on this Home. */
+.community-public {
+  display: none;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0.35rem 0.85rem;
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+body[data-chat-mode="shared"][data-room-session-active="true"]
+  #community-status:is([data-state="live"], [data-state="starting"], [data-state="reconnecting"], [data-state="waiting_for_peers"])
+  ~ .community-public {
   display: block;
 }
 
@@ -110,16 +131,17 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
   margin: 0 1rem 0.55rem;
 }
 
-.community-presence-request {
-  flex: 0 0 auto;
-  align-self: flex-start;
-  margin: 0 1rem 0.55rem;
-}
-
 .community-presence-hidden {
+  display: flex;
   flex: 0 0 auto;
-  margin: 0 0.5rem 0 0;
-  white-space: nowrap;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.8rem;
+  margin: 0;
+  padding: 0.55rem 0.85rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  font-size: 0.82rem;
 }
 
 .chat-sidebar,
@@ -155,15 +177,15 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
 .chat-shell {
   position: relative;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: 280px minmax(0, 1fr);
   width: 100%;
   height: 100%;
   min-height: 0;
   overflow: hidden;
   background: linear-gradient(
     to right,
-    var(--sidebar-bg) 0 220px,
-    var(--bg) 220px 100%
+    var(--sidebar-bg) 0 280px,
+    var(--bg) 280px 100%
   );
 }
 
@@ -186,13 +208,99 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
 }
 
 .conversation-list-head {
+  display: flex;
   flex: 0 0 auto;
-  padding: 0 0.65rem 0.35rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0 0.45rem 0.45rem 0.55rem;
 }
 
 .conversation-list-head h2 {
-  font-size: 0.82rem;
+  font-size: 1.25rem;
   font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+button.secondary.chat-invite {
+  display: grid;
+  place-items: center;
+  width: 2.1rem;
+  min-height: 2.1rem;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* Nothing is chosen yet: beside the list on a desk, below it on a phone. */
+.chat-start {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+  padding: 1.5rem;
+  text-align: center;
+}
+
+.chat-start svg {
+  width: 3.4rem;
+  height: 3.4rem;
+  padding: 0.95rem;
+  border-radius: 50%;
+  background: var(--el-inset);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+.chat-start h2 {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.chat-start p {
+  color: var(--muted);
+}
+
+.chat-start button.secondary {
+  margin-top: 0.5rem;
+  border-radius: 999px;
+}
+
+.chat-start[data-people="true"] :is(p, button) {
+  display: none;
+}
+
+body[data-chat-view="list"] .chat-thread {
+  display: none;
+}
+
+/* When Chat cannot go on, it says so and offers Reconnect in the part of the
+   chat, also when the person has not chosen one. */
+body[data-chat-view="list"]:has(:is(#error-text, #reconnect-button):not([hidden])) .chat-thread {
+  display: flex;
+}
+
+body[data-chat-view="list"]:has(:is(#error-text, #reconnect-button):not([hidden])) .chat-start {
+  display: none;
+}
+
+/* The list alone: no chat is open, so none is marked. */
+body[data-chat-view="list"] .conversation-choice.active:not(:hover, :focus-visible) {
+  border-color: transparent;
+  background: transparent;
+}
+
+/* A phone draws no window buttons over the list. */
+:root[data-el-form-factor="phone"] .chat-sidebar {
+  padding-top: 14px;
+}
+
+.conversation-back {
+  display: none;
 }
 
 .conversation-selector {
@@ -207,13 +315,13 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
 
 .conversation-choice {
   display: grid;
-  grid-template-columns: 2rem minmax(0, 1fr);
-  gap: 0.6rem;
+  grid-template-columns: 2.4rem minmax(0, 1fr) auto;
+  gap: 0.65rem;
   align-items: center;
   width: 100%;
   min-width: 0;
-  min-height: 2.9rem;
-  padding: 0.42rem 0.55rem;
+  min-height: 3.4rem;
+  padding: 0.5rem 0.55rem;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -267,15 +375,45 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
 }
 
 .conversation-choice-name {
-  color: currentColor;
-  font-size: 0.82rem;
+  color: var(--ink);
+  font-size: 0.88rem;
   font-weight: 650;
 }
 
 .conversation-choice-detail {
   margin-top: 0.12rem;
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.76rem;
+}
+
+.conversation-choice-time {
+  align-self: start;
+  padding-top: 0.12rem;
+  color: var(--muted);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+/* The room of everybody stands apart, below the people. */
+.conversation-choice + .conversation-choice[data-conversation-choice="shared"] {
+  margin-top: 0.9rem;
+}
+
+.conversation-choice + .conversation-choice[data-conversation-choice="shared"]::before {
+  content: "";
+  position: absolute;
+  inset: -0.5rem 0.55rem auto;
+  border-top: 1px solid var(--line);
+}
+
+/* Two ticks: the other Home has said that it has the message. */
+.message-arrived {
+  display: inline-block;
+  width: 1.05rem;
+  height: 0.62rem;
+  margin-inline-start: 0.3rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 11' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m1.5 6 3 3 6-7.5M8 8.5l.6.5L15 1.5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .chat-thread {
@@ -301,6 +439,7 @@ body[data-chat-mode="direct"][data-room-session-active="true"] .direct-keeps {
 
 .active-conversation {
   display: flex;
+  flex: 1 1 auto;
   min-width: 0;
   align-items: center;
   gap: 0.6rem;
@@ -708,6 +847,17 @@ button.secondary {
 }
 
 /* Published message geometry: compact bubbles and overlay scrollbars. */
+/* For screen readers only: the message that has just arrived. */
+.newest-message {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .messages {
   display: flex;
   min-height: 0;
@@ -770,6 +920,25 @@ button.secondary {
   font-size: 0.9rem;
   line-height: 1.4;
   white-space: pre-wrap;
+  /* Each line starts on the side its own language reads from. */
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+/* A name reads in its own direction too, and stays in its place. */
+.message-meta > span:first-child,
+.participant-name,
+.participant-card-name,
+.conversation-choice-name,
+.link-title,
+#conversation-title {
+  unicode-bidi: plaintext;
+}
+
+.participant-name,
+.conversation-choice-name,
+#conversation-title {
+  text-align: left;
 }
 
 .system-body {
@@ -1036,57 +1205,58 @@ body[data-room-access-mode="shell"][data-room-session-active="false"] .roster-he
   display: none;
 }
 
-/* The compact sidebar keeps every conversation reachable without a separate
-   mobile state machine or a second navigation truth. */
+/* A narrow window shows the list or one chat (chat-view.js), never a strip. */
 @media (max-width: 760px) {
   .chat-shell {
-    grid-template-columns: 72px minmax(0, 1fr);
-  }
-
-  body[data-room-compact-rail="hidden"] .chat-shell {
     grid-template-columns: minmax(0, 1fr);
     background: var(--bg);
   }
 
-  body[data-room-compact-rail="hidden"] .chat-sidebar {
+  body[data-chat-view="list"] .chat-shell {
+    grid-template-rows: auto minmax(0, 1fr);
+    background: var(--sidebar-bg);
+  }
+
+  body[data-chat-view="talk"] .chat-sidebar {
     display: none;
   }
 
   .chat-sidebar {
-    align-items: center;
-    padding-right: 6px;
-    padding-left: 6px;
+    border-right: 0;
   }
 
-  .conversation-list-head {
+  body[data-chat-view="list"] .chat-start[data-people="true"] {
     display: none;
   }
 
-  .conversation-selector {
-    width: 100%;
-    align-items: center;
+  body[data-chat-view="talk"] .conversation-back {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2.75rem;
+    min-height: 2.75rem;
+    padding: 0;
+    background: transparent;
   }
 
   .conversation-choice {
-    display: grid;
-    grid-template-columns: 1fr;
-    width: 3rem;
-    min-height: 3rem;
-    place-items: center;
-    padding: 0.45rem;
+    min-height: 4rem;
   }
 
-  .conversation-choice-copy {
-    display: none;
+  button.secondary.chat-invite {
+    width: 2.75rem;
+    min-height: 2.75rem;
   }
 
   .conversation-head {
+    align-items: center;
     padding-right: 0.55rem;
     padding-left: 0.55rem;
   }
 
-  .active-conversation .conversation-avatar {
-    display: none;
+  /* Home draws the buttons of the window over the first 52px. */
+  :root:not([data-el-form-factor="phone"]) body[data-chat-view="talk"] .conversation-head {
+    padding-top: 52px;
   }
 
   .participant-toggle {
@@ -1218,11 +1388,10 @@ body[data-room-access-mode="shell"][data-room-session-active="false"] .roster-he
 
 .conversation-unread-dot {
   position: absolute;
-  top: 50%;
-  right: 0.75rem;
+  right: 0.65rem;
+  bottom: 0.75rem;
   width: 0.55rem;
   height: 0.55rem;
   border-radius: 999px;
   background: var(--accent);
-  transform: translateY(-50%);
 }

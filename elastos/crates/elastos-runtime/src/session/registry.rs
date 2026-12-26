@@ -82,8 +82,7 @@ impl SessionRegistry {
 
     /// Validate a bearer token and return the session if valid
     pub async fn validate_token(&self, token: &str) -> Option<Session> {
-        let sessions = self.sessions.read().await;
-        sessions.get(token).cloned()
+        self.sessions.read().await.get(token).cloned()
     }
 
     /// Get a session by token (mutable access for updates)
@@ -97,10 +96,7 @@ impl SessionRegistry {
 
     /// Update last activity for a session
     pub async fn touch_session(&self, token: &str) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(token) {
-            session.touch();
-        }
+        self.get_session_mut(token, Session::touch).await;
     }
 
     /// Check if a token belongs to a shell session
@@ -111,63 +107,30 @@ impl SessionRegistry {
 
     /// Invalidate a session by token
     pub async fn invalidate_session(&self, token: &str) -> Option<Session> {
-        let session = {
-            let mut sessions = self.sessions.write().await;
-            sessions.remove(token)
-        };
-
-        if let Some(ref session) = session {
-            // Remove VM mapping if exists
-            if let Some(ref vm_id) = session.vm_id {
-                let mut vm_sessions = self.vm_sessions.write().await;
-                vm_sessions.remove(vm_id);
-            }
-
-            // Audit
-            self.audit_log
-                .emit(crate::primitives::audit::AuditEvent::SessionDestroyed {
-                    timestamp: SecureTimestamp::now(),
-                    session_id: session.id.to_string(),
-                    reason: "invalidated".to_string(),
-                });
-        }
-
-        session
+        self.end_session(token, "invalidated".to_string()).await
     }
 
     /// Invalidate session for a specific VM (called when VM dies)
     pub async fn invalidate_vm_session(&self, vm_id: &str) -> Option<Session> {
-        let token = {
-            let vm_sessions = self.vm_sessions.read().await;
-            vm_sessions.get(vm_id).cloned()
-        };
+        // Removing the mapping settles which caller ends the session.
+        let token = self.vm_sessions.write().await.remove(vm_id)?;
+        self.end_session(&token, format!("vm_terminated:{}", vm_id))
+            .await
+    }
 
-        if let Some(token) = token {
-            let session = {
-                let mut sessions = self.sessions.write().await;
-                sessions.remove(&token)
-            };
-
-            // Remove VM mapping
-            {
-                let mut vm_sessions = self.vm_sessions.write().await;
-                vm_sessions.remove(vm_id);
-            }
-
-            if let Some(ref session) = session {
-                // Audit
-                self.audit_log
-                    .emit(crate::primitives::audit::AuditEvent::SessionDestroyed {
-                        timestamp: SecureTimestamp::now(),
-                        session_id: session.id.to_string(),
-                        reason: format!("vm_terminated:{}", vm_id),
-                    });
-            }
-
-            session
-        } else {
-            None
+    async fn end_session(&self, token: &str, reason: String) -> Option<Session> {
+        let session = self.sessions.write().await.remove(token)?;
+        // Remove VM mapping if exists
+        if let Some(ref vm_id) = session.vm_id {
+            self.vm_sessions.write().await.remove(vm_id);
         }
+        self.audit_log
+            .emit(crate::primitives::audit::AuditEvent::SessionDestroyed {
+                timestamp: SecureTimestamp::now(),
+                session_id: session.id.to_string(),
+                reason,
+            });
+        Some(session)
     }
 
     /// Get all active sessions (for debugging/admin)
@@ -179,20 +142,17 @@ impl SessionRegistry {
 
     /// Get session count
     pub async fn session_count(&self) -> usize {
-        let sessions = self.sessions.read().await;
-        sessions.len()
+        self.sessions.read().await.len()
     }
 
     /// Check if a VM has an active session
     pub async fn has_vm_session(&self, vm_id: &str) -> bool {
-        let vm_sessions = self.vm_sessions.read().await;
-        vm_sessions.contains_key(vm_id)
+        self.vm_sessions.read().await.contains_key(vm_id)
     }
 
     /// Get session token for a VM
     pub async fn get_vm_token(&self, vm_id: &str) -> Option<String> {
-        let vm_sessions = self.vm_sessions.read().await;
-        vm_sessions.get(vm_id).cloned()
+        self.vm_sessions.read().await.get(vm_id).cloned()
     }
 
     /// Cleanup stale sessions (called periodically)
@@ -218,8 +178,7 @@ impl SessionRegistry {
         // Remove VM mappings and audit
         for (token, session) in &removed {
             if let Some(ref vm_id) = session.vm_id {
-                let mut vm_sessions = self.vm_sessions.write().await;
-                vm_sessions.remove(vm_id);
+                self.vm_sessions.write().await.remove(vm_id);
             }
 
             self.audit_log
@@ -247,17 +206,13 @@ impl SessionRegistry {
     /// This is called with a list of live VM IDs; any sessions for VMs
     /// not in the list are invalidated.
     pub async fn cleanup_dead_vm_sessions(&self, live_vm_ids: &[String]) -> usize {
-        let vm_tokens: Vec<(String, String)> = {
-            let vm_sessions = self.vm_sessions.read().await;
-            vm_sessions
-                .iter()
-                .filter(|(vm_id, _)| !live_vm_ids.contains(vm_id))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        };
+        let vm_sessions = self.vm_sessions.read().await;
+        let dead = vm_sessions.keys().filter(|id| !live_vm_ids.contains(id));
+        let dead: Vec<String> = dead.cloned().collect();
+        drop(vm_sessions);
 
         let mut count = 0;
-        for (vm_id, _) in vm_tokens {
+        for vm_id in dead {
             if self.invalidate_vm_session(&vm_id).await.is_some() {
                 count += 1;
             }

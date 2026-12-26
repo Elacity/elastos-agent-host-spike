@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tracingChannel } from "node:diagnostics_channel";
-import { appendFileSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { webkitMacOSLaunchOptions } from "./webkit-macos-sandbox.mjs";
 
 const currentTest = new AsyncLocalStorage();
@@ -58,6 +58,34 @@ export function startupCrashSignal(error) {
     ? "unreported (browser closed)" : null;
 }
 
+// The full Chromium opens a socket in its temporary folder, at
+// <TMPDIR>/org.chromium.Chromium.XXXXXX/SingletonSocket. Linux has room for 107
+// bytes in the name of a socket. With a longer one Chromium ends with SIGTRAP
+// before it says anything, at every start. Such a browser gets a short name for
+// the same folder, so its files are still where the caller looks for them.
+const SOCKET_IN_TMPDIR = "/org.chromium.Chromium.XXXXXX/SingletonSocket".length;
+const shortNames = new Map();
+function shortNameFor(folder) {
+  if (!shortNames.has(folder)) {
+    const directory = mkdtempSync("/tmp/browser-tmp-");
+    const name = join(directory, "t");
+    symlinkSync(folder, name);
+    shortNames.set(folder, name);
+    process.on("exit", () => {
+      unlinkSync(name);
+      rmdirSync(directory);
+    });
+  }
+  return shortNames.get(folder);
+}
+
+export function shortTemporaryFolder(browserType, options, platform) {
+  const env = options?.env ?? process.env;
+  if (platform !== "linux" || browserType.name?.() !== "chromium" || !env.TMPDIR
+    || Buffer.byteLength(env.TMPDIR) + SOCKET_IN_TMPDIR <= 107) return options;
+  return { ...options, env: { ...env, TMPDIR: shortNameFor(resolve(env.TMPDIR)) } };
+}
+
 async function launch(browserType, options, site) {
   trackStandalone();
   try {
@@ -91,12 +119,12 @@ export function withBrowserLaunchRecovery(playwright, { platform = process.platf
       if (!type) return type;
       types.set(key, new Proxy(type, { get(browserType, method) {
         if (method === "launch") return async options => launch(browserType,
-          webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }),
+          shortTemporaryFolder(browserType, webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }), platform),
           new Error().stack?.split("\n").find(line => line.includes(".mjs:") && !line.includes("browser-launch-recovery.mjs:")) ?? process.argv[1]);
         // Persistent launch creates its first context/page internally. Its
         // rejected promise cannot prove that they never existed: preserve it.
         if (method === "launchPersistentContext") return async (userDataDir, options) => browserType.launchPersistentContext(userDataDir,
-          webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }));
+          shortTemporaryFolder(browserType, webkitMacOSLaunchOptions(browserType, options, { platform, cacheRoot }), platform));
         const value = Reflect.get(browserType, method);
         return typeof value === "function" ? value.bind(browserType) : value;
       } }));

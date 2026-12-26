@@ -11,15 +11,21 @@
 //! One observed identity restarts at most once. The dispatch that saw the
 //! change before sending uses the replacement. An in-flight call ends with
 //! `chain_resolver_changed`. Only `accept_following_init` retries an Init once.
-//! Other dispatches return that name. A failed start leaves the
-//! helper down, and later dispatches return `chain is off`.
+//! Other dispatches return that name. A failed start leaves the helper down
+//! and its reason in the log, and dispatches return `chain is off`. After
+//! `RETRY_PAUSE` the next dispatch starts the helper again. Chain stays off
+//! only when another start cannot differ: the release check read everything
+//! and refused, the program's bytes changed, the accepted Inits cannot be
+//! repeated, or Home is ending.
 
 use super::bridge::{BridgeError, ProviderBridge, ProviderConfig};
+use super::checked_executable::{PreparedExecutable, CHANGED_PROGRAM};
 use super::CheckedExecutable;
 use elastos_common::ProviderAuthority;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(super) const CHAIN_RESOLVER_CHANGED: &str = "chain_resolver_changed";
@@ -28,6 +34,9 @@ pub(super) const CHAIN_IS_OFF: &str = "chain is off";
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
 const MAX_REPLAYED_INITS: usize = 8;
+/// After a failed start, dispatches are refused this long without another
+/// one: on macOS each start writes a new copy of the program.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 pub(super) const PROTECTED: &str = "protected_content_network";
 
 /// The saved config with the refresh `raw` folded in, when one Init gives a
@@ -356,9 +365,14 @@ impl ChainHelper {
     }
 }
 
-enum RestartFailure {
-    Admission(String),
-    Executable(String),
+/// Why the helper does not start again.
+#[derive(Debug)]
+pub enum RestartFailure {
+    /// The release check read what it needs and refused: chain stays off.
+    Final(String),
+    /// The check or the start did not finish, or nothing proves that it did.
+    /// A later request asks again.
+    Retry(String),
 }
 
 pub(super) struct ChainResolver {
@@ -370,8 +384,9 @@ pub(super) struct ChainResolver {
     /// are recorded in the order the helper took them.
     init_order: AsyncMutex<()>,
     off: AtomicBool,
-    /// The helper was ended on purpose. The next request starts a new one.
-    stopped: AtomicBool,
+    /// The helper was ended and none runs. A request from this time on starts
+    /// a new one.
+    ended: std::sync::Mutex<Option<Instant>>,
     generation: AtomicU64,
     restarts: AtomicU64,
 }
@@ -417,7 +432,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+            ended: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -451,7 +466,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+            ended: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -560,17 +575,12 @@ impl ChainResolver {
         let data = self.inputs.data_dir.clone();
         let authority = self.inputs.authority.clone();
         let prepare = async {
-            let admission = tokio::task::spawn_blocking(move || {
-                binary.recheck_chain_restart(&data, &authority)
-            })
-            .await
-            .unwrap_or_else(|_| Err("chain restart admission worker failed".into()));
-            match admission {
-                Ok(()) => super::os_entry::prepare_executable(&self.inputs.binary)
-                    .await
-                    .map_err(RestartFailure::Executable),
-                Err(reason) => Err(RestartFailure::Admission(reason)),
-            }
+            tokio::task::spawn_blocking(move || binary.recheck_chain_restart(&data, &authority))
+                .await
+                .map_err(|_| RestartFailure::Retry("chain restart worker failed".into()))??;
+            super::os_entry::prepare_executable(&self.inputs.binary)
+                .await
+                .map_err(RestartFailure::Retry)
         };
         let prepared = tokio::time::timeout(limit, prepare)
             .await
@@ -590,7 +600,7 @@ impl ChainResolver {
             return;
         }
         // Marked before it ends: from here every request starts a new helper.
-        self.stopped.store(true, Ordering::Release);
+        *self.ended.lock().unwrap_or_else(|err| err.into_inner()) = Some(Instant::now());
         self.generation.fetch_add(1, Ordering::Release);
         let live = self.live();
         let live = live.as_deref().unwrap_or(host);
@@ -598,14 +608,12 @@ impl ChainResolver {
     }
 
     fn needs_restart(&self) -> Result<bool, BridgeError> {
-        if self.off.load(Ordering::Acquire) {
+        let ended = *self.ended.lock().unwrap_or_else(|err| err.into_inner());
+        if self.off.load(Ordering::Acquire) || ended.is_some_and(|from| Instant::now() < from) {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
         }
-        if self.stopped.load(Ordering::Acquire) {
-            return Ok(true);
-        }
-        Ok(read_identity(&self.inputs.resolv)
-            .is_ok_and(|now| now != *self.held.lock().unwrap_or_else(|err| err.into_inner())))
+        let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
+        Ok(ended.is_some() || read_identity(&self.inputs.resolv).is_ok_and(|now| now != held))
     }
 
     fn sampled(&self) -> (Option<Arc<ProviderBridge>>, u64) {
@@ -622,16 +630,14 @@ impl ChainResolver {
     async fn restart_once(
         &self,
         host: &ProviderBridge,
-        prepared: Result<super::checked_executable::PreparedExecutable, RestartFailure>,
+        prepared: Result<PreparedExecutable, RestartFailure>,
     ) -> Result<(), BridgeError> {
         // Bump before the await so a call already on the old helper sees the
         // change without a second flag.
         self.generation.fetch_add(1, Ordering::Release);
-        if let Some(current) = self.live() {
-            current.abandon_child_for_restart().await;
-        } else {
-            host.abandon_child_for_restart().await;
-        }
+        let live = self.live();
+        let live = live.as_deref().unwrap_or(host);
+        live.abandon_child_for_restart().await;
         // One snapshot of the log, taken under the restart lock that every
         // record also takes. An overflowed log cannot be replayed: fail closed.
         let (config, replay) = {
@@ -644,7 +650,9 @@ impl ChainResolver {
         // A replacement does not attach another resolver. The host bridge is
         // the one the caller holds, and this start is the same fence.
         let attach_resolver = false;
-        let mut refusal = None;
+        let mut told = CHAIN_IS_OFF.to_string();
+        // Set where another start cannot differ from this one.
+        let mut for_good = replay.is_none();
         let spawned = match (&replay, prepared) {
             (Some(_), Ok(prepared)) => {
                 ProviderBridge::spawn_path_allow_with(
@@ -658,11 +666,15 @@ impl ChainResolver {
                 )
                 .await
             }
-            (_, Err(RestartFailure::Admission(reason))) => {
-                refusal = Some(reason);
-                Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()))
+            (_, Err(RestartFailure::Final(reason))) => {
+                for_good = true;
+                told.clone_from(&reason);
+                Err(BridgeError::Refused(reason))
             }
-            (Some(_), Err(RestartFailure::Executable(reason))) => Err(BridgeError::Refused(reason)),
+            (Some(_), Err(RestartFailure::Retry(reason))) => {
+                for_good = reason == CHANGED_PROGRAM;
+                Err(BridgeError::Refused(reason))
+            }
             (None, _) => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
         };
         // The follow-ups go to the new helper in the order the live helper
@@ -673,6 +685,7 @@ impl ChainResolver {
                 match replay_inits(confined.bridge(), &inits).await {
                     Ok(()) => Ok(confined),
                     Err(error) => {
+                        for_good = matches!(error, BridgeError::Refused(_));
                         let _ = Box::pin(confined.bridge().shutdown()).await;
                         Err(error)
                     }
@@ -681,36 +694,32 @@ impl ChainResolver {
             (spawned, _) => spawned,
         };
         self.restarts.fetch_add(1, Ordering::Release);
-        let off = spawned.is_err();
-        let now = identity_from(
-            spawned
-                .as_ref()
-                .ok()
-                .and_then(|c| c.bridge().resolv_opened.get().copied()),
-            &self.inputs.resolv,
-        );
-        let replacement = spawned.ok().map(|confined| Arc::clone(confined.bridge()));
-        *self
-            .replacement
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = replacement;
-        *self.held.lock().unwrap_or_else(|err| err.into_inner()) = now;
-        self.stopped.store(false, Ordering::Release);
         // A call that sampled the generation during the spawn has to see a
         // second change, or it treats this helper as the one it already held.
         self.generation.fetch_add(1, Ordering::Release);
-        if off {
-            self.off.store(true, Ordering::Release);
-            return Err(BridgeError::Refused(
-                refusal.unwrap_or_else(|| CHAIN_IS_OFF.to_string()),
-            ));
-        }
-        Ok(())
+        // A failed start keeps the ended helper here: `chain_addresses` goes on
+        // naming the addresses of the Inits the next start repeats.
+        let ended = match &spawned {
+            Ok(confined) => {
+                let live = Arc::clone(confined.bridge());
+                let now = identity_from(live.resolv_opened.get().copied(), &self.inputs.resolv);
+                *self.held.lock().unwrap_or_else(|err| err.into_inner()) = now;
+                *self.replacement.lock().unwrap_or_else(|e| e.into_inner()) = Some(live);
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, for_good, "the chain helper did not start again");
+                self.off.store(for_good, Ordering::Release);
+                Some(Instant::now() + RETRY_PAUSE)
+            }
+        };
+        *self.ended.lock().unwrap_or_else(|err| err.into_inner()) = ended;
+        spawned.map(drop).map_err(|_| BridgeError::Refused(told))
     }
 
     /// A call that overlapped a change does not keep its answer. Only
-    /// `accept_following_init` retries an Init once. After a failed restart
-    /// every answer is `chain is off`.
+    /// `accept_following_init` retries an Init once. Once chain is off for
+    /// good every answer is `chain is off`.
     pub(super) fn map_transport<T>(
         &self,
         observed: u64,
@@ -1084,7 +1093,8 @@ mod tests {
     mod restart {
         use super::super::{
             set_resolv_override, BridgeError, ChainHelper, CheckedExecutable, ProviderAuthority,
-            ProviderBridge, ProviderConfig, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
+            ProviderBridge, ProviderConfig, RestartFailure, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
+            RETRY_PAUSE,
         };
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -1478,7 +1488,9 @@ mod tests {
                 |pin| {
                     pin.with_chain_restart_check(|_, _, _| {
                         CALLS.fetch_add(1, Ordering::SeqCst);
-                        Err("fixture chain member withdrawn".into())
+                        Err(RestartFailure::Final(
+                            "fixture chain member withdrawn".into(),
+                        ))
                     })
                 },
                 "fixture chain member withdrawn",
@@ -1491,7 +1503,9 @@ mod tests {
         async fn chain_restart_dispatch_reports_the_callback_refusal() {
             let _lock = tests_lock().lock().await;
             let (started, _) = start_copy(|pin| {
-                pin.with_chain_restart_check(|_, _, _| Err("chain release withdrawn".into()))
+                pin.with_chain_restart_check(|_, _, _| {
+                    Err(RestartFailure::Final("chain release withdrawn".into()))
+                })
             })
             .await;
             assert_restart_refusal(started, "chain release withdrawn").await;
@@ -1512,11 +1526,11 @@ mod tests {
             pin.duplicate()
                 .recheck_chain_restart(&resolved, &authority())
                 .unwrap();
-            assert_eq!(
-                pin.recheck_chain_restart(home.path(), &authority())
-                    .unwrap_err(),
-                "chain restart Home differs from the original Home"
-            );
+            assert!(matches!(
+                pin.recheck_chain_restart(home.path(), &authority()),
+                Err(RestartFailure::Final(reason))
+                    if reason == "chain restart Home differs from the original Home"
+            ));
         }
 
         #[test]
@@ -1610,6 +1624,192 @@ mod tests {
             assert_eq!(still.to_string(), CHAIN_IS_OFF);
             assert_eq!(bridge.chain_resolver_restarts(), 1);
             bridge.shutdown().await.unwrap();
+        }
+
+        /// The reasons the log gives for the starts that failed.
+        #[derive(Clone, Default)]
+        struct LoggedReasons(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl tracing::field::Visit for LoggedReasons {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "error" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LoggedReasons {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                event.record(&mut self.clone());
+            }
+        }
+
+        /// The first restart finds no room for the program's private copy. Its
+        /// reason is in the log, no request starts another one during the
+        /// pause, and the first request after it is answered by a helper that
+        /// holds every accepted setting.
+        #[tokio::test]
+        async fn a_failed_chain_restart_is_tried_again_after_a_pause() {
+            use std::time::{Duration, Instant};
+            use tracing_subscriber::prelude::*;
+            let _lock = tests_lock().lock().await;
+            let (started, _) = start_copy(|pin| admit_fixture(pin).require_private_copy()).await;
+            let bridge = &started.bridge;
+            let resolver = bridge.chain_resolver().unwrap();
+            let start_from = |from| *resolver.ended.lock().unwrap() = Some(from);
+            // The setting reaches a replacement, never the first helper.
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.2\n");
+            assert_eq!(networks(bridge).await.unwrap()["status"], "ok");
+            let url = "http://127.0.0.1:9";
+            let init = serde_json::json!({"op":"init", "config":{"networks":[{"id":"late",
+                "display_name":"Late", "kind":"evm_json_rpc", "chain_id":1, "native_symbol":"T",
+                "provider":"operator", "mainnet":false, "rpc_url":url}]}});
+            let ready = bridge.send_raw(&init).await.unwrap();
+            assert_eq!(ready["status"], "ok", "{ready}");
+            assert_eq!(bridge.chain_addresses(Some("late")), [url]);
+            assert_eq!(bridge.chain_resolver_restarts(), 1);
+
+            let copies = started._home.path().join("data/provider-copies");
+            let aside = started._home.path().join("copies-aside");
+            std::fs::rename(&copies, &aside).unwrap();
+            std::fs::write(&copies, b"no room for a copy").unwrap();
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.3\n");
+            let reasons = LoggedReasons::default();
+            let logged = tracing_subscriber::registry().with(reasons.clone());
+            let logged = crate::isolated_test_subscriber::with_isolated_test_subscriber(logged);
+            let begun = Instant::now();
+            let failed = networks(bridge).await.unwrap_err();
+            drop(logged);
+            assert_eq!(failed.to_string(), CHAIN_IS_OFF);
+            assert_eq!(bridge.chain_resolver_restarts(), 2);
+            assert_eq!(bridge.chain_helper_pid().await, None);
+            assert_eq!(
+                *reasons.0.lock().unwrap(),
+                ["provider copy directory has unsafe ownership or permissions"]
+            );
+            // The owner is asked about the addresses the next helper will use.
+            assert_eq!(bridge.chain_addresses(Some("late")), [url]);
+
+            // The cause is gone. Until the pause is over nothing is started.
+            std::fs::remove_file(&copies).unwrap();
+            std::fs::rename(&aside, &copies).unwrap();
+            let from = resolver.ended.lock().unwrap().unwrap();
+            assert!(from >= begun + RETRY_PAUSE, "a failed start has a pause");
+            start_from(begun + Duration::from_secs(3600));
+            let early = networks(bridge).await.unwrap_err();
+            assert_eq!(early.to_string(), CHAIN_IS_OFF);
+            assert_eq!(bridge.chain_resolver_restarts(), 2);
+
+            start_from(begun);
+            let answer = networks(bridge)
+                .await
+                .unwrap_or_else(|err| panic!("not tried again: {err}"));
+            assert_eq!(answer["data"]["networks"][0]["id"], "late", "{answer}");
+            assert_eq!(bridge.chain_addresses(Some("late")), [url]);
+            assert_eq!(networks(bridge).await.unwrap(), answer);
+            assert_eq!(bridge.chain_resolver_restarts(), 3);
+
+            // Home is ending: a request after that starts nothing.
+            bridge.shutdown().await.unwrap();
+            start_from(begun);
+            let after = networks(bridge).await.unwrap_err();
+            assert_eq!(after.to_string(), CHAIN_IS_OFF);
+            assert_eq!(bridge.chain_resolver_restarts(), 3);
+        }
+
+        /// The release check cannot open Home's folder, or a file of the
+        /// release in it. That ends no more than this start: the reason is in
+        /// the log, and the first request after the pause is answered.
+        #[tokio::test]
+        async fn a_release_check_that_cannot_read_is_asked_again_after_a_pause() {
+            use std::time::{Duration, Instant};
+            use tracing_subscriber::prelude::*;
+            let _lock = tests_lock().lock().await;
+            for (unread, reason) in [
+                ("data", "chain restart cannot open Home: "),
+                ("data/release", "release cannot be read: "),
+            ] {
+                let (started, _) = start_copy(|pin| {
+                    pin.with_chain_restart_check(|data, path, _| {
+                        std::fs::read(data.join("release")).map_err(|error| {
+                            RestartFailure::Retry(format!("release cannot be read: {error}"))
+                        })?;
+                        Ok(pin_from(path, data, &chain_binary()))
+                    })
+                })
+                .await;
+                let bridge = &started.bridge;
+                let resolver = bridge.chain_resolver().unwrap();
+                let home = started._home.path();
+                std::fs::write(home.join("data/release"), b"signed").unwrap();
+                std::fs::rename(home.join(unread), home.join("aside")).unwrap();
+                replace_by_rename(&started.resolv, b"nameserver 127.0.0.2\n");
+                let reasons = LoggedReasons::default();
+                let logged = tracing_subscriber::registry().with(reasons.clone());
+                let logged = crate::isolated_test_subscriber::with_isolated_test_subscriber(logged);
+                let failed = networks(bridge).await.unwrap_err();
+                drop(logged);
+                assert_eq!(failed.to_string(), CHAIN_IS_OFF, "{unread}");
+                assert_eq!(bridge.chain_resolver_restarts(), 1, "{unread}");
+                let logged = reasons.0.lock().unwrap().join("\n");
+                assert!(logged.starts_with(reason), "{unread}: {logged}");
+
+                // It can be read again. The pause still holds, then it is over.
+                std::fs::rename(home.join("aside"), home.join(unread)).unwrap();
+                let begun = Instant::now();
+                *resolver.ended.lock().unwrap() = Some(begun + Duration::from_secs(3600));
+                let early = networks(bridge).await.unwrap_err();
+                assert_eq!(early.to_string(), CHAIN_IS_OFF, "{unread}");
+                assert_eq!(bridge.chain_resolver_restarts(), 1, "{unread}");
+                *resolver.ended.lock().unwrap() = Some(begun);
+                let answer = networks(bridge).await;
+                assert_eq!(bridge.chain_resolver_restarts(), 2, "{unread}: {answer:?}");
+                bridge.shutdown().await.unwrap();
+                assert_eq!(answer.unwrap()["status"], "ok", "{unread}");
+            }
+        }
+
+        /// Where another start cannot differ, chain is off after the pause too.
+        #[tokio::test]
+        async fn a_chain_restart_refused_for_good_is_not_tried_again() {
+            let _lock = tests_lock().lock().await;
+            for cause in ["release check", "program", "too many Inits", "refused Init"] {
+                let (started, copy) = start_copy(|pin| match cause {
+                    "release check" => pin,
+                    _ => admit_fixture(pin),
+                })
+                .await;
+                let bridge = &started.bridge;
+                let resolver = bridge.chain_resolver().unwrap();
+                match cause {
+                    "program" => {
+                        std::fs::remove_file(&copy).unwrap();
+                        std::fs::write(&copy, b"not-the-helper").unwrap();
+                    }
+                    "too many Inits" => resolver.log().overflowed = true,
+                    "refused Init" => {
+                        let kept = bridge.send_raw(&kept_protected_init()).await.unwrap();
+                        assert_eq!(kept["status"], "ok", "{kept}");
+                        super::super::arm_refused_replay();
+                    }
+                    _ => {}
+                }
+                replace_by_rename(&started.resolv, b"nameserver 127.0.0.9\n");
+                assert!(networks(bridge).await.is_err(), "{cause}");
+                assert_eq!(bridge.chain_resolver_restarts(), 1, "{cause}");
+                *resolver.ended.lock().unwrap() = Some(std::time::Instant::now());
+                let after = networks(bridge).await;
+                bridge.shutdown().await.unwrap();
+                assert!(
+                    matches!(&after, Err(BridgeError::Refused(reason)) if reason == CHAIN_IS_OFF),
+                    "{cause}: {after:?}"
+                );
+                assert_eq!(bridge.chain_resolver_restarts(), 1, "{cause}");
+            }
         }
 
         fn issuer_hex() -> String {

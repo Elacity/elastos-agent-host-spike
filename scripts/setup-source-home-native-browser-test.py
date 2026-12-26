@@ -32,7 +32,7 @@ PLATFORM = {
     ("Linux", "arm64"): "linux-arm64",
     ("Linux", "x86_64"): "linux-amd64",
 }[(platform.system(), platform.machine())]
-APPS = ("home-cli home-gui home system services people browser documents library "
+APPS = ("home-cli home-gui home system services people browser documents helper library "
         "creator custody elacity-player elacity-reader marketplace archive-manager inbox assistant wallet wallet-metamask "
         "wallet-unisat wallet-walletconnect gba-emulator gba-ucity gba-nonogram chat-room").split()
 SUPPORT = (

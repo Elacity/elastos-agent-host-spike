@@ -44,6 +44,11 @@ use elastos_runtime::provider::ProviderRegistry;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+mod capability_wait;
+use capability_wait::{
+    validate_capability_request_bounds, PendingBridgeRequestGuard, RemoteCapabilityCancelGuard,
+};
+
 const CAPABILITY_APPROVAL_POLL_MS: u64 = 100;
 const CAPABILITY_APPROVAL_MAX_POLLS: usize = 300;
 const MAX_RESOURCE_FRAME_BYTES: usize = 1_048_576;
@@ -526,6 +531,9 @@ struct AgentPlanDispatchAuthority {
     scheme: String,
     operation: String,
     body_hash: Vec<u8>,
+    /// What Home sends in place of the step, with everything in it that the
+    /// earlier steps of the plan found. `None` sends the step as it stands.
+    sent: Option<serde_json::Value>,
 }
 
 static AGENT_PLAN_DISPATCH_AUTHORITIES: OnceLock<
@@ -635,9 +643,20 @@ pub(crate) fn retain_agent_plan_dispatch_authority(
             scheme: step["scheme"].as_str().unwrap_or_default().to_string(),
             operation: step["operation"].as_str().unwrap_or_default().to_string(),
             body_hash,
+            sent: None,
         },
     );
     Ok(())
+}
+
+/// Notes what the approved step becomes, worked out by Home from the step and
+/// from what the earlier steps of its plan found.
+pub(crate) fn fill_in_agent_plan_step(request_id: &str, sent: serde_json::Value) {
+    if let Ok(mut authorities) = plan_authorities().lock() {
+        if let Some(held) = authorities.get_mut(request_id) {
+            held.sent = Some(sent);
+        }
+    }
 }
 
 /// What the retained hostcall context can see for this step. A row uses it
@@ -1866,6 +1885,8 @@ struct PlanStep {
     capsule_id: String,
     data_dir: PathBuf,
     book: Option<Arc<std::sync::Mutex<crate::runtime::PlanBook>>>,
+    /// The step asks the owner's model, and ends with the answer.
+    asks_model: bool,
 }
 
 tokio::task_local! {
@@ -2594,6 +2615,18 @@ pub(crate) async fn dispatch_agent_plan_step(
     {
         return resource_error_response("admission_mismatch", "agent plan step changed");
     }
+    // The checks above are about the step that the owner approved. From here on
+    // it is what Home sends for it: its own words, or those with the texts of
+    // earlier steps in them, or one run of the model that the card named.
+    let asks_model = scheme == "model" && operation == crate::api::gateway::ASK_MODEL;
+    let sent = held.sent.as_ref();
+    if asks_model && sent.is_none() {
+        return resource_error_response("invalid_step", "agent plan step is invalid");
+    }
+    let step = sent.unwrap_or(step);
+    let scheme = step["scheme"].as_str().unwrap_or_default();
+    let operation = step["operation"].as_str().unwrap_or_default();
+    let body = &step["request"];
     // The admission is already removed. Refuse unless this instance is still
     // running and not stopping. The same check runs again immediately before
     // the write.
@@ -2633,7 +2666,9 @@ pub(crate) async fn dispatch_agent_plan_step(
             dispatch.scheme == "localhost"
                 && (dispatch.resource == root || dispatch.resource.starts_with(&format!("{root}/")))
         });
-    let token = if own_root {
+    // The owner's yes to a question is for one run of that one model.
+    let one_use = own_root || asks_model;
+    let token = if one_use {
         // The retained record binds this one-use grant to its exact approved
         // scheme, operation and body hash; the bridge consumes it on send.
         // The stop flag is read while this lock is held, and the token id is
@@ -2705,7 +2740,7 @@ pub(crate) async fn dispatch_agent_plan_step(
         };
         token
     };
-    let registered = if own_root {
+    let registered = if one_use {
         match register_one_use_grant(
             &ctx,
             &token,
@@ -2760,6 +2795,7 @@ pub(crate) async fn dispatch_agent_plan_step(
         capsule_id: capsule_id.to_string(),
         data_dir: data_dir.to_path_buf(),
         book: ctx.plan_book.clone(),
+        asks_model,
     };
     let response = PLAN_STEP
         .scope(step, authorize_and_dispatch_resource_invoke(&request, &ctx))
@@ -3089,8 +3125,25 @@ mod guest_frame_tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
+    use tokio::time::Instant;
 
+    // The bridge measures a frame on Tokio time. A test whose peer waits on it
+    // too stops that clock, so a busy machine adds nothing to any wait. Only
+    // the two readers that hold their thread to be late keep real time.
     const SHORT: Duration = Duration::from_millis(300);
+
+    /// Five seconds for `work`. Tokio time stands still while a broken bridge
+    /// reads on without a wait, so its turns are counted too.
+    async fn in_time<T>(work: impl Future<Output = T>) -> Result<T, tokio::time::error::Elapsed> {
+        let mut work = std::pin::pin!(work);
+        let mut turns = 0;
+        let counted = std::future::poll_fn(|cx| {
+            turns += 1;
+            assert!(turns <= 1000, "the bridge reads on without an end");
+            work.as_mut().poll(cx)
+        });
+        tokio::time::timeout(Duration::from_secs(5), counted).await
+    }
 
     /// Always Ready: each read sleeps, then returns the next chunk, then `fill`
     /// bytes forever once the chunks run out (or EOF when `fill` is None).
@@ -3130,12 +3183,9 @@ mod guest_frame_tests {
         reader: &mut AsyncFrameReader<TokioRead<impl tokio::io::AsyncRead + Unpin>, TokioInstant>,
         line: &mut Vec<u8>,
     ) -> GuestFrame {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            read_guest_frame(reader, line, SHORT),
-        )
-        .await
-        .expect("frame read must end at its own deadline")
+        in_time(read_guest_frame(reader, line, SHORT))
+            .await
+            .expect("frame read must end at its own deadline")
     }
 
     fn frame_reader<R: tokio::io::AsyncRead + Unpin>(
@@ -3144,7 +3194,7 @@ mod guest_frame_tests {
         AsyncFrameReader::new(TokioRead(reader))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_refuses_one_byte_over_without_storing_it() {
         let mut input = vec![b'a'; MAX_RESOURCE_FRAME_BYTES - 1];
         input.push(b'\n');
@@ -3162,7 +3212,7 @@ mod guest_frame_tests {
         assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_endless_line_is_refused_at_the_limit() {
         let source = ReadyReader {
             chunks: Default::default(),
@@ -3172,10 +3222,11 @@ mod guest_frame_tests {
         };
         let mut reader = frame_reader(source);
         let mut line = Vec::new();
-        let frame = tokio::time::timeout(
-            Duration::from_secs(5),
-            read_guest_frame(&mut reader, &mut line, Duration::from_secs(1)),
-        )
+        let frame = in_time(read_guest_frame(
+            &mut reader,
+            &mut line,
+            Duration::from_secs(1),
+        ))
         .await
         .expect("an endless line must be refused");
         assert!(matches!(frame, GuestFrame::TooLarge));
@@ -3185,7 +3236,7 @@ mod guest_frame_tests {
         assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_silent_peer_times_out() {
         use tokio::io::AsyncWriteExt;
         let (mut tx, rx) = tokio::io::duplex(64);
@@ -3201,7 +3252,7 @@ mod guest_frame_tests {
         drop(tx);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_trickle_cannot_extend_deadline() {
         use tokio::io::AsyncWriteExt;
         let (mut tx, rx) = tokio::io::duplex(64);
@@ -3310,12 +3361,9 @@ mod guest_frame_tests {
             waited: false,
         };
         let start = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut writer, &None, FRAME),
-        )
-        .await
-        .expect("bridge must close a stalled frame");
+        in_time(serve_guest_frames(rx, &mut writer, &None, FRAME))
+            .await
+            .expect("bridge must close a stalled frame");
         let elapsed = start.elapsed();
         drop(feed.await.unwrap());
         let replies: Vec<serde_json::Value> = writer
@@ -3334,12 +3382,12 @@ mod guest_frame_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_deadline_counts_from_bytes_sent_with_previous_request() {
         next_frame_deadline(None).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_deadline_counts_from_bytes_sent_during_previous_reply() {
         next_frame_deadline(Some(Duration::from_millis(100))).await;
     }
@@ -3347,7 +3395,7 @@ mod guest_frame_tests {
     /// One write carries two complete requests and a stalled third frame.
     /// The third frame's clock starts when those bytes arrived, not after
     /// the second reply.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_deadline_keeps_first_observation_across_buffered_frames() {
         use tokio::io::AsyncWriteExt;
         // First reply is slower than an instant handle, but shorter than FRAME,
@@ -3370,12 +3418,9 @@ mod guest_frame_tests {
             waited: false,
         };
         let start = Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut writer, &None, FRAME),
-        )
-        .await
-        .expect("bridge must close a stalled frame");
+        in_time(serve_guest_frames(rx, &mut writer, &None, FRAME))
+            .await
+            .expect("bridge must close a stalled frame");
         let elapsed = start.elapsed();
         drop(feed.await.unwrap());
         let replies: Vec<serde_json::Value> = writer
@@ -3395,7 +3440,7 @@ mod guest_frame_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_bridge_answers_oversize_and_closes() {
         use tokio::io::AsyncWriteExt;
         let (mut tx, rx) = tokio::io::duplex(1 << 16);
@@ -3408,12 +3453,9 @@ mod guest_frame_tests {
             let _ = tx.write_all(format!("\n{next}\n").as_bytes()).await;
         });
         let mut out = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut out, &None, SHORT),
-        )
-        .await
-        .expect("bridge must close after an oversized frame");
+        in_time(serve_guest_frames(rx, &mut out, &None, SHORT))
+            .await
+            .expect("bridge must close after an oversized frame");
         feed.await.unwrap();
         let replies: Vec<serde_json::Value> = out
             .split(|b| *b == b'\n')
@@ -3460,7 +3502,7 @@ mod guest_frame_tests {
         assert!(matches!(frame, GuestFrame::Timeout));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_watch_ignores_interrupted_without_starting_deadline() {
         const PAUSE: Duration = Duration::from_millis(150);
         const IDLE: Duration = Duration::from_millis(500);
@@ -3507,12 +3549,9 @@ mod guest_frame_tests {
             sleep: None,
             waited: false,
         };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(reader, &mut writer, &None, SHORT),
-        )
-        .await
-        .expect("bridge must finish cleanly");
+        in_time(serve_guest_frames(reader, &mut writer, &None, SHORT))
+            .await
+            .expect("bridge must finish cleanly");
         let replies: Vec<serde_json::Value> = writer
             .out
             .split(|b| *b == b'\n')
@@ -3527,7 +3566,7 @@ mod guest_frame_tests {
 
     /// Frame 2 starts at T0 with Frame 1 and refills at T1 with its newline
     /// plus Frame 3's start. Frame 3 finishes after T0+T and before T1+T.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_refill_provenance() {
         use tokio::io::AsyncWriteExt;
         const FRAME: Duration = Duration::from_millis(800);
@@ -3544,12 +3583,9 @@ mod guest_frame_tests {
             tx.write_all(&REQUEST3[b"{\"id\":9".len()..]).await.unwrap();
         });
         let mut out = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut out, &None, FRAME),
-        )
-        .await
-        .expect("bridge must finish Frame 3");
+        in_time(serve_guest_frames(rx, &mut out, &None, FRAME))
+            .await
+            .expect("bridge must finish Frame 3");
         feed.await.unwrap();
         let replies: Vec<serde_json::Value> = out
             .split(|b| *b == b'\n')
@@ -3565,7 +3601,7 @@ mod guest_frame_tests {
         assert_eq!(replies[2]["id"], 9);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_watch_eof_during_slow_reply_closes_cleanly() {
         use tokio::io::AsyncWriteExt;
         const PAUSE: Duration = Duration::from_millis(600);
@@ -3578,12 +3614,9 @@ mod guest_frame_tests {
             sleep: None,
             waited: false,
         };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut writer, &None, SHORT),
-        )
-        .await
-        .expect("bridge must close cleanly on EOF");
+        in_time(serve_guest_frames(rx, &mut writer, &None, SHORT))
+            .await
+            .expect("bridge must close cleanly on EOF");
         let replies: Vec<serde_json::Value> = writer
             .out
             .split(|b| *b == b'\n')
@@ -3667,7 +3700,7 @@ mod guest_frame_tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_complete_pipelined_frame_survives_slow_write() {
         use tokio::io::AsyncWriteExt;
         const PAUSE: Duration = Duration::from_millis(800);
@@ -3683,12 +3716,9 @@ mod guest_frame_tests {
             sleep: None,
             waited: false,
         };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut writer, &None, FRAME),
-        )
-        .await
-        .expect("complete second frame must be accepted");
+        in_time(serve_guest_frames(rx, &mut writer, &None, FRAME))
+            .await
+            .expect("complete second frame must be accepted");
         let replies: Vec<serde_json::Value> = writer
             .out
             .split(|b| *b == b'\n')
@@ -3700,7 +3730,7 @@ mod guest_frame_tests {
         assert_eq!(replies[1]["id"], 8);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_idle_peer_waits_without_deadline() {
         use tokio::io::AsyncWriteExt;
         let (mut tx, rx) = tokio::io::duplex(128);
@@ -3709,19 +3739,16 @@ mod guest_frame_tests {
             tx.write_all(REQUEST).await.unwrap();
         });
         let mut out = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut out, &None, SHORT),
-        )
-        .await
-        .expect("idle guest must still be served");
+        in_time(serve_guest_frames(rx, &mut out, &None, SHORT))
+            .await
+            .expect("idle guest must still be served");
         feed.await.unwrap();
         let reply: serde_json::Value =
             serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
         assert_eq!(reply["id"], 7);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_watch_read_error_during_slow_reply() {
         struct ResetOnce {
             stage: u8,
@@ -3754,10 +3781,12 @@ mod guest_frame_tests {
             sleep: None,
             waited: false,
         };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(ResetOnce { stage: 0 }, &mut writer, &None, SHORT),
-        )
+        in_time(serve_guest_frames(
+            ResetOnce { stage: 0 },
+            &mut writer,
+            &None,
+            SHORT,
+        ))
         .await
         .expect("bridge must close after a latched read error");
         let replies: Vec<serde_json::Value> = writer
@@ -3770,7 +3799,7 @@ mod guest_frame_tests {
         assert_eq!(replies[0]["id"], 7);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_zero_idle_frame_memory() {
         struct BrokenPipeWriter;
         impl tokio::io::AsyncWrite for BrokenPipeWriter {
@@ -3833,7 +3862,7 @@ mod guest_frame_tests {
         assert_eq!(reader.buffered_len(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn guest_frame_interrupted_storm_while_watching() {
         struct InterruptWatch {
             stage: u8,
@@ -3868,10 +3897,12 @@ mod guest_frame_tests {
             sleep: None,
             waited: false,
         };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(InterruptWatch { stage: 0 }, &mut writer, &None, SHORT),
-        )
+        in_time(serve_guest_frames(
+            InterruptWatch { stage: 0 },
+            &mut writer,
+            &None,
+            SHORT,
+        ))
         .await
         .expect("watch must let the reply finish during an interrupt storm");
         let replies: Vec<serde_json::Value> = writer
@@ -4644,6 +4675,11 @@ async fn dispatch_admitted_effect(
                     resource_error_response("denied", AGENT_ACCOUNT_UNAVAILABLE),
                 );
             }
+            if current_plan_step().is_some_and(|step| step.asks_model) {
+                // The account counts a run by what the model's offer allows, and
+                // knows only offers that were listed.
+                let _ = list_model_offers(bridge_ctx).await;
+            }
             if let Some(ref budget) = bridge_ctx.model_budget {
                 match reserve_model_create(budget, bridge_ctx, &dispatch.request, token).await {
                     Ok(request) => dispatch.request = request,
@@ -4679,7 +4715,10 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
+    let asks_model = current_plan_step().is_some_and(|step| step.asks_model);
+    let result = if dispatch.scheme == "model" && asks_model {
+        Ok(answer_plan_question(bridge_ctx, &dispatch.request, token).await)
+    } else if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
         await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
     } else if let Some(runs) = model_runs_of(bridge_ctx)
         .filter(|_| dispatch.scheme == "model" && dispatch.operation == "runs_create")
@@ -4770,6 +4809,36 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
     Ok(owner_id)
 }
 
+/// The model that the owner of this agent chose, as this Home offers it now.
+async fn owners_model(
+    ctx: &BridgeContext,
+    data_dir: &Path,
+    owner_id: &str,
+) -> Result<serde_json::Value, &'static str> {
+    let chosen = crate::api::gateway::GatewayState::chosen_model(data_dir, owner_id)
+        .map_err(|_| "Home could not read which model you chose. Unlock Home and try again.")?;
+    let offers = list_model_offers(ctx)
+        .await
+        .map_err(|()| "Home's models do not answer. Open Assistant and look there.")?;
+    let offer = crate::api::gateway::pick_model(&offers, chosen.as_deref())?;
+    // The app's signed list bounds the run too. A plan that this list would end
+    // is not shown to the owner first.
+    let run = serde_json::json!({ "offer_id": offer["id"] });
+    let allowed = build_capability_resource("model", "runs_create", &run).is_ok_and(|resource| {
+        manifest_allows_resource(
+            &ctx.manifest_capabilities,
+            &resource,
+            &Action::Execute.to_string(),
+            ctx.principal_id.as_deref(),
+            Some(data_dir),
+        )
+    });
+    if !allowed {
+        return Err("The app of this agent may not ask the model you chose. Open Assistant and choose another model.");
+    }
+    Ok(offer)
+}
+
 /// The Runtime's answer to an agent plan submission: one pending record built
 /// from the caller's Runtime context, returned whole. The record's principal
 /// is the owner on the requesting agent's stored record; the step is not run.
@@ -4819,6 +4888,18 @@ async fn submit_agent_plan_response(
             "the agent's identity is not the one this run was started with",
         );
     }
+    let offer = if crate::api::gateway::plan_asks_model(plan) {
+        match owners_model(bridge_ctx, data_dir, &owner_id).await {
+            Ok(offer) => Some(offer),
+            Err(why) => {
+                // The owner reads this beside the agent in System.
+                crate::api::gateway::note_refused_plan(data_dir, requester_id, Some(why));
+                return resource_error_response("submit_agent_plan_refused", why);
+            }
+        }
+    } else {
+        None
+    };
     match crate::api::gateway::submit_signed_agent_plan(
         data_dir,
         (
@@ -4828,17 +4909,23 @@ async fn submit_agent_plan_response(
             &bridge_ctx.session_id,
         ),
         plan,
+        offer.as_ref(),
         now,
     ) {
         Ok(record) => {
-            let request_id = record["request_id"].as_str().unwrap_or_default();
-            if let Err(err) = retain_agent_plan_dispatch_authority(
-                request_id,
-                &owner_id,
-                bridge_ctx,
-                &record["request"],
-            ) {
-                return resource_error_response("submit_agent_plan_refused", &err.to_string());
+            crate::api::gateway::note_refused_plan(data_dir, requester_id, None);
+            // One step has one id; a plan of several names the id of each.
+            let one = [(&record["request_id"], &record["request"])];
+            let ids = record["request_ids"].as_array().into_iter().flatten();
+            let several = ids.zip(record["steps"].as_array().into_iter().flatten());
+            let one = one.into_iter().filter(|(id, _)| id.is_string());
+            for (request_id, step) in one.chain(several) {
+                let request_id = request_id.as_str().unwrap_or_default();
+                if let Err(err) =
+                    retain_agent_plan_dispatch_authority(request_id, &owner_id, bridge_ctx, step)
+                {
+                    return resource_error_response("submit_agent_plan_refused", &err.to_string());
+                }
             }
             serde_json::json!({
                 "type": "resource_result",
@@ -4850,6 +4937,16 @@ async fn submit_agent_plan_response(
         }
         Err(err) => resource_error_response("submit_agent_plan_refused", &err.to_string()),
     }
+}
+
+/// What an agent's program gets when it hands in a plan, or asks how a step
+/// ended.
+#[cfg(all(test, unix))]
+pub(crate) async fn submit_agent_plan_for_test(
+    ctx: &BridgeContext,
+    plan: &serde_json::Value,
+) -> serde_json::Value {
+    submit_agent_plan_response(ctx, plan).await
 }
 
 /// A Bus v2 read is a read whose body sets `check_revision`. Called once.
@@ -5343,6 +5440,92 @@ async fn await_bus_model_run(
     })
 }
 
+/// The models that this Home offers now. An agent's account hears of them too.
+async fn list_model_offers(ctx: &BridgeContext) -> Result<serde_json::Value, ()> {
+    let request = serde_json::json!({ "op": "offers_list" });
+    let listed = ctx.provider_registry.send_raw("model", &request).await;
+    let listed = listed.map_err(|_| ())?;
+    if listed["status"] != "ok" {
+        return Err(());
+    }
+    if let Some(ref budget) = ctx.model_budget {
+        cache_model_offers(budget, &listed);
+    }
+    Ok(listed["data"]["offers"].clone())
+}
+
+/// How long a step waits for the model. It ends inside the time that a plan's
+/// step has, so that its outcome is known and the run does not go on.
+const PLAN_ANSWER_SECS: u64 = 100;
+
+/// Asks the model that the owner approved, and waits for the whole answer. The
+/// run ends with the wait, also when the agent is stopped before.
+async fn answer_plan_question(
+    ctx: &BridgeContext,
+    request: &serde_json::Value,
+    token: &CapabilityToken,
+) -> serde_json::Value {
+    let ended = |code: &str| serde_json::json!({"status": "error", "code": code});
+    let (Some(runs), Some(data_dir)) = (model_runs_of(ctx), ctx.data_dir.as_deref()) else {
+        return ended("model_failed");
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(PLAN_ANSWER_SECS);
+    let registry = ctx.provider_registry.clone();
+    let Ok(mut now) = runs.create(registry, request.clone()).await else {
+        return ended("model_failed");
+    };
+    let Some(run) = now["data"]["run_id"].as_str().map(str::to_string) else {
+        return ended("model_failed");
+    };
+    let read = crate::api::gateway::bus_model_provider_request(
+        "runs_get",
+        &serde_json::json!({ "run_id": run, "request_id": "" }),
+        Some(data_dir),
+        ctx.principal_id.as_deref(),
+        &ctx.capsule_id,
+        &format!("capability:{}", token.id()),
+        &ctx.capsule_id,
+    );
+    let Ok(read) = read else {
+        runs.end_one(&run).await;
+        return ended("model_failed");
+    };
+    let mut was_read = false;
+    loop {
+        // What a new run says first can leave out the answer. A read has it.
+        let output = &now["data"]["terminal"]["output"];
+        let over = crate::api::gateway::run_result_is_terminal(&now);
+        if over && (output.is_object() || was_read) {
+            runs.note(&run, &now);
+            let whole = now["data"]["status"] == "completed";
+            return match output["text"].as_str().filter(|_| whole) {
+                Some(text) => serde_json::json!({"status": "ok", "data": {"text": text}}),
+                None if instance_has_ended(ctx) => ended("stopped"),
+                None => ended("model_failed"),
+            };
+        }
+        if instance_has_ended(ctx) {
+            runs.end_one(&run).await;
+            return ended("stopped");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            runs.end_one(&run).await;
+            return ended("model_no_answer");
+        }
+        match await_bus_model_run(&ctx.provider_registry, &read).await {
+            Ok(later) if later["code"] == "model_run_wait_timeout" => {}
+            Ok(later) if later["status"] == "ok" => {
+                now = later;
+                was_read = true;
+            }
+            _ => {
+                runs.end_one(&run).await;
+                return ended("model_failed");
+            }
+        }
+    }
+}
+
 /// What a completed invoke is audited as: a result whose status is not ok is
 /// an error, and a revision conflict is a conflict.
 fn invoke_outcome(result: &serde_json::Value) -> &'static str {
@@ -5599,27 +5782,31 @@ fn cache_model_offers(budget: &ModelDispatchBudget, result: &serde_json::Value) 
     let mut held = budget.offers.write().unwrap_or_else(|err| err.into_inner());
     held.clear();
     for offer in offers {
-        let (Some(id), Some(input), Some(output), Some(revision)) = (
+        let (Some(id), Some(tokens), Some(revision)) = (
             offer["id"].as_str(),
-            offer["policy"]["input_bytes_limit"].as_u64(),
-            offer["policy"]["inline_output_bytes_limit"].as_u64(),
+            most_tokens_of_a_run(offer),
             offer["id"].as_str().and_then(|id| revisions[id].as_str()),
         ) else {
             continue;
         };
-        let output = (output / 4)
-            .max(1)
-            .max(offer["context"]["max_output_tokens"].as_u64().unwrap_or(0));
-        if let Some(tokens) = input.checked_add(1_024).and_then(|n| n.checked_add(output)) {
-            held.insert(
-                id.to_string(),
-                ModelOfferBound {
-                    tokens,
-                    revision: revision.to_string(),
-                },
-            );
-        }
+        held.insert(
+            id.to_string(),
+            ModelOfferBound {
+                tokens,
+                revision: revision.to_string(),
+            },
+        );
     }
+}
+
+/// What one run of this offer counts for in an agent's account.
+pub(crate) fn most_tokens_of_a_run(offer: &serde_json::Value) -> Option<u64> {
+    let input = offer["policy"]["input_bytes_limit"].as_u64()?;
+    let output = offer["policy"]["inline_output_bytes_limit"].as_u64()?;
+    let output = (output / 4)
+        .max(1)
+        .max(offer["context"]["max_output_tokens"].as_u64().unwrap_or(0));
+    input.checked_add(1_024)?.checked_add(output)
 }
 
 async fn reserve_model_create(
@@ -5904,6 +6091,10 @@ pub(crate) async fn handle_component_resource_request_with_launch(
 /// What an app hears when its visitor has no such files.
 pub(crate) const VISITORS_FILES_ONLY: &str = "Guests can use only local scratch files.";
 
+/// What an installed app hears when it asks for Library or the AI.
+pub(crate) const NOT_FOR_INSTALLED_APPS: &str =
+    "Installed apps cannot use Library or the AI of this Home yet.";
+
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
     handle_request_with_launch(line, ctx, None).await
@@ -5984,6 +6175,9 @@ async fn handle_request_with_launch(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("").to_string();
+            if let Some(refusal) = validate_capability_request_bounds(id, resource, &reason) {
+                return Ok(refusal);
+            }
 
             if let Some(ctx) = ctx {
                 if !is_supported_resource_scheme(resource) {
@@ -6025,6 +6219,10 @@ async fn handle_request_with_launch(
                     }
                 };
                 let resource = scoped_resource.as_str();
+                // The person's own folder makes the name longer.
+                if let Some(refusal) = validate_capability_request_bounds(id, resource, &reason) {
+                    return Ok(refusal);
+                }
                 if let Some(refusal) = agents_area_capability_refusal(resource, action_str) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -6100,6 +6298,16 @@ async fn handle_request_with_launch(
                     })
                 {
                     return Ok(bridge_error_envelope(id, "denied", VISITORS_FILES_ONLY));
+                }
+                // The managed Runtime reaches neither the parent's Library nor
+                // its models. A yes would open nothing, so nobody is asked.
+                // What Archive asks about its opened file goes on to Home.
+                let service = elastos_common::localhost::service_name(resource);
+                if auth_dir != ctx.data_dir
+                    && target != RequestTarget::OpenedArchive
+                    && matches!(service, Some("object" | "model"))
+                {
+                    return Ok(bridge_error_envelope(id, "denied", NOT_FOR_INSTALLED_APPS));
                 }
                 let agents = ctx.principal_id.as_deref();
                 if let Some(reason) =
@@ -6284,6 +6492,7 @@ async fn handle_request_with_launch(
 
                 // Create a pending request — the shell decides whether to grant.
                 let caller = elastos_runtime::session::SessionId(ctx.capsule_id.clone());
+                let turn = capability_wait::turn(&resource_id).await;
                 let pending = crate::api::handlers::capability::create_request_retiring_as(
                     &ctx.pending_store,
                     &ctx.capability_manager,
@@ -6296,21 +6505,29 @@ async fn handle_request_with_launch(
                 .await;
                 let request_id = pending.id.to_string();
 
-                if pending.is_denied() {
+                if let elastos_runtime::capability::RequestStatus::Denied { reason, .. } =
+                    &pending.status
+                {
                     tracing::info!(
-                        "bridge: denied {} {} for capsule '{}' (capacity)",
+                        "bridge: denied {} {} for capsule '{}': {}",
                         action,
                         recorded_resource(ctx, resource),
                         ctx.capsule_id,
+                        reason,
                     );
-                    serde_json::json!({
-                        "type": "error",
-                        "code": "denied",
-                        "message": "capability request denied (too many pending)",
-                    })
+                    resource_error_response("denied", reason)
                 } else {
                     // Poll for the shell's decision (AutoGrantEngine or manual).
                     // The shell polls /api/capability/pending and grants/denies.
+                    // However this wait ends without an answer, the request
+                    // does not outlive it.
+                    let mut waiting = PendingBridgeRequestGuard::new(
+                        ctx.pending_store.clone(),
+                        ctx.capability_manager.clone(),
+                        ctx.stop.clone(),
+                        request_id.clone(),
+                        turn,
+                    );
                     let mut granted_token = None;
                     for _ in 0..CAPABILITY_APPROVAL_MAX_POLLS {
                         // A stop requested for this activation ends the wait
@@ -6349,6 +6566,7 @@ async fn handle_request_with_launch(
                                     ..
                                 } => {
                                     granted_token = Some(token.clone());
+                                    waiting.disarm().await;
                                     break;
                                 }
                                 elastos_runtime::capability::pending::RequestStatus::Denied {
@@ -6401,6 +6619,7 @@ async fn handle_request_with_launch(
                             recorded_resource(ctx, resource),
                             ctx.capsule_id,
                         );
+                        waiting.cancel_on_timeout().await;
                         serde_json::json!({
                             "type": "error",
                             "code": "timeout",
@@ -6549,7 +6768,7 @@ pub async fn handle_remote_request_with_audit_dir(
     } else {
         Ok(api_base?)
     };
-    let client = crate::tls_provider::reqwest_client();
+    let client = crate::tls_provider::reqwest_loopback_client_builder().build()?;
 
     let response = match request_type {
         "resource_invoke" => {
@@ -6753,6 +6972,9 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
+            if let Some(refusal) = validate_capability_request_bounds(id, resource, reason) {
+                return Ok(refusal);
+            }
             // Nor is a launch name ever sent on to be put to the shell.
             let target = request_target(resource);
             if target == RequestTarget::BrowserInternet {
@@ -6785,6 +7007,9 @@ pub async fn handle_remote_request_with_audit_dir(
                 }
             };
             let resource = scoped_resource.as_str();
+            if let Some(refusal) = validate_capability_request_bounds(id, resource, reason) {
+                return Ok(refusal);
+            }
             if let Some(refusal) = agents_area_capability_refusal(resource, action_str) {
                 return Ok(serde_json::json!({
                     "id": id,
@@ -6843,6 +7068,7 @@ pub async fn handle_remote_request_with_audit_dir(
                 }
             }
 
+            let turn = capability_wait::turn(&ResourceId::new(resource)).await;
             let resp = client
                 .post(api_base.join("/api/capability/request")?)
                 .header("Authorization", format!("Bearer {}", client_token))
@@ -6876,6 +7102,14 @@ pub async fn handle_remote_request_with_audit_dir(
                     .and_then(|r| r.as_str())
                     .ok_or_else(|| anyhow::anyhow!("capability response missing request_id"))?;
 
+                let request_url =
+                    api_base.join(&format!("/api/capability/request/{}", request_id))?;
+                let mut waiting = RemoteCapabilityCancelGuard::new(
+                    client.clone(),
+                    request_url.clone(),
+                    client_token,
+                    turn,
+                );
                 let mut token = None;
                 for _ in 0..CAPABILITY_APPROVAL_MAX_POLLS {
                     tokio::time::sleep(std::time::Duration::from_millis(
@@ -6883,17 +7117,19 @@ pub async fn handle_remote_request_with_audit_dir(
                     ))
                     .await;
                     let resp = client
-                        .get(api_base.join(&format!("/api/capability/request/{}", request_id))?)
+                        .get(request_url.clone())
                         .header("Authorization", format!("Bearer {}", client_token))
                         .send()
                         .await?;
                     let status: serde_json::Value = resp.json().await?;
                     if let Some(granted) = status.get("token").and_then(|t| t.as_str()) {
                         token = Some(remote_capability_token_response(granted, &status));
+                        waiting.disarm().await;
                         break;
                     }
                     match status.get("status").and_then(|s| s.as_str()) {
                         Some("denied") | Some("expired") => {
+                            waiting.disarm().await;
                             return Ok(serde_json::json!({
                                 "id": id,
                                 "response": {
@@ -6907,8 +7143,13 @@ pub async fn handle_remote_request_with_audit_dir(
                     }
                 }
 
-                token
-                    .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?
+                match token {
+                    Some(token) => token,
+                    None => {
+                        waiting.cancel_on_timeout().await;
+                        anyhow::bail!("capability request still pending after 30s");
+                    }
+                }
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -7557,26 +7798,39 @@ pub(crate) mod tests {
         crate::api::gateway::seams::set_plan_park_ms(home.path(), 10_000);
         let sentinel = hold_plan_wait_for_test(home.path()).unwrap();
         let home_key = crate::auth_state_files::home_key(home.path());
-        let (result, observed) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                super::park_for_agent_plan_result(&ctx, home.path(), request_id, owner, requester)
-            ),
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let waiting = plan_park_waiting_homes()
-                        .lock()
-                        .unwrap()
-                        .contains_key(&home_key);
-                    if waiting {
-                        assert!(plan_waits_block_another_start(home.path()));
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut call = Box::pin(super::park_for_agent_plan_result(
+            &ctx,
+            home.path(),
+            request_id,
+            owner,
+            requester,
+        ));
+        // The Bus time starts when the call is parked. It has 500 looks for
+        // that, a millisecond apart. A machine that stands still takes one.
+        let parked = async {
+            for _ in 0..500 {
+                if plan_park_waiting_homes()
+                    .lock()
+                    .unwrap()
+                    .contains_key(&home_key)
+                {
+                    return true;
                 }
-            }),
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            false
+        };
+        let parked = tokio::select! {
+            biased;
+            _ = &mut call => panic!("the call ended before it was parked"),
+            parked = parked => parked,
+        };
+        assert!(parked, "the call was not parked");
+        assert!(
+            plan_waits_block_another_start(home.path()),
+            "the call held its permit while parked"
         );
-        assert!(observed.is_ok(), "the call held its permit while parked");
+        let result = tokio::time::timeout(Duration::from_secs(1), call).await;
         assert!(
             result.is_err(),
             "the Bus timeout fires before the park limit"
@@ -7593,7 +7847,7 @@ pub(crate) mod tests {
         forget_one_agent_plan_authority(request_id);
     }
 
-    fn bridge_context() -> BridgeContext {
+    pub(super) fn bridge_context() -> BridgeContext {
         let audit_log = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
         let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
         let metrics = Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
@@ -10360,12 +10614,17 @@ pub(crate) mod tests {
         ctx.manifest_capabilities = any_action(vec![wide.to_string()]);
         ctx.principal_id = Some("person:local:reader".into());
         let app = Some(ctx.clone());
-        for (operation, action) in [
+        // Archive uses the localhost name. The old one means the same.
+        for (scheme, operation, action) in [
             ("archive_entries", Action::Read),
             ("archive_preview_entry", Action::Read),
             ("archive_extract_entries", Action::Write),
-        ] {
-            let resource = format!("elastos://object/{operation}");
+        ]
+        .into_iter()
+        .flat_map(|(operation, action)| {
+            ["localhost", "elastos"].map(|scheme| (scheme, operation, action))
+        }) {
+            let resource = format!("{scheme}://object/{operation}");
             let ask = serde_json::json!({
                 "id": 1,
                 "request": {"type": "request_capability", "resource": resource,
@@ -13047,6 +13306,62 @@ pub(crate) mod tests {
         assert!(!rooted_localhost_fs_path(child.path(), &uri)
             .unwrap()
             .exists());
+    }
+
+    #[tokio::test]
+    async fn managed_home_refuses_library_and_the_ai_before_anybody_is_asked() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let person = "person:local:installed-app";
+        crate::auth::store_test_human_principal(parent.path(), person);
+        let _auth_dir = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let asks = [
+            ("localhost://object/list", "read"),
+            ("elastos://object/list", "read"),
+            ("localhost://object/*", "read"),
+            ("localhost://model/offers", "read"),
+            ("elastos://model/runs/create", "execute"),
+        ];
+        let archive = "localhost://object/archive_entries";
+        let app_in = |home: &Path| {
+            let mut ctx = bridge_context();
+            ctx.principal_id = Some(person.into());
+            ctx.principal_did = Some(SOMEBODY.into());
+            ctx.data_dir = Some(home.into());
+            let mut names: Vec<String> = asks.map(|(name, _)| name.into()).to_vec();
+            names.push(archive.into());
+            ctx.manifest_capabilities = any_action(names);
+            (ctx.pending_store.clone(), Some(ctx))
+        };
+        // Archive's own question comes as far as the check that asks which app this is.
+        let (_, app) = app_in(child.path());
+        let line = launch_request(archive, "read");
+        let refused = handle_request(&line, &app).await.unwrap();
+        assert_eq!(refused["response"]["message"], OPENED_ARCHIVE_DENIAL);
+        for (resource, action) in asks {
+            let line = launch_request(resource, action);
+            let (questions, app) = app_in(child.path());
+            let answer = handle_request(&line, &app);
+            let refused = tokio::time::timeout(Duration::from_secs(2), answer)
+                .await
+                .unwrap_or_else(|_| panic!("somebody was asked about {resource}"))
+                .unwrap();
+            assert_eq!(refused["response"]["code"], "denied", "{refused}");
+            assert_eq!(refused["response"]["message"], NOT_FOR_INSTALLED_APPS);
+            assert!(questions.list_requests().await.is_empty());
+
+            // Home's own Runtime has both, so there the person is asked.
+            let (questions, app) = app_in(parent.path());
+            let asked = async {
+                while questions.list_requests().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                answer = handle_request(&line, &app) => panic!("nobody was asked: {answer:?}"),
+                () = asked => {}
+            }
+        }
     }
 
     #[cfg(unix)]

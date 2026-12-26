@@ -6,6 +6,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
+use elastos_common::durable_file;
 use elastos_common::localhost::{
     edge_binding_path, edge_release_channel_path, edge_release_channels_dir, edge_site_head_path,
     edge_site_history_dir, my_website_root_path, publisher_site_release_path,
@@ -691,7 +692,7 @@ fn bind_domain(domain: &str, target: Option<&str>) -> anyhow::Result<()> {
         domain: domain.clone(),
         target: target.to_string(),
     };
-    fs::write(&binding_path, serde_json::to_vec_pretty(&binding)?)?;
+    durable_file::replace(&binding_path, &serde_json::to_vec_pretty(&binding)?, None)?;
 
     println!("Bound public domain");
     println!("  Domain: {}", domain);
@@ -728,8 +729,15 @@ fn load_site_head(target: &str) -> anyhow::Result<Option<SiteHeadEnvelope>> {
     if !head_path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(&head_path)?;
-    let head: SiteHeadEnvelope = serde_json::from_slice(&bytes)?;
+    let read = || -> anyhow::Result<SiteHeadEnvelope> {
+        Ok(serde_json::from_slice(&fs::read(&head_path)?)?)
+    };
+    let head = read().with_context(|| {
+        format!(
+            "the file that names the published version is not readable: {}. Write it again with: elastos site activate",
+            head_path.display()
+        )
+    })?;
     Ok(Some(head))
 }
 
@@ -739,7 +747,7 @@ fn write_site_release(target: &str, record: &SiteReleaseRecord) -> anyhow::Resul
     if let Some(parent) = release_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&release_path, serde_json::to_vec_pretty(record)?)?;
+    durable_file::replace(&release_path, &serde_json::to_vec_pretty(record)?, None)?;
     Ok(release_path)
 }
 
@@ -756,6 +764,14 @@ fn load_site_release(target: &str, release_name: &str) -> anyhow::Result<SiteRel
     Ok(release)
 }
 
+/// A write that was stopped can leave its second file in the folder. Its name
+/// does not end in `.json`.
+fn is_site_record(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "json")
+        && path.is_file()
+}
+
 fn load_site_releases(target: &str) -> anyhow::Result<Vec<SiteReleaseRecord>> {
     let releases_dir = publisher_site_releases_dir(&default_data_dir(), target);
     if !releases_dir.exists() {
@@ -766,7 +782,7 @@ fn load_site_releases(target: &str) -> anyhow::Result<Vec<SiteReleaseRecord>> {
     for entry in fs::read_dir(&releases_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        if !is_site_record(&path) {
             continue;
         }
         let bytes = fs::read(&path)?;
@@ -782,7 +798,7 @@ fn write_site_channel(target: &str, record: &SiteReleaseChannelRecord) -> anyhow
     if let Some(parent) = channel_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&channel_path, serde_json::to_vec_pretty(record)?)?;
+    durable_file::replace(&channel_path, &serde_json::to_vec_pretty(record)?, None)?;
     Ok(channel_path)
 }
 
@@ -809,7 +825,7 @@ fn load_site_channels(target: &str) -> anyhow::Result<Vec<SiteReleaseChannelReco
     for entry in fs::read_dir(&channels_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        if !is_site_record(&path) {
             continue;
         }
         let bytes = fs::read(&path)?;
@@ -830,7 +846,7 @@ fn load_site_history(target: &str) -> anyhow::Result<Vec<SiteHeadEnvelope>> {
     for entry in fs::read_dir(&history_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        if !is_site_record(&path) {
             continue;
         }
         let bytes = fs::read(&path)?;
@@ -856,7 +872,7 @@ fn write_site_head(target: &str, payload: SiteHeadPayload) -> anyhow::Result<Sit
     if let Some(parent) = head_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&head_path, serde_json::to_vec_pretty(&envelope)?)?;
+    durable_file::replace(&head_path, &serde_json::to_vec_pretty(&envelope)?, None)?;
 
     let history_dir = edge_site_history_dir(&default_data_dir(), target);
     fs::create_dir_all(&history_dir)?;
@@ -865,9 +881,10 @@ fn write_site_head(target: &str, payload: SiteHeadPayload) -> anyhow::Result<Sit
         envelope.payload.activated_at,
         site_history_key(&envelope)
     );
-    fs::write(
-        history_dir.join(history_name),
-        serde_json::to_vec_pretty(&envelope)?,
+    durable_file::replace(
+        &history_dir.join(history_name),
+        &serde_json::to_vec_pretty(&envelope)?,
+        None,
     )?;
 
     Ok(envelope)
@@ -1000,9 +1017,9 @@ fn collect_site_files(
                 .strip_prefix(root)
                 .ok()
                 .and_then(|p| p.to_str())
-                .ok_or_else(|| anyhow::anyhow!("invalid site path: {}", path.display()))?
-                .replace('\\', "/");
-            entries.push((rel, fs::read(&path)?));
+                .ok_or_else(|| anyhow::anyhow!("invalid site path: {}", path.display()))?;
+            let bytes = elastos_server::ipfs::read_collected_file(root, Path::new(rel))?;
+            entries.push((rel.replace('\\', "/"), bytes));
         }
     }
     Ok(())
@@ -1010,6 +1027,7 @@ fn collect_site_files(
 
 fn collect_site_entries(root: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     let mut entries = Vec::new();
+    let root = &root.canonicalize()?;
     collect_site_files(root, root, &mut entries)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(entries)
@@ -1158,18 +1176,34 @@ fn format_domain_hint(domain: &str) -> String {
     }
 }
 
+/// What to do when a program for websites is missing. A release has these programs
+/// for Linux only, so on another system no setup command brings them.
+pub(crate) fn missing_site_program(os: &str, name: &str, setup: &str) -> String {
+    if os == "linux" {
+        format!("{name} not found. Run:\n\n  elastos setup --with {setup}")
+    } else {
+        format!(
+            "{name} is there for Linux only, so this command does not work on this computer. Run it on a Linux computer."
+        )
+    }
+}
+
 fn get_tunnel_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     // The checked start pins cloudflared and places it beside the provider.
     crate::resolve_verified_provider_binary(
         "tunnel-provider",
-        "tunnel-provider not found. Run:\n\n  elastos setup --with cloudflared,tunnel-provider",
+        &missing_site_program(
+            std::env::consts::OS,
+            "tunnel-provider",
+            "cloudflared,tunnel-provider",
+        ),
     )
 }
 
 fn get_site_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     crate::resolve_verified_provider_binary(
         "site-provider",
-        "site-provider not found. Run:\n\n  elastos setup --with site-provider",
+        &missing_site_program(std::env::consts::OS, "site-provider", "site-provider"),
     )
 }
 
@@ -1349,7 +1383,7 @@ fn atomic_copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
     if tmp.exists() {
         fs::remove_dir_all(&tmp)?;
     }
-    copy_dir_recursive(src, &tmp)?;
+    copy_site_folder(&src.canonicalize()?, Path::new(""), &tmp)?;
     if dest.exists() {
         fs::remove_dir_all(dest)?;
     }
@@ -1357,23 +1391,29 @@ fn atomic_copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
+fn copy_site_folder(root: &Path, below: &Path, dest: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(src)? {
+    for entry in fs::read_dir(root.join(below))? {
         let entry = entry?;
         let path = entry.path();
+        let rel = below.join(entry.file_name());
         let target = dest.join(entry.file_name());
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             anyhow::bail!("site staging does not allow symlinks: {}", path.display());
         }
         if file_type.is_dir() {
-            copy_dir_recursive(&path, &target)?;
+            copy_site_folder(root, &rel, &target)?;
         } else if file_type.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&path, &target)
+            let mut from = elastos_server::ipfs::open_collected_file(root, &rel)?;
+            fs::File::create(&target)
+                .and_then(|mut to| {
+                    std::io::copy(&mut from, &mut to)?;
+                    to.set_permissions(from.metadata()?.permissions())
+                })
                 .with_context(|| format!("copy {} -> {}", path.display(), target.display()))?;
         } else {
             anyhow::bail!("unsupported site entry type: {}", path.display());
@@ -1396,6 +1436,23 @@ mod tests {
             Some(String::new())
         );
         assert_eq!(parse_public_site_uri("elastos://Qm123"), None);
+    }
+
+    #[test]
+    fn a_missing_site_program_names_a_setup_command_only_where_setup_has_it() {
+        for (name, setup) in [
+            ("site-provider", "site-provider"),
+            ("tunnel-provider", "cloudflared,tunnel-provider"),
+        ] {
+            let linux = missing_site_program("linux", name, setup);
+            assert_eq!(
+                linux,
+                format!("{name} not found. Run:\n\n  elastos setup --with {setup}")
+            );
+            let mac = missing_site_program("macos", name, setup);
+            assert!(mac.starts_with(&format!("{name} is there for Linux only")));
+            assert!(!mac.contains("elastos setup"), "{mac}");
+        }
     }
 
     #[test]
@@ -1430,6 +1487,33 @@ mod tests {
         assert!(normalize_channel_name("bad channel").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_site_is_a_copy_of_its_own_files_with_their_rights() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let work = tempfile::tempdir().unwrap();
+        let (site, dest) = (work.path().join("site"), work.path().join("staged"));
+        fs::create_dir_all(site.join("notes")).unwrap();
+        fs::write(site.join("index.html"), "home").unwrap();
+        let page = site.join("notes/a.html");
+        fs::write(&page, "a").unwrap();
+        fs::set_permissions(&page, fs::Permissions::from_mode(0o640)).unwrap();
+        // The person may name the site's folder by a link.
+        symlink(&site, work.path().join("named")).unwrap();
+        atomic_copy_dir(&work.path().join("named"), &dest).unwrap();
+        let entries = collect_site_entries(&dest).unwrap();
+        assert_eq!(entries, collect_site_entries(&site).unwrap());
+        assert_eq!(entries.len(), 2);
+        let staged = fs::metadata(dest.join("notes/a.html")).unwrap();
+        assert_eq!(staged.permissions().mode() & 0o777, 0o640);
+
+        fs::write(work.path().join("other"), "other").unwrap();
+        symlink(work.path().join("other"), site.join("b.html")).unwrap();
+        let refused = atomic_copy_dir(&site, &dest).unwrap_err().to_string();
+        assert!(refused.contains("symlinks"), "{refused}");
+        assert_eq!(collect_site_entries(&dest).unwrap(), entries);
+    }
+
     #[test]
     fn test_compute_site_digest_is_stable() {
         let dir = tempdir().unwrap();
@@ -1449,6 +1533,146 @@ mod tests {
         assert_eq!(digest_a.digest_hex, digest_b.digest_hex);
         assert_eq!(digest_a.entry_count, 2);
         assert!(digest_a.total_bytes > 0);
+    }
+
+    /// A stop between any two steps of an activation leaves the version before
+    /// or the new one, never a file that names none.
+    #[test]
+    fn an_activation_that_stops_keeps_a_whole_published_version() {
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        let _guard = HOME_CMD_ENV_LOCK.blocking_lock();
+        let temp = tempdir().unwrap();
+        let _home = ScopedEnvVar::set("HOME", temp.path());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+        let activate = |cid: &str| {
+            write_site_head(
+                MY_WEBSITE_URI,
+                SiteHeadPayload {
+                    schema: SITE_HEAD_DOMAIN.to_string(),
+                    target: MY_WEBSITE_URI.to_string(),
+                    bundle_cid: Some(cid.to_string()),
+                    release_name: None,
+                    channel_name: None,
+                    content_digest: "sha256:test".to_string(),
+                    entry_count: 1,
+                    total_bytes: 1,
+                    activated_at: 1,
+                },
+            )
+        };
+        let published = || {
+            let head = load_site_head(MY_WEBSITE_URI).unwrap().unwrap();
+            head.payload.bundle_cid.unwrap()
+        };
+        activate("bafy-one").unwrap();
+
+        // Whoever has the file open reads the version before to its end.
+        let head_path = edge_site_head_path(&default_data_dir(), MY_WEBSITE_URI);
+        let whole = fs::read(&head_path).unwrap();
+        let mut open = fs::File::open(&head_path).unwrap();
+        activate("bafy-two").unwrap();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+        assert_eq!(seen, whole);
+
+        for steps in 0.. {
+            activate("bafy-two").unwrap();
+            let done = durable_file::stop_after(steps, || activate("bafy-three"));
+            let now = published();
+            if let Some(done) = done {
+                done.unwrap();
+                assert_eq!(now, "bafy-three");
+                assert!(steps > 0, "the activation wrote without a step");
+                break;
+            }
+            assert!(now == "bafy-two" || now == "bafy-three", "{steps}: {now}");
+        }
+        assert!(!load_site_history(MY_WEBSITE_URI).unwrap().is_empty());
+
+        fs::write(&head_path, b"").unwrap();
+        let error = load_site_head(MY_WEBSITE_URI).err().unwrap().to_string();
+        assert!(error.contains("elastos site activate"), "{error}");
+        activate("bafy-four").unwrap();
+        assert_eq!(published(), "bafy-four");
+    }
+
+    /// Whoever has one of these files open reads the old one to its end, and a
+    /// write that stops leaves a whole file that is still found.
+    #[test]
+    fn the_records_of_a_site_are_replaced_whole() {
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        let _guard = HOME_CMD_ENV_LOCK.blocking_lock();
+        let temp = tempdir().unwrap();
+        let _home = ScopedEnvVar::set("HOME", temp.path());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+        let data_dir = default_data_dir();
+        let site = my_website_root_path(&data_dir);
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<html>ok</html>").unwrap();
+
+        let release = |cid: &str| -> anyhow::Result<()> {
+            let record = SiteReleaseRecord {
+                schema: SITE_RELEASE_DOMAIN.to_string(),
+                target: MY_WEBSITE_URI.to_string(),
+                release_name: "v1".to_string(),
+                bundle_cid: cid.to_string(),
+                content_digest: "sha256:test".to_string(),
+                entry_count: 1,
+                total_bytes: 1,
+                published_at: 1,
+            };
+            write_site_release(MY_WEBSITE_URI, &record).map(|_| ())
+        };
+        let channel = |cid: &str| -> anyhow::Result<()> {
+            let record = SiteReleaseChannelRecord {
+                schema: SITE_CHANNEL_DOMAIN.to_string(),
+                target: MY_WEBSITE_URI.to_string(),
+                channel_name: "live".to_string(),
+                release_name: "v1".to_string(),
+                bundle_cid: cid.to_string(),
+                promoted_at: 1,
+            };
+            write_site_channel(MY_WEBSITE_URI, &record).map(|_| ())
+        };
+        let binding = |_: &str| bind_domain("docs.example.com", None);
+        type Write<'a> = &'a dyn Fn(&str) -> anyhow::Result<()>;
+        let files: [(PathBuf, Write<'_>); 3] = [
+            (
+                publisher_site_release_path(&data_dir, MY_WEBSITE_URI, "v1"),
+                &release,
+            ),
+            (
+                edge_release_channel_path(&data_dir, MY_WEBSITE_URI, "live"),
+                &channel,
+            ),
+            (edge_binding_path(&data_dir, "docs.example.com"), &binding),
+        ];
+        for (path, write) in files {
+            let name = path.display();
+            write("bafy-one").unwrap();
+            let whole = fs::read(&path).unwrap();
+            let mut open = fs::File::open(&path).unwrap();
+            write("bafy-two").unwrap();
+            let mut seen = Vec::new();
+            std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+            // The binding is the same both times, so the files are compared too.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let now = fs::metadata(&path).unwrap().ino();
+                assert_ne!(open.metadata().unwrap().ino(), now, "{name}");
+            }
+            assert_eq!(seen, whole, "{name}");
+            // The second file has its name, and not yet all its bytes.
+            assert!(durable_file::stop_after(2, || write("bafy-three")).is_none());
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+        }
+        let releases = load_site_releases(MY_WEBSITE_URI).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].bundle_cid, "bafy-two");
+        let channels = load_site_channels(MY_WEBSITE_URI).unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].bundle_cid, "bafy-two");
     }
 
     #[test]

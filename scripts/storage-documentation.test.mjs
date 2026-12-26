@@ -123,6 +123,11 @@ const STORAGE_TABLE_ROWS = [
     recovery: "Data key; files separate",
   },
   {
+    name: "Spaces:",
+    encrypted: "No",
+    recovery: "Omitted",
+  },
+  {
     name: "Notifications:",
     encrypted: "No",
     recovery: "Omitted",
@@ -313,6 +318,7 @@ test("Security storage path parts occur in source literals (not a write or encry
     ["Contacts and Profile", "collaboration_contact_store.rs", "collaboration_profile_authority.rs"],
     ["Documents:", "documents.rs", "../../../../capsules/ipfs-provider/src/main.rs"],
     ["Library files", "library.rs", "../../../../capsules/ipfs-provider/src/main.rs"],
+    ["Spaces:", "../../../../capsules/webspace-provider/src/main.rs"],
     ["Notifications:", "notifications.rs"],
     ["Built-in Wallet", "../../../../capsules/wallet-provider/src/main.rs"],
     ["Browser profile", "api/gateway_browser.rs"],
@@ -471,7 +477,7 @@ test("Security Recovery Kit export markers, product name, and storage table cell
     assert.ok(system.includes(`importedSchema === "${schema}"`), `System imports ${schema}`);
   }
   assert.deepEqual([...gateway.matchAll(/"\/api\/auth\/recovery\/([^"\n]+)"/g)].map((match) => match[1]),
-    ["status", "full-export", "full-import"]);
+    ["status", "full-export", "kit-saved", "full-import"]);
   assert.match(auth, /"data_kit": kit,/);
   assert.match(auth, /"wallet_recovery_keys": wallet_recovery_keys,/);
   assert.match(auth, /\.insert\("people_identity"\.to_string\(\), people_identity\)/);

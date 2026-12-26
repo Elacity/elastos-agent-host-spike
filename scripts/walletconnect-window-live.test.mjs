@@ -179,7 +179,7 @@ for(const [name,mutation,probe] of [
   r.peer.choose({request:'silent'});await r.qr();await r.pair();await until(()=>r.peer.trace.some(e=>e.kind==='request'),'the wallet received the ownership request before checking Cancel');
   caught=await r.frame.getByRole('button',{name:'Cancel',exact:true}).count()>0;
  }
- if(probe==='focus'){await r.link();await r.approval();await focusWithKeyboard(r,'send-request');await refreshAndWaitForRedraw(r);caught=await r.frame.evaluate(()=>document.activeElement?.dataset.action!=='send-request');}
+ if(probe==='focus'){await r.link();await r.approval();await r.state('request-waiting');await focusWithKeyboard(r,'send-request');await refreshAndWaitForRedraw(r);caught=await r.frame.evaluate(()=>document.activeElement?.dataset.action!=='send-request');}
  if(probe==='answered'){
   await r.link();await r.approval();await r.click('send-request');await until(()=>r.fixture.state.completed===1,'signature really completed');await pause(200);
   caught=await r.frame.locator('main').getAttribute('data-state')!=='request-done';
@@ -302,7 +302,9 @@ for(const engine of ['chromium','webkit'])test(`background wallet redraw keeps H
  await r.page.keyboard.press('x');assert.deepEqual(await r.page.evaluate(()=>({focused:document.hasFocus(),value:document.querySelector('#home-note').value})),{focused:true,value:'x'},'Home owns the native keystroke before the wallet redraw');
  const prior=await r.frame.locator('main').elementHandle();assert.ok(r.fixture.setRelayAvailable(false)>0);await r.frame.getByText(/WalletConnect is reconnecting/).waitFor();await prior.waitForElementState('hidden',{timeout:20000});await prior.dispose();assert.equal(await r.page.evaluate(()=>document.activeElement.id),'home-note','a wallet update redraw keeps the Home input focused');
  r.fixture.setRelayAvailable(true);await r.frame.evaluate(()=>window.dispatchEvent(new Event('online')));await until(async()=>!await r.frame.getByText(/WalletConnect is reconnecting/).count(),'relay returned after the actual redraw');
- await r.frame.evaluate(()=>window.focus());await refreshAndWaitForRedraw(r);assert.equal(await r.frame.evaluate(()=>document.activeElement.dataset.action),'copy-address','returning restores the same account action');assert.deepEqual(r.errors,[]);
+ await r.frame.evaluate(()=>window.focus());await refreshAndWaitForRedraw(r);
+ // The window hears of the focus, reads, and draws. The answer to its read is not yet its drawing.
+ await until(()=>r.frame.evaluate(()=>document.activeElement.dataset.action==='copy-address'),'returning restores the same account action');assert.deepEqual(r.errors,[]);
 });
 
 for(const engine of ['chromium','webkit'])test(`unsupported wallet network is named and cannot be linked in ${engine}`,windowTestOptions(engine,60000),async t=>{
@@ -326,7 +328,10 @@ for(const engine of ['chromium','webkit'])for(const phase of ['idle','ownership'
  else{await r.link();if(phase==='signature'||phase==='result'){await r.approval('expiry-message');if(phase==='signature')r.peer.choose({request:'silent'});await r.click('send-request');await until(()=>r.peer.trace.filter(e=>e.kind==='request').length>=2,'message published');await r.state(phase==='signature'?'request-phone':'request-done');}}
  const before={verified:r.fixture.state.verified,completed:r.fixture.state.completed};
  await r.frame.evaluate(()=>{const now=Date.now;Date.now=()=>now()+8*86400*1000;const core=globalThis['_walletConnectCore_wallet-walletconnect'];for(const name of core.heartbeat.events.eventNames())core.heartbeat.events.emit(name);});await r.refresh();
- await r.state(phase==='result'?'request-done':phase==='signature'?'request-unavailable':'connection-expired');await r.capture(`session-expired-${phase}`);
+ await r.state(phase==='result'?'request-done':phase==='signature'?'request-unavailable':'connection-expired');
+ // The outcome stood there before the connection ended, so its state says nothing about the end.
+ if(phase==='result')await r.frame.getByText(/This wallet connection expired/).waitFor({timeout:20000});
+ await r.capture(`session-expired-${phase}`);
  assert.deepEqual({verified:r.fixture.state.verified,completed:r.fixture.state.completed},before,'expiry records no proof or extra signature');
  if(phase==='result')assert.match(await r.frame.locator('main').innerText(),/Message signed.*This wallet connection expired/s);
 });
@@ -520,7 +525,11 @@ for(const engine of ['chromium','webkit'])test(`final shared loading retry and c
  let release,entered;const held=new Promise(resolve=>release=resolve),reading=new Promise(resolve=>entered=resolve);t.after(()=>release());
  await r.page.route('**/wallet/accounts',async route=>{entered();await held;await route.continue();});
  await r.reopen();await reading;await r.state('wallet-loading');await r.capture('wallet-loading');release();await r.state('linked');await r.page.unroute('**/wallet/accounts');
- await r.page.route('**/wallet/accounts',route=>route.fulfill({status:503,body:'Home unavailable'}));await r.reopen();await r.state('home-read-unavailable');await r.capture('home-read-unavailable');await r.page.unroute('**/wallet/accounts');await r.click('refresh-status');await r.state('linked');
+ await r.page.route('**/wallet/accounts',route=>route.fulfill({status:503,body:'Home unavailable'}));await r.reopen();await r.state('home-read-unavailable');await r.capture('home-read-unavailable');
+ // The window also looks again by itself. Home answers from the press on, so that it is the press that brings the window back.
+ await r.frame.evaluate(()=>addEventListener('click',()=>{window.lookedAgain=true;},{capture:true,once:true}));
+ await r.page.unroute('**/wallet/accounts');await r.page.route('**/wallet/accounts',async route=>await r.frame.evaluate(()=>window.lookedAgain)?route.continue():route.fulfill({status:503,body:'Home unavailable'}));
+ await r.click('refresh-status');await r.state('linked');await r.page.unroute('**/wallet/accounts');
  await r.click('add-account');await r.state('add-account');await r.capture('connection-add-account');await r.click('back-to-connection');await r.state('linked');
 });
 

@@ -119,7 +119,7 @@ assert(
     && walletJs.includes("account.account_ids.includes(defaultAccount.account_id)")
     && walletSendFlowJs.includes("account_id: asset.account_id || account.account_id")
     && walletReceiveFlowJs.includes('body: JSON.stringify({ address: account.address })')
-    && walletReceiveFlowJs.includes("This EVM address can receive assets on supported EVM networks."),
+    && walletReceiveFlowJs.includes("`${EVM_COINS} Always choose the correct chain in the sending wallet.`"),
   "Grouped EVM cards must stay display-only while Send and Receive bind the exact reviewed address or asset record.",
 );
 assert(
@@ -137,7 +137,7 @@ const walletFormatModule = await import(pathToFileURL(resolve(walletRoot, "walle
 
 assert(
   walletFormatModule.accountDisplayBalance(
-    { balanceAvailable: true, amount: 1.5, priceAvailable: false, usd: 0, symbol: "ETH" },
+    { balanceAvailable: true, assets: [{ symbol: "ETH", amount: 1.5 }], priceAvailable: false, usd: 0, symbol: "ELA" },
     {},
     "usd",
   ) === "1.5 ETH",

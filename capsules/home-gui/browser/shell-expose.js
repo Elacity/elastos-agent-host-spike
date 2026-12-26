@@ -209,12 +209,12 @@ function paintSpacePreview(previewEl, spaceId) {
     previewEl.append(layer);
     return;
   }
-  // Fallback under the live window (layoutThumbWindows parks the real node on top).
+  // A drawn picture. The window itself stays where it is: a browser restarts an
+  // app whose frame is moved, and what was typed there would be gone.
   const entry = shellState.windows.get(spaceId);
   if (!entry) {
     return;
   }
-  previewEl.dataset.liveThumb = "true";
   previewEl.style.background = "color-mix(in srgb, var(--el-surface, #1c1c1e) 88%, #000)";
   const mini = document.createElement("div");
   mini.className = "mission-space-mini-window";
@@ -705,72 +705,32 @@ function placeReorderSpacer(spacer, insertAt, draggedId) {
   }
 }
 
-function makeReorderGhost(btn, rect) {
-  const ghost = document.createElement("div");
-  ghost.className = "mission-space-thumb mission-space-reorder-ghost";
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.style.position = "fixed";
-  ghost.style.left = `${rect.left}px`;
-  ghost.style.top = `${rect.top}px`;
-  ghost.style.width = `${rect.width}px`;
-  ghost.style.zIndex = "190140";
-  ghost.style.margin = "0";
-  ghost.style.pointerEvents = "none";
-  const preview = document.createElement("span");
-  preview.className = "mission-space-preview";
-  const spaceId = btn.dataset.spaceId || "";
-  paintSpacePreview(preview, spaceId);
-  const label = document.createElement("span");
-  label.className = "mission-space-label";
-  label.textContent = spaceLabel(spaceId);
-  ghost.append(preview, label);
-  document.body.appendChild(ghost);
-  return ghost;
-}
-
-/**
- * Open a spacer gap and drag a lightweight ghost.
- * Live thumbs (with iframes) stay put and hidden — never transformed/fixed.
- */
+/** Open a spacer gap and lift the thumb out of the bar. */
 function beginSpaceReorderLift(btn, gesture) {
   const rect = btn.getBoundingClientRect();
-  const spacer = ensureReorderSpacer(rect.width, btn.offsetHeight || rect.height);
-  gesture.spacer = spacer;
+  gesture.spacer = ensureReorderSpacer(rect.width, btn.offsetHeight || rect.height);
   gesture.liftLeft = rect.left;
   gesture.liftTop = rect.top;
   gesture.liftWidth = rect.width;
-  gesture.hasLiveThumb = Boolean(btn.querySelector(".mission-space-live-layer"));
   btn.classList.add("mission-space-reordering");
   document.body.classList.add("mission-reorder-space");
-  // Always park the source thumb out of flow; drag ghost or fixed clone UI.
-  btn.style.position = "absolute";
-  btn.style.opacity = "0";
-  btn.style.pointerEvents = "none";
-  btn.style.left = "0";
-  btn.style.top = "0";
   btn.style.order = "0";
-  if (gesture.hasLiveThumb) {
-    gesture.ghost = makeReorderGhost(btn, rect);
-  } else {
-    // Non-live: fixed lift of the real thumb (no iframe to blank).
-    btn.style.position = "fixed";
-    btn.style.opacity = "1";
-    btn.style.left = `${rect.left}px`;
-    btn.style.top = `${rect.top}px`;
-    btn.style.width = `${rect.width}px`;
-    btn.style.margin = "0";
-    btn.style.zIndex = "190140";
-    btn.style.transition = "none";
-    btn.style.transform = "none";
-  }
+  btn.style.pointerEvents = "none";
+  btn.style.position = "fixed";
+  btn.style.opacity = "1";
+  btn.style.left = `${rect.left}px`;
+  btn.style.top = `${rect.top}px`;
+  btn.style.width = `${rect.width}px`;
+  btn.style.margin = "0";
+  btn.style.zIndex = "190140";
+  btn.style.transition = "none";
+  btn.style.transform = "none";
 }
 
 function endSpaceReorderLift(btn, gesture) {
   gesture?.spacer?.remove();
-  gesture?.ghost?.remove();
   if (gesture) {
     gesture.spacer = null;
-    gesture.ghost = null;
   }
   btn.classList.remove("mission-space-reordering");
   document.body.classList.remove("mission-reorder-space");
@@ -840,13 +800,8 @@ function bindSpaceThumbGesture(btn, spaceId) {
     }
     const followLeft = spaceThumbGesture.liftLeft + dx;
     const followTop = spaceThumbGesture.liftTop + Math.max(-10, Math.min(10, dy));
-    if (spaceThumbGesture.ghost) {
-      spaceThumbGesture.ghost.style.left = `${followLeft}px`;
-      spaceThumbGesture.ghost.style.top = `${followTop}px`;
-    } else {
-      btn.style.left = `${followLeft}px`;
-      btn.style.top = `${followTop}px`;
-    }
+    btn.style.left = `${followLeft}px`;
+    btn.style.top = `${followTop}px`;
     const others = reorderOtherThumbs(spaceId);
     const insertAt = insertIndexAmongOthers(others, event.clientX, spaceThumbGesture.lastInsertAt);
     if (insertAt !== spaceThumbGesture.lastInsertAt) {
@@ -880,19 +835,9 @@ function bindSpaceThumbGesture(btn, spaceId) {
       if (moveSpaceInRing(spaceId, insertAt)) {
         selectedSpaceId = spaceId;
       }
-      // Flex order only — keeps live Documents seated without DOM reshuffles.
       applySpacesBarFlexOrder(buildStageRing());
-      const wasLive = gesture.hasLiveThumb;
       endSpaceReorderLift(btn, gesture);
-      if (wasLive) {
-        btn.style.opacity = "0";
-        requestAnimationFrame(() => {
-          btn.style.opacity = "";
-          syncSpacesBarSelectionState();
-        });
-      } else {
-        syncSpacesBarSelectionState();
-      }
+      syncSpacesBarSelectionState();
       return;
     }
     endSpaceReorderLift(btn, gesture);
@@ -907,7 +852,7 @@ function bindSpaceThumbGesture(btn, spaceId) {
   btn.addEventListener("pointercancel", endThumbGesture);
 }
 
-/** Visual Space order via flex `order` only — safe for live fullscreen iframes. */
+/** Visual Space order via flex `order` only. */
 function applySpacesBarFlexOrder(ring = buildStageRing()) {
   const bar = spacesBar || ensureSpacesBar();
   bar.querySelector(".mission-reorder-spacer")?.remove();
@@ -950,7 +895,7 @@ function ringIncludesSelected() {
   return buildStageRing().includes(selectedSpaceId);
 }
 
-/** Persist visual Space order without destroying live thumb hosts / iframes. */
+/** Persist visual Space order. */
 function commitSpacesBarReorder() {
   applySpacesBarFlexOrder(buildStageRing());
   syncSpacesBarSelectionState();
@@ -968,7 +913,7 @@ function renderSpacesBar() {
   }
   spaceThumbIndex = Math.max(0, ring.indexOf(selectedSpaceId));
   const ringKey = ring.join("|");
-  // Membership unchanged — flex order + selection only (keeps live iframes seated).
+  // Membership unchanged — flex order + selection only.
   if (
     ringKey === lastSpacesBarRingKey &&
     bar.querySelectorAll(".mission-space-thumb:not(.mission-space-ghost)").length === ring.length
@@ -978,8 +923,6 @@ function renderSpacesBar() {
     return;
   }
   lastSpacesBarRingKey = ringKey;
-  // Reclaim live iframes before wiping the bar (replaceChildren would detach them).
-  reclaimLiveThumbWindows();
   bar.replaceChildren();
   ring.forEach((spaceId, index) => {
     const btn = document.createElement("button");
@@ -1062,55 +1005,9 @@ function rememberFloorOriginal(windowId, node, wasMinimized) {
     boxShadow: node.style.boxShadow,
     opacity: node.style.opacity,
     wasMinimized: Boolean(wasMinimized),
-    thumbOnly: false,
   };
   originals.set(windowId, saved);
   return saved;
-}
-
-/** Fullscreen Space thumbs: may reparent + temporarily rewrite geometry. */
-function rememberThumbOriginal(windowId, node, wasMinimized) {
-  if (originals.has(windowId)) {
-    return originals.get(windowId);
-  }
-  const saved = {
-    transform: node.style.transform,
-    transition: node.style.transition,
-    zIndex: node.style.zIndex,
-    boxShadow: node.style.boxShadow,
-    opacity: node.style.opacity,
-    borderRadius: node.style.borderRadius,
-    overflow: node.style.overflow,
-    left: node.style.left,
-    top: node.style.top,
-    width: node.style.width,
-    height: node.style.height,
-    inset: node.style.inset,
-    minWidth: node.style.minWidth,
-    minHeight: node.style.minHeight,
-    position: node.style.position,
-    transformOrigin: node.style.transformOrigin,
-    thumbSrcW: node.style.getPropertyValue("--mission-thumb-src-w"),
-    thumbSrcH: node.style.getPropertyValue("--mission-thumb-src-h"),
-    thumbScale: node.style.getPropertyValue("--mission-thumb-scale"),
-    parent: node.parentNode,
-    nextSibling: node.nextSibling,
-    wasMinimized: Boolean(wasMinimized),
-    thumbOnly: true,
-  };
-  originals.set(windowId, saved);
-  return saved;
-}
-
-function ensureThumbLiveLayer(previewEl) {
-  let layer = previewEl.querySelector(":scope > .mission-space-live-layer");
-  if (!layer) {
-    layer = document.createElement("div");
-    layer.className = "mission-space-live-layer";
-    layer.setAttribute("aria-hidden", "true");
-    previewEl.appendChild(layer);
-  }
-  return layer;
 }
 
 function settleSpacesShelfForMeasure() {
@@ -1157,77 +1054,6 @@ function syncMissionSpaceMetrics(spaceCount = 0) {
   return { stageW, stageH, aspect, thumbW };
 }
 
-/**
- * Fullscreen Space thumbs: keep real window at desktop size and scale into the
- * preview. CSS vars + !important beat the fullscreen inset:0 rule that otherwise
- * reflows the app into the tiny thumb (zoomed/cropped look).
- */
-function placeFullscreenWindowInThumb(node, host, stageW, stageH) {
-  node.classList.add("mission-thumb-card");
-  node.dataset.stageActive = "false";
-  node.dataset.spaceVisible = "true";
-  node.style.opacity = "1";
-  node.style.visibility = "visible";
-  node.style.transition = "none";
-  node.style.boxShadow = "none";
-  if (node.parentNode !== host) {
-    host.appendChild(node);
-  }
-  // Prefer the sized thumb metrics; fall back to measured host.
-  const hostRect = host.getBoundingClientRect();
-  const hostW = Math.max(hostRect.width || host.clientWidth || 1, 1);
-  const hostH = Math.max(hostRect.height || host.clientHeight || 1, 1);
-  // Aspect-matched thumbs make these equal; min keeps the whole desktop in-frame.
-  const scale = Math.min(hostW / stageW, hostH / stageH);
-  node.style.setProperty("--mission-thumb-src-w", `${Math.round(stageW)}px`);
-  node.style.setProperty("--mission-thumb-src-h", `${Math.round(stageH)}px`);
-  node.style.setProperty("--mission-thumb-scale", `scale(${scale})`);
-}
-
-function layoutThumbWindows(ring = buildStageRing()) {
-  settleSpacesShelfForMeasure();
-  const { stageW, stageH } = syncMissionSpaceMetrics();
-
-  for (const spaceId of ring) {
-    if (spaceId === selectedSpaceId) {
-      continue;
-    }
-    // Desktop Spaces: schematic preview only (paintSpacePreview).
-    if (isDesktopSpace(spaceId)) {
-      continue;
-    }
-
-    const thumbBtn = spacesBar?.querySelector(`[data-space-id="${CSS.escape(spaceId)}"]`);
-    const thumb = thumbBtn?.querySelector(".mission-space-preview");
-    if (!thumb) {
-      continue;
-    }
-    const entry = shellState.windows.get(spaceId);
-    if (!entry?.node) {
-      continue;
-    }
-    const node = entry.node;
-    const existing = originals.get(spaceId);
-    if (existing && !existing.thumbOnly) {
-      continue;
-    }
-    const wasMinimized = node.classList.contains("hidden");
-    if (!existing) {
-      rememberThumbOriginal(spaceId, node, wasMinimized);
-      if (wasMinimized) {
-        node.classList.remove("hidden");
-        node.setAttribute("aria-hidden", "false");
-        node.dataset.exposeMinimized = "true";
-      } else {
-        delete node.dataset.exposeMinimized;
-      }
-    }
-    const host = ensureThumbLiveLayer(thumb);
-    node.dataset.expose = spaceId;
-    placeFullscreenWindowInThumb(node, host, stageW, stageH);
-  }
-}
-
 function restoreFloorWindow(node, style) {
   node.style.transform = style.transform || "";
   node.style.transition = style.transition || "";
@@ -1235,7 +1061,7 @@ function restoreFloorWindow(node, style) {
   node.style.boxShadow = style.boxShadow || "";
   node.style.opacity = style.opacity || "";
   node.style.visibility = "";
-  node.classList.remove("expose-card", "expose-card-active", "mission-thumb-card", "mission-dragging");
+  node.classList.remove("expose-card", "expose-card-active", "mission-dragging");
   node.removeAttribute("data-expose");
   node.removeAttribute("data-expose-grid-transform");
   node.removeAttribute("role");
@@ -1249,73 +1075,6 @@ function restoreFloorWindow(node, style) {
     node.setAttribute("aria-hidden", "true");
   }
   delete node.dataset.exposeMinimized;
-}
-
-function restoreThumbWindow(node, style) {
-  if (style.parent && node.parentNode !== style.parent) {
-    if (style.nextSibling && style.nextSibling.parentNode === style.parent) {
-      style.parent.insertBefore(node, style.nextSibling);
-    } else {
-      style.parent.appendChild(node);
-    }
-  }
-  node.style.transform = style.transform || "";
-  node.style.transition = style.transition || "";
-  node.style.zIndex = style.zIndex || "";
-  node.style.boxShadow = style.boxShadow || "";
-  node.style.opacity = style.opacity || "";
-  node.style.borderRadius = style.borderRadius || "";
-  node.style.overflow = style.overflow || "";
-  node.style.left = style.left || "";
-  node.style.top = style.top || "";
-  node.style.width = style.width || "";
-  node.style.height = style.height || "";
-  node.style.inset = style.inset || "";
-  node.style.minWidth = style.minWidth || "";
-  node.style.minHeight = style.minHeight || "";
-  node.style.position = style.position || "";
-  node.style.transformOrigin = style.transformOrigin || "";
-  if (style.thumbSrcW) {
-    node.style.setProperty("--mission-thumb-src-w", style.thumbSrcW);
-  } else {
-    node.style.removeProperty("--mission-thumb-src-w");
-  }
-  if (style.thumbSrcH) {
-    node.style.setProperty("--mission-thumb-src-h", style.thumbSrcH);
-  } else {
-    node.style.removeProperty("--mission-thumb-src-h");
-  }
-  if (style.thumbScale) {
-    node.style.setProperty("--mission-thumb-scale", style.thumbScale);
-  } else {
-    node.style.removeProperty("--mission-thumb-scale");
-    node.style.removeProperty("--expose-card-scale");
-  }
-  node.style.visibility = "";
-  node.classList.remove("expose-card", "expose-card-active", "mission-thumb-card", "mission-dragging");
-  node.removeAttribute("data-expose");
-  node.removeAttribute("role");
-  node.removeAttribute("aria-selected");
-  clearExposeCaption(node);
-  if (style.wasMinimized) {
-    node.classList.add("hidden");
-    node.classList.remove("window-active");
-    node.setAttribute("aria-hidden", "true");
-  }
-  delete node.dataset.exposeMinimized;
-}
-
-/** Pull live Space-thumb windows out before the bar DOM is destroyed. */
-function reclaimLiveThumbWindows() {
-  const host = document.querySelector("#desktop");
-  if (!host || !spacesBar) {
-    return;
-  }
-  for (const layer of spacesBar.querySelectorAll(".mission-space-live-layer")) {
-    for (const node of [...layer.querySelectorAll(".window")]) {
-      host.appendChild(node);
-    }
-  }
 }
 
 /** If a prior bug left a window parented off #desktop, put it back — no geometry. */
@@ -1332,35 +1091,25 @@ function reparentOrphanWindows() {
     if (!host.contains(node)) {
       host.appendChild(node);
     }
-    node.classList.remove("mission-thumb-card", "expose-card", "expose-card-active", "mission-dragging");
+    node.classList.remove("expose-card", "expose-card-active", "mission-dragging");
     node.removeAttribute("data-expose");
     node.removeAttribute("data-expose-grid-transform");
     delete node.dataset.exposeMinimized;
     node.style.visibility = "";
-    node.style.removeProperty("--mission-thumb-src-w");
-    node.style.removeProperty("--mission-thumb-src-h");
-    node.style.removeProperty("--mission-thumb-scale");
     node.style.removeProperty("--expose-card-scale");
   }
 }
 
 function clearFloorCards() {
-  reclaimLiveThumbWindows();
   for (const [windowId, style] of originals) {
     const entry = shellState.windows.get(windowId);
-    if (!entry?.node) {
-      continue;
-    }
-    if (style.thumbOnly) {
-      restoreThumbWindow(entry.node, style);
-    } else {
+    if (entry?.node) {
       restoreFloorWindow(entry.node, style);
     }
   }
   originals.clear();
   orderedIds = [];
   activeIndex = 0;
-  spacesBar?.querySelectorAll(".mission-space-live-layer").forEach((layer) => layer.remove());
 }
 
 function layoutMissionFloor() {
@@ -1385,7 +1134,6 @@ function layoutMissionFloor() {
           : "Click the Space above or press Enter to open it.";
       }
     }
-    layoutThumbWindows(buildStageRing());
     return;
   }
   showExposeEmpty(false);
@@ -1393,7 +1141,6 @@ function layoutMissionFloor() {
   orderedIds = layoutExposeGrid(entries);
   const focusAt = focusId ? orderedIds.indexOf(focusId) : -1;
   activeIndex = focusAt >= 0 ? focusAt : 0;
-  layoutThumbWindows(buildStageRing());
 }
 
 function selectMissionSpace(spaceId) {
@@ -1401,11 +1148,6 @@ function selectMissionSpace(spaceId) {
   settleSpacesShelfForMeasure();
   renderSpacesBar();
   layoutMissionFloor();
-  requestAnimationFrame(() => {
-    if (active) {
-      layoutThumbWindows();
-    }
-  });
 }
 
 function gridSpec(count) {
@@ -1711,7 +1453,6 @@ function layoutExposeGrid(entries) {
     const gridTransform = `translate(${dx}px, ${dy}px) scale(${scale})`;
 
     node.classList.add("expose-card");
-    node.classList.remove("mission-thumb-card");
     node.dataset.expose = entry.id;
     node.dataset.exposeGridTransform = gridTransform;
     node.id = node.id || `expose-card-${entry.id}`;
@@ -1781,7 +1522,6 @@ function teardownMissionChrome() {
   setChromeInert(false);
   clearFloorCards();
   if (spacesBar) {
-    reclaimLiveThumbWindows();
     spacesBar.replaceChildren();
   }
   if (spacesShelf) {
@@ -1882,10 +1622,10 @@ function playMissionExitZoom({ heroWindowId = null, targetStage = null, focusHer
     if (!node) {
       continue;
     }
-    if (node.classList.contains("expose-card") || node.classList.contains("mission-thumb-card")) {
+    if (node.classList.contains("expose-card")) {
       node.style.transition = "opacity 150ms ease, transform 220ms cubic-bezier(0.2, 0, 0, 1)";
       node.style.opacity = "0";
-      if (node.classList.contains("expose-card") && node.style.transform) {
+      if (node.style.transform) {
         node.style.transform = `${node.style.transform} scale(0.96)`;
       }
     }
@@ -1969,18 +1709,6 @@ export function openExpose() {
   renderSpacesBar();
   layoutMissionFloor();
   playMissionEnterMotion(startRects);
-  // Re-park thumbs after paint — first measure can race layout/fonts.
-  requestAnimationFrame(() => {
-    if (!active) {
-      return;
-    }
-    layoutThumbWindows();
-    window.setTimeout(() => {
-      if (active) {
-        layoutThumbWindows();
-      }
-    }, 48);
-  });
   return true;
 }
 

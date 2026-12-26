@@ -154,6 +154,28 @@ pub(crate) enum RuntimePurchaseBinding<'a> {
         asset_uri: &'a str,
         attempt_id: &'a str,
     },
+    /// The pass of an app: `app_uri` is what the purchase records, `name` what
+    /// a person calls the app.
+    AppPass {
+        app_uri: &'a str,
+        name: &'a str,
+        attempt_id: &'a str,
+    },
+}
+
+impl RuntimePurchaseBinding<'_> {
+    /// What Wallet says a request of this purchase is for.
+    fn approval_reason(&self, stage: &str) -> String {
+        match self {
+            Self::AppPass { name, .. } if stage == "approval" => {
+                format!("Allow the payment for the pass of {name}")
+            }
+            Self::AppPass { name, .. } => format!("Buy the pass of {name}"),
+            Self::ListingPackage { .. } | Self::Market { .. } => {
+                "Buy protected content access".to_string()
+            }
+        }
+    }
 }
 
 /// Merges `extra`'s entries into `target` in place. Both are always JSON
@@ -206,6 +228,15 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
             serde_json::json!({ "asset_uri": asset_uri, "attempt_id": attempt_id }),
             serde_json::json!({ "asset_uri": asset_uri }),
         ),
+        RuntimePurchaseBinding::AppPass {
+            app_uri,
+            name,
+            attempt_id,
+        } => (
+            "elastos.marketplace.app-pass-purchase-request/v1",
+            serde_json::json!({ "app": app_uri, "attempt_id": attempt_id }),
+            serde_json::json!({ "app": app_uri, "app_name": name }),
+        ),
     };
     let mut stable_request = serde_json::json!({
         "domain": domain,
@@ -249,7 +280,7 @@ pub(in crate::api::gateway) fn runtime_custody_purchase_transaction_request(
         to: stage.to.clone(),
         value: stage.value.clone(),
         data: stage.data.clone(),
-        approval_reason: "Buy protected content access".to_string(),
+        approval_reason: binding.approval_reason(&stage.stage),
         metadata,
     };
     let request_binding = transaction_request_binding(&request);

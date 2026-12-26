@@ -6902,6 +6902,47 @@ async fn two_live_agents(home: &Home) -> (Gateway, String, String) {
     (gateway, one, two)
 }
 
+/// The owner's list names the agent that runs, from Start until Stop.
+#[tokio::test]
+async fn the_list_says_which_agent_runs() {
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let cid = sign_probe(&dir);
+    let first = home.create_agent("One", &cid);
+    let second = home.create_agent("Two", &cid);
+    let gateway = Gateway::start(&home.data).await;
+    let token = system_token(&home);
+    let running = || async {
+        let (status, body) = home_http(
+            &gateway.addr,
+            &token,
+            reqwest::Method::GET,
+            "/api/apps/system/agents",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let row = |id: &str| {
+            let rows = body["agents"].as_array().unwrap();
+            rows.iter().find(|row| row["agent_id"] == id).unwrap()["running"].clone()
+        };
+        (row(&first), row(&second))
+    };
+    assert_eq!(running().await, (Value::Null, Value::Null));
+    home.launch(&first, &dir).await;
+    assert_eq!(running().await, (json!(true), Value::Null));
+    let (status, body) = post_json(
+        &gateway.addr,
+        &token,
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": first }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(running().await, (Value::Null, Value::Null));
+    gateway.shutdown().await;
+}
+
 /// Sign fails on the first of two running agents. Both stops were owed before
 /// the stop. The loop signs the other one. A retry of Agents Off signs the
 /// one that failed, once.

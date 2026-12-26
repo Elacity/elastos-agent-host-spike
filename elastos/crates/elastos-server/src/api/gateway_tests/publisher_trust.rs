@@ -16,8 +16,11 @@ async fn post_from(
     body: Value,
     origin: &'static str,
 ) -> (StatusCode, Value) {
+    // Whoever asks the owner about a publisher does so on this computer.
+    let here = std::net::SocketAddr::from(([127, 0, 0, 1], 50_000));
     let mut request = test_browser_request("localhost:61180", origin)
         .method("POST")
+        .extension(axum::extract::ConnectInfo(here))
         .uri(format!("{BASE}/{action}"));
     if let Some(token) = token {
         request = request.header("x-elastos-home-token", token);
@@ -712,6 +715,53 @@ async fn publisher_trust_config_writer_respects_installed_writer() {
     );
 }
 
+/// An update holds the installation for as long as it downloads.
+#[tokio::test]
+async fn publisher_trust_can_be_undone_while_an_update_holds_the_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let bin = std::fs::canonicalize(bin).unwrap();
+    std::fs::write(
+        dir.path().join("sources.json"),
+        serde_json::to_vec(&json!({
+            "schema": "elastos.trusted-sources/v1", "default_source": "fixture",
+            "sources": [{"name": "fixture", "install_path": bin.join("elastos")}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
+    let hold = || crate::install_transaction::InstallationGuard::acquire(&bin).unwrap();
+    let record = register(&app).await;
+    let token = proof(dir.path(), &owner.home_token, &record);
+    let approval = json!({"request_id": record["request_id"], "step_up_token": token});
+
+    // Trust waits, says why, and does not use up the passkey approval.
+    let update = hold();
+    let (status, answer) = post(&app, "approve", Some(&owner.home_token), approval.clone()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        answer["error"],
+        "An update of Home has not finished yet. Trust this publisher when it has finished."
+    );
+    assert!(!dir.path().join("config.toml").exists());
+    drop(update);
+    let (status, answer) = post(&app, "approve", Some(&owner.home_token), approval).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    // Undo does not wait.
+    let _update = hold();
+    let undo = json!({"did": record["did"]});
+    let (status, answer) = post(&app, "revoke", Some(&owner.home_token), undo).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(config(dir.path())["trusted_publishers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn publisher_trust_expired_requests_release_capacity() {
     let dir = tempfile::tempdir().unwrap();
@@ -770,4 +820,37 @@ async fn a_second_request_for_the_same_publisher_keeps_one_card() {
     let (status, waiting) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{waiting}");
     assert_eq!(waiting["requests"].as_array().unwrap().len(), 1);
+}
+
+/// Taking an approval back stops the publisher's installed apps, so Home's list
+/// names them beside each approved publisher.
+#[tokio::test]
+async fn the_list_of_approved_publishers_names_their_installed_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
+    let (theirs, other) = (register(&app).await, register_key(&app, 38).await);
+    let trust = |row: &Value| {
+        format!(
+            "[[trusted_publishers]]\ndid = {}\nfingerprint = {}\napproved_at = 1\n",
+            row["did"], row["fingerprint"]
+        )
+    };
+    std::fs::write(
+        dir.path().join("config.toml"),
+        trust(&theirs) + &trust(&other),
+    )
+    .unwrap();
+    let installed = serde_json::from_value(json!({
+        "publisher_did": theirs["did"], "app_name": "notes",
+        "active_cid": crate::bundle_admission::tests::CID_A, "active_version": "0.1.0",
+        "approved_asks": [], "previous_cid": null, "pending_update": null, "updated_at": 1
+    }));
+    crate::app_install::list_app_for_test(dir.path(), installed.unwrap()).unwrap();
+    let (status, waiting) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    let rows = waiting["trusted_publishers"].as_array().unwrap();
+    let of = |did: &Value| rows.iter().find(|row| row["did"] == *did).unwrap();
+    assert_eq!(of(&theirs["did"])["apps"], json!(["notes"]));
+    assert_eq!(of(&other["did"])["apps"], json!([]));
 }

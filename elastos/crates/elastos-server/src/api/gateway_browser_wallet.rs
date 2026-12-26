@@ -516,6 +516,44 @@ async fn create_browser_wallet_account_access_request(
     }))
 }
 
+/// The amount and the instruction of a site's transaction. `input` is the newer
+/// name of `data`. What Home cannot carry over exactly is refused, so nothing
+/// that the site sent is left out without a word.
+fn site_transaction_fields<'a>(
+    tx: &'a serde_json::Map<String, serde_json::Value>,
+    chain_namespace: &str,
+) -> Result<(&'a str, &'a str), (StatusCode, String)> {
+    use serde_json::Value;
+    let refuse = |why: String| (StatusCode::BAD_REQUEST, why);
+    let text = |field: &str| match tx.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(refuse(format!("transaction {field} must be hex text"))),
+    };
+    let value = text("value")?.unwrap_or("0x0");
+    let (data, input) = (text("data")?, text("input")?);
+    if let (Some(data), Some(input)) = (data, input) {
+        if !data.eq_ignore_ascii_case(input) {
+            return Err(refuse("transaction data and input differ".to_string()));
+        }
+    }
+    let chain = match tx.get("chainId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(match text.strip_prefix("0x") {
+            Some(digits) => u64::from_str_radix(digits, 16).ok(),
+            None => text.parse().ok(),
+        }),
+        Some(chain) => Some(chain.as_u64()),
+    };
+    let selected = chain_namespace.strip_prefix("eip155:");
+    if chain.is_some_and(|chain| chain.map(|id| id.to_string()).as_deref() != selected) {
+        return Err(refuse(
+            "transaction chainId is not the selected chain".to_string(),
+        ));
+    }
+    Ok((value, data.or(input).unwrap_or("0x")))
+}
+
 async fn create_browser_wallet_transaction_request(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -572,14 +610,7 @@ async fn create_browser_wallet_transaction_request(
             "eth_sendTransaction requires a to address".to_string(),
         ));
     };
-    let value = tx
-        .get("value")
-        .and_then(|value| value.as_str())
-        .unwrap_or("0x0");
-    let data = tx
-        .get("data")
-        .and_then(|value| value.as_str())
-        .unwrap_or("0x");
+    let (value, data) = site_transaction_fields(tx, &chain_namespace)?;
     if data.len() > 256 * 1024 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -625,9 +656,14 @@ async fn create_browser_wallet_transaction_request(
     });
     let request_sha256 = runtime_transaction_request_sha256(&stable_request)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let effect_id =
-        runtime_transaction_effect_id(BROWSER_TRANSACTION_SOURCE, authority, &stable_request)
-            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    // A new id for each ask, so that Wallet never answers with the record of an
+    // earlier one. Home looks up the attempt that is still open.
+    let this_ask = serde_json::json!({
+        "request_sha256": request_sha256,
+        "ask": rand::random::<u64>(),
+    });
+    let effect_id = runtime_transaction_effect_id(BROWSER_TRANSACTION_SOURCE, authority, &this_ask)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     let approval_reason = format!(
         "Browser asks you to send a payment on {}.",
         match network {

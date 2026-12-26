@@ -241,8 +241,8 @@ mod egress {
         peer: iroh::PublicKey,
         request: &Value,
         send: &mut iroh::endpoint::SendStream,
-        recv: iroh::endpoint::RecvStream,
-        buffered: Vec<u8>,
+        (recv, buffered): (iroh::endpoint::RecvStream, Vec<u8>),
+        place: Option<super::super::peer_receive::SenderPlace>,
     ) -> Result<()> {
         let admitted = async {
             ensure!(
@@ -284,6 +284,8 @@ mod egress {
         };
         let mut socket = tokio::net::UnixStream::connect(path).await?;
         super::super::write_json_line(send, &json!({"ok":true})).await?;
+        // The slot limits this stream from here on.
+        drop(place);
         socket.write_all(&buffered).await?;
         let (input, mut output) = socket.into_split();
         let activity = super::super::RelayActivity::new();
@@ -602,6 +604,51 @@ mod tests {
             .is_err());
         wait_for_egress_slots(&slots).await.unwrap();
         anonymous.close().await;
+        engine.endpoint.close().await;
+        consumer.endpoint.close().await;
+    }
+
+    /// A stream that was admitted has a slot. It takes none of the places that
+    /// its sender has for requests.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admitted_streams_leave_their_sender_its_places() {
+        let consumer_root = tempfile::tempdir().unwrap();
+        let engine_root = tempfile::tempdir().unwrap();
+        let start = async |seed: u8, root: &std::path::Path| {
+            let (key, did) = elastos_identity::derive_did(&[seed; 32]);
+            super::super::start_isolated_carrier_node_with_registry(&key, &did, root.into(), None)
+                .await
+                .unwrap()
+        };
+        let consumer = start(206, consumer_root.path()).await;
+        let engine = start(207, engine_root.path()).await;
+        engine.memory_lookup.add_endpoint_info(
+            super::super::tests::wait_for_direct_endpoint_addr(&consumer.endpoint).await,
+        );
+        let path = consumer_root.path().join("exit.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (grant, request) = owner_fixture();
+        let mut owner = RemoteEngineOwner::from_launch(&grant, &request).unwrap();
+        owner.requester_endpoint = consumer.endpoint.id().to_string();
+        bind_egress(
+            consumer_root.path(),
+            engine.endpoint.id(),
+            &owner.page_id,
+            &owner.generation,
+            "stream:owned",
+            &path,
+        )
+        .await
+        .unwrap();
+        let mut open = Vec::new();
+        for _ in 0..super::super::peer_receive::SENDER_MAX_REQUESTS + 4 {
+            let stream = connect_egress(&engine.endpoint, &owner, "stream:owned")
+                .await
+                .expect("an admitted stream still takes a place");
+            open.push((stream, listener.accept().await.unwrap()));
+        }
+        drop(open);
         engine.endpoint.close().await;
         consumer.endpoint.close().await;
     }

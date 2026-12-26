@@ -112,16 +112,22 @@ Copy rules:
 - Say "device", "profile", "people", "conversation".
 - Do not say "runtime DID" in ordinary UI.
 - Call a Profile DID an ID, and show it only where a person copies or pastes
-  it: `Your ID` on Profile, the Add field, and `Copy ID` on a Chat profile
-  card. Device DIDs stay hidden.
+  it: `Your ID` on Profile, the field for an invite, and `Copy ID` on a Chat
+  profile card. Device DIDs stay hidden.
 
 ### People / People
 
 User-facing actions:
 
 - See contacts and requests you sent; requests to you point to Inbox.
-- Add someone by the ID they shared, with or without Public. An ID that a
-  link hands over is shown first and sent only on a press.
+- Invite someone. People opens with this when you have no contacts. The invite
+  is a short message with your ID in it. Home's page shows the ID as a picture
+  to scan and copies the message; a phone sends it with its own sheet.
+- Add someone by the invite or the ID they shared, with or without Public: by
+  pasting it, or on a phone with the camera. Home reads the picture on this
+  device. An ID that is typed or pasted, that a link hands over, or that the
+  camera read is shown first with who it belongs to, and sent only on a press.
+  See [Before a request goes out](#before-a-request-goes-out).
 - Start chat.
 - Remove contact.
 
@@ -147,10 +153,12 @@ Discovery must be opt-in, bounded, and honest:
 
 Inbox owns approval:
 
-- `Alice wants to add you as a contact`.
+- `Alice wants to add you`.
 - `Alice invited you to a conversation`.
 
-Each request needs clear Accept/Decline actions and enough context to decide. Do
+Each request needs its two answers in plain words (`Add Alice`, `Not now`) and
+enough context to decide. A contact request can be answered in Home's notice
+too: Inbox's own page stands there. Do
 not ask for broad permission before the user initiates or receives a concrete
 request.
 
@@ -179,7 +187,7 @@ Use one compact card everywhere:
 - display name
 - short handle or profile proof badge when available
 - relationship state: `You`, `Contact`, `Requested`, or `Pending`
-- primary action: `Message`, `Add contact`, `Accept`, `Decline`, or `Remove`
+- primary action: `Message`, `Add contact`, or `Remove`
 
 Do not show raw DID text on the card. `Copy ID` copies the person's Profile
 DID; the card itself carries only an opaque reference.
@@ -207,10 +215,10 @@ Every request card should answer:
 
 Example:
 
-`Alice wants to add you as a contact. Accepting shares your profile card and lets
-Alice start a direct conversation with you.`
+`Alice wants to add you. Then you can write to each other. They chose this name
+themselves.`
 
-Actions: `Accept`, `Decline`.
+Actions: `Not now`, `Add Alice`.
 
 People may show that requests are waiting in Inbox, but it should not become a
 second approval surface.
@@ -219,8 +227,13 @@ second approval surface.
 
 Keep Chat familiar:
 
-- left rail: conversations (`Global` later, direct chats, group rooms)
+- left rail: conversations, people first by their newest message with its first
+  line and time, and the open room (Community) last
+- Chat starts with that list and opens no conversation by itself. A narrow
+  window shows the list or one conversation, with a way back
 - main pane: messages and attachments
+- Community asks at its own door how it may show you: `Join` or `Just look`.
+  System > Security has all four choices
 - right/details pane: participants, shared objects, conversation settings
 
 Use conversation names and readable participants. Keep advanced room controls
@@ -265,8 +278,8 @@ Privacy constraints:
 ## Adding by DID
 
 Discovery off means "not listed", not "unreachable". Anyone who has your
-Profile DID can send you one contact request, from People's Add form or a
-Chat profile card:
+Profile DID can send you one contact request, from the invite field in People or
+a Chat profile card:
 
 1. The requester's Home signs a request addressed to your Profile DID (scope
    `elastos.people.contact.profile`, 24 hour lifetime) that carries their
@@ -274,9 +287,15 @@ Chat profile card:
 2. The Community node holds it in a mailbox keyed by your Profile DID. Your
    Home reads that mailbox on every pass while it is in Community, whatever
    the Discovery setting.
-3. You Accept or Decline in Inbox. The answer travels back with your current
+3. You answer in Inbox or in Home's notice. The answer travels back with your current
    signed Profile, and the requester's Home checks that this Profile is the
    DID it asked and authorizes the device that signed the answer.
+4. The Community node holds an answer only while its request lives. Your Home
+   also hands an acceptance straight to the requester's device, one per pass
+   in turn, and tries again until that Home confirms it. A Home keeps its own
+   unanswered requests after they expire, so an answer given in time still
+   counts: the newest 15, less those still waiting. People shows them no
+   more, and the same person can be asked again.
 
 What each side learns:
 
@@ -286,20 +305,41 @@ What each side learns:
   the row says only `Request sent`.
 - The Community node learns which Profile asked which, as it already does for
   Discovery requests, and holds the requester's signed Profile.
+- The Community node also gets your signed Profile, with your name, each time your
+  Home reads your mailbox: while you are signed in, whatever the Discovery
+  setting and also when you are hidden in Community.
 - A Decline sends your signed Profile to the requester, as Discovery's Decline
-  does.
+  does. The card in Inbox says that either answer shows them your name, and
+  that the request ends by itself without one.
 
 Leave Community stops all requests. There is no separate setting, because
 every requester is by definition not yet a contact.
 
 Compatibility: requests by DID use their own relay operations and mailboxes,
-so a Home on 0.8.0-alpha.25 never meets one and never receives one; adds from
-the `Public now` list keep the advertisement-bound request it can receive.
+so a Home on 0.8.0-alpha.25 never meets one and never receives one. Adds from
+the `Public now` list are requests by DID too, because a listing lasts ten
+minutes and is replaced before that; only behind a Community node older than
+0.8.0 are they bound to the listing. A Home on 2.0.2 or older takes an
+acceptance only from the Community node, not from the other Home.
 The Community node must run 0.8.0 first; until it does, People says
 `Contact requests can't be delivered right now.` on each waiting request.
 Contacts added by DID live in their own file beside the Discovery contact
 store, so Undo to 0.8.0-alpha.25 keeps People and direct messages for
 Discovery contacts but does not show contacts added by DID.
+
+### Before a request goes out
+
+People asks this Home who an ID belongs to (the app's call `look`; `POST
+/api/apps/people/contacts/look` says the same) when somebody typed or pasted an
+ID, or a link hands one over. The answer makes the same checks and gives the same
+refusals as sending. It writes nothing about that ID and tells no other Home of
+it. When the answer
+needs a new request and this Home does not know yet whether its Community node
+can deliver one, it first reads its own mailbox there, as sending does, also
+while the most requests are waiting. The answer names the person by the signed
+name this Home holds, or says that it does not know them yet, and gives the last
+six characters of the ID to compare. Names are not unique; an ID is. The person
+then sends the request with `Send request`.
 
 ## QR, Code, and Link Flow
 
@@ -413,7 +453,8 @@ Scope:
 - Publish/read bounded signed discovery advertisements.
 - Require a real user-entered display name before enabling Discovery or sending
   a request.
-- Send a contact request bound to one exact advertisement.
+- Send a contact request to the person listed (see
+  [Adding by DID](#adding-by-did)).
 - Project incoming requests into Inbox and accept/decline there only.
 - Derive accepted contacts from signed request + acceptance chains keyed by
   remote Profile DID.
@@ -543,9 +584,9 @@ described in [PROTECTED_CONTENT.md](PROTECTED_CONTENT.md#finding-nodes-among-con
 Both conversation transports have a stated reach limit for a peer that stays
 offline, and neither invents a third party to hide it:
 
-- Direct messages: the sender's Runtime durably retries until the envelope's
-  lifetime ends, then the message is terminal and visibly `expired`. There is
-  no store-and-forward; the
+- Direct messages: while the sender is signed in, their Runtime durably retries
+  until the envelope's lifetime ends, then the message is terminal and visibly
+  `expired`. There is no store-and-forward; the
   [encrypted mailbox follow-up](DEFERRED_WORK.md#collaboration-identity-and-carrier-boundary)
   is the deliberate path to more reach.
 - The shared room: gossip topic buffers are in-memory on whichever peer holds
@@ -588,7 +629,11 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   it, so another Home cannot replay it. One Home lists at most 4 people in
   `Public now`; renewing a stored listing is free. The relay stores at most 8
   contact requests per sender Profile and 16 per Home, and refuses a call
-  without an authenticated Carrier endpoint.
+  without an authenticated Carrier endpoint. Your Home keeps every answered
+  request from Public with the listing it answered, for at most 8 own listings
+  and 16 own answers. When one of these is full, the declines older than 7 days
+  leave. People you accepted stay, so with 8 of them on separate listings Home
+  cannot list you again, and Public says that it isn't working.
 - Community replay records: a Home admits a Community message only with a
   lifetime of 5 minutes or less. It keeps the replay record for 24 hours, or,
   when it holds 4,096 of them, for that lifetime plus clock tolerance.
@@ -598,7 +643,8 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   only messages of the last 24 hours, takes the room from the fullest other
   conversation. The messages one contact sent in the last 24 hours take at
   most a quarter of the store; past that the Home refuses that contact's next
-  message, and the sender's Home keeps trying.
+  message, and the sender's Home keeps trying. Chat opens a conversation with
+  its newest 200 messages; Show earlier messages asks for 200 more.
 - Requests by DID: the relay accepts one new request per device every 5
   seconds, at most 8 per sender Profile, 16 per device, 16 per recipient and
   512 in total; a newer request to the same person replaces the older one,
@@ -606,9 +652,10 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   submit a request, answer or mailbox read. Your Home keeps one waiting request
   per person and 32 in total, and drops requests from someone you declined
   for 7 days; you can still ask them. You can have 16 requests waiting for an
-  answer. Profiles are free to create, so these limits bound one identity:
-  many new identities can fill one person's 16 relay slots until the requests
-  expire.
+  answer. Your Home keeps 128 requests by DID in total: the people you accepted
+  stay, and when it is full the declines older than 7 days leave. These limits
+  are for one identity. The node keeps at most 16 requests for one person until
+  they expire.
 
 ## Near-Term Non-Goals
 

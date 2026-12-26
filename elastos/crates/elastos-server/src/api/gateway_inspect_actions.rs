@@ -4,6 +4,8 @@ use super::*;
 mod agent_plan;
 #[path = "gateway_inspect_actions/binding.rs"]
 mod binding;
+#[path = "gateway_inspect_actions/plan_steps.rs"]
+mod plan_steps;
 #[path = "gateway_inspect_actions/store.rs"]
 mod store;
 
@@ -15,15 +17,19 @@ use store::{
     InspectActionRequestRecord, AGENT_PLAN_KIND, INSPECT_ACTION_KIND, INSPECT_ACTION_SCHEMA,
 };
 
+pub(crate) use plan_steps::{note_refused_plan, pick_model, plan_asks_model, PlanNote, ASK_MODEL};
+
 /// The one entry point an agent's Bus submission uses: write the pending
 /// agent plan record and return it. The record's principal is the owner, so
 /// it is the owner's to read and decide; the agent is its requester. Every
 /// identity is the caller's Runtime context; the submitted plan cannot name
-/// one. Nothing here runs a step.
+/// one. `offer` is the owner's model, for a plan that asks one. Nothing here
+/// runs a step.
 pub(crate) fn submit_signed_agent_plan(
     data_dir: &FsPath,
     identities: (&str, &str, &str, &str),
     plan: &serde_json::Value,
+    offer: Option<&serde_json::Value>,
     now: u64,
 ) -> anyhow::Result<serde_json::Value> {
     let (principal_id, requester_id, capsule_id, session_id) = identities;
@@ -34,7 +40,7 @@ pub(crate) fn submit_signed_agent_plan(
         session_id,
     };
     let envelope = agent_plan::sign_agent_plan(data_dir, &context, plan, now)?;
-    submit_pending_agent_plan_with_envelope(data_dir, identities, plan, Some(envelope), now)
+    submit_pending_agent_plan_with_envelope(data_dir, identities, plan, Some(envelope), offer, now)
 }
 
 /// A plan as `submit_signed_agent_plan` makes it. A row about the store may
@@ -58,9 +64,9 @@ pub(crate) fn submit_pending_agent_plan(
             Ok(Some(_))
         )
     {
-        return submit_signed_agent_plan(data_dir, identities, plan, now);
+        return submit_signed_agent_plan(data_dir, identities, plan, None, now);
     }
-    submit_pending_agent_plan_with_envelope(data_dir, identities, plan, None, now)
+    submit_pending_agent_plan_with_envelope(data_dir, identities, plan, None, None, now)
 }
 
 fn submit_pending_agent_plan_with_envelope(
@@ -68,6 +74,7 @@ fn submit_pending_agent_plan_with_envelope(
     (owner_id, requester_id, capsule_id, session_id): (&str, &str, &str, &str),
     plan: &serde_json::Value,
     agent_envelope: Option<serde_json::Value>,
+    offer: Option<&serde_json::Value>,
     now: u64,
 ) -> anyhow::Result<serde_json::Value> {
     let context = agent_plan::AgentPlanContext {
@@ -76,13 +83,35 @@ fn submit_pending_agent_plan_with_envelope(
         capsule_id,
         session_id,
     };
-    let record = agent_plan::create_pending_agent_plan_record_with_envelope(
+    let model = offer
+        .map(|offer| {
+            plan_steps::ChosenModel::of_offer(offer)
+                .ok_or_else(|| anyhow::anyhow!("this Home's model does not say what it is"))
+        })
+        .transpose()?;
+    let mut records = agent_plan::create_pending_agent_plan_records(
         data_dir,
         &context,
         plan,
         agent_envelope,
+        model.as_ref(),
         now,
     )?;
+    if records.len() > 1 {
+        let ids: Vec<&str> = records.iter().map(|one| one.request_id.as_str()).collect();
+        return Ok(serde_json::json!({
+            "schema": INSPECT_ACTION_SCHEMA,
+            "status": "pending",
+            "plan_id": ids[0],
+            "request_ids": ids,
+            "steps": records.iter().map(|one| &one.request).collect::<Vec<_>>(),
+            "id": records[0].id,
+            "principal_id": records[0].principal_id,
+            "requester_id": records[0].requester_id,
+            "created_at": now,
+        }));
+    }
+    let record = records.remove(0);
     let mut body = serde_json::json!({
         "schema": INSPECT_ACTION_SCHEMA,
         "status": "pending",
@@ -126,9 +155,19 @@ pub(super) fn append_inspect_action_notifications(
     notifications: &mut HomeNotificationsSummary,
     requests: Vec<serde_json::Value>,
 ) {
-    for request in requests {
+    let mut plans = std::collections::BTreeSet::new();
+    for request in &requests {
         if request.get("kind").and_then(serde_json::Value::as_str) == Some(AGENT_PLAN_KIND) {
-            append_agent_plan_notification(notifications, &request);
+            // The steps of one plan share one card.
+            let Some(plan) = request["part"]["plan_id"].as_str() else {
+                append_agent_plan_notification(notifications, &[request]);
+                continue;
+            };
+            if plans.insert(plan.to_string()) {
+                let same = |other: &&serde_json::Value| other["part"]["plan_id"] == plan;
+                let steps: Vec<_> = requests.iter().filter(same).collect();
+                append_agent_plan_notification(notifications, &steps);
+            }
             continue;
         }
         let request_id = request
@@ -187,46 +226,42 @@ pub(super) fn append_inspect_action_notifications(
     }
 }
 
-/// What a plan does, in words for the person who decides. They are worked out
-/// from the stored step and only when they say all of it, so a step that asks
-/// for anything else has none. The exact step and its hash follow on the card.
-/// The agent chose the path and the text, so both stand in quotes.
-fn plain_plan(steps: &[serde_json::Value]) -> Option<Vec<String>> {
-    let [step] = steps else { return None };
-    let request = step["request"].as_object()?;
-    let whole = step.as_object()?.len() == 3 && request.len() == 2;
-    if !whole || step["scheme"] != "localhost" || step["operation"] != "write" {
-        return None;
+/// What a plan does, in words for the person who decides, or none when these
+/// words would not say all of it. The exact steps and their hashes follow on
+/// the card.
+fn plain_plan(requests: &[&serde_json::Value]) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    for request in requests {
+        let [step] = request["steps"].as_array()?.as_slice() else {
+            return None;
+        };
+        let part = &request["part"];
+        let model = serde_json::from_value(request["model"].clone())
+            .ok()
+            .flatten();
+        let found = match part["plan_id"].as_str() {
+            Some(plan) => plan_steps::found(plan),
+            None => Default::default(),
+        };
+        if part["of"].is_u64() {
+            lines.push(format!("Step {} of {}", part["number"], part["of"]));
+        }
+        lines.extend(plan_steps::plain_step(step, model.as_ref(), &found)?);
     }
-    let path = request.get("path")?.as_str()?;
-    let straight = |own: &&str| {
-        let odd = |part: &str| matches!(part, "" | "." | "..") || part.contains('%');
-        !own.split('/').any(odd)
-    };
-    let own = path.strip_prefix("localhost://UsersAI/self/");
-    let place = match own.filter(straight) {
-        Some(own) => format!("{own:?} in the agent's own folder"),
-        None => format!("{path:?}"),
-    };
-    let bytes = request.get("content")?.as_array()?.iter();
-    let bytes: Option<Vec<u8>> = bytes.map(|byte| byte.as_u64()?.try_into().ok()).collect();
-    let bytes = bytes?;
-    Some(vec![
-        format!("Writes: {place}. A file with this name is replaced."),
-        match std::str::from_utf8(&bytes) {
-            Ok(text) => format!("Text: {text:?}"),
-            Err(_) => format!("Content: {} bytes that are no text", bytes.len()),
-        },
-    ])
+    Some(lines)
 }
 
-/// One Inbox card for a pending agent plan: every stored step, the gate preview,
-/// the full binding hash and the exact binding the click sends back. The owner
-/// alone approves it; a writing step says it needs a fresh passkey.
+/// One Inbox card for a pending agent plan: every step that waits for the
+/// owner, the gate preview, the full binding hash and the exact binding the
+/// click sends back. The owner alone approves it; a writing step says it needs
+/// a fresh passkey.
 fn append_agent_plan_notification(
     notifications: &mut HomeNotificationsSummary,
-    request: &serde_json::Value,
+    requests: &[&serde_json::Value],
 ) {
+    let Some(request) = requests.first() else {
+        return;
+    };
     let request_id = request
         .get("request_id")
         .and_then(serde_json::Value::as_str)
@@ -239,35 +274,38 @@ fn append_agent_plan_notification(
         .get("created_at")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_else(now_ts);
-    let steps = request
-        .get("steps")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let agent = request
         .get("requester_name")
         .and_then(serde_json::Value::as_str);
-    let plain = plain_plan(&steps);
-    let title = match (agent, &plain) {
-        (Some(agent), Some(_)) => format!("{agent} asks to write a file"),
-        (Some(agent), None) => format!("{agent} asks you to approve a step"),
-        (None, _) => format!("Agent plan for {target}"),
+    let plain = plain_plan(requests);
+    let title = match (agent, &plain, requests.len()) {
+        (Some(agent), Some(_), 1) if request["steps"][0]["operation"] == "write" => {
+            format!("{agent} asks to write a file")
+        }
+        (Some(agent), _, 1) => format!("{agent} asks you to approve a step"),
+        (Some(agent), _, steps) => format!("{agent} asks you to approve {steps} steps"),
+        (None, ..) => format!("Agent plan for {target}"),
     };
     let mut lines = plain.unwrap_or_default();
-    for (index, step) in steps.iter().enumerate() {
-        let step = serde_json::to_string(step).unwrap_or_default();
-        lines.push(format!("Step {}: {step}", index + 1));
+    for request in requests {
+        let first = request["part"]["number"].as_u64().unwrap_or(1);
+        let steps = request["steps"].as_array().cloned().unwrap_or_default();
+        for (step, number) in steps.iter().zip(first..) {
+            let step = serde_json::to_string(step).unwrap_or_default();
+            lines.push(format!("Step {number}: {step}"));
+        }
+        if let Some(summary) = inspect_action_gate_summary(request.get("plan")) {
+            lines.push(summary);
+        }
+        let sha256 = request
+            .pointer("/request_binding/sha256")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        lines.push(format!("Binding sha256: {sha256}"));
     }
-    if let Some(summary) = inspect_action_gate_summary(request.get("plan")) {
-        lines.push(summary);
-    }
-    let sha256 = request
-        .pointer("/request_binding/sha256")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    lines.push(format!("Binding sha256: {sha256}"));
     notifications.unread_count += 1;
     notifications.attention_count += 1;
+    let bindings = requests.iter().map(|one| one["request_binding"].clone());
     notifications.entries.push(HomeNotificationEntrySummary {
         id: format!("agent-plan-request:{request_id}"),
         source_app: INBOX_CAPSULE_ID.to_string(),
@@ -279,6 +317,10 @@ fn append_agent_plan_notification(
             action_id: format!("agent-plan-approve-request:{request_id}"),
         }),
         request_binding: request.get("request_binding").cloned(),
+        step_bindings: match requests.len() {
+            1 => Vec::new(),
+            _ => bindings.collect(),
+        },
         severity: "attention".to_string(),
         read: false,
         created_at,
@@ -502,6 +544,35 @@ pub(super) async fn approve_inspect_action_request(
     anyhow::bail!(message);
 }
 
+/// Refuses a card that this person cannot decide any more.
+fn refuse_closed_plan(data_dir: &FsPath, request_id: &str, caller: &str) -> anyhow::Result<()> {
+    if plan_owner_lost_admin(data_dir, request_id, caller)? {
+        anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
+    }
+    if let Some(block) = agent_plan_approval_block(data_dir, request_id) {
+        anyhow::bail!(block);
+    }
+    if let Ok(record) = read_inspect_action_record(data_dir, request_id) {
+        if record.kind == AGENT_PLAN_KIND && record.status == "pending" {
+            if plan_is_overdue(&record, now_ts()) {
+                anyhow::bail!("agent plan is expired and cannot be approved");
+            }
+            if let Some(part) = &record.part {
+                let steps = store::load_plan_steps(data_dir, &part.plan_id)?;
+                let earlier = steps.iter().take(part.number - 1);
+                let ended = steps.len() == part.of
+                    && earlier.into_iter().all(|step| step.status == "completed");
+                if part.waits || !ended {
+                    anyhow::bail!(
+                        "This step cannot be approved yet: the one before it is not done."
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Approve the exact card the owner saw: owner alone, one fresh passkey, one claim.
 pub(super) fn approve_agent_plan_request(
     state: &GatewayState,
@@ -511,56 +582,221 @@ pub(super) fn approve_agent_plan_request(
     card_binding: &serde_json::Value,
     step_up_token: Option<&str>,
 ) -> anyhow::Result<String> {
-    if plan_owner_lost_admin(&state.data_dir, request_id, context.principal_id())? {
-        anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
+    refuse_closed_plan(&state.data_dir, request_id, context.principal_id())?;
+    claim_shown_steps(
+        state,
+        launch,
+        context,
+        std::slice::from_ref(card_binding),
+        &[request_id],
+        &serde_json::json!({ "request_id": request_id }),
+        step_up_token,
+    )?;
+    Ok("Approved agent plan. The step is ready for Runtime dispatch.".to_string())
+}
+
+/// Approve every step that the card shows with one fresh passkey. The passkey
+/// is for exactly these steps. Nothing is done unless all of them are approved.
+pub(super) fn approve_whole_agent_plan(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    context: &HomeLaunchTokenContext,
+    request_id: &str,
+    card_bindings: &serde_json::Value,
+    step_up_token: Option<&str>,
+) -> anyhow::Result<()> {
+    refuse_closed_plan(&state.data_dir, request_id, context.principal_id())?;
+    let plan_id = plan_of_step(&state.data_dir, request_id)
+        .ok_or_else(|| anyhow::anyhow!("this agent plan has one step"))?;
+    let steps = store::load_plan_steps(&state.data_dir, &plan_id)?;
+    let waiting: Vec<&str> = steps
+        .iter()
+        .filter(|step| step.status == "pending")
+        .map(|step| step.request_id.as_str())
+        .collect();
+    let cards = card_bindings.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let named = cards.iter().map(|card| card["request_id"].as_str());
+    if waiting.first() != Some(&request_id) || !waiting.iter().copied().map(Some).eq(named) {
+        anyhow::bail!(
+            "This card cannot be approved: the plan has changed since. Look at Inbox again."
+        );
     }
-    if let Some(block) = agent_plan_approval_block(&state.data_dir, request_id) {
-        anyhow::bail!(block);
-    }
-    if let Ok(record) = read_inspect_action_record(&state.data_dir, request_id) {
-        if record.kind == AGENT_PLAN_KIND
-            && record.status == "pending"
-            && now_ts().saturating_sub(record.created_at) >= PLAN_DECISION_SECS
-        {
-            anyhow::bail!("agent plan is expired and cannot be approved");
+    let claimed = claim_shown_steps(
+        state,
+        launch,
+        context,
+        cards,
+        &waiting,
+        &serde_json::json!({ "request_id": request_id, "steps": waiting }),
+        step_up_token,
+    );
+    if claimed.is_err() {
+        // Nothing was approved: the whole card can be tried again. Otherwise
+        // the plan ends here, because its steps belong together.
+        let steps = store::load_plan_steps(&state.data_dir, &plan_id)?;
+        let untouched = |step: &InspectActionRequestRecord| {
+            step.status == "pending" || step.status == "completed"
+        };
+        if !steps.iter().all(untouched) {
+            end_plan(&state.data_dir, &plan_id, "not_sent");
         }
     }
-    store::claim_pending_agent_plan_for_owner(
-        &state.data_dir,
-        request_id,
-        context.principal_id(),
-        context.root().kind() == Some(crate::auth::PrincipalKind::Human),
-        card_binding,
-        now_ts(),
-        |record, audit_first| {
-            if audit_first {
-                agent_plan::check_agent_signature(&state.data_dir, record)?;
-            }
-            let token = step_up_token.ok_or_else(|| {
-                anyhow::anyhow!("fresh passkey is required to approve an agent plan")
-            })?;
-            consume_passkey_step_up_token(
-                &state.data_dir,
-                token,
-                launch,
-                180,
-                "agent_plan.approve",
-                &serde_json::json!({ "request_id": record.request_id }),
-            )?;
-            if audit_first {
-                append_agent_plan_decision_audit(
-                    &state.data_dir,
-                    record,
-                    "agent.plan.approved",
-                    "approved",
-                )
-                .map_err(|error| super::inbox_audit_refusal(error, "A fresh passkey is needed."))?;
-            }
-            Ok(())
-        },
-    )?;
+    claimed
+}
+
+/// Claims the steps of one card in their order. The passkey is spent once,
+/// with the first of them.
+fn claim_shown_steps(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    context: &HomeLaunchTokenContext,
+    cards: &[serde_json::Value],
+    request_ids: &[&str],
+    passkey_for: &serde_json::Value,
+    step_up_token: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut spent = false;
+    for (request_id, card) in request_ids.iter().zip(cards) {
+        store::claim_pending_agent_plan_for_owner(
+            &state.data_dir,
+            request_id,
+            context.principal_id(),
+            context.root().kind() == Some(crate::auth::PrincipalKind::Human),
+            card,
+            now_ts(),
+            |record, audit_first| {
+                if audit_first {
+                    agent_plan::check_agent_signature(&state.data_dir, record)?;
+                }
+                if !spent {
+                    let token = step_up_token.ok_or_else(|| {
+                        anyhow::anyhow!("fresh passkey is required to approve an agent plan")
+                    })?;
+                    consume_passkey_step_up_token(
+                        &state.data_dir,
+                        token,
+                        launch,
+                        180,
+                        "agent_plan.approve",
+                        passkey_for,
+                    )?;
+                    spent = true;
+                }
+                if audit_first {
+                    append_agent_plan_decision_audit(
+                        &state.data_dir,
+                        record,
+                        "agent.plan.approved",
+                        "approved",
+                    )
+                    .map_err(|error| {
+                        super::inbox_audit_refusal(error, "A fresh passkey is needed.")
+                    })?;
+                }
+                Ok(())
+            },
+        )?;
+    }
     crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
-    Ok("Approved agent plan. The step is ready for Runtime dispatch.".to_string())
+    Ok(())
+}
+
+/// The plan of more than one step that this step belongs to.
+pub(super) fn plan_of_step(data_dir: &FsPath, request_id: &str) -> Option<String> {
+    let record = read_inspect_action_record(data_dir, request_id).ok()?;
+    Some(record.part?.plan_id)
+}
+
+/// Does the approved steps of a plan one after another, without anybody
+/// waiting for it. `true`: after them Home asks about a next step. `Err`: the
+/// plan ended before it began.
+pub(super) fn begin_agent_plan(
+    data_dir: &FsPath,
+    owner_id: &str,
+    plan_id: &str,
+) -> anyhow::Result<bool> {
+    // Home asks about the steps that are left after the approved ones. Until
+    // then nobody can answer them, so their time to answer does not run.
+    let waits = store::update_pending_steps(data_dir, plan_id, |step| {
+        step.part.as_mut().is_some_and(|part| {
+            part.waits = true;
+            true
+        })
+    });
+    let asks_next = waits.inspect_err(|_| end_plan(data_dir, plan_id, "not_sent"))?;
+    let (dir, owner, plan) = (
+        data_dir.to_path_buf(),
+        owner_id.to_string(),
+        plan_id.to_string(),
+    );
+    tokio::spawn(async move {
+        let steps = tokio::spawn({
+            let (dir, owner, plan) = (dir.clone(), owner.clone(), plan.clone());
+            async move { do_approved_steps(&dir, &owner, &plan).await }
+        });
+        if steps.await.is_err() {
+            end_plan(&dir, &plan, "not_sent");
+        }
+    });
+    Ok(asks_next)
+}
+
+/// Each step is claimed, checked and settled as a plan with one step is. After
+/// the last approved step Home asks about the next one, now with what the
+/// earlier steps found. A step that did not work is the last one.
+async fn do_approved_steps(data_dir: &FsPath, owner_id: &str, plan_id: &str) {
+    loop {
+        let steps = store::load_plan_steps(data_dir, plan_id).unwrap_or_default();
+        let is_open =
+            |step: &InspectActionRequestRecord| agent_plan::agent_plan_is_open(&step.status);
+        let Some(at) = steps.iter().position(is_open) else {
+            break;
+        };
+        let step = &steps[at];
+        if steps[..at].iter().any(|step| step.status != "completed") {
+            break;
+        }
+        if step.status == "pending" {
+            let now = now_ts();
+            let asked = store::update_pending_steps(data_dir, plan_id, |step| {
+                plan_steps::show_found(step, now)
+            });
+            if asked.is_ok() {
+                return;
+            }
+            break;
+        }
+        if step.status != "approved" {
+            break;
+        }
+        let _ = dispatch_claimed_agent_plan(data_dir, owner_id, &step.request_id).await;
+        let after = read_inspect_action_record(data_dir, &step.request_id);
+        if after.is_ok_and(|after| after.status == "approved") {
+            break;
+        }
+    }
+    end_plan(data_dir, plan_id, "not_sent");
+}
+
+/// Closes what is left of a plan and forgets what its steps found.
+fn end_plan(data_dir: &FsPath, plan_id: &str, outcome: &str) {
+    let closed = store::close_pending_agent_plans(data_dir, outcome, now_ts(), true, |record| {
+        let part = record.part.as_ref();
+        part.is_some_and(|part| part.plan_id == plan_id)
+    });
+    if let Err(error) = closed.and_then(|closed| finish_closed_plans(closed, data_dir)) {
+        tracing::warn!("the rest of an agent plan was not closed cleanly: {error:#}");
+    }
+    plan_steps::forget_found(plan_id);
+}
+
+/// How far the newest plan of each agent of this owner is.
+pub(super) fn agent_plan_notes(
+    data_dir: &FsPath,
+    owner_id: &str,
+) -> std::collections::HashMap<String, PlanNote> {
+    let records = store::load_all_plan_steps(data_dir).unwrap_or_default();
+    plan_steps::plan_notes(data_dir, records, owner_id)
 }
 
 pub(super) fn settle_agent_plans_lost_before_start(data_dir: &FsPath) -> anyhow::Result<()> {
@@ -570,6 +806,17 @@ pub(super) fn settle_agent_plans_lost_before_start(data_dir: &FsPath) -> anyhow:
 /// A pending plan lives this long from `created_at`, the same bound as a
 /// pending ask. The guest repeats the 30s host park until this life ends.
 pub(crate) const PLAN_DECISION_SECS: u64 = 300;
+
+/// Whether nobody answered this card in time. A step of a plan that Home asks
+/// about later has its time from then on, and none while an earlier step runs.
+fn plan_is_overdue(record: &InspectActionRequestRecord, now: u64) -> bool {
+    let part = record.part.as_ref();
+    if part.is_some_and(|part| part.waits) {
+        return false;
+    }
+    let asked_at = part.and_then(|part| part.asked_at);
+    now.saturating_sub(asked_at.unwrap_or(record.created_at)) >= PLAN_DECISION_SECS
+}
 
 /// The caller owns this plan and is not an admin now. Nothing is written.
 fn plan_owner_lost_admin(
@@ -648,6 +895,9 @@ fn finish_closed_plans(
 ) -> anyhow::Result<()> {
     for record in &records {
         crate::resource_bridge::forget_one_agent_plan_authority(&record.request_id);
+        if let Some(part) = &record.part {
+            plan_steps::forget_found(&part.plan_id);
+        }
     }
     if !records.is_empty() {
         crate::resource_bridge::notify_plan_waiters(Some(data_dir));
@@ -727,8 +977,13 @@ pub(crate) fn deny_agent_plan_request(
     if plan_owner_lost_admin(data_dir, request_id, owner_id)? {
         anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
     }
+    // A no to one step is a no to the rest of its plan, which builds on it.
+    let plan_id = plan_of_step(data_dir, request_id);
     let closed = store::close_pending_agent_plans(data_dir, "denied", now_ts(), false, |record| {
-        record.request_id == request_id && record.principal_id == owner_id
+        let part = record.part.as_ref().filter(|part| !part.waits);
+        record.principal_id == owner_id
+            && (record.request_id == request_id
+                || part.is_some_and(|part| Some(&part.plan_id) == plan_id.as_ref()))
     })?;
     if closed.is_empty() {
         anyhow::bail!("agent plan is not pending");
@@ -743,7 +998,7 @@ pub(crate) fn deny_agent_plan_request(
 pub(crate) fn expire_pending_agent_plans(data_dir: &FsPath) -> anyhow::Result<usize> {
     let now = now_ts();
     let closed = store::close_pending_agent_plans(data_dir, "expired", now, false, |record| {
-        now.saturating_sub(record.created_at) >= PLAN_DECISION_SECS
+        plan_is_overdue(record, now)
     })?;
     let count = closed.len();
     finish_closed_plans(closed, data_dir)?;
@@ -875,6 +1130,23 @@ pub(crate) fn drop_unsettled_dispatch_for_test(data_dir: &FsPath, request_id: &s
     };
 }
 
+/// What a failed step's record says. A step of a plan names what Home itself
+/// found wrong, so that its owner reads why the plan ended.
+fn plan_failure_code<'a>(
+    record: &InspectActionRequestRecord,
+    result: &'a serde_json::Value,
+) -> &'a str {
+    let own = [
+        "model_no_answer",
+        "model_failed",
+        "not_usable_text",
+        "stopped",
+    ];
+    let code = result["code"].as_str().filter(|code| own.contains(code));
+    code.filter(|_| record.part.is_some())
+        .unwrap_or("provider_result_error")
+}
+
 /// Claim the stored step, audit the claim, then let its settlement outlive the
 /// Inbox request. A stopped process still leaves a one-way claim.
 pub(in crate::api) async fn dispatch_approved_agent_plan(
@@ -882,22 +1154,30 @@ pub(in crate::api) async fn dispatch_approved_agent_plan(
     context: &HomeLaunchTokenContext,
     request_id: &str,
 ) -> anyhow::Result<String> {
+    dispatch_claimed_agent_plan(&state.data_dir, context.principal_id(), request_id).await
+}
+
+async fn dispatch_claimed_agent_plan(
+    data_dir: &FsPath,
+    owner_id: &str,
+    request_id: &str,
+) -> anyhow::Result<String> {
     let record = match store::claim_approved_agent_plan_for_dispatch(
-        &state.data_dir,
+        data_dir,
         request_id,
-        context.principal_id(),
+        owner_id,
         now_ts(),
     ) {
         Ok(record) => record,
         Err(err) => {
             if err.is::<store::AgentPlanClaimStale>() {
-                let record = read_inspect_action_record(&state.data_dir, request_id)?;
-                append_agent_plan_dispatch_audit(&state.data_dir, &record, "stale")?;
+                let record = read_inspect_action_record(data_dir, request_id)?;
+                append_agent_plan_dispatch_audit(data_dir, &record, "stale")?;
             }
             return Err(err);
         }
     };
-    let data_dir = state.data_dir.clone();
+    let data_dir = data_dir.to_path_buf();
     if let Err(err) = append_agent_plan_dispatch_audit(&data_dir, &record, "started") {
         let settled = settle_agent_plan_dispatch(
             &data_dir,
@@ -942,7 +1222,17 @@ pub(in crate::api) async fn dispatch_approved_agent_plan(
                 };
                 return serde_json::json!({"type": "error", "code": code});
             }
-            crate::resource_bridge::dispatch_agent_plan_step(
+            match plan_steps::filled_in(&record) {
+                Ok(None) => {}
+                Ok(Some(sent)) => {
+                    crate::resource_bridge::fill_in_agent_plan_step(&request_id, sent);
+                }
+                Err(()) => {
+                    crate::resource_bridge::forget_one_agent_plan_authority(&request_id);
+                    return serde_json::json!({"type": "error", "code": "found_text_missing"});
+                }
+            }
+            let mut response = crate::resource_bridge::dispatch_agent_plan_step(
                 &record.request_id,
                 &record.principal_id,
                 record.requester_id.as_deref().unwrap_or_default(),
@@ -951,7 +1241,14 @@ pub(in crate::api) async fn dispatch_approved_agent_plan(
                 &data_dir,
                 &record.request,
             )
-            .await
+            .await;
+            if response["result"]["status"] == "ok"
+                && !plan_steps::keep_found(&record, &mut response["result"])
+            {
+                response["result"] =
+                    serde_json::json!({"status": "error", "code": "not_usable_text"});
+            }
+            response
         })
         .await;
         let (status, result, guard) = match response {
@@ -974,7 +1271,7 @@ pub(in crate::api) async fn dispatch_approved_agent_plan(
             ),
             Ok(response) if response["type"] == "resource_result" => (
                 "failed",
-                serde_json::json!({"status": "error", "code": "provider_result_error"}),
+                serde_json::json!({"status": "error", "code": plan_failure_code(&record, &response["result"])}),
                 crate::resource_bridge::take_parked_plan_guard(&request_id),
             ),
             Ok(response) => (
@@ -1724,6 +2021,8 @@ async fn create_inspect_action_request(
         error: None,
         audit_recorded: false,
         agent_envelope: None,
+        part: None,
+        model: None,
     };
     write_inspect_action_record(&state.data_dir, &record)?;
     append_provider_effect_audit(

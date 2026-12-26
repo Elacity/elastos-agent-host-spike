@@ -21,6 +21,8 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   let stops = 0;
   let shown = "";
   let dismissed = "";
+  // Only a passkey session answers. An owner who signed in with a wallet reads that instead.
+  let noted = false;
   let previousFocus = null;
   let pendingIds = [];
   // What Home did with the last answer. A failed list read is added to it.
@@ -33,12 +35,12 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     if (previousFocus?.isConnected) previousFocus.focus();
     previousFocus = null;
   };
-  function button(parent, label, action) {
+  function button(parent, label, action, press = () => run(action)) {
     const node = document.createElement("button");
     node.type = "button";
     node.className = "home-prompt-button";
     node.textContent = label;
-    node.addEventListener("click", () => run(action));
+    node.addEventListener("click", press);
     parent.appendChild(node);
   }
   async function run(action) {
@@ -58,7 +60,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       if (current.live()) {
         const detail = error.message || "Home could not save your answer.";
         message(/publisher request (is not waiting|unavailable)/.test(detail)
-          ? "This publisher request ended. Start it again in your terminal."
+          ? "This request ended. Start the installation again."
           : `${detail} Try again or cancel.`);
       }
     } finally {
@@ -79,7 +81,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     parent.appendChild(name);
     const fingerprint = document.createElement("p");
     fingerprint.className = "home-publisher-fingerprint";
-    fingerprint.textContent = `Fingerprint: ${row.fingerprint}`;
+    fingerprint.textContent = `Publisher key: ${row.fingerprint}`;
     parent.appendChild(fingerprint);
     const did = document.createElement("p");
     did.className = "home-publisher-did";
@@ -91,6 +93,11 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       parent.appendChild(label);
     }
   }
+  function appNames(parent, before, apps, after) {
+    const line = document.createElement("p");
+    elastosSheet.fill(line, [before, ...apps.flatMap((name, at) => [at ? ", " : "", { name }]), after], document);
+    parent.appendChild(line);
+  }
   async function refresh(open = false) {
     if (!panel || work.busy) return;
     const current = generation;
@@ -101,15 +108,19 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       const requests = data.requests || [];
       pendingIds = requests.map((row) => row.request_id).filter(Boolean);
       const trusted = data.trusted_publishers || [];
-      const key = JSON.stringify([requests, trusted]);
+      const signIn = data.sign_in || "";
+      const key = JSON.stringify([requests, trusted, signIn]);
+      if (noted && !signIn) hide();
+      noted = Boolean(signIn);
       if (manage) manage.hidden = !(requests.length || trusted.length);
       if (!open && (key === shown || key === dismissed)) return;
       shown = key;
       dismissed = "";
       if (instructions) instructions.hidden = !requests.length;
       const restoreRowFocus = rows.contains(document.activeElement);
-      if (title) title.textContent = requests.length ? "Approve a publisher" : "Publisher approvals";
-      if (copy) copy.textContent = requests.length
+      if (title) title.textContent = requests.length || signIn ? "Approve a publisher" : "Publisher approvals";
+      if (copy) copy.textContent = signIn ? `A publisher is waiting for your answer. ${signIn}`
+        : requests.length
         ? "A publisher requests your approval. Check its key before you approve."
         : trusted.length ? "Home trusts the publishers shown below. Undo removes the saved approval."
         : "Home has no saved publisher approvals.";
@@ -141,15 +152,28 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       }
       for (const row of trusted) {
         const item = document.createElement("section");
-        identity(item, row);
-        button(item, "Undo approval", async () => {
+        const apps = row.apps || [];
+        const undo = async () => {
           await post("revoke", { did: row.did });
           return "Publisher approval removed.";
-        });
+        };
+        // Installed apps stop, so the first press only says which ones.
+        const ask = () => {
+          if (work.busy) return;
+          item.replaceChildren();
+          identity(item, row);
+          appNames(item, "These apps stop and do not open until you approve this publisher again: ", apps, ". Their saved data stays.");
+          button(item, "Keep approval", null, () => { shown = ""; refresh(true); });
+          button(item, "Undo and stop the apps", undo);
+          item.querySelector("button").focus();
+        };
+        identity(item, row);
+        if (apps.length) appNames(item, "Installed: ", apps, "");
+        button(item, "Undo approval", undo, apps.length ? ask : undefined);
         rows.appendChild(item);
       }
       // Keep the result and Close control visible after cancel or undo.
-      if (requests.length || open || !panel.hidden || !status.hidden) {
+      if (requests.length || signIn || open || !panel.hidden || !status.hidden) {
         if (panel.hidden) {
           previousFocus = document.activeElement;
           panel.hidden = false;
@@ -217,6 +241,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     if (timer !== null) unschedule(timer);
     timer = null;
     shown = dismissed = "";
+    noted = false;
     if (manage) manage.hidden = true;
     if (panel) { message(""); hide(); }
   }

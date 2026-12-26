@@ -37,8 +37,11 @@ pub struct State {
     /// Why there is nothing to show.
     pub trouble: String,
     pub page: usize,
-    /// An ID that somebody handed to this app, to be added only on a press.
+    /// An ID that the person typed or another app handed over, to be added only
+    /// on a press.
     pub wanted: Option<String>,
+    /// What Home knows about that ID, in its words.
+    pub who: String,
 }
 
 type Drawn = Result<(), String>;
@@ -78,6 +81,30 @@ fn label(name: &str, more: &str) -> String {
     }
 }
 
+/// What a person sends to a friend. Home's page draws the ID in it as a picture
+/// and copies the whole message. The friend's People finds the ID in it.
+pub fn invite(name: &str, id: &str) -> String {
+    let name = clean(name);
+    let who = match name.trim() {
+        "" => "Somebody",
+        name => name,
+    };
+    format!(
+        "{who} invites you to write to each other on Home.\n\
+         Open People on your Home and paste this message:\n{id}"
+    )
+}
+
+/// The one ID in what somebody pasted: an invite, or an ID alone. A text with
+/// two different ones names nobody.
+pub fn invited(text: &str) -> Option<&str> {
+    let mut ids = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':')
+        .filter(|word| word.len() > 9 && word.starts_with("did:key:z"));
+    let first = ids.next()?;
+    ids.all(|other| other == first).then_some(first)
+}
+
 impl State {
     pub fn screen(&self) -> Result<Document, String> {
         let mut page = Document::new();
@@ -115,7 +142,7 @@ impl State {
 
     fn contacts(&self, page: &mut Document, summary: &Summary) -> Drawn {
         let contacts = &summary.contacts;
-        page.heading(1, &format!("Contacts ({})", contacts.all))?;
+        page.heading(1, &format!("Contacts ({})", contacts.connected))?;
         self.tell(page)?;
         let searching = !summary.find.is_empty();
         if summary.requests > 0 {
@@ -166,7 +193,7 @@ impl State {
             page.button("find.all", "Show everybody")?;
         }
         page.push(Block::Rule)?;
-        page.button("view.add", "Add somebody")?;
+        page.button("view.add", "Invite someone")?;
         page.button("view.profile", "Your Profile")?;
         page.button("view.public", "Public")
     }
@@ -223,7 +250,13 @@ impl State {
     }
 
     fn add(&self, page: &mut Document, summary: &Summary) -> Drawn {
-        page.heading(1, "Add somebody")?;
+        page.heading(
+            1,
+            match self.wanted {
+                Some(_) => "Add somebody",
+                None => "Invite someone you know",
+            },
+        )?;
         self.tell(page)?;
         if summary.id.is_empty() {
             page.paragraph("Create your Profile first. Then you can add people.")?;
@@ -233,16 +266,34 @@ impl State {
             page.push(Block::Code {
                 text: clean(wanted),
             })?;
+            if !self.who.is_empty() {
+                page.paragraph(&clean(&self.who))?;
+            }
             page.button("add.wanted", "Send request")?;
             page.button("add.other", "Somebody else")?;
         } else {
-            page.paragraph("Ask them for their ID. They find it in People, under Your Profile.")?;
-            page.text_field("add", "Their ID")?;
+            page.paragraph(
+                "Let them scan this, or send it to them. Then you can write to each other.",
+            )?;
+            let name = summary.profile.as_ref().map_or("", |it| it.name.as_str());
+            page.push(Block::Code {
+                text: invite(name, &summary.id),
+            })?;
+            page.text_field("add", "Did you get an invite? Paste it here")?;
+            if !summary.public.enabled && !summary.in_community {
+                page.paragraph("Only people with your invite can find you.")?;
+            }
         }
         if summary.requests > 0 {
             page.button("open.inbox", "Open Inbox")?;
         }
-        page.button("view.contacts", "Back to your contacts")
+        page.button(
+            "view.contacts",
+            match summary.contacts.all {
+                0 => "Your contacts",
+                _ => "Back to your contacts",
+            },
+        )
     }
 
     fn profile(&self, page: &mut Document, summary: &Summary) -> Drawn {

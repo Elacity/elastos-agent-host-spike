@@ -29,6 +29,7 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "wallet",
     "browser",
     "documents",
+    "helper",
     "library",
     "marketplace",
     "archive-manager",
@@ -537,10 +538,8 @@ async fn publication_raw_block_put(
         .as_str()
         .context("Qualified Kubo API endpoint missing")?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let part = reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned());
     let mut response = client
@@ -716,10 +715,8 @@ impl PublicationProvider {
             .as_str()
             .context("Model repository API endpoint missing")?;
         let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-        let client = elastos_server::tls_provider::reqwest_client_builder()
-            .no_proxy()
+        let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
             .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut response = client
             .post(base.join("/api/v0/repo/stat")?)

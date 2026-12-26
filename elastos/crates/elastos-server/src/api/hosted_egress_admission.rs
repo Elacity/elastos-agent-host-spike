@@ -119,4 +119,23 @@ mod tests {
             .unwrap(),
         );
     }
+
+    /// Two Homes in one process can use the same offer. An End stops and awaits
+    /// the running answers of its own Home only.
+    #[tokio::test]
+    async fn an_end_in_one_home_leaves_the_answers_of_another() {
+        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let offer = "model:fixture";
+        let _running = hold_admission_for_test(other.path(), offer).await;
+        let ours = admission_gate(home.path(), offer);
+        let theirs = admission_gate(other.path(), offer);
+        let (ours_changed, theirs_changed) = (ours.changed.subscribe(), theirs.changed.subscribe());
+        let end = begin_hosted_end(home.path(), offer);
+        let _end = tokio::time::timeout(Duration::from_secs(20), end)
+            .await
+            .expect("End waits for no other Home");
+        assert!(ours_changed.has_changed().unwrap());
+        assert!(!theirs_changed.has_changed().unwrap());
+        assert_eq!(theirs.ending.load(Ordering::Acquire), 0);
+    }
 }

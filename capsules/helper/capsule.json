@@ -1,0 +1,62 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "helper",
+  "version": "0.1.0",
+  "description": "An agent that does one written task with the model you chose, and asks you before each plan",
+  "role": "app",
+  "agent": {
+    "kind": "agent"
+  },
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "helper.component.wasm",
+  "icon": "icons",
+  "interfaces": [
+    {
+      "id": "elastos.helper.task",
+      "version": "0.1.0",
+      "description": "Do one written task and leave a draft",
+      "methods": [
+        {
+          "id": "task.plan",
+          "description": "Hand the owner a plan that reads the task, asks the owner's model and writes one draft",
+          "risk": "write",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://inspect/submit_agent_plan",
+          "operation": "submit_agent_plan"
+        }
+      ]
+    }
+  ],
+  "asks": [
+    {
+      "resource": "localhost://inspect/submit_agent_plan",
+      "actions": [
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://UsersAI/self/Documents/*",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://model/offers/sha256/*",
+      "actions": [
+        "execute"
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false,
+    "model_tokens": 100000000
+  },
+  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
+}

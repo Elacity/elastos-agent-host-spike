@@ -60,7 +60,7 @@ export const WINDOW_MIN_HEIGHT = 220;
 export const WINDOW_SNAP_THRESHOLD = 28;
 export const WINDOW_SIDE_INSET = 8;
 export const WINDOW_TOP_INSET = 8;
-export const WINDOW_BOTTOM_INSET = 72;
+export const WINDOW_BOTTOM_INSET = 88;
 export const CONTEXT_MENU_IGNORE_OUTSIDE_MS = 220;
 const HOME_GUI_TEMPLATE_ID = "home-gui-template";
 const HOME_GUI_TEMPLATE_URL = new URL("./home-gui-template.html?v=home-20261101d", import.meta.url).href;
@@ -103,6 +103,7 @@ export const shellState = {
     principalId: "",
     layout: null,
     session: null,
+    otherSessions: [],
     recentTargets: [],
   },
   shellLayoutState: {
@@ -299,6 +300,18 @@ export function allVisibleTargets(summary) {
     }));
 }
 
+/* Documents opens one file and nothing by itself, so it has no icon to start
+   it from. Its place is a folder in Library, and an open document stands in
+   the Dock as every open window does. */
+export function opensOnlyWithFile(targetId) {
+  return targetId === "documents";
+}
+
+/** The apps that have an icon to start them from. */
+export function startableTargets(summary) {
+  return allVisibleTargets(summary).filter((target) => !opensOnlyWithFile(target.target));
+}
+
 export function desktopObjects(summary) {
   const objects = summary &&
     summary.desktop_objects &&
@@ -312,6 +325,13 @@ export function desktopObjects(summary) {
     typeof object.name === "string" &&
     object.name.trim() !== ""
   ));
+}
+
+// Home answered before it had read the Desktop folder, and this page has not
+// shown its files yet.
+export function desktopIsBeingRead(summary) {
+  const desktop = summary?.desktop_objects;
+  return desktop?.stale === true && !desktop.error && desktopObjects(summary).length === 0;
 }
 
 export function desktopObjectEntryId(object) {
@@ -359,6 +379,7 @@ function syncHomeBrowserState(summary) {
     principalId: normalizeText(state.principal_id),
     layout: state.layout && typeof state.layout === "object" ? state.layout : null,
     session: state.session && typeof state.session === "object" ? state.session : null,
+    otherSessions: Array.isArray(state.other_sessions) ? state.other_sessions : [],
     recentTargets: Array.isArray(state.recent_targets) ? state.recent_targets : [],
   };
 }
@@ -377,7 +398,7 @@ let homeStateChangedAt = 0;
 // A computer's clock can be set back. A new change still counts as later than
 // what Home keeps.
 function followHomeState(state) {
-  for (const part of [state?.layout, state?.session, state?.recent_change]) {
+  for (const part of [state?.layout, state?.session, state?.recent_change, ...(state?.other_sessions || [])]) {
     homeStateChangedAt = Math.max(homeStateChangedAt, part?.saved?.at || 0);
   }
 }
@@ -577,6 +598,8 @@ export function initializeShellLayout(summary) {
     desktopHidden: normalizedDesktopHidden,
     desktopIconsVisible: normalizeDesktopIconsVisible(stored ? stored.desktopIconsVisible : null),
     setupReminderDismissed: stored?.setupReminderDismissed === true,
+    // A person's first desktop asks what they would like to do first (shell-setup-sheet.js).
+    firstWishDue: stored ? stored.firstWishDue === true : true,
   };
   // The phone arrangement, once the person has made one (shell-phone-home.js).
   const homeDock = normalizePhoneHomeIds(stored?.homeDock);
@@ -604,11 +627,13 @@ export function initializeShellLayout(summary) {
       Number(Object.prototype.hasOwnProperty.call(storedDesktop, left.id))
     ));
   }
+  // A saved place is the person's own on every screen: it is fitted to this one
+  // only when it is drawn (desktopIconPositions).
   for (const [index, entry] of layoutEntries.entries()) {
-    const defaultPosition = defaultDesktopPosition(index);
+    const defaultPosition = clampDesktopPosition(defaultDesktopPosition(index));
     const storedPosition = storedDesktop[entry.id];
-    let position = clampDesktopPosition(normalizeDesktopPosition(storedPosition, defaultPosition));
-    if (desktopPositionOverlapsAny(position, occupiedPositions)) {
+    let position = normalizeDesktopPosition(storedPosition, defaultPosition);
+    if (desktopPositionOverlapsAny(position, occupiedPositions) && !(storedPosition && isPhone())) {
       position = nextAvailableDesktopPosition(occupiedPositions, index);
       changed = true;
     }
@@ -627,13 +652,19 @@ export function initializeShellLayout(summary) {
         continue;
       }
       const storedPosition = storedDesktop[entry.id];
-      const position = clampDesktopPosition(normalizeDesktopPosition(
-        storedPosition, defaultDesktopPosition(index),
-      ));
+      const position = normalizeDesktopPosition(
+        storedPosition, clampDesktopPosition(defaultDesktopPosition(index)),
+      );
       shellState.shellLayoutState.desktop[entry.id] = position;
       if (!positionsEqual(storedPosition, position)) {
         changed = true;
       }
+    }
+  }
+  // Until Home has read the Desktop folder, what lies there keeps its place.
+  if (summary?.desktop_objects?.stale === true) {
+    for (const [id, position] of Object.entries(storedDesktop)) {
+      if (id.startsWith("object:")) shellState.shellLayoutState.desktop[id] ??= position;
     }
   }
   const currentDesktopIds = new Set(Object.keys(shellState.shellLayoutState.desktop));
@@ -655,11 +686,12 @@ export function loadShellSessionState() {
   if (!hasHomeBrowserContextId()) {
     return null;
   }
-  const session = shellState.homeBrowserState.session;
-  if (!session || typeof session !== "object") {
-    return null;
-  }
-  return session.browser_context_id === shellState.browserContextId ? session : null;
+  // The Runtime keeps a window list for each browser: `session` is the one
+  // saved last, wherever that was.
+  const { session, otherSessions = [] } = shellState.homeBrowserState;
+  return [session, ...otherSessions].find((candidate) => (
+    candidate && candidate.browser_context_id === shellState.browserContextId
+  )) || null;
 }
 
 export function saveShellSessionState(session) {
@@ -742,7 +774,7 @@ export function rememberRecentTarget(targetId) {
 }
 
 function normalizeTaskbarLayout(taskbar, summary) {
-  const knownTargets = new Set(allVisibleTargets(summary).map((target) => target.target));
+  const knownTargets = new Set(startableTargets(summary).map((target) => target.target));
   if (!Array.isArray(taskbar)) {
     return [];
   }
@@ -760,20 +792,20 @@ function normalizeTaskbarLayout(taskbar, summary) {
   return normalized;
 }
 
-/* New Homes pin the 0.8.0 goals first (Community, Browser where the platform
-   has it, System for updates); the Assistant pill and Apps lead the Dock. */
+/* New Homes pin the apps of every day in this order; the Assistant pill and
+   Apps lead the Dock. On a phone the first four are the Dock. */
 const DEFAULT_TASKBAR_PINS = [
   "chat-room",
+  "people",
   "browser",
-  "system",
   "library",
-  "marketplace",
   "wallet",
-  "documents",
+  "marketplace",
+  "system",
 ];
 
 function defaultTaskbarPins(summary) {
-  const knownTargets = new Set(allVisibleTargets(summary).map((target) => target.target));
+  const knownTargets = new Set(startableTargets(summary).map((target) => target.target));
   return DEFAULT_TASKBAR_PINS.filter((targetId) => knownTargets.has(targetId));
 }
 
@@ -923,6 +955,30 @@ export function desktopPositionForTarget(targetId, defaultIndex) {
   return defaultPosition;
 }
 
+/* Where this screen shows each icon. One whose saved place lies outside is
+   drawn inside, in a free spot, so none hides another; nothing is saved. */
+export function desktopIconPositions(entryIds) {
+  const order = desktopLayoutEntries(shellState.currentSummary).map((entry) => entry.id);
+  const drawn = new Map();
+  const outside = [];
+  for (const id of entryIds) {
+    const index = Math.max(0, order.indexOf(id));
+    const position = desktopPositionForTarget(id, index);
+    if (positionsEqual(position, shellState.shellLayoutState.desktop[id])) {
+      drawn.set(id, position);
+    } else {
+      outside.push([id, index, position]);
+    }
+  }
+  for (const [id, index, position] of outside) {
+    const taken = [...drawn.values()];
+    drawn.set(id, desktopPositionOverlapsAny(position, taken)
+      ? nextAvailableDesktopPosition(taken, index)
+      : position);
+  }
+  return drawn;
+}
+
 export function setDesktopPosition(targetId, position) {
   const next = clampDesktopPosition(position);
   if (positionsEqual(shellState.shellLayoutState.desktop[targetId], next)) {
@@ -943,7 +999,7 @@ export function setDesktopIconsVisible(visible) {
 }
 
 export function isTargetOnDesktop(targetId) {
-  return !shellState.shellLayoutState.desktopHidden.includes(targetId);
+  return !opensOnlyWithFile(targetId) && !shellState.shellLayoutState.desktopHidden.includes(targetId);
 }
 
 export function addTargetToDesktop(targetId) {
@@ -1018,6 +1074,9 @@ export function autoArrangeDesktopIcons(summary = shellState.currentSummary) {
 }
 
 export function pinTargetToTaskbar(targetId, index) {
+  if (opensOnlyWithFile(targetId)) {
+    return false;
+  }
   const next = shellState.shellLayoutState.taskbar.filter(
     (candidate) => candidate !== targetId,
   );
@@ -1043,21 +1102,6 @@ export function unpinTargetFromTaskbar(targetId) {
 
 export function isTargetPinnedToTaskbar(targetId) {
   return shellState.shellLayoutState.taskbar.includes(targetId);
-}
-
-export function clampDesktopLayoutToViewport() {
-  if (!shellState.currentSummary) {
-    return false;
-  }
-  let changed = false;
-  for (const [index, entry] of desktopLayoutEntries(shellState.currentSummary).entries()) {
-    const next = clampDesktopPosition(desktopPositionForTarget(entry.id, index));
-    if (!positionsEqual(shellState.shellLayoutState.desktop[entry.id], next)) {
-      shellState.shellLayoutState.desktop[entry.id] = next;
-      changed = true;
-    }
-  }
-  return changed;
 }
 
 export function trapTabWithin(container, event) {
@@ -1365,6 +1409,11 @@ export function shouldOpenMaximizedByDefault() {
   return isPhone();
 }
 
+/** A key that only chooses a word of an input method. 229: Safari reports it without isComposing. */
+export function choosesWord(event) {
+  return event.isComposing || event.keyCode === 229;
+}
+
 export function shouldIgnoreDesktopKeydown(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) {
@@ -1376,6 +1425,12 @@ export function shouldIgnoreDesktopKeydown(event) {
     target.closest("#launcher") ||
     target.closest("#desktop-context-menu"),
   );
+}
+
+/* Enter and Space press the button or menu item that has the focus. Only
+   without one do they act on the selected desktop icon. */
+export function focusedControlTakesKey(event) {
+  return Boolean(event.target?.closest?.("button, a[href], [role='button'], [role^='menuitem']"));
 }
 
 export function escapeHtml(value) {

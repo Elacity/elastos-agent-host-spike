@@ -107,8 +107,10 @@ try {
   assert.equal(await view.isVisible(), false, "Terminal made room for the desktop");
   passed("a button of Terminal opens System on the desktop");
 
-  // This person sees the desktop for the first time, so it says hello.
-  await shell.locator("#setup-sheet-later").click(wait);
+  // This person sees the desktop for the first time. If it says hello, that goes first.
+  const hello = shell.locator("#setup-sheet");
+  await hello.waitFor({ state: "visible", timeout: 10000 }).catch(() => {});
+  if (await hello.isVisible()) await shell.locator("#setup-sheet-close").click(wait);
   // Back to Terminal with System's own setting, and then out.
   const system = page.frames().find((frame) => frame.url().includes("/apps/system/"));
   await system.locator('button[data-settings="shell"]').click(wait);
@@ -129,7 +131,8 @@ try {
     seen.push(await frame.evaluate(() => ({ status: { ...document.body.dataset }, text: document.body.innerText.trim().slice(0, 400) }))
       .catch(() => "gone"));
   }
-  console.error(`The page and its windows: ${JSON.stringify(seen.reverse())} ${error?.message || error}`);
+  // The reason comes first: whoever reads this gets only its beginning.
+  console.error(`${error?.message || error}. The page and its windows: ${JSON.stringify(seen.reverse())}`);
   process.exitCode = 1;
 } finally {
   await browser.close();

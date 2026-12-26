@@ -495,13 +495,24 @@ impl WalletProvider {
             && actor.starts_with("wallet-")
             && request.connector_id.as_deref() == Some(actor)
             && reason == "Declined by wallet";
-        if request.status != ApprovalStatus::Pending && !owner_dismissal && !wallet_decline {
+        // A signed payment stays signed: only its reason says that it is over.
+        let number_used = signed_without_outcome(request)
+            && request.connector_id.is_none()
+            && request.requested_by_actor == actor
+            && reason == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON;
+        if request.status != ApprovalStatus::Pending
+            && !owner_dismissal
+            && !wallet_decline
+            && !number_used
+        {
             return Response::error(
                 "invalid_request",
                 "wallet approval request cannot be rejected",
             );
         }
-        request.status = ApprovalStatus::Rejected;
+        if !number_used {
+            request.status = ApprovalStatus::Rejected;
+        }
         if wallet_decline {
             request.wallet_outcome = Some(WalletOutcome::Declined);
         }

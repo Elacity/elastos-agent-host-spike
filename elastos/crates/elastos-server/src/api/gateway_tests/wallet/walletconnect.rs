@@ -1997,14 +1997,11 @@ async fn walletconnect_caps_unadmitted_opaque_sockets_and_recovers() {
         socket.close(None).await.unwrap();
     }
     // A place is free when the gateway has seen the other end close.
-    let (mut recovered, _) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (mut recovered, _) = timeout_on_a_still_clock(Duration::from_millis(100), async {
         loop {
             match connect_async(request.clone()).await {
                 Err(tokio_tungstenite::tungstenite::Error::Http(r))
-                    if r.status() == StatusCode::TOO_MANY_REQUESTS =>
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                    if r.status() == StatusCode::TOO_MANY_REQUESTS => {}
                 connected => break connected.unwrap(),
             }
         }
@@ -2621,16 +2618,21 @@ impl Fixture {
         .await
     }
 
-    /// What Inbox says about the saved permission. The owner can turn it off there.
-    async fn inbox_says(&self) -> String {
+    async fn inbox_entry(&self) -> Value {
         let (_, summary) = self
             .route(&self.inbox, "/api/apps/inbox/summary", None)
             .await;
         let entries = summary["notifications"]["entries"].as_array().unwrap();
-        let entry = entries
+        entries
             .iter()
             .find(|entry| entry["id"] == "walletconnect-internet:permission")
-            .unwrap();
+            .unwrap()
+            .clone()
+    }
+
+    /// What Inbox says about the saved permission. The owner can turn it off there.
+    async fn inbox_says(&self) -> String {
+        let entry = self.inbox_entry().await;
         assert_eq!(
             entry["action_ref"]["action_id"],
             "walletconnect-internet-turn-off:answered-before-the-update"
@@ -2674,6 +2676,33 @@ async fn walletconnect_goes_on_with_the_permission_given_before_the_update() {
     );
     let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["status"], "revoked");
+}
+
+/// The owner allowed WalletConnect while the clock was an hour ahead, and the clock is right again.
+#[tokio::test]
+async fn walletconnect_goes_on_with_a_permission_from_ahead_of_the_clock() {
+    let (f, path) = saved_walletconnect_permission("walletconnect").await;
+    let ahead = crate::saved_permission::fixture::from_an_hour_ahead("walletconnect");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["capability"] = json!(ahead.to_base64().unwrap());
+    std::fs::write(&path, record.to_string()).unwrap();
+    assert_eq!(
+        f.inbox_says().await,
+        "WalletConnect can use the internet for wallet connections and sign-in."
+    );
+    assert_eq!(
+        f.saves_a_session().await,
+        (StatusCode::OK, json!({"session":"fixture"}))
+    );
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(f.saves_a_session().await.0, StatusCode::OK);
+    assert_eq!(std::fs::read(&path).unwrap(), after, "saved once");
+    // Turned off, it stays off, and the first token has ended.
+    let (_, grant) = f.route(&f.inbox, INTERNET, None).await;
+    f.answer(&grant, true).await;
+    assert_eq!(f.saves_a_session().await.0, StatusCode::FORBIDDEN);
+    let manager = f.state.browser_internet.capability_manager().unwrap();
+    assert!(!manager.can_still_validate(&ahead).await);
 }
 
 #[tokio::test]
@@ -2773,5 +2802,100 @@ async fn walletconnect_does_not_renew_a_permission_that_fails_a_check() {
         }
         drop(update);
         assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn walletconnect_asks_again_when_the_owner_who_allowed_it_is_gone() {
+    use crate::auth::RuntimePrincipalRole::{Admin, Guest};
+    for case in ["passkey", "owner"] {
+        let mut f = Fixture::new().await;
+        let data = f.data.clone();
+        let data = data.path();
+        let path = data.join("ElastOS/SystemServices/WalletConnect/internet.json");
+        f.allow().await;
+        let mut open = f.ready().await;
+        let before = std::fs::read(&path).unwrap();
+        let first = serde_json::from_slice::<Value>(&before).unwrap();
+        let ask = json!({"action":"request"});
+
+        // Another owner asks while the permission is good: it stays.
+        let other = passkey_authority_with_name_role_credential(data, None, Admin, "another-owner");
+        let old_window = std::mem::replace(
+            &mut f.connector,
+            projection_launch_token_for_authority_context(
+                data,
+                WALLET_WALLETCONNECT_CAPSULE_ID,
+                &other,
+            ),
+        );
+        f.inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &other);
+        let (_, good) = f.route(&f.connector, INTERNET, Some(ask.clone())).await;
+        assert_eq!(good["status"], "granted", "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+        // It also stays when Home cannot check it.
+        let mut state = f.state.clone();
+        state.browser_internet = Arc::new(BrowserInternetService::new(None));
+        let unchecked = gateway_router_with_api_url(state, format!("http://{}", f.addr));
+        let app = std::mem::replace(&mut f.app, unchecked);
+        let (_, kept) = f.route(&f.connector, INTERNET, Some(ask.clone())).await;
+        assert_eq!(kept["status"], "granted", "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+        f.app = app;
+
+        let proof = first["proof"].as_str().unwrap();
+        if case == "passkey" {
+            crate::auth::revoke_passkey_binding(data, proof, now_ts()).unwrap();
+        } else {
+            let mut auth = crate::auth::load_auth_state(data).unwrap();
+            let person = auth
+                .principals
+                .iter_mut()
+                .find(|person| person.proof_binding_id == proof)
+                .unwrap();
+            person.role = Guest;
+            crate::auth::save_auth_state(data, &auth, None).unwrap();
+        }
+
+        // An update that can still go back leaves the saved answer alone.
+        let update = crate::saved_permission::fixture::update_in_progress(data);
+        f.route(&f.connector, INTERNET, Some(ask.clone())).await;
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+        drop(update);
+
+        // It is off, and Inbox has nothing to turn off. Its Allow button asks the question.
+        let (_, off) = f.route(&f.connector, INTERNET, None).await;
+        assert_eq!(off["status"], "off", "{case}");
+        let entry = f.inbox_entry().await;
+        assert_eq!(
+            entry["body"], "WalletConnect is off on this Home.",
+            "{case}"
+        );
+        assert_eq!(entry["kind"], "walletconnect_internet_decision", "{case}");
+        assert!(entry["action_ref"].is_null(), "{case}: {entry}");
+
+        // Only an owner can ask.
+        let refused = f.route(&old_window, INTERNET, Some(ask.clone())).await;
+        assert_ne!(refused.0, StatusCode::OK, "{case}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{case}");
+
+        let (status, pending) = f.route(&f.connector, INTERNET, Some(ask)).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {pending}");
+        assert_eq!(pending["status"], "requested", "{case}");
+        let id = pending["request"]["id"].as_str().unwrap();
+        assert_ne!(first["id"], id, "{case}");
+        let allow = format!("walletconnect-internet-allow:{id}");
+        let entry = f.inbox_entry().await;
+        assert_eq!(entry["action_ref"]["action_id"], allow, "{case}");
+        // The old connection is closed, and nothing opens before the answer.
+        let ended = tokio::time::timeout(Duration::from_secs(5), open.next()).await;
+        assert!(matches!(ended, Ok(Some(Ok(Message::Close(_))) | None)));
+        assert_eq!(f.saves_a_session().await.0, StatusCode::FORBIDDEN, "{case}");
+
+        f.answer(&pending, false).await;
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record["proof"], other.proof_binding_id, "{case}");
+        assert_eq!(f.saves_a_session().await.0, StatusCode::OK, "{case}");
+        let _again = f.ready().await;
     }
 }

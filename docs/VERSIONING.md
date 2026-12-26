@@ -255,6 +255,7 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    hash every payload and publish small `release-proof-*` artifacts with receipts
    and bundles. Candidate scripts and executables stay in the build jobs.
    The job summary records each native artifact's ID and digest.
+   Leave `seed_package` on, as it is by default: step 2 refuses a run without the seed's attested receipt.
 2. **Prepare.** On the operator Mac, from a clone of this repository, run
    `scripts/release-publish.sh prepare RUN_ID VERSION`. Before it downloads
    anything, it refuses unless `scripts/update-hop-previous-release.json` at
@@ -276,7 +277,10 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    Prepare passes one
    `--platform-input PLATFORM=DIR` per platform. Prepare also requires successful
    CI at that exact source commit, from a `develop` push or `develop` merge group,
-   with every required job completed successfully. For a Mac-only preview, run
+   with every required job completed successfully. Whatever branch protection
+   requires, a release needs the CI jobs `required`, `source-home-macos` and
+   `engine-box-static`. A merge group skips the last two, so wait until the CI run of
+   the push to `develop` has ended. For a Mac-only preview, run
    `scripts/release-publish.sh prepare RUN_ID VERSION aarch64-darwin`. The Mac
    coordinator requires `aarch64-darwin` in every selection; only a single
    platform uses `--preview-platform`. Prepare checks out the exact source as
@@ -371,6 +375,16 @@ its release dependencies with the walk budget left after counting the tree. Fold
 within the walk limits still launch through the folder walk. Two empty lists
 describe a release with zero capsule rows. A Home whose release lacks v2 records
 requires an update before capsule admission.
+
+A component that `components.json` marks with `"agent_app": true` gets one more
+statement. The signer adds `agent_apps` to the release: for each marked app an
+`elastos.capsule.agent/v1` payload with its name and `bundle_cid`, signed under
+`elastos.capsule.agent.v1`, and it prints them before the operator confirms. The
+packaging workers have no key, so the app's own manifest carries no signature.
+Runtime lets an agent run only as a folder that is named there. A Home that does
+not know the list ignores it. The signer refuses a release in which a marked app
+is missing, so `scripts/publish-release.sh` packs it with Home's other apps.
+`scripts/check-product-data.mjs` says before a push when it does not.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and
@@ -469,6 +483,14 @@ runs that start in full. To ship such a change anyway, decide that Homes on the
 pinned release run install.sh once, say so in the release notes, and move the
 pin with `python3 scripts/update-hop-compare.py pin-oldest-release` (it takes
 the previous pin and reads that release's signed components from the origin).
+
+An installed AI engine is a folder without write permission, and updaters before
+3.0.0 cannot replace one. While the oldest release is older than that, the same
+check requires the engine packages of 2.0.2 byte for byte, which every updater
+leaves alone. `published` in `scripts/release-upstream-recipes.json` names them.
+Release preparation fetches those bytes from the publisher and ships them again;
+`source` names the engine that CI builds and tests. From 3.0.0 on, a Home
+replaces its engine itself.
 
 A Home that still meets such a release does not change. From the release after
 0.8.0-alpha.15, System and `elastos update` then say the install command is

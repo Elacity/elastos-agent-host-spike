@@ -144,7 +144,10 @@ journeys_started = any(path.name != "core-summary.json" for path in root.iterdir
 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
 runtime = data / "bin/elastos"
-sha = digest(runtime) if runtime.is_file() else "unavailable: installation did not complete"
+# The two-Home matrix installs a Runtime of its own; its shard has no source Home.
+sha = (digest(runtime) if runtime.is_file() else "not installed: this row ran only the two-Home matrix"
+       if os.environ.get("CI_CORE_JOURNEYS") == "false" and os.environ.get("CI_TWO_HOME_NETWORK_MATRIX") == "true"
+       else "unavailable: installation did not complete")
 provider = data / "bin/model-provider"
 provider_sha = digest(provider) if provider.is_file() else "unavailable: provider installation did not complete"
 source_manifest_sha = digest(data / "components.json") if (data / "components.json").is_file() else "unavailable"

@@ -647,7 +647,7 @@ try {
     (frame) => frame.url().includes("/apps/browser/") && !new URL(frame.url()).searchParams.has("url"),
     "fresh Browser capsule",
   );
-  await browserFrame.waitForFunction(() => document.body.dataset.loading === "false");
+  await browserFrame.waitForFunction(() => document.body?.dataset.loading === "false");
   await browserFrame.locator("#browser-settings").click();
   const confirmation = browserFrame.locator("#browser-profile-reset-confirmation");
   await browserFrame.locator("#browser-profile-reset").click();

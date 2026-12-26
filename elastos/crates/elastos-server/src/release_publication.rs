@@ -562,6 +562,26 @@ impl Publication {
     }
 }
 
+/// Whether a check ended because this computer could not read: no free file
+/// descriptor, no memory, a disk error. That says nothing about the files.
+/// Every other error counts as a difference from the signed set.
+pub(crate) fn could_not_read(error: &anyhow::Error) -> bool {
+    const READ_ERRORS: [i32; 5] = [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::EIO,
+        libc::EINTR,
+    ];
+    error.chain().any(|cause| {
+        cause.is::<std::collections::TryReserveError>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                .is_some_and(|code| READ_ERRORS.contains(&code))
+    })
+}
+
 fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value
         .get(name)
@@ -692,8 +712,11 @@ fn admit_descriptor(
             if METADATA.contains(&name.as_str()) || safe_name(name).is_err() {
                 continue;
             }
-            let Ok(file) = regular(dir, name, size) else {
-                continue;
+            let file = match regular(dir, name, size) {
+                Ok(file) => file,
+                // An unread file could be the one that is named here.
+                Err(error) if could_not_read(&error) => return Err(error),
+                Err(_) => continue,
             };
             if file.metadata()?.len() != size {
                 continue;
@@ -710,9 +733,10 @@ fn admit_descriptor(
                 file,
                 admitted,
             };
-            if stream_verified(&artifact, |_| Ok(())).is_ok() && stamp(&artifact.file)? == admitted
-            {
-                matches.push(name.clone());
+            match stream_verified(&artifact, |_| Ok(())) {
+                Ok(()) if stamp(&artifact.file)? == admitted => matches.push(name.clone()),
+                Err(error) if could_not_read(&error) => return Err(error),
+                _ => {}
             }
         }
         ensure!(
@@ -839,11 +863,9 @@ fn open_at(dir: &File, name: &str, flags: i32) -> Result<File> {
             0o600,
         )
     };
-    ensure!(
-        fd >= 0,
-        "open publication file: {}",
-        std::io::Error::last_os_error()
-    );
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("open publication file");
+    }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 fn directory(path: &Path) -> Result<File> {
@@ -1012,7 +1034,9 @@ fn read_artifact(artifact: &Artifact, limit: Option<u64>) -> Result<Vec<u8>> {
 fn directory_names(dir: &File) -> Result<BTreeSet<String>> {
     let fd = open_at(dir, ".", libc::O_RDONLY | libc::O_DIRECTORY)?;
     let raw = unsafe { libc::dup(fd.as_raw_fd()) };
-    ensure!(raw >= 0, "duplicate directory failed");
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error()).context("duplicate directory failed");
+    }
     let entries = unsafe { libc::fdopendir(raw) };
     if entries.is_null() {
         unsafe { libc::close(raw) };
@@ -1033,10 +1057,12 @@ fn directory_names(dir: &File) -> Result<BTreeSet<String>> {
             let entry = unsafe { libc::readdir(entries) };
             if entry.is_null() {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                ensure!(
-                    std::io::Error::last_os_error().raw_os_error() == Some(0),
-                    "read publication directory failed"
-                );
+                {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(0) {
+                        return Err(error).context("read publication directory failed");
+                    }
+                }
                 break;
             }
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
@@ -1122,6 +1148,58 @@ fn available_space(parent: &File, total: u64, count: usize) -> Result<()> {
         "snapshot needs more free space than the volume has"
     );
     Ok(())
+}
+
+/// Tests that take the free file descriptors away. The limit is for the whole
+/// process, so such a test runs alone in a process of its own.
+#[cfg(test)]
+pub(crate) mod few_descriptors {
+    const CHILD: &str = "ELASTOS_TEST_FEW_DESCRIPTORS_CHILD";
+
+    /// Runs `test` in its own process and returns what it printed. In that
+    /// process it returns nothing, and the test goes on with a low limit.
+    pub(crate) fn in_own_process(test: &str) -> Option<String> {
+        if std::env::var_os(CHILD).is_some() {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+            assert_eq!(read, 0);
+            limit.rlim_cur = limit.rlim_cur.min(128);
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            assert_eq!(set, 0);
+            return None;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .args(["--color", "never"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && printed.contains("1 passed;"),
+            "{printed}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(printed)
+    }
+
+    /// Takes every free descriptor but `free` until the answer is dropped.
+    pub(crate) fn hold_all_but(free: usize) -> Vec<std::fs::File> {
+        let mut held = Vec::new();
+        let error = loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => held.push(file),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        held.truncate(held.len().checked_sub(free).unwrap());
+        held
+    }
 }
 
 #[cfg(test)]
@@ -1282,6 +1360,41 @@ mod tests {
             );
         }
         assert!(!fixture.input.join("candidate-executed").exists());
+    }
+
+    /// Wherever a check runs out of file descriptors, it says that it could not
+    /// read. About a file that differs or is gone it never says so.
+    #[test]
+    fn a_check_that_could_not_read_is_told_from_files_that_differ() {
+        if few_descriptors::in_own_process(
+            "release_publication::tests::a_check_that_could_not_read_is_told_from_files_that_differ",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let mut fixture = PublicPublicationFixture::new();
+        let path = fixture.input.join("components-aarch64-darwin.json");
+        let mut components: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        // An older descriptor names no file: its bytes are looked for in all.
+        components["older"] = descriptor(b"public qualified support archive");
+        fixture.write_components(&components);
+        let mut unread = 0;
+        loop {
+            let held = few_descriptors::hold_all_but(unread);
+            let opened = fixture.open();
+            drop(held);
+            let Err(error) = opened else { break };
+            assert!(could_not_read(&error), "{unread} free: {error:#}");
+            unread += 1;
+        }
+        assert!(unread > 8, "stopped only with fewer than {unread} free");
+
+        let artifact = fixture.input.join("home.tar.gz");
+        std::fs::write(&artifact, b"public qualified support ARCHIVE").unwrap();
+        assert!(!could_not_read(&fixture.open().err().unwrap()));
+        std::fs::remove_file(&artifact).unwrap();
+        assert!(!could_not_read(&fixture.open().err().unwrap()));
     }
 
     #[test]
@@ -1681,6 +1794,72 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// Released Runtimes import and serve the releases after them with this same
+    /// walk, which wants a release file behind every "cid".
+    #[test]
+    fn a_release_with_the_browser_image_row_is_admitted() {
+        let home = tempfile::tempdir().unwrap();
+        // The entry as Home checks it when it unpacks and starts the image.
+        crate::setup::install_signed_browser_vm_image_fixture(home.path());
+        let installed: Value =
+            serde_json::from_slice(&std::fs::read(home.path().join("components.json")).unwrap())
+                .unwrap();
+        let entry = installed["external"]["browser-vm-image"]["platforms"]
+            .as_object()
+            .and_then(|rows| rows.values().next())
+            .unwrap()["vm_image"]
+            .clone();
+        let archive = b"public Browser image archive";
+        let mut fixture = PublicPublicationFixture::new();
+        std::fs::write(fixture.input.join("browser-image.tar.gz"), archive).unwrap();
+        let mut components: Value = serde_json::from_slice(
+            &std::fs::read(fixture.input.join("components-aarch64-darwin.json")).unwrap(),
+        )
+        .unwrap();
+        components["external"]["browser-vm-image"] = json!({
+            "install_path":"browser-vm/image-set", "platforms":{"darwin-arm64":{
+                "strategy":"browser-vm-image", "release_path":"browser-image.tar.gz",
+                "install_path":"browser-vm/image-set", "extract_path":"browser-vm-image",
+                "checksum":format!("sha256:{}", digest(archive)), "size":archive.len(),
+                "cid":raw_cid(archive), "bundle_cid":raw_cid(archive), "vm_image":entry}}});
+        let mut records = fixture.release["capsule_records_v2"]
+            .as_array()
+            .unwrap()
+            .clone();
+        records.push(crate::capsule_record::signed_record_v2(
+            &fixture.key,
+            json!({
+                "schema":"elastos.capsule.record/v2", "name":"browser-vm-image",
+                "platform":"darwin-arm64", "capsule_version":null, "sha256":digest(archive),
+                "size":archive.len(), "cid":raw_cid(archive), "bundle_cid":raw_cid(archive),
+                "release_path":"browser-image.tar.gz", "signer_did":fixture.did
+            }),
+        ));
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release,
+            crate::capsule_record::record_release_fields(&fixture.key, records),
+        );
+        fixture.write_components(&components);
+        assert_eq!(fixture.open().unwrap().artifacts().len(), 5);
+
+        // With a plain "cid" the walk alone, here on a row without the image's own
+        // checks, looks for a file that no release holds.
+        let rows = &mut components["external"];
+        let mut entry = rows["browser-vm-image"]["platforms"]["darwin-arm64"]["vm_image"].clone();
+        entry["cid"] = entry.as_object_mut().unwrap().remove("image_cid").unwrap();
+        rows["home"]["platforms"]["*"]["vm_image"] = entry;
+        fixture.write_components(&components);
+        let error = fixture
+            .open()
+            .err()
+            .expect("a file inside the archive was named as a release file");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("artifact reference absent from snapshot"),
+            "{message}"
+        );
     }
 
     #[test]

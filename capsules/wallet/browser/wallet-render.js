@@ -6,7 +6,7 @@ import {
   walletDisplay,
   accountDisplayName,
   isPasskeyManagedAccount,
-} from "./wallet-format.js?v=wallet-20260819f";
+} from "./wallet-format.js?v=wallet-20261225a";
 
 const METHOD_ICON_SRC = Object.freeze({
   metamask: "./icons/metamask.png",

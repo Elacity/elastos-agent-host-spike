@@ -1116,6 +1116,7 @@ enum Operation {
     Rename,
     Retire,
     SetActive,
+    RenewHost,
     Charge,
     /// Sign a spend repair or a change to the stops Home owes.
     Heal,
@@ -1130,6 +1131,7 @@ impl Operation {
             Self::Rename => "agent.record.rename",
             Self::Retire => "agent.record.retire",
             Self::SetActive => "agent.record.active",
+            Self::RenewHost => "agent.record.host",
             Self::Charge => "agent.record.spend",
             Self::Heal => "agent.record.heal",
         }
@@ -1145,6 +1147,8 @@ impl Operation {
 /// - rename: one agent's `display_name`, and its `updated_at`;
 /// - retire: one agent's `retired_at`, set once, and its `updated_at`;
 /// - set active: one agent's `active`, and its `updated_at`;
+/// - renew host: one agent's `agent_host_package`, by another package of the
+///   same name, and its `updated_at`;
 /// - charge: one active agent's `model_tokens_spent`, raised by one block;
 /// - heal: any non-retired agent's `model_tokens_spent`, raised, or else `owed_stops` alone.
 fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecordsFile) -> bool {
@@ -1170,6 +1174,7 @@ fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecords
         Operation::Rename => one_agent(before, after, same_enabled, renames),
         Operation::Retire => one_agent(before, after, same_enabled, retires),
         Operation::SetActive => one_agent(before, after, same_enabled, sets_active),
+        Operation::RenewHost => one_agent(before, after, same_enabled, renews_host),
         Operation::Charge => one_agent(before, after, same_enabled, spends),
         Operation::Heal => {
             same_enabled
@@ -1249,6 +1254,25 @@ fn sets_active(old: &StoredAgent, new: &StoredAgent) -> bool {
     expected.active = new.active;
     expected.record.updated_at = new.record.updated_at;
     old.active != new.active && expected == *new
+}
+
+/// `new` is `old` with another package of the same Agent Host and `updated_at`
+/// moved, and nothing else changed. Both packages name their bytes.
+fn renews_host(old: &StoredAgent, new: &StoredAgent) -> bool {
+    let from = old.record.agent_host_package.as_ref();
+    let to = new.record.agent_host_package.as_ref();
+    let (Some(from), Some(to)) = (from, to) else {
+        return false;
+    };
+    let mut expected = old.clone();
+    expected.record.agent_host_package = Some(to.clone());
+    expected.record.updated_at = new.record.updated_at;
+    old.record.retired_at.is_none()
+        && from != to
+        && from.name == to.name
+        && !from.bundle_cid.is_empty()
+        && !to.bundle_cid.is_empty()
+        && expected == *new
 }
 
 /// Who asked for a write: a stored person, on their proof-bound session.
@@ -2717,6 +2741,61 @@ pub(crate) fn set_active(
         now,
     )?;
     Ok(shown)
+}
+
+/// Stores `host` as the package of one of the caller's agents, when an update
+/// brought new files of the Agent Host that agent was created for. `host`
+/// passed `verify_agent_host`. The same package writes nothing. A package with
+/// another name and a record that names no bytes are refused as a launch
+/// refuses them.
+pub(crate) fn renew_host(
+    data_dir: &Path,
+    caller: &Caller<'_>,
+    agent_id: &str,
+    host: &VerifiedAgentHost,
+    now: u64,
+) -> anyhow::Result<()> {
+    if !build_allows_for_home(data_dir) {
+        return refused(FEATURE_OFF);
+    }
+    let opened = open(data_dir, true)?;
+    if opened.file.enabled.is_none() {
+        return refused(NOT_ENABLED);
+    }
+    let owner = caller_person(&opened.owner_file, caller)?;
+    let mut after = opened.file.clone();
+    let Some(agent) = after
+        .agents
+        .iter_mut()
+        .find(|agent| agent.record.principal_id == agent_id && owned_by(agent, owner))
+    else {
+        return refused(NO_SUCH_AGENT);
+    };
+    if agent.record.retired_at.is_some() {
+        return refused(ALREADY_RETIRED);
+    }
+    let stored = agent.record.agent_host_package.as_ref();
+    if stored == Some(host.package()) {
+        return Ok(());
+    }
+    let Some(stored) = stored.filter(|stored| stored.name == host.package().name) else {
+        return refused(crate::agent_admission::NOT_THE_STORED_HOST);
+    };
+    if stored.bundle_cid.is_empty() {
+        return refused(crate::agent_admission::NO_STORED_BYTES);
+    }
+    agent.record.agent_host_package = Some(host.package().clone());
+    agent.record.updated_at = now;
+    after.sequence += 1;
+    write(
+        data_dir,
+        &opened,
+        Operation::RenewHost,
+        &after,
+        caller,
+        agent_id,
+        now,
+    )
 }
 
 /// The public identity of this owner's agent, or `None` when it has none, is

@@ -73,10 +73,12 @@ async function playContact(art) {
  * @param {HTMLElement | null} button
  * @param {{
  *   onActivate: () => void,
+ *   onContact?: () => void,
  *   animate?: () => boolean,
  *   reducedMotion?: () => boolean,
  * }} options `animate` lets the caller skip the contact when the activation
  *   is not an opening (closing an open face needs no chevron motion).
+ *   `onContact` runs when that motion begins, for what the opening will need.
  * @returns {() => void} unbind
  */
 export function bindAssistantMark(button, options) {
@@ -101,6 +103,7 @@ export function bindAssistantMark(button, options) {
     running = true;
     button.dataset.animating = "true";
     try {
+      options.onContact?.();
       await playContact(art);
     } catch {
       /* Motion is presentation only: a missing layer or a failed animate()

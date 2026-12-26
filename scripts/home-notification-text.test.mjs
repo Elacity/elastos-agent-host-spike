@@ -29,7 +29,7 @@ const shell = `<!doctype html><meta name="viewport" content="width=device-width,
       node.hidden = false; node.inert = false;
     }
     core.shellState.currentSummary = {
-      authority: { signed_in: true }, targets: [{ target: 'system' }, { target: 'inbox' }],
+      authority: { signed_in: true }, targets: [{ target: 'people' }, { target: 'inbox' }],
       identity: {
         profile_readiness: { schema: 'elastos.profile.readiness/v1', status: 'ready' },
         recovery_readiness: { schema: 'elastos.recovery.readiness/v1', status: 'setup_required' }
@@ -38,7 +38,8 @@ const shell = `<!doctype html><meta name="viewport" content="width=device-width,
     const notifications = await import('/apps/home-gui/shell-notifications.js?v=home-20261101d');
     const setup = await import('/apps/home-gui/shell-setup-sheet.js?v=home-20261101d');
     notifications.bindNotificationCenter();
-    setup.bindSetupSheet(); setup.showSetupSheet();
+    core.shellState.shellLayoutState = { firstWishDue: true };
+    setup.bindSetupSheet(); setup.syncSetupSheet(null, core.shellState.currentSummary);
     window.fixture = { notifications, core,
       surface: await import('/apps/home-gui/shell-surface.js?v=home-20261101d') };
   </script>`;
@@ -103,20 +104,20 @@ for (const sourceRef of compareRef ? [compareRef, null] : [null]) {
       }
       await page.goto(origin);
       await page.waitForFunction(() => Boolean(window.fixture));
-      await page.locator("#setup-sheet-later").click();
+      await page.locator("#setup-sheet-close").click();
       await page.locator("#clock").click();
       assert.equal(await page.locator(".notification-center-item-title").textContent(), "Save your Recovery Kit");
+      if (!sourceRef) assert.equal(await page.locator(".notification-center-item-time").textContent(), "", "a reminder has no time of its own");
       await capture("recovery", ".notification-center-item-title, .notification-center-item-body");
       await page.locator(".notification-center-item").click();
-      await page.locator("#setup-sheet-later").waitFor({ state: "visible" });
-      await page.locator("#setup-sheet-later").click();
+      await page.locator("#notification-center").waitFor({ state: "hidden" });
       await page.evaluate((entry) => window.fixture.notifications.recordNotifications({ notifications: { entries: [entry] } }), entry);
       await page.locator("#clock").click();
       await capture("history", ".notification-center-item-title, .notification-center-item-body");
       await page.locator("#clock").click();
       await page.evaluate(() => window.fixture.surface.maybeShowInboxRequestToast(
         { notifications: { entries: [] } },
-        { targets: [{ target: 'inbox' }], notifications: { entries: [{ id: 'toast', kind: 'community_presence_request', action_ref: { action_id: 'review' } }] } }
+        { targets: [{ target: 'inbox' }], notifications: { entries: [{ id: 'toast', kind: 'service_access_request', action_ref: { action_id: 'review' } }] } }
       ));
       await capture("toast", "#home-notification-title, #home-notification-body");
       await page.locator("#home-notification-dismiss").click();

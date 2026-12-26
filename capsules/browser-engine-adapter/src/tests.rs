@@ -308,6 +308,9 @@ fn spawn_status_socket_with_path(body: impl FnOnce(&str) -> Value) -> String {
         while handled < 2 && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS an accepted socket keeps the listener's mode, and
+                    // the request can come later than the connection.
+                    stream.set_nonblocking(false).unwrap();
                     let mut buffer = [0_u8; 4096];
                     let read = stream.read(&mut buffer).unwrap_or(0);
                     let request = String::from_utf8_lossy(&buffer[..read]);
@@ -384,6 +387,9 @@ fn spawn_status_socket_requests(body: Value, request_count: usize) -> String {
         while handled < request_count && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS an accepted socket keeps the listener's mode, and
+                    // the request can come later than the connection.
+                    stream.set_nonblocking(false).unwrap();
                     let mut buffer = [0_u8; 1024];
                     let _ = stream.read(&mut buffer);
                     let response = format!(
@@ -607,6 +613,7 @@ fn full_width_generation_omits_absent_viewport_from_private_vz_dispatch() {
         reason: Some("actual reservation generation dispatch proof".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
     };
@@ -626,6 +633,63 @@ fn full_width_generation_omits_absent_viewport_from_private_vz_dispatch() {
         error.message,
         "exact VZ request reached the supervisor over private stdin"
     );
+}
+
+/// The supervisor hands the launch request on to the page's own machine.
+#[test]
+fn the_launch_request_carries_the_viewers_time_zone_and_languages() {
+    const PROBE: &str = r#"request=$ELASTOS_BROWSER_ENGINE_REQUEST; code=not_carried
+case $request in *'"url":"https://glidefinance.io/"'*) ;; *) exit 70 ;; esac
+if [ "$EXPECTED" = absent ]; then
+  printf '%s' "$request" | grep -Fq '"viewer":' || code=carried
+else
+  printf '%s' "$request" | grep -Fq "$EXPECTED" && code=carried
+fi
+printf '{"schema":"elastos.browser.engine.launch-error/v1","code":"%s","message":"probe"}\n' "$code" >&2
+exit 42"#;
+    for (viewer, expected) in [
+        (None, "absent"),
+        (
+            Some(json!({"time_zone": "Europe/Berlin", "languages": ["de-DE", "en"]})),
+            r#""viewer":{"languages":["de-DE","en"],"time_zone":"Europe/Berlin"}"#,
+        ),
+        (
+            Some(json!({"time_zone": "../etc", "languages": ["x y", "en"]})),
+            r#""viewer":{"languages":["en"],"time_zone":null}"#,
+        ),
+    ] {
+        let adapter: AdapterConfig = serde_json::from_value(json!({
+            "id": "browser-vm-product",
+            "kind": "chromium_microvm",
+            "display_modes": ["webrtc_remote_display"],
+            "supervisor": {
+                "program": "/bin/sh",
+                "args": ["-c", PROBE],
+                "timeout_ms": 2000,
+                "env": { "EXPECTED": expected }
+            }
+        }))
+        .unwrap();
+        let context = LaunchContext {
+            verified_rootfs: None,
+            url: "https://glidefinance.io/",
+            stream_session: &stream_receipt("adapter_ipc"),
+            profile: test_browser_profile(),
+            adapter_id: Some("browser-vm-product".to_string()),
+            principal_id: Some("person:local:test".to_string()),
+            reason: None,
+            wallet: json!({}),
+            viewport: None,
+            viewer: viewer.map(|viewer| serde_json::from_value(viewer).unwrap()),
+            display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
+            guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
+        };
+        let supervisor = adapter.supervisor.as_ref().unwrap();
+        match run_supervisor_launch(supervisor, &adapter, &context, "sha256:generation", None) {
+            Ok(_) => panic!("the probe launches nothing"),
+            Err(error) => assert_eq!(error.code, "carried", "{expected}: {}", error.message),
+        }
+    }
 }
 
 fn did_not_act_vz_settlement(transport: &VzTransportLaunchContext) -> Value {
@@ -773,6 +837,7 @@ fn exact_vz_did_not_act_settlement_survives_supervisor_failure() {
         reason: Some("exact VZ settlement propagation".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
     };
@@ -828,6 +893,7 @@ fn mismatched_vz_settlement_is_not_preserved() {
         reason: Some("reject mismatched VZ settlement".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
     };
@@ -965,6 +1031,7 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
             reason: Some("open browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -985,6 +1052,7 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
             reason: Some("open browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -1009,6 +1077,7 @@ fn launch_rejects_unimplemented_product_display_modes() {
             reason: None,
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::NativeSurface,
             guarantee_level: BrowserGuaranteeLevel::PolicyWebview,
         })),
@@ -1033,6 +1102,7 @@ fn launch_rejects_mismatched_guarantee_level() {
             reason: None,
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::PolicyWebview,
         })),
@@ -1159,6 +1229,7 @@ fn launch_can_select_configured_adapter_id() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -1211,6 +1282,7 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
             reason: Some("open browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -1227,6 +1299,7 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
             reason: Some("open browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -1393,6 +1466,7 @@ fn supervisor_launch_preserves_typed_resources_in_use_failure() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
     }))
@@ -1439,6 +1513,7 @@ fn native_adapter_can_declare_webrtc_display_mode() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -1485,6 +1560,7 @@ fn webrtc_proof_surface_cannot_advertise_audio() {
             reason: Some("open browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -1520,6 +1596,7 @@ fn webrtc_product_compositor_can_advertise_audio() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -1566,6 +1643,7 @@ fn supervisor_launch_registers_page_scoped_control_session() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -1664,6 +1742,7 @@ fn launch_fails_closed_when_session_capacity_is_full() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -1686,6 +1765,7 @@ fn launch_fails_closed_when_session_capacity_is_full() {
             reason: Some("open second browser page".to_string()),
             wallet: json!({}),
             viewport: None,
+            viewer: None,
             display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
             guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
         })),
@@ -1864,6 +1944,7 @@ fn launch_reaps_stale_isolated_vm_session_before_capacity_check() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
     }))
@@ -2642,7 +2723,7 @@ fn page_operations_fail_without_page_scoped_control_session() {
     assert_eq!(serde_json::to_value(init).unwrap()["status"], "ok");
 
     assert_eq!(
-        error_code(provider.page_status("page:not-launched", None)),
+        error_code(provider.page_status("page:not-launched", None, false)),
         "engine_process_unavailable"
     );
     assert_eq!(
@@ -2695,6 +2776,7 @@ fn close_page_missing_adapter_map_with_live_child_remains_indeterminate() {
             "page:missing-map-live-child",
             Some("person:local:test".to_string()),
             binding,
+            None,
         )),
         "engine_process_unavailable"
     );
@@ -2821,7 +2903,7 @@ fn page_operations_reject_mismatched_principal() {
 
     let other = Some("person:local:other".to_string());
     assert_eq!(
-        error_code(provider.page_status("page:owned", other.clone())),
+        error_code(provider.page_status("page:owned", other.clone(), false)),
         "page_not_found"
     );
     assert_eq!(
@@ -2847,7 +2929,7 @@ fn page_operations_reject_mismatched_principal() {
     );
     let cleanup = cleanup_binding_for(&provider, "page:owned");
     assert_eq!(
-        error_code(provider.close_page("page:owned", other, cleanup)),
+        error_code(provider.close_page("page:owned", other, cleanup, None)),
         "page_not_found"
     );
     assert!(provider.page_control_sessions.contains_key("page:owned"));
@@ -2887,6 +2969,7 @@ fn close_page_retains_non_isolated_session_when_close_fails() {
             "page:retry-close",
             Some("person:local:test".to_string()),
             cleanup,
+            None,
         )),
         "engine_process_unavailable"
     );
@@ -2929,12 +3012,77 @@ fn close_page_retains_isolated_session_when_shutdown_and_cleanup_fail() {
             "page:retry-isolated-close",
             Some("person:local:test".to_string()),
             cleanup,
+            None,
         )),
         "engine_process_unavailable"
     );
     assert!(provider
         .page_control_sessions
         .contains_key("page:retry-isolated-close"));
+}
+
+#[test]
+fn page_status_asks_for_the_quick_state_only_when_home_does() {
+    use std::io::{Read, Write};
+
+    let socket_path = format!(
+        "/tmp/elastos-browser-quick-status-{}.sock",
+        std::process::id()
+    );
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let engine = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0_u8; 1024];
+            let size = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+            asked.push(request.lines().next().unwrap().to_string());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        }
+        asked
+    });
+    let mut provider = BrowserEngineAdapter::new();
+    provider.page_control_sessions.insert(
+        "page:quick".to_string(),
+        PageControlSession {
+            display_attachment: BrowserDisplayAttachment::default(),
+            generation: "sha256:test-generation".to_string(),
+            stream_id: "stream:proof:test".to_string(),
+            socket_path: socket_path.clone(),
+            shutdown_socket_path: None,
+            adapter_id: "hosted-product".to_string(),
+            principal_id: None,
+            engine: AdapterKind::SelkiesGstreamer,
+            display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
+            guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
+            isolated_session: false,
+            isolation_session_dir: None,
+            isolation_kind: None,
+            control_service: None,
+            process: None,
+            transport_authority: None,
+            transport_receipt: None,
+        },
+    );
+    for request in [
+        json!({"op": "page_status", "page_id": "page:quick"}),
+        json!({"op": "page_status", "page_id": "page:quick", "fast": true}),
+    ] {
+        let response = provider.handle(serde_json::from_value(request).unwrap());
+        assert_eq!(serde_json::to_value(response).unwrap()["status"], "ok");
+    }
+    assert_eq!(
+        engine.join().unwrap(),
+        [
+            "GET /pages/page:quick/status HTTP/1.1",
+            "GET /pages/page:quick/status?fast=1 HTTP/1.1"
+        ]
+    );
+    let _ = std::fs::remove_file(&socket_path);
 }
 
 #[test]
@@ -2981,6 +3129,7 @@ fn page_status_includes_redacted_engine_identity() {
     let response = serde_json::to_value(provider.page_status(
         "page:browser-vm-status",
         Some("person:local:test".to_string()),
+        false,
     ))
     .unwrap();
     assert_eq!(response["status"], "ok");
@@ -3052,7 +3201,8 @@ fn isolated_close_uses_target_shutdown_contract() {
                 )
                 .unwrap();
                 let _ = std::fs::remove_file(socket_path);
-                return;
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                return serde_json::from_str::<Value>(body).unwrap();
             }
             panic!("test listener did not receive POST /shutdown");
         }
@@ -3089,6 +3239,7 @@ fn isolated_close_uses_target_shutdown_contract() {
         "page:isolated-close",
         Some("person:local:test".to_string()),
         cleanup,
+        Some(json!({"disk_path": "/profile.ext4"})),
     ))
     .unwrap();
     assert_eq!(response["status"], "ok");
@@ -3098,7 +3249,8 @@ fn isolated_close_uses_target_shutdown_contract() {
     );
     assert_eq!(response["data"]["terminal"], true);
     assert_eq!(response["data"]["effects"]["child_absent"], true);
-    handle.join().unwrap();
+    let asked = handle.join().unwrap();
+    assert_eq!(asked["profile"]["disk_path"], "/profile.ext4");
 }
 
 #[test]
@@ -3195,6 +3347,7 @@ fn ordinary_isolated_close_and_replay_keep_failed_profile_durability() {
         "page:isolated-durability",
         Some("person:local:test".to_string()),
         cleanup.clone(),
+        None,
     ))
     .unwrap();
     assert_eq!(first["status"], "ok");
@@ -3209,6 +3362,7 @@ fn ordinary_isolated_close_and_replay_keep_failed_profile_durability() {
         "page:isolated-durability",
         Some("person:local:test".to_string()),
         cleanup,
+        None,
     ))
     .unwrap();
     assert_eq!(replay["status"], "ok");
@@ -3298,6 +3452,7 @@ fn vm_isolated_close_uses_global_shutdown_socket() {
         "page:browser-vm-close",
         Some("person:local:test".to_string()),
         cleanup,
+        None,
     ))
     .unwrap();
     assert_eq!(response["status"], "ok");
@@ -3695,6 +3850,7 @@ fn hosted_remote_browser_can_declare_product_compositor() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
         guarantee_level: BrowserGuaranteeLevel::OperatorRbi,
     }))
@@ -3738,6 +3894,7 @@ fn native_adapter_can_declare_native_surface_display_mode() {
         reason: Some("open browser page".to_string()),
         wallet: json!({}),
         viewport: None,
+        viewer: None,
         display_mode: BrowserDisplayMode::NativeSurface,
         guarantee_level: BrowserGuaranteeLevel::PolicyWebview,
     }))
@@ -4270,6 +4427,8 @@ fn assert_display_attach_adapter_reconciles_response(trickle: bool) {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             };
+            // On macOS an accepted socket keeps the listener's mode.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();

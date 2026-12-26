@@ -101,6 +101,7 @@ test("space refusal reports required and available decimal GB after safe cleanup
 test("invalid, unknown and pending refusals keep the generic failure", () => {
   const error = openError("terminal_post_effect_cleanup");
   const generic = friendlyOpenError(error);
+  assert.equal(generic, "Browser could not open the page, and closed everything it had started. Try again.");
   error.message = "Browser needs 8.59 GB free on the computer that opens its websites. That computer has 8.58 GB free. Free some space there, then open Browser again.";
   assert.equal(friendlyOpenError(error), generic, "message text grants no refusal code");
   for (const refusal of [
@@ -121,6 +122,19 @@ test("invalid, unknown and pending refusals keep the generic failure", () => {
   error.payload.outcome.state = "terminal_post_effect_cleanup";
   error.payload.outcome.effects.vm_acquired = true;
   assert.equal(friendlyOpenError(error), generic);
+});
+
+test("a page behind a VPN app that hides addresses names the app and what to change", () => {
+  for (const state of ["terminal_post_effect_cleanup", "cleanup_pending"]) {
+    const error = openError(state);
+    const generic = friendlyOpenError(error);
+    error.message = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+    assert.equal(friendlyOpenError(error), generic, "message text grants no code");
+    error.payload.code = "real_address_unavailable";
+    error.message = "private engine error text";
+    const why = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+    assert.equal(friendlyOpenError(error), state === "cleanup_pending" ? `${why} ${generic}` : why);
+  }
 });
 
 test("pre-effect open failure never claims a missing terminal close", () => {

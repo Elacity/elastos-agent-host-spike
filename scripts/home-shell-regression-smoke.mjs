@@ -241,6 +241,8 @@ class FakeElement {
 
   scrollIntoView() {}
 
+  select() {}
+
   setPointerCapture() {}
 
   releasePointerCapture() {}
@@ -520,9 +522,8 @@ assert(
   JSON.stringify(shellCore.shellState.shellLayoutState.taskbar) === JSON.stringify([
     "chat-room",
     "browser",
-    "system",
     "wallet",
-    "documents",
+    "system",
   ]),
   "fresh layout did not seed only the available core dock targets in canonical order",
   shellCore.shellState.shellLayoutState.taskbar,
@@ -645,6 +646,49 @@ assert(
   "saved taskbar pins changed while hiding a newly installed target",
   shellCore.shellState.shellLayoutState.taskbar,
 );
+
+const desktopPhoto = { uri: "localhost://Users/fixture/Desktop/photo.jpg", name: "photo.jpg", kind: "file" };
+const desktopLayoutSummary = (desktopObjects) => ({
+  ...upgradedLayoutSummary,
+  desktop_objects: desktopObjects,
+  browser_state: {
+    principal_id: "principal:desktop-layout",
+    layout: {
+      desktop: { wallet: { x: 12, y: 12 }, [`object:${desktopPhoto.uri}`]: { x: 420, y: 230 } },
+      taskbar: ["wallet"],
+      desktopHidden: [],
+      desktopIconsVisible: true,
+    },
+  },
+});
+const photoPosition = () => shellCore.shellState.shellLayoutState.desktop[`object:${desktopPhoto.uri}`];
+shellCore.initializeShellLayout(desktopLayoutSummary({ objects: [desktopPhoto], stale: false }));
+const photoPlace = JSON.stringify(photoPosition());
+assert(photoPlace, "a file on the Desktop has no place");
+shellCore.initializeShellLayout(desktopLayoutSummary({ objects: [], stale: true }));
+assert(
+  JSON.stringify(photoPosition()) === photoPlace,
+  "a Desktop that was not read yet lost the place of its files",
+  shellCore.shellState.shellLayoutState,
+);
+shellCore.initializeShellLayout(desktopLayoutSummary({ objects: [], stale: false }));
+assert(photoPosition() === undefined, "a file that is gone kept its place", photoPosition());
+
+const desktopNote = (desktopObjects) => {
+  const drawn = desktopLayoutSummary(desktopObjects);
+  shellCore.shellState.currentSummary = drawn;
+  shellSurface.renderDesktop(drawn);
+  const notes = elementForSelector("#desktop-shortcuts").children.filter((node) => node.className === "desktop-being-read");
+  return notes.map((node) => node.textContent).join();
+};
+for (const [desktopObjects, note] of [
+  [{ objects: [], stale: true, error: null }, "Reading the files on your Desktop…"],
+  [{ objects: [desktopPhoto], stale: true, error: null }, ""],
+  [{ objects: [], stale: true, error: "The Desktop folder could not be read." }, ""],
+  [{ objects: [], stale: false, error: null }, ""],
+]) {
+  assert(desktopNote(desktopObjects) === note, "the Desktop says the wrong thing about its files", desktopObjects);
+}
 
 const chatStyle = readFileSync(
   new URL("../capsules/chat-room/browser/style.css", import.meta.url),
@@ -1008,7 +1052,6 @@ assert(
     ["contact_request", "contact-request:1", "contact-accept-request:1", "Contact request"],
     ["room_access_request", "room-access-request:1", "room-approve-request:1", "Room access request"],
     ["service_access_request", "service-access-request:1", "service-approve-request:1", "Service access request"],
-    ["community_presence_request", "community-presence-request:1", "community-presence-always:1", "Community presence request"],
     ["wallet_approval_request", "wallet-approval-request:1", "wallet-approve-request:1", "Wallet approval request"],
   ];
   const before = withEntries([]);
@@ -1028,8 +1071,13 @@ assert(
     shellSurface.maybeShowInboxRequestToast(after, after);
     assert(toast.hidden === true, `Home raised its notification again for the same ${kind}`, { kind });
   }
-  // Nothing new, an already read entry, a message or the first summary stay quiet.
+  // Nothing new, an already read entry, a message or the first summary stay quiet, and so does what an app asks in
+  // its own window.
   const quiet = [
+    [before, withEntries([request("community_presence_request", "community-presence:permission", "community-presence-always:1",
+      { asked_in: "chat-room" })])],
+    [before, withEntries([request("browser_internet_request", "browser-internet:permission", "browser-internet-allow:1",
+      { asked_in: "browser" })])],
     [null, withEntries([request("capability_request", "capability-request:2", "capability-approve-request:2")])],
     [before, withEntries([request("contact_request", "contact-request:2", "contact-accept-request:2", { read: true })])],
     [before, withEntries([request("direct_message", "direct-message:1", "open-conversation:1")])],
@@ -1110,16 +1158,15 @@ assert(
 );
 assert(
   homeGuiTemplate.includes('id="setup-sheet"') &&
-    homeGuiTemplate.includes("Create your Profile and save a complete Recovery Kit in System.") &&
-    homeGuiTemplate.includes('id="setup-sheet-recovery"') &&
-    !homeGuiTemplate.includes('id="setup-sheet-profile"'),
-  "Home setup must use one System action for Profile and complete recovery",
+    homeGuiTemplate.includes("What would you like to do first?") &&
+    homeGuiTemplate.includes('id="setup-sheet-close" class="setup-sheet-around" type="button">Just look around</button>') &&
+    [...homeGuiTemplate.matchAll(/data-setup-wish="([a-z-]+)"/g)].map((match) => match[1]).join() === "people,library,assistant",
+  "The first desktop must ask for one of three wishes, with a way past them",
 );
 assert(
   homeSetupSheetScript.includes('const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";') &&
     homeSetupSheetScript.includes('const RECOVERY_READINESS_SCHEMA = "elastos.recovery.readiness/v1";') &&
-    homeSetupSheetScript.includes("saved = await openSystemRecoverySave();") &&
-    !homeSetupSheetScript.includes('openTarget("people");') &&
+    homeSetupSheetScript.includes("await openSystemRecoverySave();") &&
     homeSetupSheetScript.includes('const SETUP_HOLD_TARGETS = new Set(["chat-room"]);') &&
     homeSetupSheetScript.includes('return status !== "signed_out" && !setupFinished(summary);') &&
     !homeSetupSheetScript.includes("principal_id") &&
@@ -1133,30 +1180,27 @@ assert(
   "Home setup must use typed Runtime readiness only, hold Chat only, and open System without local fallback state",
 );
 assert(
-  homeSetupSheetScript.includes(': profileReady ? "Save Recovery Kit" : "Finish setup";') &&
-    homeSetupSheetScript.includes('recoveryButton.disabled = recoveryActBusy || complete || !targetById(summary, "system");') &&
-    homeSetupSheetScript.includes('recoveryButton : closeButton)?.focus();'),
-  "Setup must focus its one admitted System action",
+  homeSetupSheetScript.includes('recoveryActBusy || !targetById(shellState.currentSummary, "system")') &&
+    homeSetupSheetScript.includes('setHomeSetupNotificationHandler(() => { void openRecoveryAct(); });') &&
+    homeSetupSheetScript.includes("first.focus();"),
+  "The kit reminder must lead to System's one save, and the question must take the focus",
 );
 assert(
   homeSetupSheetScript.includes('rememberChromeNotification({') &&
     homeSetupSheetScript.includes('kind: "home_setup"') &&
     homeSetupSheetScript.includes('sheet.setAttribute("aria-hidden", "false");') &&
     homeSetupSheetScript.includes('sheet.setAttribute("aria-hidden", "true");') &&
-    homeSetupSheetScript.includes('sheet.setAttribute("aria-modal", "false");') &&
-    homeSetupSheetScript.includes('sheet.setAttribute("aria-modal", "true");') &&
+    homeSetupSheetScript.includes("trapTabWithin(sheet, event);") &&
     homeSetupSheetScript.includes('if (event.key === "Escape")') &&
-    homeSetupSheetScript.includes('window.addEventListener("pointermove", onSetupCardPointerMove);') &&
-    homeSetupSheetScript.includes('window.addEventListener("pointerup", onSetupCardPointerUp);'),
-  "Home setup must keep the session reminder, accessibility state, Escape close, and yielded drag behavior wired through Home chrome",
+    !homeSetupSheetScript.includes("pointermove"),
+  "Home setup must keep the reminder, accessibility state and Escape, and nothing may float over an app",
 );
 assert(
   homeGuiStyle.includes(".setup-sheet {") &&
-    homeGuiStyle.includes("width: min(92vw, 420px);") &&
-    homeGuiStyle.includes("width: min(92vw, 360px);") &&
+    homeGuiStyle.includes("width: min(100%, 460px);") &&
     homeGuiStyle.includes("@media (prefers-reduced-motion: reduce)") &&
-    homeGuiStyle.includes(".setup-sheet-step .el-button") &&
-    homeGuiStyle.includes(".setup-sheet-step-body"),
+    homeGuiStyle.includes(".setup-wish {") &&
+    !homeGuiStyle.includes("is-yielded"),
   "Home setup layout must stay bounded on narrow widths and keep reduced-motion behavior",
 );
 assert(
@@ -1340,6 +1384,33 @@ assert(
 );
 
 {
+  shellSurface.startDesktopRename("system");
+  const field = shellCore.desktopShortcuts.querySelector('.desktop-shortcut[data-target="system"]')
+    .querySelector(".desktop-shortcut-title").children[0];
+  field.value = "旅行";
+  field.dispatch("keydown", { key: "Enter", isComposing: true });
+  field.dispatch("keydown", { key: "Enter", keyCode: 229 });
+  field.dispatch("keydown", { key: "Escape", isComposing: true });
+  assert(
+    shellCore.shellState.editingDesktopTargetId === "system" &&
+      shellCore.desktopLabelForTarget(shellCore.shellState.currentSummary, "system") !== "旅行",
+    "A key that only chooses a word ended the rename on the desktop",
+  );
+  field.value = "旅行の計画";
+  field.dispatch("keydown", { key: "Enter" });
+  assert(
+    shellCore.shellState.editingDesktopTargetId === null &&
+      shellCore.desktopLabelForTarget(shellCore.shellState.currentSummary, "system") === "旅行の計画",
+    "Enter after the last word did not rename on the desktop",
+  );
+  shellCore.setDesktopLabel("system", "", shellCore.shellState.currentSummary);
+  assert(
+    /launcherSearch\?\.addEventListener\("keydown", \(event\) => \{\s*if \(choosesWord\(event\)\) \{\s*return;/.test(homeGuiScript),
+    "A key that only chooses a word opens an app in the launcher",
+  );
+}
+
+{
   const spotlight = elementForSelector("#spotlight");
   const spotlightPanel = spotlight.querySelector(".spotlight-panel");
   const spotlightInput = elementForSelector("#spotlight-input");
@@ -1406,6 +1477,17 @@ assert(
     })),
   );
   const launchesBefore = restoredBrowserLaunches.length;
+  // A person who writes Japanese or Chinese takes a word with Enter.
+  const chosen = spotlightInput.getAttribute("aria-activedescendant");
+  spotlight.dispatch("keydown", { key: "ArrowDown", isComposing: true });
+  spotlight.dispatch("keydown", { key: "Enter", isComposing: true });
+  spotlight.dispatch("keydown", { key: "Enter", keyCode: 229 });
+  spotlightPanel.dispatch("animationend", { target: spotlightPanel });
+  assert(
+    shellSpotlight.spotlightOpen() === true && restoredBrowserLaunches.length === launchesBefore &&
+      spotlightInput.getAttribute("aria-activedescendant") === chosen,
+    "A key that only chooses a word moved or opened a Search result",
+  );
   spotlight.dispatch("keydown", { key: "Enter" });
   spotlightPanel.dispatch("animationend", { target: spotlightPanel });
   await Promise.resolve();
@@ -1428,6 +1510,23 @@ assert(
   spotlightResults.children[1].dispatch("pointerdown", { pointerType: "touch" });
   spotlightPanel.dispatch("animationend", { target: spotlightPanel });
   assert(shellSpotlight.spotlightOpen() === false, "Home Spotlight off the phone must open a touched result on press");
+  // A file from a Mac carries "ä" as two characters; it is found all the same.
+  shellCore.shellState.currentSummary.desktop_objects = { objects: [
+    { name: "Ma\u0308rz.pdf", uri: "localhost://Users/test/Desktop/Ma\u0308rz.pdf", kind: "file", mime: "application/pdf" },
+  ] };
+  shellSpotlight.showSpotlight();
+  for (const typed of ["mär", "MA\u0308RZ"]) {
+    spotlightInput.value = typed;
+    spotlightInput.dispatch("input");
+    assert(
+      spotlightResults.children[1]?.children[1]?.textContent === "Ma\u0308rz.pdf",
+      "Home Spotlight did not find a file whose letters are written the other way",
+      typed,
+    );
+  }
+  shellSpotlight.hideSpotlight();
+  spotlightPanel.dispatch("animationend", { target: spotlightPanel });
+  delete shellCore.shellState.currentSummary.desktop_objects;
   // Phone: a finger landing may be a scroll, so touch opens on the tap.
   window.innerWidth = 390;
   shellSpotlight.showSpotlight();
@@ -2728,7 +2827,7 @@ const inventory = readdirSync(new URL("../capsules/", import.meta.url)).flatMap(
   const path = new URL(`../capsules/${name}/capsule.json`, import.meta.url);
   return existsSync(path) ? [JSON.parse(readFileSync(path, "utf8"))] : [];
 });
-assert(inventory.length === 39, "Update the exact capsule role/policy inventory when membership changes");
+assert(inventory.length === 40, "Update the exact capsule role/policy inventory when membership changes");
 for (const [policy, count] of [["single", 13], ["hybrid", 5], ["multiple", 2]]) {
   assert(inventory.filter((manifest) => manifest.window_policy === policy).length === count, `${policy} inventory drift`);
 }
@@ -2736,9 +2835,9 @@ for (const [role, count] of [["provider", 14], ["content", 2], ["shell", 2]]) {
   const owned = inventory.filter((manifest) => manifest.role === role);
   assert(owned.length === count && owned.every((manifest) => !manifest.window_policy), `${role} must retain its owned non-window role`);
 }
-assert(inventory.filter((manifest) => manifest.role === "app" && !manifest.window_policy).map((manifest) => manifest.name).sort().join(",") === "home",
-  "Home alone owns the app host role without a window policy");
-console.log("[home-shell-regression] all39 roles, own menus and selected Player: PASS");
+assert(inventory.filter((manifest) => manifest.role === "app" && !manifest.window_policy).map((manifest) => manifest.name).sort().join(",") === "helper,home",
+  "Home hosts the windows, and Helper works for agents without one; every other app says how it opens");
+console.log("[home-shell-regression] all40 roles, own menus and selected Player: PASS");
 
 const navigationFunction = (source, name) => {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));

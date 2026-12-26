@@ -4,6 +4,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(unix)]
+use anyhow::Context as _;
 use iroh::Watcher;
 
 use base64::Engine as _;
@@ -100,9 +102,57 @@ fn stopped_while_starting() -> bool {
     stopped
 }
 
+/// What a person does when no backup has the file that a start needs.
+pub(crate) const A_NEW_HOME: &str = "Without a backup, give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
+
+/// The key or sign-in file that this reason of a check is about: what is wrong
+/// with it, and what to put back.
+fn file_to_put_back(reason: &str) -> Option<(&'static str, &'static str)> {
+    Some(match reason {
+        "invalid wrapped key"
+        | "invalid wrapped key encoding"
+        | "invalid wrapped key length"
+        | "invalid wrapped recovery key"
+        | "the wrapped key file is too large"
+        | "wrong wrapped key format or purpose" => (
+            "its key file ElastOS/System/Auth/recovery-archive.key.enc is damaged",
+            "Put that file back from a backup",
+        ),
+        #[cfg(any(unix, test))]
+        crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING => (
+            "its key file ElastOS/System/Auth/recovery-archive.key, or recovery-archive.key.enc on a Home with a passphrase, is missing",
+            "Put that file back from a backup",
+        ),
+        "identity credentials cannot be verified with device.key" => (
+            "identity/device.key and identity/credentials.json do not belong together",
+            "Put both files back from one backup",
+        ),
+        "identity credentials exist but device.key is missing" | "identity device.key is missing" => (
+            "identity/device.key is missing",
+            "Put that file back from a backup",
+        ),
+        _ => return None,
+    })
+}
+
+/// A start that stops at a key or sign-in file says which one and what to put
+/// back. The check's own reason stays below it.
+fn name_the_file(error: anyhow::Error) -> anyhow::Error {
+    let Some((what, back)) = file_to_put_back(&error.root_cause().to_string()) else {
+        return error;
+    };
+    error.context(format!(
+        "Home cannot start: {what}. {back}, then start Home again. {A_NEW_HOME}"
+    ))
+}
+
 /// The refusal of the start check in the words of `elastos security verify-audit`,
 /// when the audit record is what is wrong. It is refused either way.
 fn audit_refusal(data_dir: &std::path::Path, error: anyhow::Error) -> anyhow::Error {
+    // Without its key the record cannot be checked, and the key is the reason.
+    if file_to_put_back(&error.root_cause().to_string()).is_some() {
+        return name_the_file(error);
+    }
     #[cfg(unix)]
     if let Some(refusal) = crate::auth::reads::start_refusal(data_dir) {
         tracing::debug!("the start check refused the audit record: {error:#}");
@@ -120,7 +170,7 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
     }
     crate::auth::verify_auth_audit_chain_ready(data_dir)
         .map_err(|error| audit_refusal(data_dir, error))?;
-    verify_principal_roots_ready_and_report(data_dir)?;
+    verify_principal_roots_ready_and_report(data_dir).map_err(name_the_file)?;
     #[cfg(unix)]
     if cfg!(feature = "passphrase-unlock")
         && crate::auth::reads::archive_key_state(data_dir)?.locked
@@ -128,6 +178,35 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
         eprintln!("[gateway] Home is locked. Unlock Home to open protected files.");
     }
     Ok(())
+}
+
+/// The checks of a start, and what Home does by itself so that they pass. A Home
+/// with a passphrase gets its key only from its owner: files that somebody put
+/// into a folder wait for that, and Home starts locked. A Home without a
+/// passphrase has its key, so it finishes a stopped protection run here.
+pub(crate) fn verify_ready_at_start(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if crate::auth::reads::protection_was_stopped(data_dir)?
+        && matches!(
+            crate::HomeKeyVault::inspect(data_dir),
+            Ok(crate::home_key_custody::HomeKeyState::NoPassphrase(_))
+        )
+    {
+        api::auth_gateway::finish_stopped_protection(data_dir, &|| Ok(())).context(
+            "Home was stopped while it protected some of your files, and it could not finish that",
+        )?;
+    }
+    let checked = verify_ready_after_prepare(data_dir);
+    #[cfg(unix)]
+    if checked
+        .as_ref()
+        .is_err_and(|error| error.is::<crate::auth::PrincipalRootMigrationRequiredV1>())
+        && crate::auth::reads::archive_key_state(data_dir)?.locked
+    {
+        api::auth_gateway::plain_files_wait_for_unlock(data_dir)?;
+        return verify_ready_after_prepare(data_dir);
+    }
+    checked
 }
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -196,7 +275,7 @@ where
         Ok(())
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
-    verify_ready_after_prepare(&data_dir)?;
+    verify_ready_at_start(&data_dir)?;
     let enclaves = enclave::start_host_enclaves(&data_dir);
     #[cfg(all(
         test,
@@ -207,12 +286,14 @@ where
     let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
     // The host lock has admitted this process and its restart generation.
     #[cfg(unix)]
-    let restart_archives =
-        if on_ready.is_some() && crate::update_controller::needs_restart_archives(&data_dir)? {
-            Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
-        } else {
-            None
-        };
+    let restart_archives = if on_ready.is_none() {
+        None
+    } else if crate::update_controller::needs_restart_archives(&data_dir)? {
+        Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
+    } else {
+        crate::release_closure::drop_arrived_archives(&data_dir);
+        None
+    };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let Some(GatewayControlPlane {
@@ -242,6 +323,7 @@ where
             &mut collaboration_service,
             &mut carrier_service,
             None,
+            &provider_registry,
         )
         .await;
         enclave::shutdown_host_enclaves(enclaves.as_ref());
@@ -289,6 +371,7 @@ where
             registry: &provider_registry,
             data_dir: &data_dir,
         }),
+        &provider_registry,
     )
     .await;
     enclave::shutdown_host_enclaves(enclaves.as_ref());
@@ -319,7 +402,7 @@ where
             Ok(())
         })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway-public");
-    verify_ready_after_prepare(&data_dir)?;
+    verify_ready_at_start(&data_dir)?;
     let enclaves = enclave::start_host_enclaves(&data_dir);
     #[cfg(all(
         test,
@@ -575,13 +658,13 @@ where
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
     }
-    drop(provider_registry);
     drop(approved_provider_runtime);
     let result = finish_gateway_result(
         run_result,
         &mut collaboration_service,
         &mut carrier_service,
         None,
+        &provider_registry,
     )
     .await;
     enclave::shutdown_host_enclaves(enclaves.as_ref());
@@ -658,6 +741,7 @@ async fn finish_gateway_result(
     service: &mut Option<crate::collaboration_startup::CollaborationRuntimeService>,
     carrier_service: &mut Option<crate::carrier::CarrierRuntimeService>,
     public_ipfs: Option<PublicIpfsTeardown<'_>>,
+    registry: &provider::ProviderRegistry,
 ) -> anyhow::Result<()> {
     if let Some(public_ipfs) = public_ipfs {
         public_ipfs
@@ -667,8 +751,26 @@ async fn finish_gateway_result(
     }
     let shutdown_result = shutdown_collaboration_service(service).await;
     let carrier_shutdown = shutdown_carrier_service(carrier_service).await;
+    end_helper_programs(registry).await;
     run_result?;
     shutdown_result.and(carrier_shutdown)
+}
+
+/// Ends every helper program that is still there. They would also end when the
+/// last holder lets go of the registry, but parts of Home, such as Community,
+/// hold the registry that holds them. A process waits for its helper programs
+/// before it ends, so it would then go on for ever.
+async fn end_helper_programs(registry: &provider::ProviderRegistry) {
+    use futures_util::future::join_all;
+    let routes = provider::RESERVED_SUB_NAMES.iter();
+    let targets = provider::RESERVED_RUNTIME_PROVIDER_TARGETS.iter();
+    let (routes, targets) = tokio::join!(
+        join_all(routes.map(|route| registry.unregister_sub_provider(route))),
+        join_all(targets.map(|target| registry.unregister_runtime_provider_target(target))),
+    );
+    for error in routes.into_iter().chain(targets).filter_map(Result::err) {
+        tracing::warn!(%error, "a helper program did not end in order");
+    }
 }
 
 async fn shutdown_collaboration_service(
@@ -1371,6 +1473,7 @@ for line in sys.stdin:
                 &mut collaboration_service,
                 &mut carrier_service,
                 None,
+                &provider::ProviderRegistry::new(),
             )
             .await;
             assert!(collaboration_service.is_none());
@@ -1379,6 +1482,59 @@ for line in sys.stdin:
             assert!(carrier_stopped.load(Ordering::SeqCst));
             assert_eq!(result.is_err(), expect_error);
         }
+    }
+
+    /// Counts how often it was told to end, and holds the registry it is in, as
+    /// a part of Home does that sends through other helpers.
+    struct HelperInsideTheRegistry {
+        ended: Arc<std::sync::atomic::AtomicUsize>,
+        _registry: Arc<provider::ProviderRegistry>,
+    }
+
+    #[async_trait::async_trait]
+    impl provider::Provider for HelperInsideTheRegistry {
+        async fn handle(
+            &self,
+            _: provider::ResourceRequest,
+        ) -> Result<provider::ResourceResponse, provider::ProviderError> {
+            Err(provider::ProviderError::Provider("not used here".into()))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+        fn name(&self) -> &'static str {
+            "helper-inside-the-registry"
+        }
+        async fn shutdown(&self) -> Result<(), provider::ProviderError> {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_gateway_ends_its_helpers_although_one_holds_the_registry() {
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let helper = || {
+            Arc::new(HelperInsideTheRegistry {
+                ended: ended.clone(),
+                _registry: registry.clone(),
+            })
+        };
+        for route in ["chain", "model", "wallet"] {
+            registry
+                .register_sub_provider(route, helper())
+                .await
+                .unwrap();
+        }
+        registry
+            .register_runtime_provider_target("media", helper())
+            .await
+            .unwrap();
+        let done = finish_gateway_result(Ok(()), &mut None, &mut None, None, &registry).await;
+        assert!(done.is_ok());
+        assert_eq!(ended.load(Ordering::SeqCst), 4);
+        assert!(registry.sub_provider_schemes().await.is_empty());
     }
 
     #[cfg(unix)]
@@ -1421,6 +1577,7 @@ for line in sys.stdin:
                 registry: &registry,
                 data_dir: &data_dir,
             }),
+            &registry,
         )
         .await;
         assert!(result.is_ok());

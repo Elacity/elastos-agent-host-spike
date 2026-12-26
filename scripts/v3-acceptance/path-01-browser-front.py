@@ -1,4 +1,4 @@
-"""Path 1: the part of Home that talks to the browser holds no keys (CORE-2).
+"""Path 1, CORE-2: The part of Home that talks to the browser holds no keys. Home itself still holds them.
 
 Home starts as a person starts it. This test opens a connection to Home as a browser does, and asks the system which
 running program holds the other end of it. Then it looks into that program, from outside:
@@ -275,4 +275,5 @@ with Case("CORE-2") as case:
         assert v3home.port_is_free(home.port), "Home's port is still taken after Home has stopped"
         seen = ("its memory holds none of the five keys and it was refused every call it tried" if LINUX else
                 "macOS lets it open no file of Home, start no program and reach no other program's socket")
-        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a kill")
+        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a kill; "
+               "Home itself still holds the keys")

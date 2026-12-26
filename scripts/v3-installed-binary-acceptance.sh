@@ -94,8 +94,9 @@ elif [[ "$kind" != given ]]; then
   # Path 10 installs two later releases too: this source with the next version, and the same with one planted line, so
   # that its Home never becomes ready. They are built like the program itself and before it, so that Cargo's last
   # program is the one under test, and they are kept for this commit: a run that built ahead has them when it holds the
-  # port. The arguments are the target's. Without them only path 10 has no result.
+  # port. The arguments are the target's. Without them only path 10 has no result. A measurement tries no path.
   later() {
+    [[ -z "$perf" ]] || return 0
     [[ ${#paths[@]} == 0 || " ${paths[*]} " == *" 10 "* ]] || return 0
     local made="$target/v3-later-$kind" next name folder
     [[ "$V3_COMMIT" =~ ^[0-9a-f]{40}$ && -n "$version" ]] || return 0

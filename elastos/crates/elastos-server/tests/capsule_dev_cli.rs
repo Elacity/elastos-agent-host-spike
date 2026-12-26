@@ -7,13 +7,14 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
+#[path = "fixtures/copied_program.rs"]
+mod copied_program;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -103,9 +104,7 @@ impl Developer {
         fs::create_dir(&program).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         let elastos = program.join("elastos");
-        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-        let bytes = BYTES.get_or_init(|| fs::read(env!("CARGO_BIN_EXE_elastos")).unwrap());
-        app_worker::write_from_child(&elastos, bytes, 0o700);
+        copied_program::copy_program(env!("CARGO_BIN_EXE_elastos").as_ref(), &elastos, 0o700);
         elastos
     }
 
@@ -238,6 +237,83 @@ fn preview_runs_without_the_private_key_and_removes_its_store() {
     assert!(!publisher.join("signing.key").exists());
 }
 
+/// The button of this app ends it with an error of its own. The terminal and
+/// the page name the error, and the preview goes on until Ctrl-C.
+#[test]
+fn preview_says_why_an_app_ended() {
+    let developer = Developer::new();
+    let app = include_str!("../../../tests/fixtures/components/v2-preview-app.wat")
+        .replace("\"g\")", "\"g\") (data (i32.const 400) \"no camera here\")")
+        .replace(
+            "i32.const 6 i32.eq if i32.const 8 call $show",
+            "i32.const 6 i32.eq if i32.const 1 i32.const 0 i32.const 400 i32.const 14 \
+             call $done i32.const 0",
+        );
+    let program = developer.path("app/dist/bundle/app.component.wasm");
+    fs::write(program, wat::parse_str(app).unwrap()).unwrap();
+    developer.sign();
+    let elastos = developer.program_copy();
+    let mut child = developer
+        .preview_command(&elastos)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A killed command closes both, so a read ends in every case.
+    let (told, terminal) = std::sync::mpsc::channel();
+    let errors = BufReader::new(child.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in errors.lines().map_while(Result::ok) {
+            let _ = told.send(line);
+        }
+    });
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let said: Value = serde_json::from_str(&line).unwrap();
+    let url = said["url"].as_str().unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let read = |path: &str| -> Value {
+        let answer = client.get(format!("{url}/api/dev/{path}")).send();
+        answer.unwrap().json().unwrap()
+    };
+    let (meta, first) = (read("meta"), read("frame"));
+    let press = serde_json::json!({
+        "app": meta["capsule_id"], "revision": first["revision"], "action": "g",
+    });
+    let pressed = client
+        .post(format!("{url}/api/dev/frame/press"))
+        .header("content-type", "application/json")
+        .header("x-elastos-dev-token", meta["csrf_token"].as_str().unwrap())
+        .body(press.to_string())
+        .send()
+        .unwrap();
+    assert_eq!(pressed.status(), 204);
+
+    let why = "The app ended: denied: no camera here";
+    let mut seen = Vec::new();
+    while seen.last().is_none_or(|line| line != why) {
+        match terminal.recv_timeout(WAIT) {
+            Ok(line) => seen.push(line),
+            Err(_) => {
+                child.kill().unwrap();
+                panic!("the terminal did not name the error: {seen:?}");
+            }
+        }
+    }
+    let last = read("frame");
+    assert_eq!(last["ended"], why, "{last}");
+    assert_eq!(last["nodes"], serde_json::json!([]));
+    // SAFETY: `child` was not waited for, so its id still names it.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    wait(&mut child);
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn preview_refuses_unsigned_changed_and_foreign_apps() {
     let developer = Developer::new();
@@ -269,6 +345,26 @@ fn preview_refuses_unsigned_changed_and_foreign_apps() {
     developer.assert_refused("the saved public key is damaged");
     fs::remove_dir_all(developer.path("app/dist/bundle")).unwrap();
     developer.assert_refused("run `elastos capsule build` first");
+}
+
+#[test]
+fn preview_leads_from_the_fields_of_release_capsules_to_asks() {
+    let capsule = "app/dist/bundle/capsule.json";
+    let own_folder = "localhost://Users/self/.AppData/demo/*";
+    for (field, value) in [
+        ("permissions", serde_json::json!({"storage": [own_folder]})),
+        ("capabilities", serde_json::json!([own_folder])),
+    ] {
+        let developer = Developer::new();
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(developer.path(capsule)).unwrap()).unwrap();
+        manifest[field] = value;
+        fs::write(developer.path(capsule), manifest.to_string()).unwrap();
+        // Signing takes the app as it is, so the preview is where its author hears of it.
+        developer.sign();
+        developer.assert_refused(&format!("A signed app cannot have `{field}`."));
+        developer.assert_refused("name what your app may ask for in `asks`");
+    }
 }
 
 #[test]

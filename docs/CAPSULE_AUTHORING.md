@@ -6,7 +6,8 @@ validator in
 are authoritative. This guide explains the current authoring path without
 turning optional metadata into a false requirement.
 
-Start with `elastos init` for a small Component or content capsule. Use
+Start with `elastos capsule init <name>` for a small Component, or with
+`elastos init <name> --type content` for a content capsule. Use
 [`templates/capsules`](../templates/capsules/README.md) for a web projection,
 viewer/content pair, or provider contract.
 
@@ -45,8 +46,12 @@ also runs as a native host process. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys control sign-in; stored data and keys remain accessible to the Runtime
-account and root while Home is locked. Protection against hosted operators and
+Passkeys control sign-in. The Runtime account and root can read the files on the
+disk also while Home is locked. Once the owner has set a Home passphrase, the keys
+to private files and to the Wallet accounts that Home made are encrypted with it;
+until then, an updated Home keeps them readable beside the data.
+[Stored keys and recovery](../SECURITY.md#stored-keys-and-recovery) says which
+data stays plain. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).
@@ -89,7 +94,7 @@ three layers:
 
 `description` and `author` are optional at the base-schema layer. So are
 `runtime_abi`, `bus_contract`, `wit_world_sha256`, `wit_interfaces`, `execution`, `projections`,
-`requires`, `capabilities`, `interfaces`, `resources`, `permissions`,
+`requires`, `asks`, `capabilities`, `interfaces`, `resources`, `permissions`,
 `microvm`, `providers`, `viewer`, and `signature`. Optional does not mean
 appropriate for every role; the validator rejects combinations that cross an
 authority boundary.
@@ -155,11 +160,12 @@ filesystem preopens, FIFO, raw socket, or gateway authority. Runtime validates
 Bus requests, chooses providers, and records audit events.
 
 `elastos:bus@v1` is deprecated. Runtime removes it on **2027-03-31**
-(`BUS_V1_REMOVAL_DATE`). Before that day, `elastos init` and Runtime admission
-print a deprecation notice, and Runtime still admits existing Bus v1 capsules.
+(`BUS_V1_REMOVAL_DATE`). Before that day, `elastos init --type wasm` and Runtime
+admission print a deprecation notice, and Runtime still admits existing Bus v1
+capsules.
 On or after that day, `elastos init` refuses a Bus v1 scaffold and writes no
 project. Runtime refuses `elastos:bus@v1` and requires `elastos:bus@2.0.0`.
-Prefer Bus v2 for new capsules (`elastos init <name> --type bus2`).
+New capsules use Bus v2: `elastos capsule init <name>` makes one.
 
 Shipped first-party manifests retain legacy labels for update compatibility:
 web projections use `type=wasm`, and native providers and the host shell helper
@@ -182,6 +188,10 @@ A web projection uses:
   "projections": ["web"]
 }
 ```
+
+Only the apps that come with a release of ElastOS have this form. `elastos
+capsule install` and `elastos publish --bundle` refuse it from other publishers,
+so make a new app as a Component.
 
 Its browser directory is a development projection and presentation surface.
 The projection requests effects through narrow, capsule-scoped Runtime
@@ -212,6 +222,15 @@ capsule compute and CLI `run` reject this type. A provider template describes
 its contract; it does not make that provider available for installation or
 execution. `authority` describes requested ownership, not an operating-system
 sandbox. The current provider boundary is described above.
+
+A provider that the owner approved in Inbox keeps its files in the folder that
+Runtime names as `base_path` in `init`. There is one folder for each publisher
+and capsule name, so an update finds what the version before it saved. The
+version before runs until the new one has answered `init`, so for a moment both
+may have this folder open. If the new one does not start, the version before goes
+on with the same files. The folder stays when the owner removes the provider.
+Runtime stops an approved provider when Home locks and starts it again after the
+unlock.
 
 Runtime accepts `native-host` for the `type`, `execution`, and `runtime_abi`
 fields of the internal `shell` host helper. It remains an
@@ -246,7 +265,7 @@ decisive.
 
 `resources` is also optional. When omitted, the manifest parser supplies
 `memory_mb=64`, `cpu_shares=100`, and `gpu=false`. Those values do not tune the
-current Component runner. The current `elastos init` scaffold explicitly
+current Component runner. The current `elastos capsule init` project explicitly
 declares `memory_mb=16`, but that value is also declarative.
 `ComponentProvider` currently fixes each activation at:
 
@@ -257,10 +276,43 @@ declares `memory_mb=16`, but that value is also declarative.
 These are runtime constants, not manifest negotiation. Do not claim that a
 Component's `resources.memory_mb` changes this budget.
 
-`capabilities` and `permissions.storage` are requested upper bounds. They never
-grant authority by themselves. Do not put caller identity, principal, tokens,
+A signed app names what it may ask for in `asks`, as the next part shows.
+`capabilities` and `permissions.storage` are the upper bounds of the capsules
+that come with a Home release; a signed app may contain neither. None of these
+fields grants authority by itself. Do not put caller identity, principal, tokens,
 provider routes, host paths, signatures, or Runtime-generated metadata in an
 input schema.
+
+## What your app may ask for
+
+An app starts without any right. In `asks`, its `capsule.json` names everything
+that the app may ever ask for:
+
+```json
+{
+  "asks": [
+    { "resource": "localhost://Users/self/.AppData/my-app/*", "actions": ["read", "write"] },
+    { "resource": "localhost://Users/self/Pictures/*", "actions": ["read"] }
+  ]
+}
+```
+
+Each entry has one `resource` and at least one of seven actions: `read`, `write`,
+`execute`, `message`, `delete`, `admin` and `buy`. A `/*` at the end stands for
+everything below that name; a `*` in any other place does not. Home refuses an entry
+for a whole scheme, such as `localhost://*`, a resource that is listed twice, and a
+place that Home keeps for itself, such as `localhost://ElastOS/`.
+
+An entry grants nothing. While the app runs, it asks for each right it needs, and
+the person allows or refuses it in Inbox. Home refuses what `asks` does not name.
+An app without `asks` runs, but it can ask for nothing. When a new version names
+more than the old one, the owner decides about it first.
+
+**The app's own folder.** `localhost://Users/self/.AppData/<name>/` is the place
+for what your app saves, with the `name` from `capsule.json`. Home keeps one such
+folder for each publisher and app name, and keeps it when the app is removed.
+Every other place under `.AppData` is refused. [Bus v2](BUS_V2.md#an-apps-own-folder)
+says more.
 
 ## Create and build
 
@@ -295,9 +347,10 @@ computer, so it refuses an unsigned app, an app that changed after signing, and
 an app that somebody else signed. The preview listens on this computer only,
 keeps its files in a temporary folder that it removes at the end, and touches no
 installed Home. It has no providers, so an app that asks for a resource is
-refused it there. The command reads the public half of your publisher key; the
-private key stays out of the process that runs the app. `--no-open --json`
-prints the address and what was verified as one line.
+refused it there. When an app ends with an error, the page and the terminal say
+why. The command reads the public half of your publisher key; the private key
+stays out of the process that runs the app. `--no-open --json` prints the address
+and what was verified as one line.
 
 `elastos capsule sign` and `elastos capsule dev` work on macOS and Linux. The
 preview runs your app in the installed app worker, as Home does, so run
@@ -316,6 +369,26 @@ send messages or sleep yet; the interface in `wit/` can.
 `cargo test` runs an app's own tests on your computer without Home; the starter
 has one.
 
+A screen and a part have limits:
+
+| What | At most |
+| --- | --- |
+| Blocks on a screen, with those inside a list | 32 |
+| Buttons on a screen. A text field, a choice, a question, a file picker and a tab with an action count too | 8 |
+| Entries on a screen, in all lists and tabs together | 32 |
+| Pieces of text (spans) in headings, paragraphs, lists and labels | 64 |
+| One text | 1,000 bytes |
+| All texts of a screen | 16 KiB |
+| A table | 32 rows and 8 columns |
+| Options of one choice | 16 |
+| One call of a part | 2 seconds |
+| Memory of a part | 16 MiB |
+| What a part gets, and what it gives back | 1 MiB each |
+
+Over a limit of the screen, the library returns an error, and an app that passes
+it on with `?` ends. So show a list that can grow in pages: 20 entries and a
+button for the next ones.
+
 An app's clock starts at 0 and moves only while the app sleeps. The library has
 no sleep yet, so `now_ms` stays at 0. It is not the time of day, and it does not
 show how long something took.
@@ -327,7 +400,9 @@ interfaces in `wit/` and their digests in `capsule.json`. A project that names t
 whole Bus v2 file gets the packages, and its manifest names the ones it uses.
 `renew` refuses when somebody changed `lib/` or an interface by hand, and then
 changes nothing. It also refuses, and changes nothing, when a source file in `src/`
-uses that whole file itself with `wit_bindgen` and not through the app library.
+uses that whole file itself with `wit_bindgen` and not through the app library,
+and when a newer elastos wrote the copy: update elastos first. An elastos that
+you built from source counts as the release of its number.
 
 #### An app with a part of its own
 
@@ -342,8 +417,8 @@ and says so. The commands stay the same.
 
 `elastos stage-bundle` installs the bundle after its owner approved you as a
 publisher. Home has no page for these requests; an operator sends them over
-HTTP. Set `HOME_URL` to the bare Home origin, for example
-`http://localhost:61883`. Ask for the approval with the values that `sign`
+HTTP on the computer that runs Home. Home refuses them from anywhere else. Set
+`HOME_URL` to the bare Home origin, for example `http://localhost:61883`. Ask for the approval with the values that `sign`
 printed and a random secret of 43 to 128 characters from `[A-Za-z0-9_-]`:
 
 ```bash
@@ -351,7 +426,8 @@ curl --fail-with-body "$HOME_URL/api/home/publisher-trust/request" -H "Origin: $
   -H 'Content-Type: application/json' --data '{"did":"<signer-did>","app_name":"<app-name>","requester_secret":"<requester-secret>"}'
 ```
 
-The owner compares the fingerprint and approves the request in Home with a
+The owner compares the publisher key that Home shows with the fingerprint that
+`elastos keys publisher` prints for you, and approves the request in Home with a
 passkey. Then stage the app:
 
 ```bash
@@ -373,24 +449,10 @@ The answer's `id` names the running app; read its screen at
 `$HOME_URL/api/apps/home/frame?app=<id>` with the same token and origin. Revoking
 the publisher applies to later starts; an app that already runs continues.
 
-### Component scaffold in a checkout
+### A capsule of this repository
 
-From the repository root:
-
-```bash
-./elastos/target/release/elastos init my-app
-cd my-app
-cargo build --release --target wasm32-unknown-unknown
-cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- \
-  target/wasm32-unknown-unknown/release/my_app.wasm \
-  my-app.component.wasm
-cd ..
-```
-
-This is the path printed by the current scaffold. The relative componentizer
-path assumes the new directory was created at the repository root.
-
-For a repository capsule with a lockfile, use the reproducible builder:
+For a repository capsule with a lockfile, use the reproducible builder from the
+repository root:
 
 ```bash
 scripts/build-component-capsule.sh capsules/<name>
@@ -405,11 +467,11 @@ entrypoint inside the capsule directory.
 `elastos capsule build [--hermetic] [DIR] [--out DIR] [--json]` is
 **Self-contained**. It reads the capsule files and no Runtime coordinates.
 The default build uses the local Rust toolchain with the
-`wasm32-unknown-unknown` target. `elastos init` writes the pinned
+`wasm32-unknown-unknown` target. `elastos capsule init` writes the pinned
 `Cargo.lock`. Keep it with the source so each host uses the same dependencies.
 
 ```bash
-elastos init hello --type bus2
+elastos capsule init hello
 elastos capsule build hello --json
 elastos stage-bundle hello/dist/bundle
 ```
@@ -492,7 +554,7 @@ elastos run my-docs
 ```
 
 Runtime checks the content and the Documents component, then renders the
-declared document as a read-only page. On a signed release, install the viewer with
+declared document as a read-only page on this computer only. On a signed release, install the viewer with
 `elastos setup --with documents`. On a source Home, sign and stage the
 installed `capsules/documents` folder with a publisher key that the Home trusts.
 Sign and stage again after changing either source folder.
@@ -502,10 +564,16 @@ preview bundle and records its link to the published CID. Run the printed
 `elastos open elastos://<cid> --browser` command on that Home. Other Homes still
 require an independently admitted bundle.
 
+Setup of a new Home ends with a passphrase. On a Home that has one,
+`elastos run my-docs` and `elastos open` start nothing, and `elastos share` does
+not name them. Upload the documents in Library there and open them to see how
+Documents shows them.
+
 ## Run a Component
 
 For a source or CI Home, run an unsigned Component explicitly in development
-mode. From the repository root, after building `my-app`:
+mode. From the repository root, with a folder `my-app` that holds `capsule.json`
+and the built `my-app.component.wasm`:
 
 ```bash
 ./elastos/target/release/elastos config set dev_mode true
@@ -567,8 +635,8 @@ instead. For a Component it first writes `record.json`, an
 CID it signs covers that record. A `record.json` from another key stops it
 before it writes anything. An app that already carries a signed record inside
 gets no `record.json`, and the command says so.
-Data capsules use an in-process preview; microVM `run` still uses the operator
-runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
+Data capsules use an in-process preview. A microVM `run` is not available in
+this release. See the [Command runtime matrix](COMMAND_MATRIX.md).
 
 ### An app built from several parts
 
@@ -595,7 +663,8 @@ not in the record, or carries a damaged record or another publisher's. An app
 that comes with a Home release is checked at its starts; until then the
 release's own signature covers its files. The app reads its parts with
 `modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
-runs on its app's fuel and memory, and ends when the app stops.
+runs on its app's fuel and memory within [limits of its own](#the-app-library),
+and ends when the app stops.
 [examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.
 
 ## An app that is handed a file
@@ -615,13 +684,66 @@ library waits for the next event: if that says the right to this very file has
 ended, the app goes on, and otherwise the app ends with Home's reason. Until then the person sees the
 screen of before. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
 
+## Publish an app for other people
+
+Other people get your app from your own Home, so Home has to have been started
+once on this computer, and it has to run while they install. Build the app and
+sign it once, so that you have a publisher key. Then publish it:
+
+```bash
+elastos publish dist/bundle --bundle
+```
+
+The command signs a copy with this Home's own publisher key, offers that copy,
+and prints its ID as `bundle_cid`. Your folder stays as it is. The other Homes of
+the same community show the app in Marketplace, under "Published by other people".
+That can take 15 minutes. The first time, their owner is asked to approve your
+key. `elastos keys publisher` prints its fingerprint; give it to people yourself,
+so that they can compare it. Without `--bundle` the command only stores the files
+under a content ID, and nobody finds the app in Marketplace.
+
+**A new version.** Raise `version` in `capsule.json`, build it again, and run the
+same command:
+
+```bash
+elastos capsule build --replace
+elastos publish dist/bundle --bundle
+```
+
+Home refuses a version that is not higher. Your Home offers one version of an
+app, the one that you published last. People who have the app press Update in
+Marketplace, or their owner runs `elastos catalog refresh --publisher <your DID>`.
+When a new version asks for more than the old one, the owner decides about it in
+Inbox.
+
+**Withdraw a version.** Run `elastos catalog revoke <bundle_cid> --reason <text>`.
+Nobody can install that version from then on, and Homes that have it stop it at
+their next refresh. After that your Home offers no version of the app until you
+publish one again. Give the repaired version a higher number than the withdrawn
+one, because a Home updates only to a higher version. A person whose version was
+withdrawn can also remove the app and install the one that you offer. Their saved
+data stays. [Signed app catalog](#signed-app-catalog) says more about it.
+
+**Names and numbers.**
+
+- Home keeps the names that start with `home` or `wallet`, and the names of its
+  own apps. `init` and `publish --bundle` refuse them.
+- Other Homes show 8 apps of one publisher, so `publish --bundle` refuses a ninth.
+  An app makes room when you have withdrawn every version of it that you offer.
+  `elastos catalog revoke` withdraws one version and lists what you still offer.
+  It can take a day until other Homes show the new app.
+- A Home that published apps with an earlier release can still offer more than
+  one version of an app. The next version that you publish takes the place of all
+  of them.
+
 ## Publish with the right gate
 
-The two publish commands enforce different checks:
+The publish commands enforce different checks:
 
 | Command | Additional requirement |
 | --- | --- |
-| `elastos publish <path>` | Base and conditional manifest validation, followed by an existence check on the resolved entrypoint path. It does not require `description` or `author`. An empty entrypoint currently resolves to the capsule directory and can pass that check. |
+| `elastos publish <folder> --bundle` | A Component app of the present interface that needs no provider of its own. Another app under a published version is refused. |
+| `elastos publish <path>`, which offers nothing in Marketplace | Base and conditional manifest validation, followed by an existence check on the resolved entrypoint path. It does not require `description` or `author`. An empty entrypoint currently resolves to the capsule directory and can pass that check. |
 | `elastos publish-release ...` | Every selected manifest needs a nonempty `description` and `author`. It rejects `local-development` and `example-publisher` authors. |
 
 `elastos init` writes `author: "local-development"`, and repository templates
@@ -632,7 +754,9 @@ admission, and install receipts remain required distribution work.
 
 ## Signed app catalog
 
-`elastos catalog publish <folder>` adds or updates an app in `entries`.
+`elastos catalog publish <folder>` adds or updates an app in `entries`. Homes that
+have the app get the version with a refresh; Marketplace shows only what
+`elastos publish --bundle` offers, which adds to this catalog too.
 `elastos catalog revoke <cid> --reason <text>` records a signed withdrawal in
 `revocations`. From then on this Home hands the app to nobody. A copy that
 somebody installed goes on working until their Home reads the new catalog.

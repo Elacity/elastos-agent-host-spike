@@ -235,6 +235,8 @@ test("an answer that goes on after a reload is saved together with what another 
   t.after(() => go());
   await app.page.route("**/runs_get", async route => { await asked; await route.continue(); });
   await app.reload();
+  // Assistant opens the chat that was open last, here or in the other window. This is about the one with the answer.
+  await app.rows.filter({ hasText: "Good night?" }).click();
   await bothWindowsSave(app, phone);
   app.ctl.hold = false;
   go();
@@ -258,8 +260,13 @@ test("the words of an answer that breaks off are saved together with what anothe
   await shown(app, [half(NIGHT)], "the answer grows");
   const own = document => document.sessions.find(session => session.messages.length);
   await app.saved(document => own(document)?.lastTurn?.providerRunId === "run:1", "the run");
-  await newChat(phone);
+  // The other window learns of this chat when it saves. A new chat next to an empty
+  // one changes nothing and is not saved, so it writes a draft and takes it back.
+  await phone.composer.fill("A note");
   await phone.rows.filter({ hasText: "Good night?" }).waitFor();
+  await app.saved(document => document.composerDraft?.text === "A note", "the draft of the other window");
+  await phone.composer.fill("");
+  await app.saved(document => !document.composerDraft?.text, "the draft is gone again");
 
   // Home could not stop the answer, so it goes on until the connection is lost.
   await app.page.route("**/runs_cancel", route => route.fulfill({ status: 500, json: { code: "fixture" }, headers: { "access-control-allow-origin": "null" } }));

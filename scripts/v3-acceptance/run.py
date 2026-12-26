@@ -21,10 +21,11 @@ A run may be divided (--part): every part tries its own paths of PARTS, on a mac
 One machine builds them and hands them on in one file (hand_on, take). Each result names its part and its programs, and
 combine.py says which parts are missing and refuses parts that were made with different programs.
 
-This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
-test saw goes only to the file named by --private, which CI may not use.
+This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason, and beside a
+PASS the limit of that test (LIMITS). What a test saw goes only to the file named by --private, which CI may not use.
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -51,11 +52,17 @@ STATES = ("PASS", "FAIL", "NOT CONNECTED", "NO RESULT")
 NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "FAIL": "the acceptance test does not pass; its owner has the details",
            "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
-           "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
+           "NO RESULT": "the test could not find out, and names no reason outside Home; a run in the lab with --private "
+                        "tells its owner why"}
+# What run_path says of a check that its test leaves out, and what the table says then.
+UNASKED = "the test said nothing about this check"
+UNASKED_NEUTRAL = "no test of this commit says anything about this check yet"
 # The only reasons for NO RESULT that lie outside Home, by the word a test gives (v3home.Outside). combine.py may set such a
 # run aside when another one passes; any other NO RESULT keeps the check open, as a failure does.
 OUTSIDE = {"port": "another program had Home's port before the start", "service": "a public service could not be reached",
-           "tool": "a test tool is missing on that machine"}
+           "tool": "a test tool is missing on that machine",
+           "kvm": "that machine has no KVM, and Browser's engine needs it",
+           "builder": "that machine does not have or cannot run the pinned builder, an image for Linux on Intel"}
 TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
 TURN_LIMIT = int(os.environ.get("V3_TURN_SECONDS", 2 * TIME_LIMIT))
 # The 12 paths of the wiring map, three more for CC-3, SEC-CON-1 and KIT-1, and the checks each one proves.
@@ -69,7 +76,7 @@ PATHS = {
     7: ("Secure storage area", ["SEC-ENC"]),
     8: ("Lock, unlock and setup keys", ["SEC-NSU"]),
     9: ("Messages and web access", ["BUS-2", "WEB-1", "CARRIER-1"]),
-    10: ("Signed updates and rollback", ["UPG-1"]),
+    10: ("Signed updates and rollback", ["UPG-1", "E2E-5"]),
     11: ("Developer tools", ["CC-1", "CC-2"]),
     12: ("Security audit records", ["SEC-AUD"]),
     13: ("Install an app from another Home", ["CC-3"]),
@@ -101,6 +108,7 @@ JOURNEYS = {
         "the key that set Home up is gone from the disk": "",
         "the Recovery Kit is saved with a password": "",
         "a wallet is made without leaving Home": "",
+        "every app on the desktop opens from its icon": "",
         "People shows the person their own ID": "",
         "Documents, Library, People, Chat, Assistant, Wallet and Marketplace open": "",
         "signing in with the person's own wallet": "",
@@ -108,14 +116,18 @@ JOURNEYS = {
     },
     "E2E-2": {
         "another person's paid app is in Marketplace, with what it asks": "",
-        "Marketplace shows a price and sells the pass": "Marketplace has no price and no Buy for an app",
+        "its price, its currency and what one gets stand there": "",
         "without the pass it is not installed, and Home says why": "",
+        "without the money, and after a no in Wallet, nothing is paid": "",
+        "Buy hands Wallet one request, with the amount, the receiver and the chain": "",
+        "a page closed in between and a second press pay nothing more": "",
         "with the pass it is installed and opens, and the app itself checks the pass": "",
         "a copy on a friend's Home does not open": "",
+        "the publisher makes the pass and sets its price in Home": "Home cannot put the pass of an app up for sale yet",
     },
     "E2E-3": {
         "both people find their own ID and copy it": "",
-        "the ID is also a picture that a friend can scan": "People shows the ID as text only",
+        "the ID is also a picture that a friend can scan": "",
         "a request goes out by that ID": "",
         "the friend says yes in Inbox": "",
         "a message arrives, and its writer sees when": "",
@@ -123,23 +135,33 @@ JOURNEYS = {
         "People, Inbox and Chat run in the worker without keys": "they are still pages of Home",
     },
     "E2E-4": {
+        "every Home has an app for agents, and no agent before its owner makes one": "",
         "the owner turns agents on and makes one": "",
-        "Assistant hands a task to an agent": "the release has no app for an agent, and Assistant offers none",
+        "the owner gives an agent of the release a task": "",
+        "one card shows each step: the task, the model and one draft": "",
+        "one yes does the whole plan with an answer of the owner's model": "",
+        "the owner allows one step after another and stops in the middle": "",
+        "the plan reads two reports of the owner": "an agent reads only its own folder",
         "a card says what the agent wants to do": "",
-        "one card holds two readings, the model and one draft": "a plan has one step, and that step cannot ask the model",
         "after the owner's yes only that draft is written, and the owner can read it": "",
         "an agent that reaches for more gets nothing": "",
         "Home goes on when the agent's process is killed": "",
         "Stop ends the agent and its rights": "",
     },
+    "E2E-5": {
+        "System offers the update in plain words and says what is new": "",
+        "one yes with the passkey brings it, and Home says that it is done": "",
+        "a photo in Library is still there and opens": "",
+        "the talk with Assistant, the contact and the linked wallet are on their screens": "",
+    },
 }
 # Checks that need two Homes at the same time. The person's start has one port on a machine, so the second Home uses
 # `elastos gateway`. What is lost: whether the second person's Home also works when a person started it.
-TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the same person",
+TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the same person and the Home of their contact",
              "BUS-2": "the other person's Home", "CC-3": "the publisher's Home", "PAID-1": "the publisher's Home",
              "CARRIER-1": "the other person's Home", "APP-2": "the other person's Home", "APP-3": "the contact's Home",
              "E2E-2": "the publisher's Home and the friend's", "E2E-3": "the friend's Home",
-             "UPG-1": "the contact's Home"}
+             "UPG-1": "the contact's Home", "E2E-5": "the contact's Home"}
 # Checks that are proven in two halves of one run: the name of the second half, and which half proves what. The first half
 # has the check's own name, and only its Homes say how Home was started. The row never says more than its worse half, so
 # a second half that is missing, fails or finds nothing out keeps the check open.
@@ -150,6 +172,45 @@ HALVES = {"WEB-1": ("WEB-1/B", "WEB-1 itself, with the real public addresses, pr
                     "for People"),
           "APP-1": ("APP-1/B", "APP-1 itself proves Documents and Archive; APP-1/B is the program that an owner makes an "
                     "agent from")}
+# What five checks promise in 3.0. Each sentence is as long as its test and no longer. The same words stand in the files of
+# these tests, in docs/V3_TRUTH_IN_LABELING.md, which says what comes later, and in docs/V3_WIRING_STATUS.md.
+PROMISES = {
+    "CORE-2": "The part of Home that talks to the browser holds no keys. Home itself still holds them",
+    "BUS-1": "An app names each interface that it uses, with its version. Four interfaces have a version of their own: core, "
+             "screen, parts and messages. There are none for files and connections yet",
+    "BUS-2": "An app reaches other people through messages only. There is no general call to another computer yet",
+    "CC-1": "A script takes a developer's steps from a new app to its preview in less than 10 minutes. The app library comes "
+            "with each project and is not published yet",
+    "CC-3": "An app that one Home publishes is found, installed and updated on another Home. An app from another person cannot "
+            "bring a helper program of its own yet",
+}
+# What a PASS does not say, for a check whose test leaves something out or uses a stand-in. The table prints it beside the
+# PASS, so that nobody reads more into the word than the test asked. A test's own words stay private; these are fixed.
+LIMITS = {
+    "CORE-1": "kubo and Browser's own programs are stand-ins, and a Linux machine without KVM does not ask Browser's engine",
+    "CORE-3": "on a Mac the test does not try a connection or a signal from inside an app's box",
+    "NS-1": "not every local service gives the test an answer to compare",
+    "CC-4": "an update arrives with a command that the test types, and that Home learns of a withdrawal by itself is seen at "
+            "its start, not every hour",
+    "PAID-1": "the chain that says who has the item is one inside the test, and nobody buys anything",
+    "ID-1": "the other computer of the same person is a second Home on the same machine",
+    "SEC-ENC": "Home crashes in the test and not the whole computer, and a Mac does not tell whether a crash file would hold "
+               "the key",
+    "SEC-NSU": "a passphrase protects the keys, the key store of the system is not used in this version, and the test does "
+               "not find a compressed or encrypted copy of a key",
+    "CORE-2": PROMISES["CORE-2"],
+    "BUS-1": f"{PROMISES['BUS-1']}. The one for messages is tried under BUS-2, and Home's own apps still name the whole "
+             "interface at once",
+    "BUS-2": f"{PROMISES['BUS-2']}. Both Homes are on one machine",
+    "CC-1": f"{PROMISES['CC-1']}. No new developer has tried it, and the machine has Rust already",
+    "CC-2": "one app, the one that `elastos init` makes",
+    "SEC-AUD": "this is the record that Home keeps about itself; the source has no signed review and no audit from outside",
+    "CC-3": f"{PROMISES['CC-3']}. All Homes are on one machine",
+    "SEC-CON-1": "the model is a small one for tests",
+}
+# The limit of all of them: v3home.py makes the Homes itself.
+NO_PACKAGE = ("Every Home is put together from the built programs and signed with a key of the test. So no result "
+              "here speaks of the package that a person downloads: its installer, the real kubo and the model catalogue.")
 WORST = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
 # Checks of the developer's commands alone, which no running Home answers. Every other check needs a Home.
 NO_HOME = {"CC-2"}
@@ -157,7 +218,7 @@ NO_HOME = {"CC-2"}
 BROWSER = (8, 9, 11, 13, 15, 16, 17, 18, 19, 21, 22, 23, 24)
 # Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
 MEASURED = {"PERF-1": "Speed and size, by its own gate"}
-WITHOUT_ROW = "v3 checks without a row: E2E-5 (the update, by path 10), DEMO-RONG (a demo with a person)."
+WITHOUT_ROW = "v3 checks without a row: DEMO-RONG (a demo with a person)."
 
 
 def node_program():
@@ -309,11 +370,18 @@ def with_steps(check, state, reason, work, expected):
             {step: word for step, (word, _) in steps.items()})
 
 
-def neutral(state, reason, check, halves, steps=None):
-    """What the public table says. For a check in two halves also what each one proves and how each one ended."""
-    words = NEUTRAL.get(state, reason)
+def neutral(state, reason, check, halves, steps=None, kinds=()):
+    """What the public table says: for a PASS also its limit, for a check in two halves what each one proves and how it ended,
+    and for NO RESULT the reasons outside Home (`kinds`) when it has only such ones."""
+    words = UNASKED_NEUTRAL if reason == UNASKED else NEUTRAL.get(state, reason)
+    outside_home = "; ".join(OUTSIDE[kind] for kind in kinds)
+    if kinds:
+        words = f"the test could not find out: {outside_home}"
     if steps:
-        words = f"{sum(word == 'PASS' for word in steps.values())} of its {len(steps)} steps work, see below the table"
+        words = f"{sum(word == 'PASS' for word in steps.values())} of its {len(steps)} steps work, see below the table" + (
+            f"; not all could be tried: {outside_home}" if kinds else "")
+    if state == "PASS" and check in LIMITS:
+        words += f"; limit: {LIMITS[check]}"
     if halves:
         ended = ", ".join(f"{name}: {half['state']}" for name, half in halves.items())
         words += f"; {HALVES[check][1]} ({ended})"
@@ -389,7 +457,7 @@ def program_was_used(check, work, expected):
     programs = {line[1] for line in lines if line[0] == check}
     if not programs:
         return "the installed program was not used for this check"
-    if programs != {expected} and check != "UPG-1":  # an update starts from another release
+    if programs != {expected} and check not in PATHS[10][1]:  # an update starts from another release
         return "a program other than the one that was built was used for this check"
     if expected not in programs:
         return "the built program was not used for this check"
@@ -452,7 +520,7 @@ def run_path(number, files, work, expected=None, tree=None):
                 rows[check] = ("NO RESULT", unproven)
         if problem and (rows.get(check, ("PASS",))[0] == "PASS" or outside(*rows[check])):
             rows[check] = ("NO RESULT", problem)  # a hang or a left-over program is no reason outside Home
-        rows.setdefault(check, ("NO RESULT", problem or "the test said nothing about this check"))
+        rows.setdefault(check, ("NO RESULT", problem or UNASKED))
     return rows
 
 
@@ -461,6 +529,9 @@ def clear(work, base):
     real, root = work.resolve(strict=True), base.resolve(strict=True)
     if work.is_symlink() or real.parent != root or root.name != "elastos-v3-acceptance" or not real.name.startswith("p"):
         raise SystemExit(f"refused to delete {real}: it is not a test folder directly inside {root}")
+    for folder, _, _ in os.walk(real):  # Home installs its AI engine in folders that nobody may write in
+        with contextlib.suppress(OSError):  # it is gone, or another user's: what cannot be deleted stays, as below
+            os.chmod(folder, 0o700)
     shutil.rmtree(real, ignore_errors=True)
 
 
@@ -662,12 +733,13 @@ def main():
         clear(work, base)
         for check in checks:
             (state, reason, steps), halves = journeys[check], joined[check][2]
+            kinds = all_outside(check, found) if state == "NO RESULT" else []
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
-                             start=ways[check], reason=neutral(state, reason, check, halves, steps), **asked,
+                             start=ways[check], reason=neutral(state, reason, check, halves, steps, kinds), **asked,
                              **({"steps": steps} if steps else {}),
                              **({"halves": halves} if halves and files else {}),
-                             **({"outside": kinds} if (kinds := all_outside(check, found)) and state == "NO RESULT" else {})))
+                             **({"outside": kinds} if kinds else {})))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {journeys[check][0]}" for check in checks), file=sys.stderr, flush=True)
     rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none", start="none",
@@ -708,7 +780,7 @@ def main():
     other = [row["check"] for row in ran if start == "home" and row["start"] not in ("home", "none")]
     if other:
         lines.append(f"Not every Home of these checks was started so: {', '.join(other)}.")
-    lines.append(WITHOUT_ROW)
+    lines += [NO_PACKAGE, WITHOUT_ROW]
     (options.out / "v3-acceptance.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     if options.private:

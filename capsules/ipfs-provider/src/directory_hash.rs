@@ -688,7 +688,12 @@ fn capacity_datastore_spec() -> serde_json::Value {
 }
 
 fn validate_capacity_datastore(response: &serde_json::Value) -> io::Result<()> {
-    if response["Key"] != "Datastore.Spec" || response["Value"] != capacity_datastore_spec() {
+    let default = capacity_datastore_spec();
+    // Home starts Kubo with synced block files. A daemon that an earlier
+    // release started still answers with Kubo's default.
+    let mut synced = default.clone();
+    super::sync_block_files(&mut synced);
+    if response["Key"] != "Datastore.Spec" || ![default, synced].contains(&response["Value"]) {
         return Err(invalid("unsupported backend datastore layout"));
     }
     Ok(())
@@ -1321,6 +1326,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         assert_eq!(
@@ -1487,6 +1493,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         let ready =
@@ -1650,7 +1657,12 @@ mod tests {
     fn private_capacity_rejects_redirected_datastore_specs_and_volumes() {
         let valid = serde_json::json!({"Key":"Datastore.Spec","Value":capacity_datastore_spec()});
         validate_capacity_datastore(&valid).unwrap();
+        // As Home's own start writes it.
+        let mut synced = valid.clone();
+        *synced.pointer_mut("/Value/mounts/0/sync").unwrap() = serde_json::json!(true);
+        validate_capacity_datastore(&synced).unwrap();
         for (pointer, value) in [
+            ("/Value/mounts/0/sync", serde_json::json!("true")),
             ("/Key", serde_json::json!("Other.Spec")),
             ("/Value", serde_json::Value::Null),
             ("/Value/type", serde_json::json!("pebbleds")),
@@ -1857,6 +1869,8 @@ mod tests {
         let repo = repo.canonicalize().unwrap();
         for name in ["blocks", "datastore"] {
             fs::create_dir(repo.join(name)).unwrap();
+            // The machine's own default may let a group write.
+            fs::set_permissions(repo.join(name), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let stat = serde_json::json!({"RepoPath":repo,"RepoSize":0}).to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1873,6 +1887,7 @@ mod tests {
                 started_at: 1,
                 last_used: crate::now_unix_secs(),
                 offline: true,
+                synced: true,
             },
         );
         // One check every 500 ms, as a download does per window, for three idle limits.

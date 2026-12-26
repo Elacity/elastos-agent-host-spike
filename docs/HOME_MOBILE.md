@@ -39,6 +39,8 @@ the same fact. Every touch or narrow change keys on the phone class
 (`isPhone()`, `body[data-form-factor="phone"]`, or the phone media list that
 mirrors `classifyFormFactor()`), never on the pointer, hover or width alone:
 tablet and desktop keep the desktop shell byte-for-byte, whatever the pointer.
+The one exception is the three window buttons: with a coarse pointer each has a
+touch area of 44 px, in a title bar of the same height.
 
 The form factor is decided at load and the shell never morphs between phone
 and desktop while state exists. A resize or rotation that crosses the phone
@@ -48,8 +50,9 @@ progress (title-bar swipe, long-press, sheet and Dock handles, Home edit
 drags, window drags) is cancelled through the cancel it registered
 (`registerStageGesture`), input is blocked
 (`body[data-stage-reset="running"]`), fullscreen Spaces are left, every open
-registered layer closes through its own close, the shell's history entry is
-dropped (leaving the phone) or re-armed (entering it), and app frames drop
+registered layer closes through its own close (the first question of a new
+Home stays open, because only the person answers it), the shell's history entry
+is dropped (leaving the phone) or re-armed (entering it), and app frames drop
 their own history before a phone stage arms (`elastos:app-history`). Only
 then is the new class committed (`formFactor()` returns the committed class),
 so Back only ever runs in a stable form factor. App windows stay open.
@@ -206,6 +209,8 @@ Bar:
 
 Dock:
 
+- Every tile has its name under the icon (11 px), so the pill is 88 px tall.
+  The Assistant and the four places fit side by side from 320 px on.
 - The pinned row scrolls with the thumb (`touch-action: pan-x` on tiles; the
   desktop reorder drag still works because Playwright/pointer cancel ends the
   drag), snaps tiles to slots, and fades only the edge that hides more tiles
@@ -353,7 +358,8 @@ posts `home:link-status` to the shell (`home-link-status.js`). The shell
 takes it only from its trusted parent (`shell-link-status.js`): the bar
 shows "Reconnecting…" in a live region (a pulsing dot only on the phone bar,
 static under reduced motion) and Notification Centre opens with the
-explanation. The first answer clears both; a reloaded shell hears the state
+explanation. After 30 seconds without an answer both also say how to start
+Home on its computer. The first answer clears both; a reloaded shell hears the state
 again. The smoke plays the host on portrait, checks a capsule frame cannot
 move it, and screenshots `notifications-reconnecting`.
 
@@ -422,18 +428,20 @@ read as a desktop squeezed onto a phone.
   icons, names at 12 px. Until the person arranges it, it keeps the
   launcher's order (apps, then Library items); it never reshuffles as apps
   run.
+- Documents has no icon: it opens a file and nothing by itself. Its folder is
+  a place in Library.
 - The Dock holds the Assistant and up to 4 apps. An app is in the Dock or on
   the grid, never both. Until the person arranges it the phone Dock is the
   first 4 Shelf pins; pins past the 4th stay on the grid.
 - On the phone the Apps button, the desktop's files and first-run hint, and
-  the Dock's Bin and running apps stand down. Library has the Desktop and
-  the Bin as places; the switcher has running apps. The empty Home's menu
+  the Dock's Trash and running apps stand down. Library has the Desktop and
+  the Trash as places; the switcher has running apps. The empty Home's menu
   offers Change Wallpaper.
 - Tablet and desktop are unchanged.
 
 The smoke's `desktop` surface on the phone profiles is the grid (0 / 0).
 It checks every app sits on the grid or in the Dock exactly once, the Dock
-holds at most 4 apps beside the Assistant with no Apps button, Bin or
+holds at most 4 apps beside the Assistant with no Apps button, Trash or
 running apps, no desktop file shows, the grid sits between the bar and the
 Dock at 4 or 6 columns, and a long-press on a grid app opens its menu sheet
 and launches nothing. On both phone profiles the smoke then plays the
@@ -500,7 +508,7 @@ No capsule API, no new authority: it is presentation state like the Shelf.
 ## Touch menus (M5)
 
 Every shell menu is bound to `contextmenu`: Dock apps, Home grid apps,
-launcher cards, the Bin, desktop objects and the empty desktop. Android Chrome fires it for a
+launcher cards, the Trash, desktop objects and the empty desktop. Android Chrome fires it for a
 held finger; iOS Safari never does, so on an iPhone those menus had no way
 in. `shell-touch.js` closes the gap once for all of them:
 
@@ -537,10 +545,11 @@ The healthy fixture holds the Home event stream open. A separate
 closed-stream run (portrait, both engines) ends the stream at once, so the
 host keeps reconnecting and refreshing its summary, and each refresh
 rebuilds the Dock. It holds the next summary reply until a finger is down on
-a Dock tile, then lets it land: the tile must leave the page before the
-long-press fires (the run fails when the redraw misses that window), the
-held app's menu must open, and the release must launch nothing (screenshot
-`phone-portrait-closed-stream/closed-stream-dock-hold`). The recovery repair
+a Dock tile, then lets it land before the long-press fires (the run fails
+when it misses that window): the tile must stay under the finger, the held
+app's menu must open, and the release must launch nothing (screenshot
+`phone-portrait-closed-stream/closed-stream-dock-hold`). Once the finger is
+up, the Dock must show what the refresh brought. The recovery repair
 itself (a valid poll resets stream retries; a summary refresh can bypass the
 retry delay) has its own owner.
 
@@ -608,7 +617,7 @@ Escape, or picking an item closes it. It is bound by markup alone
 | --- | --- |
 | Marketplace | sidebar is the push drawer; the page title leads with its toggle; row actions keep their 28 px pill inside a 44 px target |
 | Documents | Home renders the selected text file as typed blocks with Outline and Document buttons; the web editor is retired |
-| Library | one header block: navigation row with the folder as title, Favorites as a sliding chip row; Search takes the navigation row; the icons/details toggle is two 44 px segments; status floats as a pill |
+| Library | one header block: navigation row with the folder as title, Favorites as a sliding chip row; Search takes the navigation row; the icons/details toggle is two 44 px segments; Add lies under the thumb; a 64 px row has the name, the day, kind and size, and three dots; one tap opens; status floats as a pill; "More actions" starts with the actions of the chosen item, because iOS opens no menu for a held finger |
 | System | menu button on the leading edge, on the page title's line, leads the push drawer at every phone width |
 | Inbox | the filters (the phone bar has no app menu) return as a two-segment row above the list; the request list is as tall as its requests (capped at 40 dvh); the detail follows directly |
 | People | Home renders the app's typed blocks in its panel, one task a screen with a way back; 44 px buttons and 16 px fields |

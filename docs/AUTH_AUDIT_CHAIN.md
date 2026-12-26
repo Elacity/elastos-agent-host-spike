@@ -31,6 +31,10 @@ A mismatch or a write failure leaves the cache cold. Auth state still reaches
 disk before its signed checkpoint, and the retained window stays at 512 events
 plus the signed anchor. The owner's events that leave the window go to a second
 list of at most 512, signed as a whole together with the anchor's sequence.
+`auth.session.refreshed`, `object.provider.*`, `library.viewer.*` and
+`browser.chain_read.*` do not go there: they would push out the rest. What an app asks on the Bus
+(`component.invoke.*`) does. Folders, properties and previews in Library leave no
+event at all. A file opened in an app, a download and a change to a file do.
 
 `owner-audit-required.json` is a signed witness of that list: its range, hash and
 the anchor's sequence. It is not in the signed checkpoint, because older versions

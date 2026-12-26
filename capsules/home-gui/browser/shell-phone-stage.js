@@ -17,8 +17,9 @@
    Form factor: decided at load. A resize or rotation across the phone
    boundary runs one clean stage reset (resetPhoneStage) before any new input
    is handled: gestures in progress are cancelled, fullscreen Spaces are
-   left, every open registered layer closes through its own close, the
-   shell's history entry is dropped and re-armed for the new mode, and app
+   left, every open registered layer closes through its own close (one that
+   staysOnReset waits for the person's answer and stays), the shell's
+   history entry is dropped and re-armed for the new mode, and app
    frames acknowledge dropping their own history before a phone stage arms
    (APP_HISTORY_MESSAGE). Each step is reported by its owner, never inferred
    from a timeout: a timeout starts a recovery. Back therefore only ever runs
@@ -465,6 +466,10 @@ export async function resetPhoneStage(commit, doc = document, view = window) {
   // Presses from the old form factor end here, before their release is
   // swallowed below.
   cancelStageGestures();
+  // Blocking input takes the keyboard away from a layer that stays. It gets it
+  // back below, unless Home's own page has the keyboard for a question.
+  const keyboard = doc.hasFocus() ? doc.activeElement : null;
+  const kept = openStageLayers(doc).some((layer) => layer.staysOnReset && layerNode(layer, doc).contains(keyboard));
   const unblock = blockInput(doc, view);
   stage.resetting = true;
   try {
@@ -476,7 +481,7 @@ export async function resetPhoneStage(commit, doc = document, view = window) {
     // Top-most first, each through its own close; then wait out any close
     // still in flight (one a Back or a Close button started), as each layer
     // reports it.
-    for (const layer of openStageLayers(doc).reverse()) {
+    for (const layer of openStageLayers(doc).reverse().filter((open) => !open.staysOnReset)) {
       await closeStageLayer(layer, doc);
     }
     const layerClosing = (layer) => stageLayerState(layer, doc) === LAYER_STATE.closing;
@@ -492,6 +497,9 @@ export async function resetPhoneStage(commit, doc = document, view = window) {
     stage.resetting = false;
     stage.history?.sync();
     unblock();
+    if (kept && doc.activeElement === doc.body) {
+      keyboard.focus({ preventScroll: true });
+    }
   }
 }
 

@@ -262,13 +262,19 @@ struct RealBridge {
     #[cfg(unix)]
     store: Arc<CapabilityStore>,
     provider: Arc<BusConformanceProvider>,
-    _registry: Arc<ProviderRegistry>,
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    registry: Arc<ProviderRegistry>,
 }
 
 impl RealBridge {
     /// A Home trusting `keys`, never in dev mode, with the bus fixture
     /// provider registered on the real bridge.
     async fn trusting(keys: &[&SigningKey]) -> RealBridge {
+        Self::running(keys, ComponentProvider::new()).await
+    }
+
+    /// The same Home, whose apps run in `component`.
+    async fn running(keys: &[&SigningKey], component: ComponentProvider) -> RealBridge {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             LocalFSProvider::new(dir.path().join("storage"))
@@ -278,7 +284,7 @@ impl RealBridge {
         let runtime = Arc::new(Runtime::with_providers_and_component(
             storage,
             Vec::new(),
-            Some(Arc::new(ComponentProvider::new())),
+            Some(Arc::new(component)),
         ));
         let audit_log = Arc::new(AuditLog::new());
         let store = Arc::new(CapabilityStore::new());
@@ -322,7 +328,8 @@ impl RealBridge {
             #[cfg(unix)]
             store,
             provider,
-            _registry: registry,
+            #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+            registry,
         }
     }
 
@@ -2177,7 +2184,8 @@ async fn an_offered_app_is_admitted_before_it_is_opened() {
         .unwrap();
     for (signer, code, opened) in [
         (&other, "bundle_record_unparsed", 0),
-        (&publisher, "bundle_start_failed", 1),
+        // Home has no worker here, and that is no fault of the app.
+        (&publisher, "bundle_not_tried", 1),
     ] {
         let mut bytes = v2_resident_bytes();
         let creator = did(&publisher.verifying_key());
@@ -2196,7 +2204,7 @@ async fn an_offered_app_is_admitted_before_it_is_opened() {
         let signature = home.dir.path().join(format!("{cid}.offer.sig.json"));
         fs::write(&signature, signed(&cid, &publisher)).unwrap();
         let refusal = runtime
-            .admit_app_offer(&home.data(), &signature, &bundle, &report)
+            .admit_app_offer(&home.data(), &signature, &bundle, &report, false)
             .await
             .unwrap_err();
         assert_eq!(refusal.code(), code, "{refusal}");
@@ -6126,7 +6134,11 @@ struct ServerHome {
 #[cfg(unix)]
 impl ServerHome {
     async fn trusting(key: &SigningKey) -> ServerHome {
-        let bridge = RealBridge::trusting(&[key]).await;
+        Self::running(key, ComponentProvider::new()).await
+    }
+
+    async fn running(key: &SigningKey, component: ComponentProvider) -> ServerHome {
+        let bridge = RealBridge::running(&[key], component).await;
         let sessions = Arc::new(SessionRegistry::new(
             bridge.capabilities.audit_log().clone(),
         ));
@@ -6379,6 +6391,14 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
 }
 
 /// A native fixture; its bytes are never a component or a running process.
+/// No approved provider has a folder for its files, whatever the folder's name.
+fn no_provider_folder(data: &Path) -> bool {
+    fs::read_dir(data).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        !name.starts_with("provider-") || name == "provider-copies"
+    })
+}
+
 fn provider_manifest() -> serde_json::Value {
     serde_json::json!({
         "schema": "elastos.capsule/v1", "name": "example-provider", "version": "0.1.0",
@@ -6802,7 +6822,7 @@ async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule
         .lock()
         .await
         .is_empty());
-    assert!(!home.data().join(format!("provider-{cid}")).exists());
+    assert!(no_provider_folder(&home.data()));
     assert!(home.runtime.list_capsules().await.is_empty());
     assert!(home.calls().is_empty());
 }
@@ -8042,6 +8062,23 @@ int main(void) {
 }
 "#;
 
+    /// `note` is a file in the folder that Home names to the provider at init.
+    const REMEMBER_FOLDER: &str = r#"
+static char note[4096];
+static void remember(const char *text) {
+    const char *key = "\"base_path\":\"", *name = "/note";
+    long size = 0;
+    for (; *text; ++text) {
+        const char *a = text, *b = key;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) { text = a; break; }
+    }
+    while (*text && *text != '"' && size < 4000) note[size++] = *text++;
+    while (*name) note[size++] = *name++;
+    note[size] = 0;
+}
+"#;
+
     async fn trust(home: &Home, publishers: &[&SigningKey]) {
         use sha2::{Digest, Sha256};
         let rows = publishers
@@ -8186,6 +8223,33 @@ int main(void) {
                     );
                     exited
                 }
+                // Looks for a note in its own folder, and writes one if there is none.
+                "keeps-a-note" => {
+                    let kept = code
+                        .replace("int main(void) {", &format!("{REMEMBER_FOLDER}int main(void) {{"))
+                        .replace(
+                            r#""\"op\":\"init\"")) {"#,
+                            r#""\"op\":\"init\"")) { remember(line);"#,
+                        )
+                        .replace(
+                            "int fd = open(SECRET, O_RDONLY);",
+                            concat!(
+                                "int fd = open(note, O_RDONLY); ",
+                                "if (fd < 0) { int made = open(note, O_WRONLY | O_CREAT, 0600); ",
+                                "if (made >= 0) close(made); }",
+                            ),
+                        )
+                        .replace(
+                            "long fd = call(OPENAT, -100, (long)SECRET, 0);",
+                            concat!(
+                                "long fd = call(OPENAT, -100, (long)note, 0); ",
+                                "if (fd < 0) { long made = call4(OPENAT, -100, (long)note, 0x41, 0600); ",
+                                "if (made >= 0) call(CLOSE, made, 0, 0); }",
+                            ),
+                        );
+                    assert!(kept.contains("open(note") || kept.contains("(long)note"));
+                    kept
+                }
                 _ => code.to_string(),
             };
             fs::write(&source, code).unwrap();
@@ -8271,7 +8335,7 @@ int main(void) {
             .await
             .is_empty());
         assert!(
-            !home.data().join(format!("provider-{cid}")).exists(),
+            no_provider_folder(&home.data()),
             "refusal precedes confined spawn"
         );
     }
@@ -8836,7 +8900,7 @@ int main(void) {
             let worker = install::watch_updates(&runtime, &registry, &home.data());
             // Bytes that cannot run never leave a provider directory behind.
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-            assert!(!home.data().join(format!("provider-{old}")).exists());
+            assert!(no_provider_folder(&home.data()));
             let new = update_manifest(&home, &old, "example", !same_asks, |m| {
                 if same_asks {
                     m["authority"]["rights"] = serde_json::json!([]);
@@ -8907,6 +8971,267 @@ int main(void) {
             })
             .unwrap();
         }
+    }
+
+    /// Whether the provider found a note in its folder. It writes one otherwise.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn found_a_note(registry: &ProviderRegistry) -> bool {
+        let uri = "elastos://example/probe";
+        let answer = registry.route(uri, "fixture", ResourceAction::Read, None);
+        match answer.await.unwrap() {
+            ResourceResponse::Data(data) => data[1] == 1,
+            other => panic!("probe response: {other:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn keeps_a_note() -> (Home, String) {
+        fixture_options(true, "keeps-a-note", false, |manifest| {
+            let rights = manifest["authority"]["rights"].as_array_mut().unwrap();
+            rights.push(serde_json::json!({"id": "storage", "rules": [
+                r#"(allow file-read* (literal (param "STORAGE_PARENT")))"#,
+                r#"(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))"#
+            ]}));
+        })
+        .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn an_updated_provider_finds_what_the_version_before_it_saved() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        // Also on a Home where each version still has a folder of its own.
+        for earlier_home in [false, true] {
+            let (home, first) = keeps_a_note().await;
+            approve(&home, &first).await;
+            let data = home.data();
+            let earlier = data.join(format!("provider-{first}"));
+            if earlier_home {
+                fs::create_dir(&earlier).unwrap();
+                fs::write(earlier.join("note"), b"saved by the first version").unwrap();
+            }
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&data, "gateway", "saved").unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            let start_all = || {
+                crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                    &home.runtime,
+                    &registry,
+                    &data,
+                ))
+            };
+            start_all().await;
+            assert_eq!(found_a_note(&registry).await, earlier_home);
+
+            let second = update(&home, &first, "example", false).await;
+            start_all().await;
+            let (owner, _) = registry.get_with_owner("example").await.unwrap();
+            assert!(owner.starts_with(&format!("capsule:{second}:")), "{owner}");
+            assert!(
+                found_a_note(&registry).await,
+                "the update lost what the version before it saved"
+            );
+            assert!(!earlier.exists(), "a second folder of the same provider");
+            stop(&home.runtime, &registry, &second).await.unwrap();
+        }
+    }
+
+    /// The approvals of a Home where `new` has already taken over from `old`.
+    fn settle(home: &Home, old: &str, new: &str) {
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.remove(old).is_some() && store.grants.contains_key(new));
+            assert_eq!(store.replacements.remove(new).as_deref(), Some(old));
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn an_update_that_earlier_started_empty_finds_the_saved_files() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, first) = keeps_a_note().await;
+        approve(&home, &first).await;
+        let second = update(&home, &first, "example", false).await;
+        settle(&home, &first, &second);
+        let data = home.data();
+        for version in [&first, &second] {
+            fs::create_dir(data.join(format!("provider-{version}"))).unwrap();
+        }
+        let note = data.join(format!("provider-{first}/note"));
+        fs::write(note, b"saved by the first version").unwrap();
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "gateway", "saved").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &data,
+        ))
+        .await;
+        let (owner, _) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with(&format!("capsule:{second}:")), "{owner}");
+        assert!(
+            found_a_note(&registry).await,
+            "the saved files stayed in the folder of the first version"
+        );
+        stop(&home.runtime, &registry, &second).await.unwrap();
+    }
+
+    /// The bytes of this fixture cannot run, so only Home touches the folders.
+    #[tokio::test]
+    async fn the_version_staged_last_with_files_gives_its_folder() {
+        // Which of three versions hold files, and whose files go on.
+        for (with_files, goes_on) in [(0, None), (1, Some(0)), (2, Some(1)), (3, Some(2))] {
+            let (home, first) = fixture(false).await;
+            trust(&home, &[&key(144), &key(145)]).await;
+            approve(&home, &first).await;
+            let second = update(&home, &first, "example", false).await;
+            settle(&home, &first, &second);
+            let third = update_manifest(&home, &second, "example", false, |manifest| {
+                manifest["version"] = "0.3.0".into();
+            })
+            .await;
+            settle(&home, &second, &third);
+            // Another publisher's provider of this name, and another one of this publisher.
+            let mut strangers = Vec::new();
+            for (name, scheme, publisher) in [
+                ("example-provider", "other", key(145)),
+                ("another-provider", "another", key(144)),
+            ] {
+                let slot = bundle_slot(&home.data(), &first.parse().unwrap());
+                let manifest = fs::read(slot.join("capsule.json")).unwrap();
+                let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+                manifest["name"] = name.into();
+                manifest["provides"] = format!("elastos://{scheme}/*").into();
+                manifest["authority"]["capabilities"][0]["resource"] = manifest["provides"].clone();
+                let bytes = fs::read(slot.join(ENTRYPOINT)).unwrap();
+                let source = home.bundle(scheme, &manifest.to_string(), &bytes);
+                strangers.push(home.stage(&source, &publisher).await);
+            }
+            // The running version is the oldest here, as after an attempt to go back.
+            let data = home.data();
+            let staged = [&third, &first, &second, &strangers[0], &strangers[1]];
+            for (seconds, version) in (1..).zip(staged) {
+                let signature = bundle_signature_path(&data, &version.parse().unwrap());
+                let signature = fs::File::options().write(true).open(signature).unwrap();
+                let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+                signature.set_modified(time).unwrap();
+            }
+            let versions = [&first, &second, &third];
+            let folder = |version: &str| data.join(format!("provider-{version}"));
+            let saving = versions[..with_files].iter().copied().chain(&strangers);
+            for version in versions.iter().copied().chain(&strangers) {
+                fs::create_dir(folder(version)).unwrap();
+            }
+            for version in saving.clone() {
+                fs::write(folder(version).join("note"), version).unwrap();
+            }
+
+            let registry = Arc::new(ProviderRegistry::new());
+            let started = start(&home.runtime, &registry, &data, &third).await;
+            assert!(started.is_err(), "these bytes cannot run");
+            let goes_on = goes_on.map(|version: usize| versions[version]);
+            let taken = fs::read_dir(&data).unwrap().find_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.starts_with("provider-data-").then_some(name)
+            });
+            let taken = taken.map(|name| fs::read_to_string(data.join(name).join("note")).unwrap());
+            assert_eq!(taken.as_ref(), goes_on, "{with_files} versions with files");
+            for version in saving.filter(|version| Some(*version) != goes_on) {
+                let note = fs::read_to_string(folder(version).join("note")).unwrap();
+                assert_eq!(&note, version, "another folder was touched");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn unlock(data: &Path) {
+        elastos_identity::load_or_create_did(data).unwrap();
+        let phrase = zeroize::Zeroizing::new("test Home passphrase".to_string());
+        crate::HomeKeyVault::unlock_with_kek(data, phrase).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_lock_stops_approved_providers_until_home_is_unlocked() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture(true).await;
+        let data = home.data();
+        unlock(&data);
+        approve(&home, &cid).await;
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "gateway", "lock").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let worker = crate::test_support::on_provider_runtime(async {
+            install::watch_updates(&home.runtime, &registry, &data)
+        })
+        .await;
+        // More often than a provider that fails may try again.
+        for _ in 0..=install::LIVE_START_ATTEMPTS {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !example_provider_registered(&registry).await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("an open Home runs its approved provider");
+            let pid = probe(&registry).await;
+
+            crate::HomeKeyVault::lock(&data);
+            let locked = crate::api::home_lock_gateway::stop_apps(&data);
+            locked.await.unwrap();
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "it runs on");
+            assert!(!example_provider_registered(&registry).await);
+            // A whole pass, as at the start of a Home, and a start by its CID.
+            crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                &home.runtime,
+                &registry,
+                &data,
+            ))
+            .await;
+            assert!(!example_provider_registered(&registry).await);
+            let refused = start(&home.runtime, &registry, &data, &cid).await;
+            assert_eq!(refused.unwrap_err().to_string(), "home_locked");
+            unlock(&data);
+        }
+        drop(worker);
+        install::shutdown_approved_providers(&home.runtime, &registry).await;
+    }
+
+    /// Home is locked while an approved update starts. The approval stays.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_lock_during_the_start_of_an_update_keeps_its_approval() {
+        let (home, old) = fixture(false).await;
+        let data = home.data();
+        unlock(&data);
+        approve(&home, &old).await;
+        let new = update(&home, &old, "example", false).await;
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "gateway", "lock").unwrap();
+        let grants = data.join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&grants).unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let held = install::lock_lifecycle(&data).await.unwrap();
+        let mut pass = Box::pin(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &data,
+        ));
+        // The pass saw an open Home and waits to start the update.
+        assert!(futures_util::poll!(&mut pass).is_pending());
+        crate::HomeKeyVault::lock(&data);
+        drop(held);
+        pass.await;
+        assert!(registry.schemes().await.is_empty());
+        install::with_store(&data, false, |store| {
+            assert!(store.grants.contains_key(&new));
+            assert_eq!(store.replacements.get(&new), Some(&old));
+            Ok(((), false))
+        })
+        .unwrap();
+        assert_eq!(fs::read(&grants).unwrap(), before);
     }
 
     async fn wait_for_live_starts(data: &Path, target: u64, limit: Duration) {
@@ -9412,7 +9737,7 @@ int main(void) {
             ))
             .await;
             assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
-            assert!(!data.join(format!("provider-{cid}")).exists());
+            assert!(no_provider_folder(&data));
             assert!(registry.schemes().await.is_empty());
             assert!(home
                 .runtime
@@ -9759,7 +10084,7 @@ int main(void) {
         assert!(reason.contains("bundle_walk_over_budget"), "{reason}");
         assert!(reason.contains("(requirement member)"), "{reason}");
         assert!(registry.schemes().await.is_empty());
-        assert!(!data.join(format!("provider-{provider}")).exists());
+        assert!(no_provider_folder(&data));
         assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
@@ -9993,10 +10318,7 @@ int main(void) {
         assert!(format!("{error:#}").contains(code), "{error:#}");
         assert!(registry.schemes().await.is_empty());
         assert!(runtime.running_bundle_providers.lock().await.is_empty());
-        assert!(
-            !data.join(format!("provider-{cid}")).exists(),
-            "refusal precedes confined spawn"
-        );
+        assert!(no_provider_folder(data), "refusal precedes confined spawn");
         assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
@@ -10633,6 +10955,34 @@ int main(void) {
                 assert!(!bundle_slot(&home.data(), &parsed).exists());
                 assert!(!bundle_signature_path(&home.data(), &parsed).exists());
             }
+        }
+    }
+
+    /// An approved update waits beside the version that still runs.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn uninstall_of_either_version_removes_an_updated_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        for by_the_update in [true, false] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            let data = home.data();
+            crate::test_support::on_provider_runtime(start(&home.runtime, &registry, &data, &old))
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let new = update(&home, &old, "example", false).await;
+            remove(&home, if by_the_update { &new } else { &old }).await;
+            for cid in [&old, &new] {
+                no_grant(&home, cid);
+                let cid = cid.parse().unwrap();
+                assert!(!bundle_slot(&data, &cid).exists());
+                assert!(!bundle_signature_path(&data, &cid).exists());
+            }
+            removed_route(&registry, "example").await;
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the old version runs");
         }
     }
 
@@ -11515,7 +11865,7 @@ int main(void) {
         ))
         .await;
         let started = registry.has_provider("example").await;
-        let root_exists = home.data().join(format!("provider-{cid}")).exists();
+        let root_exists = !no_provider_folder(&home.data());
         if started {
             let _ = stop(&home.runtime, &registry, &cid).await;
         }
@@ -11574,7 +11924,7 @@ int main(void) {
             error.to_string().contains("another ElastOS host"),
             "{error}"
         );
-        assert!(!home.data().join(format!("provider-{cid}")).exists());
+        assert!(no_provider_folder(&home.data()));
     }
 
     #[tokio::test]
@@ -14901,6 +15251,40 @@ async fn post_notes_install(
     Ok((status, String::from_utf8(bytes.to_vec())?))
 }
 
+/// The terminal prints this answer after the owner's Yes, so it says in words
+/// why nothing was installed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_install_tells_the_owner_why() -> anyhow::Result<()> {
+    let publisher = key(166);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let older = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let current = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    let other_files = stage_notes(&home, &publisher, "0.2.0", &["read", "write"]).await;
+    let withdrawn = stage_notes(&home, &publisher, "0.3.0", &["read"]).await;
+    assert_ne!(other_files, current);
+    write_approved_publishers_config(&data, &[&publisher]);
+    let router = notes_gateway(&data, &current).await?;
+    record_revocations(&data, &[withdrawal(&publisher, &withdrawn)])?;
+    let state = crate::auth::load_auth_state(&data)?;
+    let grant = &state.sessions.last().unwrap().grant;
+    let token = crate::api::gateway::test_app_token(&data, "home", grant)?;
+    for (cid, code, why) in [
+        (&other_files, "App update refused", "You have this version with other files. It stays. The publisher has to give the new files a higher version number."),
+        (&older, "App update refused", "You have a newer version of this app. It stays."),
+        (&withdrawn, "bundle_revoked", "The publisher withdrew this app. It was not installed."),
+    ] {
+        let body = serde_json::json!({ "cid": cid });
+        let (status, body) = post_notes_install(&router, &token, body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(answer, serde_json::json!({"code": code, "error": why}));
+        assert_eq!(notes_summary(&data)["active_cid"], current);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn direct_install_of_a_widened_update_is_refused_and_inbox_approval_installs_it(
@@ -15161,7 +15545,10 @@ async fn inbox_approval_of_a_revoked_app_update_names_the_withdrawal() -> anyhow
     // general failure, and the owner would not learn why.
     assert_eq!(body, "Revoked by publisher: Withdrawn");
     assert_eq!(notes_summary(&data)["active_cid"], current);
-    assert_eq!(notes_summary(&data)["update_pending"], true);
+    // The refusal changed nothing in the list, and Home no longer asks.
+    let app = crate::app_install::list_installed_apps(&data)?.remove(0);
+    assert_eq!(app.pending_update.map(|update| update.cid), Some(wide));
+    assert_eq!(notes_summary(&data)["update_pending"], false);
     Ok(())
 }
 
@@ -15877,7 +16264,7 @@ async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()
             &home.runtime,
             &data,
             key.did(),
-            &source,
+            [&source],
         );
         let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
         assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
@@ -15903,7 +16290,7 @@ async fn an_app_with_a_helper_of_its_own_is_not_installed() -> anyhow::Result<()
         &home.runtime,
         &data,
         key.did(),
-        &source,
+        [&source],
     );
     let refused = CATALOG_LOOPBACK.scope(remote.to_owned(), refresh).await;
     assert_eq!(refused.unwrap_err().to_string(), NEEDS_HELPER);
@@ -15976,7 +16363,7 @@ async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() 
     let refresh = || {
         Box::pin(CATALOG_LOOPBACK.scope(
             remote.to_owned(),
-            refresh_publisher_catalog(runtime, &data, key.did(), &source),
+            refresh_publisher_catalog(runtime, &data, key.did(), [&source]),
         ))
     };
     assert_eq!(
@@ -16347,6 +16734,307 @@ async fn an_app_opened_from_the_desktop_belongs_to_who_opened_it() -> anyhow::Re
     Ok(())
 }
 
+/// A person's Home whose apps run in `component`, with the notes app installed.
+#[cfg(all(
+    unix,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct NotesHome {
+    home: Home,
+    cid: String,
+    router: axum::Router,
+    runtime_api: (axum::Router, String),
+}
+
+#[cfg(all(
+    unix,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl NotesHome {
+    async fn running(publisher: &SigningKey, component: ComponentProvider) -> anyhow::Result<Self> {
+        let server = ServerHome::running(publisher, component).await;
+        let home = Home {
+            runtime: server.bridge.runtime,
+            dir: Arc::new(server.bridge.dir),
+            calls: Default::default(),
+        };
+        let data = home.data();
+        let cid = stage_notes(&home, publisher, "0.1.0", &["read"]).await;
+        write_approved_publishers_config(&data, &[publisher]);
+        Ok(Self {
+            router: notes_gateway(&data, &cid).await?,
+            home,
+            cid,
+            runtime_api: (server.app, server.shell_token),
+        })
+    }
+
+    /// The person presses the app's icon. The answer of Home's page.
+    async fn press(&self) -> serde_json::Value {
+        let data = self.home.data();
+        let press = launch_notes(&self.router, &data);
+        let press = APP_RUNTIME.scope(self.runtime_api.clone(), press);
+        let (status, body) = Box::pin(press).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// How many starts of an app the event record names.
+    async fn recorded(&self) -> usize {
+        let (api, shell) = &self.runtime_api;
+        let uri = "/api/audit?type=capsule_launch&limit=100";
+        let (status, text) = http(api, shell, "GET", uri, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        body["events"].as_array().unwrap().len()
+    }
+
+    /// Another person opens the same app.
+    async fn opened_by(&self, person: &str) -> String {
+        let person = crate::resource_bridge::BridgePrincipal::for_test(person);
+        let data = self.home.data();
+        let start = (self.home.runtime).start_resident_by_bundle(&data, &self.cid, Some(person));
+        Box::pin(start).await.unwrap().0.id.0
+    }
+}
+
+/// A person opens an installed app, closes its panel and opens it again, many
+/// times. Each time they get the one copy that runs, also when two of the
+/// first openings come together and whatever windows the app declares. Another
+/// person gets a copy of their own.
+#[cfg(all(
+    unix,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn an_installed_app_opened_again_is_the_copy_that_runs() -> anyhow::Result<()> {
+    let free = Arc::new(tokio::sync::Semaphore::new(20));
+    let workers = crate::worker_load_installed_tests::workers_that_wait(free.clone(), true);
+    let notes = NotesHome::running(&key(161), workers).await?;
+    let id = |body: serde_json::Value| {
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        body["capsule_id"].as_str().unwrap().to_string()
+    };
+    let (first, second) = tokio::join!(notes.press(), notes.press());
+    let first = id(first);
+    assert_eq!(id(second), first, "two openings at the same time");
+    for _ in 2..17 {
+        assert_eq!(id(notes.press().await), first);
+    }
+    wait_capsule_running(&notes.home.runtime, &first).await;
+    assert_eq!(notes.home.runtime.list_capsules().await.len(), 1);
+    assert_eq!(free.available_permits(), 19, "one process was started");
+    let other = notes.opened_by("person:local:other").await;
+    wait_capsule_running(&notes.home.runtime, &other).await;
+    assert_ne!(other, first);
+    assert_eq!(id(notes.press().await), first);
+    assert_eq!(notes.home.runtime.list_capsules().await.len(), 2);
+    Ok(())
+}
+
+/// Home says that an installed app is open once it runs. One that does not
+/// start is a failed launch: nothing of it stays, and the event record does not
+/// name it. A cause that Home's page has words for reaches the page.
+#[cfg(all(
+    unix,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn home_answers_for_an_installed_app_when_it_runs_or_failed() -> anyhow::Result<()> {
+    use crate::worker_load_installed_tests::workers_that_wait;
+    for compiles in [false, true] {
+        let told = Arc::new(tokio::sync::Semaphore::new(0));
+        let workers = workers_that_wait(told.clone(), compiles);
+        let notes = NotesHome::running(&key(163), workers).await?;
+        let runtime = &notes.home.runtime;
+        let mut answer = Box::pin(notes.press());
+        let listed = async {
+            while runtime.list_capsules().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            early = &mut answer => panic!("nothing is known yet: {early}"),
+            listed = tokio::time::timeout(Duration::from_secs(20), listed) => listed?,
+        }
+        let soon = Duration::from_millis(200);
+        let early = tokio::time::timeout(soon, &mut answer).await;
+        assert!(early.is_err(), "nothing is known yet: {early:?}");
+        assert_eq!(runtime.list_capsules().await[0].status, "starting");
+        assert_eq!(notes.recorded().await, 0);
+        told.add_permits(1);
+        let body = answer.await;
+        if !compiles {
+            assert_eq!(body["launch_status"], "failed", "{body}");
+            assert_eq!(body["launch_detail"], "Runtime could not start this app.");
+            assert!(runtime.list_capsules().await.is_empty());
+            assert_eq!(notes.recorded().await, 0);
+            continue;
+        }
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        let id = body["capsule_id"].as_str().unwrap();
+        assert_eq!(runtime.get_capsule(id).await.unwrap().status, "running");
+        assert_eq!(notes.press().await["capsule_id"], id);
+        assert_eq!(notes.recorded().await, 1, "one start, opened twice");
+
+        // Other people's apps fill the Home, and this person's own one ended.
+        runtime.stop_capsule_by_id(id).await?;
+        told.add_permits(16);
+        for number in 0..16 {
+            let other = notes.opened_by(&format!("person:local:{number}")).await;
+            wait_capsule_running(runtime, &other).await;
+        }
+        let body = notes.press().await;
+        assert_eq!(body["launch_status"], "failed", "{body}");
+        assert_eq!(body["launch_detail"], "v2 resident cap");
+        let live = runtime.list_capsules().await;
+        let live = live.iter().filter(|app| app.ended_at.is_none());
+        assert_eq!(live.count(), 16);
+        assert_eq!(notes.recorded().await, 1);
+    }
+    Ok(())
+}
+
+/// Has one message for a person's apps, once it arrived.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+#[derive(Default)]
+struct OneMessage(std::sync::atomic::AtomicBool);
+
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+#[async_trait::async_trait]
+impl elastos_runtime::provider::Provider for OneMessage {
+    async fn handle(
+        &self,
+        _: elastos_runtime::provider::ResourceRequest,
+    ) -> Result<elastos_runtime::provider::ResourceResponse, elastos_runtime::provider::ProviderError>
+    {
+        unreachable!("an app's message call is a raw request")
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["elastos"]
+    }
+
+    fn name(&self) -> &'static str {
+        "one-message"
+    }
+
+    async fn send_raw(
+        &self,
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+        let here = self.0.swap(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(match here {
+            true => serde_json::json!({"status": "ok", "data": {
+                "kind": "received", "message_id": "m-1", "from": "did:key:zfriend",
+                "body": "See you at noon", "attachments": [],
+            }}),
+            false => serde_json::json!({"status": "empty"}),
+        })
+    }
+}
+
+/// A person lets an app read their messages and closes its panel. A message
+/// comes. The app that still runs takes it, and whoever opens the app again
+/// finds the message there.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+#[tokio::test]
+async fn a_message_that_came_while_an_app_was_closed_is_in_the_app_that_opens() {
+    let publisher = key(162);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let message = Arc::new(OneMessage::default());
+    let registered = home
+        .registry
+        .register_sub_provider("collaboration-direct", message.clone());
+    registered.await.unwrap();
+    let data = home.data();
+    empty_installed_inventory(&data);
+    write_approved_publishers_config(&data, &[&publisher]);
+    let mut app = modular_manifest();
+    app["name"] = "mail".into();
+    app["asks"] = serde_json::json!([
+        {"resource": "elastos://messaging/inbox/next_event", "actions": ["message"]}
+    ]);
+    for pin in ["elastos:ui@0.2", "elastos:messaging@0.1"] {
+        app["wit_interfaces"][pin] = elastos_common::wit_interface_sha256(pin).unwrap().into();
+    }
+    let bytes = crate::wire_u15_messaging_tests::live_two_homes::receiver_component_bytes();
+    let cid = home
+        .staged_bytes("mail", &app.to_string(), &bytes, &publisher)
+        .await;
+    // The install check of a test build knows only apps of the one fixed world.
+    let listed = crate::app_install::InstalledAppRecord {
+        publisher_did: did(&publisher.verifying_key()),
+        app_name: "mail".into(),
+        active_cid: cid.clone(),
+        active_version: "0.1.0".into(),
+        approved_asks: Vec::new(),
+        previous_cid: None,
+        pending_update: None,
+        declined_cid: None,
+        publisher_ticket: None,
+        install_number: 0,
+        updated_at: 0,
+    };
+    crate::app_install::list_app_for_test(&data, listed).unwrap();
+    // Only somebody with an identity can be asked for their messages.
+    let profile = "did:key:profile";
+    let open = || async {
+        let person = crate::resource_bridge::BridgePrincipal::for_test_with_did(PERSON, profile);
+        let start = (home.runtime).start_resident_by_bundle(&data, &cid, Some(person));
+        Box::pin(start).await.unwrap().0.id.0
+    };
+    let guests = home.runtime.component_guests().unwrap();
+    let shows_it = async |id: &str| {
+        let frame = guests.read_v2_frame(Some(PERSON), id).await;
+        frame.is_some_and(|frame| format!("{:?}", frame.nodes).contains("See you at noon"))
+    };
+    let soon = Duration::from_secs(10);
+    let first = open().await;
+    let ask = async {
+        loop {
+            if let Some(ask) = home.pending.list_pending().await.into_iter().next() {
+                break ask;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ask = tokio::time::timeout(soon, ask).await.expect("it asks");
+    let token = home.capabilities.grant_for_principal_did(
+        ask.session_id.as_str(),
+        Some(profile.into()),
+        ask.resource.clone(),
+        ask.action,
+        TokenConstraints::default(),
+        None,
+    );
+    (home.pending)
+        .grant_request(ask.id.as_str(), token, GrantDuration::Session)
+        .await
+        .unwrap();
+    // Closing the panel is only the page's business. The app runs on.
+    message.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let taken = async {
+        while !shows_it(&first).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(soon, taken)
+        .await
+        .expect("it is taken");
+    let again = open().await;
+    assert!(shows_it(&again).await, "the message is not in this app");
+    assert_eq!(again, first);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_reports_revocation() -> anyhow::Result<()> {
@@ -16671,7 +17359,7 @@ async fn catalog_refresh_refuses_a_base_key_home_has_not_approved() -> anyhow::R
     let refused = CATALOG_LOOPBACK
         .scope(
             remote.path().to_owned(),
-            refresh_publisher_catalog(&home.runtime, &data, publisher.did(), &source),
+            refresh_publisher_catalog(&home.runtime, &data, publisher.did(), [&source]),
         )
         .await
         .unwrap_err();
@@ -16962,7 +17650,7 @@ async fn app_catalog_refresh_fetches_catalog_and_archive_over_isolated_carrier(
     )
     .await?;
     let source = loopback_catalog_source(&node).await?;
-    let refreshed = refresh_publisher_catalog(runtime, &data, key.did(), &source).await;
+    let refreshed = refresh_publisher_catalog(runtime, &data, key.did(), [&source]).await;
     crate::carrier::tests::shutdown_test_carrier_node(node).await;
     assert_eq!(refreshed?, catalog.sequence);
     let summary = notes_summary(&data);
@@ -17355,6 +18043,53 @@ mod release_by_cid {
         assert_eq!(stage("provider", "service", &maker, false).await, outside);
     }
 
+    /// While Home is updated nothing is stored, and afterwards the same command
+    /// stores the app.
+    #[tokio::test]
+    async fn while_home_is_updated_no_app_is_stored() {
+        let maker = key(72);
+        let quiet = quiet_component();
+        let fixture = release(&[(program("anchor"), &quiet)]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[]).await;
+        write_approved_publishers_config(data, &[&maker]);
+        let sources = tempfile::tempdir().unwrap();
+        let folder = sources.path().join("guest");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), program("guest").to_string()).unwrap();
+        fs::write(folder.join(ENTRYPOINT), &quiet).unwrap();
+        let cid = bundle_cid(&folder).unwrap();
+        let signature = sources.path().join("guest.sig.json");
+        fs::write(&signature, signed(&cid, &maker)).unwrap();
+        let store = data.join("capsules/by-cid");
+        let refused = async || {
+            let refusal = stage_bundle(&runtime, data, &folder, &signature).await;
+            let refusal = refusal.unwrap_err();
+            assert_eq!(refusal, BundleRefusal::HomeIsUpdating);
+            let told = crate::app_install::told_to_owner(&refusal.into());
+            let words = "Home is being updated. Install the app afterwards.";
+            assert_eq!(told.as_deref(), Some(words));
+            assert!(!store.exists());
+        };
+
+        // The updater works, and later its record waits for the new Home.
+        let installed = crate::sources::load_trusted_sources(data).unwrap();
+        let program = PathBuf::from(&installed.default_source().unwrap().install_path);
+        let bin = program.parent().unwrap().canonicalize().unwrap();
+        let updater = crate::install_transaction::InstallationGuard::acquire(&bin).unwrap();
+        refused().await;
+        drop(updater);
+        let record = bin.join(".elastos.update-journal.json");
+        fs::write(&record, b"{}").unwrap();
+        refused().await;
+        fs::remove_file(record).unwrap();
+
+        let staged = stage_bundle(&runtime, data, &folder, &signature).await;
+        assert!(staged.unwrap().files_written && store.join(cid).is_dir());
+        // Nothing holds back the next update.
+        assert!(crate::install_transaction::InstallationGuard::acquire(&bin).is_ok());
+    }
+
     /// The owner's approval of a publisher covers that publisher's own apps in
     /// a Home with a signed release. It does not cover a name the release uses,
     /// and a key that is only trusted still vouches through the release alone.
@@ -17593,7 +18328,7 @@ async fn app_catalog_refresh_restages_a_pin_whose_signature_is_missing() -> anyh
     let refreshed = CATALOG_LOOPBACK
         .scope(
             remote.to_owned(),
-            refresh_publisher_catalog(runtime, &data, key.did(), &source),
+            refresh_publisher_catalog(runtime, &data, key.did(), [&source]),
         )
         .await?;
     assert_eq!(refreshed, catalog.sequence);

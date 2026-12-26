@@ -31,7 +31,7 @@
 //! An event handed to an app is lent to that launch of it. The app is finished
 //! with it when it asks for the next one. Until then no other launch gets the
 //! event. Whenever one asks, the inbox looks up which launches may read now,
-//! and an event that any other launch holds is the next one again. So no news
+//! and an event that any other launch holds is free for it to take. So no news
 //! of an ended app can be missed, and none can be old.
 
 use super::*;
@@ -170,6 +170,9 @@ struct Loan {
     number: u64,
     app: String,
     event: Value,
+    /// The loans of this event before, by launch. A launch that had it does
+    /// not get it again, whoever had it since.
+    before: Vec<(String, u64)>,
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
@@ -255,24 +258,6 @@ impl AppInbox {
         arrived
     }
 
-    /// Frees what a launch holds that may not read now. The oldest is next.
-    fn free_all_but(&mut self, readers: &[String]) {
-        let mut free = Vec::new();
-        for launch in self.lent.keys().cloned().collect::<Vec<_>>() {
-            if !readers.contains(&launch) {
-                free.extend(self.lent.remove(&launch));
-            }
-        }
-        free.sort_by_key(|loan| std::cmp::Reverse(loan.number));
-        for Loan { app, event, .. } in free {
-            if event["kind"] == "received" {
-                self.messages.push_front(event);
-            } else if self.notices.len() < MAX_NOTICES {
-                self.notices.push_front((app, event));
-            }
-        }
-    }
-
     /// Whether this message was taken in before.
     fn knows(&self, from: &str, message_id: &str) -> bool {
         let held = self.lent.values().map(|loan| &loan.event);
@@ -290,14 +275,19 @@ impl AppInbox {
         self.messages.len() + lent.count() >= MAX_QUEUED
     }
 
-    /// The event that `launch` is finished with, if that is the one it holds.
-    fn finish(&mut self, launch: &str, finished: Option<u64>) -> Option<Value> {
-        let held = self.lent.get(launch)?.number;
-        (finished == Some(held))
-            .then(|| self.lent.remove(launch))
-            .flatten()
-            .map(|loan| loan.event)
-            .inspect(|event| self.note_taken_in(event))
+    /// The event that `launch` is finished with: the one it holds, or one that
+    /// it had before and that nobody holds now.
+    fn finish(&mut self, launch: &str, finished: Option<u64>, readers: &[String]) -> Option<Value> {
+        let finished = finished?;
+        let (holder, _) = self.lent.iter().find(|(holder, loan)| {
+            let had = (launch.to_string(), finished);
+            (*holder == launch && loan.number == finished)
+                || (!readers.contains(holder) && loan.before.contains(&had))
+        })?;
+        let holder = holder.clone();
+        let event = self.lent.remove(&holder)?.event;
+        self.note_taken_in(&event);
+        Some(event)
     }
 
     /// The message was known while it was here. From now on this is what
@@ -310,22 +300,67 @@ impl AppInbox {
         }
     }
 
+    /// The oldest event of this kind that a launch holds which may not read
+    /// now, and that `launch` never had. It leaves that launch here, and not
+    /// before.
+    fn take_free(
+        &mut self,
+        launch: &str,
+        readers: &[String],
+        wanted: impl Fn(&Loan) -> bool,
+    ) -> Option<Loan> {
+        let free = self.lent.iter().filter(|(holder, loan)| {
+            !readers.contains(holder)
+                && !loan.before.iter().any(|(had, _)| had == launch)
+                && wanted(loan)
+        });
+        let (holder, _) = free.min_by_key(|(_, loan)| loan.number)?;
+        let holder = holder.clone();
+        let mut loan = self.lent.remove(&holder)?;
+        loan.before.push((holder, loan.number));
+        Some(loan)
+    }
+
     /// The event that `launch` holds, or else the next one, which it then
-    /// holds: first a notice for `app`, then a message.
-    fn lend(&mut self, app: &str, launch: &str) -> Option<Value> {
+    /// holds: first a notice for `app`, then a message. What an ended launch
+    /// held comes before what nobody had yet.
+    fn lend(&mut self, app: &str, launch: &str, readers: &[String]) -> Option<Value> {
         if !self.lent.contains_key(launch) {
-            let own = self.notices.iter().position(|(owner, _)| owner == app);
-            let event = match own {
-                Some(index) => self.notices.remove(index).map(|(_, event)| event),
-                None => self.messages.pop_front(),
-            }?;
-            self.loans += 1;
-            let loan = Loan {
-                number: self.loans,
-                app: app.to_string(),
-                event,
+            let is_message = |loan: &Loan| loan.event["kind"] == "received";
+            let own = |loan: &Loan| loan.app == app && !is_message(loan);
+            let mut loan = match self.take_free(launch, readers, own) {
+                Some(loan) => loan,
+                None => {
+                    let notice = self.notices.iter().position(|(owner, _)| owner == app);
+                    let notice = notice.and_then(|index| self.notices.remove(index));
+                    let new = |event| Loan {
+                        number: 0,
+                        app: app.to_string(),
+                        event,
+                        before: Vec::new(),
+                    };
+                    match notice {
+                        Some((_, event)) => new(event),
+                        None => match self.take_free(launch, readers, is_message) {
+                            Some(loan) => loan,
+                            None => new(self.messages.pop_front()?),
+                        },
+                    }
+                }
             };
+            self.loans += 1;
+            loan.number = self.loans;
+            loan.app = app.to_string();
             self.lent.insert(launch.to_string(), loan);
+            // Notices that ended launches hold have the bound of all notices.
+            while self.lent.len() > MAX_NOTICES + MAX_QUEUED {
+                if self
+                    .take_free("", readers, |loan| !is_message(loan))
+                    .is_none()
+                {
+                    break;
+                }
+            }
         }
         let loan = self.lent.get(launch)?;
         let mut event = loan.event.clone();
@@ -549,9 +584,8 @@ impl CollaborationDirectMessageService {
                 if !readers.iter().any(|reader| reader == launch) {
                     return Ok(json!({"status": "empty"}));
                 }
-                let done = inbox.finish(launch, finished);
-                inbox.free_all_but(&readers);
-                (done, inbox.lend(app, launch))
+                let done = inbox.finish(launch, finished, &readers);
+                (done, inbox.lend(app, launch, &readers))
             };
             if let Some(event) = done {
                 self.say_read(&context, &event);
@@ -804,6 +838,56 @@ mod tests {
         })
     }
 
+    /// The loop in docs/BUS_V2.md is the very code that runs here. It shows a
+    /// message that comes after a quiet wait, and other errors end it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_documented_loop_goes_on_after_a_quiet_wait() {
+        use std::cell::RefCell;
+        enum MessagingError {
+            Timeout(()),
+            Offline,
+        }
+        macro_rules! documented {
+            ($($code:tt)*) => { (stringify!($($code)*), async { $($code)* }) };
+        }
+        let answers = RefCell::new(vec![
+            Err(MessagingError::Offline),
+            Ok("second"),
+            Err(MessagingError::Timeout(())),
+            Err(MessagingError::Timeout(())),
+            Ok("first"),
+        ]);
+        let shown = &RefCell::new(Vec::new());
+        let next_event = || async { answers.borrow_mut().pop().expect("the loop had ended") };
+        let show_and_keep = |event: &'static str| async move { shown.borrow_mut().push(event) };
+        let (code, run) = documented! {
+            loop {
+                match next_event().await {
+                    Ok(event) => show_and_keep(event).await,
+                    Err(MessagingError::Timeout(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        };
+        run.await;
+        assert_eq!(*shown.borrow(), ["first", "second"]);
+
+        let document = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/BUS_V2.md"),
+        )
+        .unwrap();
+        let written = document.split_once("asks again:\n\n```rust\n").unwrap().1;
+        let written = written.split_once("```").unwrap().0;
+        let bare = |code: &str| {
+            let lines = code.lines().map(|line| line.split("//").next().unwrap());
+            lines.collect::<String>().replace(char::is_whitespace, "")
+        };
+        assert_eq!(bare(written), bare(code));
+        let wait = format!("no event comes for {} seconds", NEXT_EVENT_WAIT.as_secs());
+        assert!(document.contains(&wait), "{wait}");
+    }
+
     /// Each refusal of `accept_app_message`, by sender, device, size and
     /// room. Dropping the `source_device` comparison fails the second row;
     /// accepting a `DirectDeviceKey` route fails the third.
@@ -924,6 +1008,65 @@ mod tests {
         assert_eq!(sent["message"], NOT_VERIFIED.1);
     }
 
+    /// Two people of one Home. An app gets the messages of the person it was
+    /// opened for, and none of the other one, whatever launch it names. When
+    /// the right to read is taken back from one app, its message goes to the
+    /// next app of the same person, and never to the first one again.
+    #[tokio::test]
+    async fn an_app_gets_only_the_messages_of_its_own_person() {
+        let (_root, a, b) = crate::did_route_resolver::tests::contacts::crossed_pair().await;
+        let direct = b.service.direct_message_service();
+        for person in [&a, &b] {
+            let (store, profile) = (person.store.clone(), person.identity.profile.clone());
+            direct
+                .register_verified_context_for_test(store, profile)
+                .unwrap();
+        }
+        let (alice, bob) = (a.store.local_profile_did(), b.store.local_profile_did());
+        for (to, from) in [(bob, alice), (alice, bob)] {
+            let message = json!({"kind": "received", "message_id": "m-1", "from": from});
+            let mut inboxes = direct.app_inboxes();
+            let inbox = inboxes.entry(to.into()).or_default();
+            inbox.messages.push_back(message);
+        }
+        let ask = async |person: &str, launch: &str| {
+            let request = json!({
+                "op": APP_NEXT_EVENT_OP, "principal_id": person, "app": "chat", "launch": launch,
+                "body": {},
+            });
+            let registry = direct.inner.registry.held().unwrap();
+            local_call(&registry, APP_NEXT_EVENT_OP, request)
+                .await
+                .unwrap()
+        };
+        let may_read = |launch: &str| readers_here().insert(launch.to_string());
+        let people = [
+            (a.store.principal_id(), bob, "two-people-a"),
+            (b.store.principal_id(), alice, "two-people-b"),
+        ];
+        for (person, other, launch) in people {
+            let second = format!("{launch}-second");
+            may_read(launch);
+            may_read(&second);
+            assert_eq!(ask(person, launch).await["data"]["from"], other);
+            assert_eq!(ask(person, &second).await["status"], "empty");
+        }
+        // Alice takes the right back from her first app. Her second one gets
+        // the message, and Bob's apps go on with his.
+        let (hers, his) = (a.store.principal_id(), b.store.principal_id());
+        ended_here("two-people-a");
+        assert_eq!(ask(hers, "two-people-a").await["status"], "empty");
+        assert_eq!(ask(his, "two-people-b-second").await["status"], "empty");
+        assert_eq!(ask(his, "two-people-b").await["data"]["from"], alice);
+        let moved = ask(hers, "two-people-a-second").await;
+        assert_eq!(moved["data"]["from"], bob);
+        // Her first app may read again, and the second one ends.
+        may_read("two-people-a");
+        ended_here("two-people-a-second");
+        assert_eq!(ask(hers, "two-people-a").await["status"], "empty");
+        assert_eq!(ask(his, "two-people-b-second").await["status"], "empty");
+    }
+
     /// `read` is believed only from the recipient's verified device, for a
     /// message sent to them, and once. It carries `delivered` with it when it
     /// overtakes the answer to `send`. Only the sending app hears either.
@@ -974,11 +1117,11 @@ mod tests {
         assert_eq!(inbox.answered("m-3", Err(UNREACHABLE)), Err(UNREACHABLE));
         assert_eq!(inbox.answered("m-9", Err(UNREACHABLE)), Err(UNREACHABLE));
         assert!(inbox.sent.is_empty());
-        assert_eq!(inbox.lend("reader", "r"), None);
+        assert_eq!(inbox.lend("reader", "r", &[]), None);
         let mut had = None;
         let mut next = || {
-            inbox.finish("w", had.take());
-            let event = inbox.lend("writer", "w")?;
+            inbox.finish("w", had.take(), &[]);
+            let event = inbox.lend("writer", "w", &[])?;
             had = event["loan"].as_u64();
             Some(event)
         };
@@ -1001,24 +1144,38 @@ mod tests {
             inbox.messages.push_back(message);
         }
         inbox.notice("writer", "read", "m-0");
-        for app in ["writer", "reader"] {
-            let event = inbox.lend(app, "first").unwrap();
-            inbox.free_all_but(&["first".to_string()]);
-            assert_eq!(inbox.lend(app, "first").as_ref(), Some(&event));
-            inbox.free_all_but(&["second".to_string()]);
-            if app == "writer" {
-                assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-1");
-                inbox.free_all_but(&[]);
-            }
-            let again = inbox.lend(app, "second").unwrap();
+        let open = |launches: &[&str]| -> Vec<String> {
+            launches.iter().map(|launch| launch.to_string()).collect()
+        };
+        for (app, other_gets) in [("writer", "m-1"), ("reader", "m-2")] {
+            let first = open(&["first"]);
+            let event = inbox.lend(app, "first", &first).unwrap();
+            assert_eq!(inbox.lend(app, "first", &first).as_ref(), Some(&event));
+            // Another app takes a message, and never this app's notice.
+            let both = open(&["first", "third"]);
+            let other = inbox.lend("other", "third", &both).unwrap();
+            assert_eq!(other["message_id"], other_gets);
+            // Both launches end. The app is opened again.
+            let second = open(&["second"]);
+            let again = inbox.lend(app, "second", &second).unwrap();
             assert_eq!(again["message_id"], event["message_id"]);
             // The loan that ended is not the one that is held now.
-            assert_eq!(inbox.finish("second", event["loan"].as_u64()), None);
-            assert_eq!(inbox.finish("second", None), None);
-            assert_eq!(inbox.lend(app, "second").as_ref(), Some(&again));
-            assert!(inbox.finish("second", again["loan"].as_u64()).is_some());
+            assert_eq!(
+                inbox.finish("second", event["loan"].as_u64(), &second),
+                None
+            );
+            assert_eq!(inbox.finish("second", None, &second), None);
+            assert_eq!(inbox.lend(app, "second", &second).as_ref(), Some(&again));
+            assert!(inbox
+                .finish("second", again["loan"].as_u64(), &second)
+                .is_some());
+            if app == "writer" {
+                // What the third launch held is before what nobody had.
+                let next = inbox.take_free("", &[], |_| true).unwrap().event;
+                assert_eq!(next["message_id"], "m-1");
+                inbox.messages.push_front(next);
+            }
         }
-        assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-2");
     }
 
     /// Only a call that never left is a failure. One that got no answer in
@@ -1210,7 +1367,7 @@ mod tests {
             let message = json!({"kind": "received", "message_id": id, "from": "a"});
             inbox.messages.push_back(message);
         }
-        inbox.lend("reader", "first").unwrap();
+        inbox.lend("reader", "first", &[]).unwrap();
         for id in 0..=MAX_NOTICES {
             push_bounded(&mut inbox.taken_in, ("a".to_string(), id.to_string()));
         }
@@ -1224,11 +1381,85 @@ mod tests {
             assert_eq!(inbox.knows(from, id), known, "{from} {id}");
         }
         // It stays known after the app is finished with it.
-        let loan = inbox.lend("reader", "first").unwrap()["loan"].as_u64();
-        assert_eq!(inbox.finish("first", loan).unwrap()["message_id"], "held");
+        let loan = inbox.lend("reader", "first", &[]).unwrap()["loan"].as_u64();
+        assert_eq!(
+            inbox.finish("first", loan, &[]).unwrap()["message_id"],
+            "held"
+        );
         assert!(inbox.lent.is_empty());
         assert!(inbox.knows("a", "held"));
         assert_eq!(inbox.taken_in.len(), MAX_NOTICES);
+    }
+
+    /// The right to read is taken back from an open app that holds a message.
+    /// Another app that asks may get its own notice and leave the message, or
+    /// take it. The first app goes on after its message in both cases.
+    #[test]
+    fn an_app_gets_no_message_twice_when_its_right_comes_back() {
+        for another_takes_it in [false, true] {
+            let mut inbox = AppInbox::default();
+            let message = json!({"kind": "received", "message_id": "m-1"});
+            inbox.messages.push_back(message);
+            inbox.notice("mail", "read", "m-0");
+            let open = ["open".to_string()];
+            let loan = inbox.lend("chat", "open", &open).unwrap()["loan"].as_u64();
+            let other = ["other".to_string()];
+            let notice = inbox.lend("mail", "other", &other).unwrap();
+            assert_eq!(notice["message_id"], "m-0");
+            if another_takes_it {
+                inbox
+                    .finish("other", notice["loan"].as_u64(), &other)
+                    .unwrap();
+                let taken = inbox.lend("mail", "other", &other).unwrap();
+                assert_eq!(taken["message_id"], "m-1");
+            }
+            let both = ["open".to_string(), "other".to_string()];
+            let done = inbox.finish("open", loan, &both);
+            assert_eq!(done.is_some(), !another_takes_it, "read is said once");
+            assert_eq!(inbox.lend("chat", "open", &both), None);
+        }
+    }
+
+    /// The other app took the message and ended without finishing it. The first
+    /// app had it, so it never gets it again. Its next question says that it is
+    /// finished, or a third app gets the message.
+    #[test]
+    fn a_launch_never_gets_a_message_again() {
+        for third_is_first in [false, true] {
+            let mut inbox = AppInbox::default();
+            for id in ["m-1", "m-2"] {
+                let message = json!({"kind": "received", "message_id": id});
+                inbox.messages.push_back(message);
+            }
+            let only = |launch: &str| [launch.to_string()];
+            let loan = inbox.lend("chat", "open", &only("open")).unwrap()["loan"].as_u64();
+            let taken = inbox.lend("mail", "other", &only("other")).unwrap();
+            assert_eq!(taken["message_id"], "m-1");
+            if third_is_first {
+                let third = inbox.lend("list", "third", &only("third")).unwrap();
+                assert_eq!(third["message_id"], "m-1");
+                // While the third app holds it, it is not the first one's to end.
+                let both = ["open".to_string(), "third".to_string()];
+                assert_eq!(inbox.finish("open", loan, &both), None);
+                assert_eq!(
+                    inbox.lend("chat", "open", &both).unwrap()["message_id"],
+                    "m-2"
+                );
+                assert!(inbox
+                    .finish("third", third["loan"].as_u64(), &both)
+                    .is_some());
+            } else {
+                // It asks without a word about its loan, and then with it.
+                let next = inbox.lend("chat", "open", &only("open")).unwrap();
+                assert_eq!(next["message_id"], "m-2");
+                let done = inbox.finish("open", loan, &only("open")).unwrap();
+                assert_eq!(done["message_id"], "m-1");
+                assert!(inbox
+                    .finish("open", next["loan"].as_u64(), &only("open"))
+                    .is_some());
+                assert!(inbox.lent.is_empty());
+            }
+        }
     }
 
     /// A message that an app holds keeps its place until the app is finished.
@@ -1240,13 +1471,11 @@ mod tests {
             let message = json!({"kind": "received", "message_id": id.to_string()});
             inbox.messages.push_back(message);
         }
-        inbox.lend("reader", "first").unwrap();
+        inbox.lend("reader", "first", &[]).unwrap();
         assert!(inbox.is_full());
-        inbox.free_all_but(&[]);
-        assert!(inbox.is_full());
-        assert_eq!(inbox.messages.len(), MAX_QUEUED);
-        let loan = inbox.lend("reader", "second").unwrap()["loan"].as_u64();
-        let done = inbox.finish("second", loan).unwrap();
+        assert_eq!(inbox.messages.len(), MAX_QUEUED - 1);
+        let loan = inbox.lend("reader", "second", &[]).unwrap()["loan"].as_u64();
+        let done = inbox.finish("second", loan, &[]).unwrap();
         assert_eq!(done["message_id"], "0");
         assert!(!inbox.is_full());
     }
@@ -1259,7 +1488,7 @@ mod tests {
             inbox.notice("writer", "read", &index.to_string());
         }
         assert_eq!(inbox.notices.len(), MAX_NOTICES);
-        assert_eq!(inbox.lend("writer", "w").unwrap()["message_id"], "1");
+        assert_eq!(inbox.lend("writer", "w", &[]).unwrap()["message_id"], "1");
         assert!(inbox.messages.is_empty());
     }
 

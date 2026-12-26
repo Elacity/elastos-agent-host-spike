@@ -5,7 +5,7 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { createBrowserFrameFence } from "../capsules/browser/browser/browser-resize.js";
-import { normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
+import { browserViewerSettings, normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
 import { friendlyOpenError, isAuthoritySessionError } from "../capsules/browser/browser/browser-status.js";
 import { sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 
@@ -321,7 +321,7 @@ function createHarness({
   const posted = [];
   const statuses = [];
   const renewalRequests = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     BROWSER_WINDOW_CLOSE_REQUEST_TYPE:
       "elastos.browser.window-close.request/v1",
     BROWSER_WINDOW_CLOSE_RESULT_TYPE:
@@ -382,6 +382,7 @@ function createHarness({
       renewalRequests.push(reason);
       return true;
     },
+    browserViewerSettings,
     normalizeUrl(value) {
       if (value === "invalid-initial-url") {
         throw new Error("invalid initial URL");
@@ -1015,7 +1016,7 @@ function homeLaunchHarness() {
       homeShellWindowsSource.indexOf("function launchDidFail(")),
     ...["requestHome", "settleRequest"].map(name => extractFunction(homeGuiShellSource, name)),
     ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
-      "createBrowserTargetWindow", "launchDidFail", "launchFailureError",
+      "createBrowserTargetWindow", "showWindowOpening", "launchDidFail", "launchFailureError",
       "renderTargetLaunchError"].map(name => extractFunction(homeShellWindowsSource, name)),
     'function requireWindowHooks() { return { launchTarget: (target, query, options) => requestHome("home:launch-target", { target, query }, options) }; }',
   ].join("\n"), context);
@@ -1467,7 +1468,7 @@ test("Home close deadline covers the complete bounded Runtime retry schedule", (
 });
 
 test("pending Home close blocks creation of a replacement Runtime owner", async () => {
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: {},
@@ -1493,7 +1494,7 @@ test("pending Home close blocks creation of a replacement Runtime owner", async 
 test("viewer denial preserves an existing page before close or open dispatch", async () => {
   const page = { page_id: "page-kept" };
   const loading = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: null,
@@ -1620,7 +1621,7 @@ test("a second Close during the in-flight open or close does not close twice", a
 function openHarness(overrides = {}) {
   const events = [];
   const statuses = [];
-  const context = vm.createContext({
+  const context = vm.createContext({ performance,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: null,
@@ -1637,6 +1638,7 @@ function openHarness(overrides = {}) {
     selectedBrowserEngineId: "",
     browserInstanceId: "browser:0123456789abcdef0123456789abcdef",
     lastRequestedUrl: "",
+    browserViewerSettings,
     normalizeRuntimeOpenUrl: (value) => value,
     visibleAddressForUrl: (value) => value,
     browserEngineLabel: (value) => value,
@@ -1812,7 +1814,7 @@ test("a 60 s open with Close at 1 s keeps Home's request alive, then closes the 
   });
   const posts = [];
   harness.parent.postMessage = (message) => posts.push({ ...message, at: clock.now });
-  harness.context.Date = { now: () => clock.now };
+  harness.context.performance = { now: () => clock.now };
   harness.context.wait = async (ms) => { clock.now += ms; };
   harness.context.fetchJson = async () => clock.now < 60_000
     ? { schema: "elastos.browser.open-status/v1", status: "pending" }
@@ -1850,7 +1852,7 @@ function homeCloseHarness() {
     markBrowserWindowCloseState: (_entry, state) => states.push(state),
     browserWindowCloseContext: () => ({ frameWindow, homeToken: "home-token", browserInstance: "browser-instance" }),
     browserWindowCloseRequestId: () => "request-1",
-    Date: { now: () => clock.now },
+    performance: { now: () => clock.now },
     window: {
       setTimeout: (fn, ms) => { timers.set(++timerId, { fn, at: clock.now + ms }); return timerId; },
       clearTimeout: (id) => timers.delete(id),
@@ -2174,6 +2176,7 @@ test("Browser menus offer Show or Open Browser, never New Window", () => {
       taskbarPinMenuItem: () => ({ action: "pin-taskbar" }),
       appendTargetGroupManagementItems: () => {},
       isPhone: () => false,
+      opensOnlyWithFile: () => false,
     },
   )({ targetId: "browser", source });
   for (const source of ["taskbar", "desktop", "launcher"]) {

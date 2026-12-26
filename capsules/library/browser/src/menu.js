@@ -1,6 +1,8 @@
 export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) {
   // Item URIs the rendered menu acts on; its actions never run once any is hidden (#441).
   let targetUris = [];
+  // The open menu has the keyboard. This is who had it before.
+  let returnFocusTo = null;
 
   function menuAction(label, action, options = {}) {
     const children = Array.isArray(options.children)
@@ -37,6 +39,7 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
 
   function renderMenu(actions, x, y, targets = []) {
     const startedAt = performance.now();
+    if (!contextMenu.contains(document.activeElement)) returnFocusTo = document.activeElement;
     contextMenu.innerHTML = "";
     targetUris = targets;
     const menuActions = normalizedMenuActions(actions);
@@ -47,6 +50,8 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
     renderMenuEntries(contextMenu, menuActions);
     contextMenu.style.visibility = "hidden";
     contextMenu.classList.remove("hidden");
+    contextMenu.dataset.tall = "false";
+    contextMenu.dataset.tall = String(contextMenu.scrollHeight > contextMenu.clientHeight);
     const rect = contextMenu.getBoundingClientRect();
     const margin = 8;
     const left = Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin));
@@ -55,6 +60,7 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
     contextMenu.style.top = top + "px";
     contextMenu.dataset.submenuSide = left + rect.width + 226 > window.innerWidth ? "left" : "right";
     contextMenu.style.visibility = "";
+    contextMenu.focus({ preventScroll: true });
     perf.menuRenderCount += 1;
     perf.lastMenuRender = {
       durationMs: performance.now() - startedAt,
@@ -159,7 +165,9 @@ export function createLibraryMenu({ allVisible, contextMenu, perf, showError }) 
     for (const entry of contextMenu.querySelectorAll(".menu-entry[data-open='true']")) {
       entry.dataset.open = "false";
     }
+    const hadFocus = contextMenu.contains(document.activeElement);
     contextMenu.classList.add("hidden");
+    if (hadFocus) returnFocusTo?.focus({ preventScroll: true });
   }
 
   function hideMenuIfTargetsHidden() {

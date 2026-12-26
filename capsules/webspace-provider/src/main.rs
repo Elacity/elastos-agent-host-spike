@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use elastos_common::durable_file;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
 use serde::{Deserialize, Serialize};
 
@@ -742,6 +743,10 @@ impl ProviderState {
         } else {
             Some(PathBuf::from(config.base_path.trim()))
         };
+        // What a stop left beside a table. Nothing writes there yet.
+        if let Some(folder) = self.object_table_path().as_deref().and_then(Path::parent) {
+            let _ = durable_file::remove_leftovers(folder);
+        }
         self.mounts = self.load_mounts()?;
         self.index_entries = self.load_indexes()?;
         self.heads = self.load_heads()?;
@@ -2467,20 +2472,8 @@ fn normalized_non_empty(value: &str, fallback: &str) -> String {
 }
 
 fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes).map_err(|err| {
-        format!(
-            "failed to write WebSpace mount table {}: {err}",
-            tmp.display()
-        )
-    })?;
-    fs::rename(&tmp, path).map_err(|err| {
-        format!(
-            "failed to replace WebSpace mount table {} from {}: {err}",
-            path.display(),
-            tmp.display()
-        )
-    })
+    durable_file::replace(path, bytes, None)
+        .map_err(|err| format!("failed to save WebSpace table {}: {err}", path.display()))
 }
 
 fn meta_path(handle: &WebSpaceHandle) -> String {
@@ -4076,7 +4069,8 @@ mod tests {
 
     fn temp_base(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "elastos-webspace-provider-{name}-{}",
+            "elastos-webspace-provider-{name}-{}-{}",
+            std::process::id(),
             now_unix_secs()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -5191,5 +5185,61 @@ mod tests {
             .expect_err("unmounted WebSpace should be gone");
         assert!(err.contains("unknown WebSpace moniker"));
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// The power may fail at any step of a save. Spaces start again after it,
+    /// with every table as it was or as it was to be, and nothing left beside.
+    #[test]
+    fn a_save_that_stops_anywhere_leaves_whole_tables() {
+        let mut stops = 0;
+        for steps in 0.. {
+            assert!(steps < 100, "the save never ends");
+            let base = temp_base(&format!("stopped-save-{steps}"));
+            let start = || {
+                let mut state = ProviderState::default();
+                state
+                    .configure(serde_json::json!({ "base_path": base.display().to_string() }))
+                    .map(|_| state)
+            };
+            let mut state = start().unwrap();
+            state
+                .upsert_mount(
+                    "Project".to_string(),
+                    "local://project".to_string(),
+                    None,
+                    Some("local-materialized".to_string()),
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let note = "localhost://WebSpaces/Project/note.txt".to_string();
+            state
+                .write_handle(note.clone(), b"old".to_vec(), false)
+                .unwrap();
+            let done = durable_file::stop_after(steps, || {
+                state.write_handle(note, b"new bytes".to_vec(), false)
+            });
+
+            let after = start().unwrap_or_else(|error| panic!("step {steps}: {error}"));
+            assert_eq!(after.mounts.len(), 1);
+            let content = &after.objects[0].content[..];
+            assert!(content == b"old" || content == b"new bytes", "step {steps}");
+            let folder = after.object_table_path().unwrap();
+            for entry in fs::read_dir(folder.parent().unwrap()).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                assert!(name.ends_with(".json"), "step {steps}: {name}");
+            }
+            let _ = fs::remove_dir_all(&base);
+            if let Some(done) = done {
+                done.unwrap();
+                assert_eq!(content, b"new bytes");
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 4, "a save has only {stops} steps");
     }
 }

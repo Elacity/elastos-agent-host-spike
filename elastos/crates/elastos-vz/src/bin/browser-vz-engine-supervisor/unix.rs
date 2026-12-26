@@ -145,7 +145,9 @@ const DEFAULT_PROFILE_DISK_MIB: u64 = 2048;
 const UNIX_SOCKET_PATH_BUDGET: usize = 100;
 const EGRESS_COPY_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_CONTROL_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CONTROL_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// A file for a website is 16 MiB at most. It travels as base64 inside JSON, so
+/// this is what the gateway takes from Browser (`BROWSER_INPUT_BODY_MAX_BYTES`).
+const MAX_CONTROL_HTTP_BODY_BYTES: usize = (16 * 1024 * 1024_usize).div_ceil(3) * 4 + 64 * 1024;
 const MAX_CONTROL_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_CONTROL_ERROR_CHARS: usize = 512;
 const MAX_SETTLEMENT_MESSAGE_CHARS: usize = 2 * 1024;
@@ -2608,13 +2610,33 @@ struct LaunchRoots {
 
 impl LaunchRoots {
     fn from_env() -> Self {
-        let path = |key, default: &str| env_path(key).unwrap_or_else(|| PathBuf::from(default));
+        // A Home's saved settings can name the common folder too.
+        let path = |key, common: &str| match env_path(key) {
+            Some(chosen) if chosen != Path::new(common) => chosen,
+            _ => launch_root_of_user(Path::new(common), unsafe { libc::geteuid() }),
+        };
         Self {
             state: env_path("ELASTOS_BROWSER_VM_STATE_DIR")
                 .unwrap_or_else(|| browser_data_dir().join("vz-browser")),
             session: path("ELASTOS_BROWSER_VM_ROOT", "/tmp/evzs"),
             socket: path("ELASTOS_BROWSER_VM_SOCKET_ROOT", "/tmp/evzrc"),
         }
+    }
+}
+
+/// A launch folder below the computer's temporary folder is private to one
+/// account and stays there. When the common name belongs to another account,
+/// this one has a folder with its user number, as the stream folders have.
+fn launch_root_of_user(common: &Path, uid: u32) -> PathBuf {
+    let owner = |folder: &Path| fs::symlink_metadata(folder).map(|found| found.uid()).ok();
+    let mut numbered = common.as_os_str().to_owned();
+    numbered.push(format!("-{uid}"));
+    let numbered = PathBuf::from(numbered);
+    let taken = owner(common).is_some_and(|owner| owner != uid);
+    if taken || owner(&numbered) == Some(uid) {
+        numbered
+    } else {
+        common.to_owned()
     }
 }
 
@@ -3684,6 +3706,17 @@ fn recheck_verified_rootfs(paths: &LaunchPaths) -> Result<(), String> {
         .check(&paths.rootfs_path)
 }
 
+/// The seed is the admitted one before `copy` reads it and still after, so the
+/// launch gets the admitted bytes.
+fn copy_verified_rootfs(
+    paths: &LaunchPaths,
+    copy: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    recheck_verified_rootfs(paths)?;
+    copy()?;
+    recheck_verified_rootfs(paths)
+}
+
 fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
     // Every Linux launch boots an overlay, so no guest can write the seed.
     #[cfg(target_os = "linux")]
@@ -3705,14 +3738,15 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
             });
         }
         let launch_rootfs = paths.session_dir.join("rootfs.ext4");
-        recheck_verified_rootfs(paths)?;
-        clone_or_copy_writable_rootfs(&paths.rootfs_path, &launch_rootfs).map_err(|err| {
-            format!(
-                "failed to prepare per-launch Browser VM rootfs {} from {}: {}",
-                launch_rootfs.display(),
-                paths.rootfs_path.display(),
-                err
-            )
+        copy_verified_rootfs(paths, || {
+            clone_or_copy_writable_rootfs(&paths.rootfs_path, &launch_rootfs).map_err(|err| {
+                format!(
+                    "failed to prepare per-launch Browser VM rootfs {} from {}: {}",
+                    launch_rootfs.display(),
+                    paths.rootfs_path.display(),
+                    err
+                )
+            })
         })?;
         // The Mac overlay is separately shipped and remains part of that
         // host's closure; Linux consumes the admitted guest's baked service.
@@ -3789,9 +3823,10 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
         _lock: Some(lock),
         overlay: true,
     };
-    recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
-        .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
+    copy_verified_rootfs(paths, || {
+        linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
+            .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))
+    })?;
     Ok(prepared)
 }
 
@@ -6356,6 +6391,31 @@ mod tests {
     }
 
     #[test]
+    fn every_account_has_launch_folders_of_its_own() {
+        let temporary = tempfile::tempdir().unwrap();
+        let common = temporary.path().join("evzrc");
+        let ours = unsafe { libc::geteuid() };
+        let theirs = ours + 1;
+        let numbered = |uid| temporary.path().join(format!("evzrc-{uid}"));
+        assert_eq!(launch_root_of_user(&common, ours), common, "nobody used it");
+
+        fs::create_dir(&common).unwrap();
+        assert_eq!(launch_root_of_user(&common, ours), common);
+        // The folder belongs to somebody else for the other account.
+        assert_eq!(launch_root_of_user(&common, theirs), numbered(theirs));
+        validate_owner_only_root_if_present("socket", &numbered(theirs)).unwrap();
+
+        // The number stays, also when the common name becomes free.
+        fs::create_dir(numbered(ours)).unwrap();
+        fs::remove_dir(&common).unwrap();
+        assert_eq!(launch_root_of_user(&common, ours), numbered(ours));
+        let control = launch_root_of_user(Path::new("/tmp/evzrc"), u32::MAX)
+            .join("a".repeat(32))
+            .join("c.sock");
+        validate_unix_socket_path_budget("control_socket_path", &control).unwrap();
+    }
+
+    #[test]
     fn binding_hash_keeps_control_socket_short_when_session_root_is_long() {
         let transport = transport_fixture('e');
         let launch = launch_for_transport(&transport);
@@ -8566,6 +8626,55 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_16_mib_for_a_website_goes_through_the_control_proxy_whole() {
+        // The largest file a website may get, as Browser sends it.
+        let file = "QUJD".repeat((16 * 1024 * 1024_usize).div_ceil(3));
+        let body = format!(
+            r#"{{"type":"file_upload","request_id":"file-chooser:1","name":"film.mp4","content_base64":"{file}"}}"#
+        );
+        let request = format!(
+            "POST /pages/page-1/input HTTP/1.1\r\nHost: browser-vm\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}";
+        let (mut host_client, host_proxy) = UnixStream::pair().unwrap();
+        let (guest_proxy, mut guest_control) = UnixStream::pair().unwrap();
+        let guest = unsafe { File::from_raw_fd(guest_proxy.into_raw_fd()) };
+        let proxy = thread::spawn(move || {
+            proxy_http_control_request(host_proxy, guest, Duration::from_secs(60))
+        });
+        let expected = request.clone();
+        let guest = thread::spawn(move || {
+            let mut arrived = vec![0; expected.len()];
+            guest_control.read_exact(&mut arrived).expect("the file");
+            assert!(arrived == expected.as_bytes(), "the file changed");
+            guest_control.write_all(answer).expect("answer");
+        });
+        // A proxy that refuses closes early; the reason is checked first.
+        let _ = host_client.write_all(request.as_bytes());
+        let mut response = Vec::new();
+        let _ = host_client.read_to_end(&mut response);
+        assert_eq!(proxy.join().unwrap(), Ok(()));
+        guest.join().unwrap();
+        assert_eq!(response, answer);
+    }
+
+    #[test]
+    fn the_control_proxy_refuses_a_body_over_its_limit() {
+        let (mut host_client, host_proxy) = UnixStream::pair().unwrap();
+        let (_guest_peer, guest_proxy) = UnixStream::pair().unwrap();
+        let guest = unsafe { File::from_raw_fd(guest_proxy.into_raw_fd()) };
+        let length = MAX_CONTROL_HTTP_BODY_BYTES + 1;
+        write!(
+            host_client,
+            "POST /pages HTTP/1.1\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
+        let refused = proxy_http_control_request(host_proxy, guest, Duration::from_secs(60));
+        assert!(refused.unwrap_err().contains("body is too large"));
+    }
+
+    #[test]
     fn control_proxy_bounds_silent_host_request_by_existing_timeout() {
         let (_host_client, host_proxy) = UnixStream::pair().unwrap();
         let (_guest_peer, guest_proxy) = UnixStream::pair().unwrap();
@@ -9331,7 +9440,12 @@ mod tests {
             fs::create_dir_all(&paths.session_dir).unwrap();
 
             wait_for_later_ctime(&seed);
-            fs::write(&seed, vec![0x78; 64 * 1024]).unwrap();
+            // A change while the launch copies the seed, and one before it.
+            let error = copy_verified_rootfs(&paths, || {
+                fs::write(&seed, vec![0x78; 64 * 1024]).map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains("changed after Runtime admission"), "{error}");
             let error = prepare_launch_rootfs(&paths).unwrap_err();
             assert!(error.contains("changed after Runtime admission"), "{error}");
             assert!(!paths.session_dir.join("rootfs.ext4").exists());

@@ -65,7 +65,6 @@ pub(super) fn start(
     let slot = broker_path.to_string();
     Ok(tokio::spawn(async move {
         let mut connections = JoinSet::new();
-        let mut monitor = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -95,13 +94,6 @@ pub(super) fn start(
                     });
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                _ = monitor.tick() => {
-                    let pid = provider_pid.load(Ordering::Acquire);
-                    if pid != 0 && process_birth(pid) != Some(provider_birth.load(Ordering::Acquire)) {
-                        owner.provider_exited().await;
-                        break;
-                    }
-                }
             }
         }
     }))

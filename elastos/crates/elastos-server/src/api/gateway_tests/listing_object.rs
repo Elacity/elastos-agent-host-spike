@@ -152,6 +152,13 @@ pub(super) struct ListingChainFixture {
     /// This op is recorded and then never answered, the way a stalled RPC
     /// leaves a read hanging.
     pub(super) never_answers: Option<&'static str>,
+    /// What `balance` answers, when not the shared mock's one coin.
+    pub(super) balance: Option<&'static str>,
+    /// The purchase plan has the market's own instructions, as the chain
+    /// provider writes them, and not the stand-ins for them.
+    pub(super) real_instructions: bool,
+    /// This Home has the settings to check who holds an item on Base.
+    pub(super) checks_rights: bool,
     pub(super) requests: Vec<Value>,
 }
 
@@ -219,12 +226,30 @@ impl ListingChainFixture {
         let price = offer["price"].as_str().unwrap_or_default();
         let pay_token = offer["pay_token"].as_str().unwrap_or_default();
         let native = pay_token == LISTING_NATIVE_PAY_TOKEN;
+        let word = |hex: &str| format!("{:0>64}", hex.trim_start_matches("0x"));
+        let (approve, buy) = if self.real_instructions {
+            let copy = [&text("seller"), &text("ledger"), &text("token_id")].map(|hex| word(hex));
+            let copy = format!("{}{}{}", copy.concat(), word("0x1"), word(price));
+            let processor = offer["payment_processor"].as_str().unwrap_or_default();
+            (
+                format!("0x095ea7b3{}{}", word(processor), word(price)),
+                match native {
+                    true => format!("0xf7580ad9{copy}"),
+                    false => format!("0x0ede2294{copy}{}", word(pay_token)),
+                },
+            )
+        } else {
+            (
+                LISTING_MARKET_APPROVE_DATA.to_string(),
+                LISTING_MARKET_BUY_DATA.to_string(),
+            )
+        };
         let steps = if native {
             json!([{
                 "stage": "buy",
                 "to": LISTING_MARKET_CONTRACT,
                 "value": price,
-                "data": LISTING_MARKET_BUY_DATA,
+                "data": buy,
             }])
         } else {
             json!([
@@ -232,13 +257,13 @@ impl ListingChainFixture {
                     "stage": "approval",
                     "to": pay_token,
                     "value": "0x0",
-                    "data": LISTING_MARKET_APPROVE_DATA,
+                    "data": approve,
                 },
                 {
                     "stage": "buy",
                     "to": LISTING_MARKET_CONTRACT,
                     "value": "0x0",
-                    "data": LISTING_MARKET_BUY_DATA,
+                    "data": buy,
                 },
             ])
         };
@@ -356,6 +381,23 @@ impl ListingChainStub {
                 .to_string()
         };
         Some(match request.get("op").and_then(Value::as_str) {
+            Some("networks") if fixture.checks_rights => json!({
+                "status": "ok",
+                "data": { "networks": [{
+                    "id": "base-mainnet",
+                    "display_name": "Base",
+                    "kind": "evm_json_rpc",
+                    "configured": true,
+                    "chain_id": 8453,
+                    "native_symbol": "ETH",
+                    "rights_methods": [{ "id": "has_access_by_content_id", "configured": true }],
+                }] }
+            }),
+            Some("balance") if fixture.balance.is_some() => json!({
+                "status": "ok",
+                "data": { "network": text("network"), "address": text("address"),
+                    "balance_hex": fixture.balance, "native_symbol": "ETH" }
+            }),
             Some("resolve_protected_content_purchase") if fixture.offers_unavailable => {
                 listing_stub_error("upstream_rpc_error")
             }
@@ -698,6 +740,12 @@ impl ListingEnv {
             chain,
             content,
         }
+    }
+
+    /// From now on this Home reaches other Homes through `endpoint`.
+    pub(super) fn connect(&mut self, endpoint: iroh::Endpoint) {
+        self.state.carrier_endpoint = Some(endpoint);
+        self.app = gateway_router(self.state.clone());
     }
 
     pub(super) async fn post(&self, body: Value) -> (StatusCode, Value) {

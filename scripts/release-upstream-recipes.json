@@ -156,6 +156,11 @@
       "component": "llama-server",
       "platform": "linux-amd64",
       "version": "0.0.10516",
+      "published": {
+        "checksum": "sha256:c8243b7ec654e1a0e9fa4588dbbe0631d44bdb3bddabd8fd482ef715e4790e2d",
+        "max_bytes": 16547701,
+        "url": "https://elastos.elacitylabs.com/ipfs/QmYBCaXd3Dg7PeNz1dZdLqoPKoEDQFqaCni4CZZ7YbxfUf"
+      },
       "source": {
         "checksum": "sha256:13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028",
         "max_bytes": 536870912,
@@ -188,6 +193,11 @@
       "component": "llama-server",
       "platform": "linux-arm64",
       "version": "0.0.10516",
+      "published": {
+        "checksum": "sha256:cea0e983ea8e5f0e685623a784a14843234967560ec9074ef720dceaa644343c",
+        "max_bytes": 15892843,
+        "url": "https://elastos.elacitylabs.com/ipfs/QmYuegRPjgtQ7TPwvRU8Tn2EekvKSQYSKpoTnDaXA2KmFX"
+      },
       "source": {
         "checksum": "sha256:183eeb4fbf939043a7a802a7971f8d73796074b8a981b3c792121a1fd5beac9f",
         "max_bytes": 536870912,
@@ -220,6 +230,11 @@
       "component": "llama-server",
       "platform": "darwin-arm64",
       "version": "0.0.10516",
+      "published": {
+        "checksum": "sha256:a3ba8ae214c761a6f96b34e2c3ee6a87fde4716063a130df07bb906ba05c2876",
+        "max_bytes": 21205416,
+        "url": "https://elastos.elacitylabs.com/ipfs/QmcSzMgYYxyNnaxP4SYM3nD6sHCuT3xnfzek5Lv8sUcyrc"
+      },
       "source": {
         "checksum": "sha256:ee3324327d621026ae80c24031670e65fa62a0b23a3a027dbe2f65f240affd30",
         "max_bytes": 536870912,

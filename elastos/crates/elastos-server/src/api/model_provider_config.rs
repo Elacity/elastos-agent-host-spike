@@ -626,6 +626,10 @@ pub async fn model_provider_config(
     let _refresh = model_refresh_gate(data_dir).lock_owned().await;
     let (config, worker) = prepare_model_provider_config(data_dir, registry, false).await?;
     #[cfg(unix)]
+    if let Err(error) = delete_unnamed_hosted_keys(data_dir) {
+        tracing::warn!("a key of a removed AI connection was not deleted: {error:#}");
+    }
+    #[cfg(unix)]
     publish_model_offer_projection(
         data_dir,
         config.extra["offers"]
@@ -1521,6 +1525,38 @@ fn delete_hosted_secret(data_dir: &Path, offer_id: &str) -> anyhow::Result<()> {
             Err(err).with_context(|| format!("failed to remove hosted secret {}", path.display()))
         }
     }
+}
+
+/// Deletes, at start, every key that no saved connection names: a removal saves
+/// the list before the key goes, and a save writes the key first. A staged key
+/// waits for its connection and stays. So does every key while there is no list.
+#[cfg(unix)]
+fn delete_unnamed_hosted_keys(data_dir: &Path) -> anyhow::Result<()> {
+    let _guard = MODEL_PROVIDER_CONFIG_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dir = model_provider_secrets_dir(data_dir);
+    if !model_provider_config_path(data_dir).try_exists()? || !dir.try_exists()? {
+        return Ok(());
+    }
+    let named = load_model_provider_operator_offers(data_dir)?
+        .iter()
+        .filter_map(offer_id_of)
+        .filter_map(|id| hosted_secret_file_name(id).ok())
+        .collect::<std::collections::HashSet<_>>();
+    validate_model_provider_private_directory(&dir, "model-provider secrets")?;
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        // A write that stopped leaves its second file, and the key is in it.
+        let unfinished = name.starts_with('.') && name.ends_with(".tmp");
+        let key_file = validate_hosted_instance_id(&name.replacen('_', ":", 1)).is_ok();
+        if unfinished || (key_file && !named.contains(&name)) {
+            fs::remove_file(dir.join(&name))?;
+        }
+    }
+    fs::File::open(&dir)?.sync_all()?;
+    Ok(())
 }
 
 fn take_adapter_api_key(offer: &mut serde_json::Value) -> Option<String> {
@@ -3704,6 +3740,44 @@ mod projection_recovery_tests {
             .unwrap()
             .is_empty());
         assert!(read_hosted_secret(&home, HOSTED_1).unwrap().is_none());
+    }
+
+    // Home stops after a removal saved the list and before the key went. The
+    // next start deletes that key and keeps those that a connection or an
+    // unfinished set-up still needs.
+    #[tokio::test]
+    async fn a_start_deletes_the_key_of_a_connection_that_is_gone() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (registry, _) = recording_registry().await;
+        for id in [HOSTED_1, HOSTED_2, "model:openrouter"] {
+            save_fixture(&home, &registry, id).await.unwrap();
+        }
+        stage_hosted_key(&home, HostedAiProvider::OpenRouter, HOSTED_4, "staged-key").unwrap();
+        let secrets = model_provider_secrets_dir(&home);
+        let unfinished = secrets.join(".model_hosted-x.0123456789abcdef.tmp");
+        fs::write(&unfinished, "fixture-key").unwrap();
+        for id in [HOSTED_1, "model:openrouter"] {
+            remove_hosted_offer_configuration(&home, id).unwrap();
+            assert!(read_hosted_secret(&home, id).unwrap().is_some());
+        }
+
+        model_provider_config(&home, &registry).await.unwrap();
+
+        for id in [HOSTED_1, "model:openrouter"] {
+            assert!(read_hosted_secret(&home, id).unwrap().is_none(), "{id}");
+        }
+        assert!(!unfinished.exists());
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_2).unwrap().as_deref(),
+            Some("fixture-key")
+        );
+        assert!(staged_hosted_key_present(&home, HOSTED_4));
+
+        // Without the list nothing says which keys are in use.
+        fs::remove_file(model_provider_config_path(&home)).unwrap();
+        model_provider_config(&home, &registry).await.unwrap();
+        assert!(read_hosted_secret(&home, HOSTED_2).unwrap().is_some());
     }
 
     // Two saves that change only one offer's key write the same offer entry,

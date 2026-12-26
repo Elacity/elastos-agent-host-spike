@@ -1728,7 +1728,13 @@ pub(super) fn require_gateway_launch_for(
     ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
-    if from_terminal(headers) && matches!(path, "/api/home/apps/install" | "/api/home/apps/remove")
+    if from_terminal(headers)
+        && matches!(
+            path,
+            "/api/home/apps/install"
+                | "/api/home/apps/remove"
+                | "/api/home/provider-bundles/uninstall"
+        )
     {
         // The route compares the grant with the change it is asked to make.
         return require_app_change_grant(data_dir, headers, None).map(|_| ());

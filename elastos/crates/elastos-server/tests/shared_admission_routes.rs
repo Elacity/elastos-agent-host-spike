@@ -1023,7 +1023,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
     };
     let launch = || {
         client.block_on(async {
-            let answer = elastos_server::tls_provider::reqwest_client()
+            let answer = elastos_server::tls_provider::reqwest_loopback_client_builder()
+                .build()
+                .unwrap()
                 .post(format!("{api}/api/capsules"))
                 .bearer_auth(&token)
                 .json(&json!({"path": folder}))
@@ -1044,7 +1046,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
         let deadline = Instant::now() + LIMIT;
         loop {
             let row = client.block_on(async {
-                let answer = elastos_server::tls_provider::reqwest_client()
+                let answer = elastos_server::tls_provider::reqwest_loopback_client_builder()
+                    .build()
+                    .unwrap()
                     .get(format!("{api}/api/capsules"))
                     .bearer_auth(&token)
                     .send()

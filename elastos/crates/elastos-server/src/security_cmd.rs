@@ -7,7 +7,7 @@ use elastos_runtime::{capability, primitives};
 
 #[derive(Subcommand)]
 pub enum TlsCommand {
-    /// Show CA certificate path and trust instructions
+    /// Show where the certificate of `elastos serve --capsule` is, and why nobody has to trust it
     Trust,
     /// Regenerate leaf certificate (e.g., after IP change)
     Regen,
@@ -15,7 +15,7 @@ pub enum TlsCommand {
 
 #[derive(Subcommand)]
 pub enum EmergencyCommand {
-    /// Rotate signing key and invalidate all sessions/tokens
+    /// Give Home a new signing key. After a restart of Home all permissions end. It signs nobody out
     Rotate {
         /// Reason for the emergency rotation
         #[arg(long, default_value = "key compromise")]
@@ -32,7 +32,7 @@ pub fn run_tls(tls_cmd: TlsCommand) -> anyhow::Result<()> {
         .join("elastos");
     match tls_cmd {
         TlsCommand::Trust => {
-            elastos_tls::print_trust_instructions(&data_dir);
+            println!("{}", elastos_tls::certificate_notice(&data_dir));
         }
         TlsCommand::Regen => {
             elastos_tls::regenerate_leaf(&data_dir)?;
@@ -455,9 +455,7 @@ fn home_client(
 )> {
     let page = coords.home_url.strip_suffix("/home/").unwrap_or_default();
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(page)?;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(timeout)
         .build()?;
     Ok((base, client))
@@ -494,9 +492,7 @@ async fn run_local_security(
     };
     let tokens = elastos_server::runtime_control::attach_to_runtime(coords).await?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
-    let response = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let response = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()?
         .post(base.join(&format!("/api/security/{action}"))?)
@@ -645,6 +641,13 @@ async fn partial_terminal_passphrase_remains_interruptible() {
     let refused = format!("Home unlock failed. {LOST_PASSPHRASE}");
     assert!(elastos_server::api::home_lock_gateway::is_displayable_home_lock_error(&refused));
     assert_ne!(initial.0 & libc::ECHO, 0);
+    // A home folder of its own: other tests here change the one of this process.
+    let own = tempfile::tempdir().unwrap();
+    let folder = own.path().join(if cfg!(target_os = "macos") {
+        "Library/Application Support/elastos"
+    } else {
+        ".local/share/elastos"
+    });
     for mode in ["interrupt", "terminate", "complete"] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -653,6 +656,8 @@ async fn partial_terminal_passphrase_remains_interruptible() {
                 "--nocapture",
             ])
             .env("HOME_PASSPHRASE_PTY_CHILD", mode)
+            .env("HOME", own.path())
+            .env_remove("XDG_DATA_HOME")
             .stdin(slave.try_clone().unwrap())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -695,12 +700,21 @@ async fn partial_terminal_passphrase_remains_interruptible() {
             mode != "terminate",
             "{shown}"
         );
+        // The way back renames the data folder, so the terminal says where it is.
+        assert_eq!(
+            shown.contains(&format!(
+                "This Home's data folder: {}\n{LOST_PASSPHRASE}\n",
+                folder.display()
+            )),
+            mode != "terminate",
+            "{shown}"
+        );
     }
 }
 
 /// The unlock question on the page and a refused unlock say the same.
 #[cfg(unix)]
-const LOST_PASSPHRASE: &str = "If the passphrase is lost, Home cannot reset it. Move this Home's data folder aside, start a new Home and choose Recover account with your Recovery Kit.";
+const LOST_PASSPHRASE: &str = "If the passphrase is lost, Home cannot reset it. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
 
 #[cfg(unix)]
 async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroizing<String>> {
@@ -719,6 +733,12 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
     }
     // At most 128 UTF-8 scalars, CRLF, and one byte to detect overflow.
     const LIMIT: usize = 515;
+    let usable = |line: &str| {
+        let phrase = elastos_server::HomePassphrase::from_stdin_line(line).ok();
+        phrase
+            .filter(|_| line.len() < LIMIT)
+            .ok_or_else(|| anyhow::anyhow!("Use 12 to 128 characters"))
+    };
     let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -740,46 +760,64 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
         let _guard = TerminalSettings(saved, flags);
         fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
         let terminal = tokio::io::unix::AsyncFd::new(stdin)?;
+        let mut ask = async |question: &str| -> anyhow::Result<zeroize::Zeroizing<String>> {
+            eprint!("{question}");
+            std::io::stderr().flush()?;
+            // Ctrl-D can deliver part of a line. Keep both signals live until
+            // newline or EOF, and decode only after joining any split UTF-8.
+            let mut bytes = zeroize::Zeroizing::new([0u8; LIMIT]);
+            let mut used = 0;
+            while used < LIMIT {
+                let count = tokio::select! {
+                    biased;
+                    _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                    _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                    result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
+                        nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
+                    }) => match result {
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => result?,
+                    },
+                };
+                if count == 0 {
+                    break;
+                }
+                if let Some(end) = bytes[used..used + count].iter().position(|b| *b == b'\n') {
+                    used += end + 1;
+                    break;
+                }
+                used += count;
+            }
+            let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
+            line.push_str(std::str::from_utf8(&bytes[..used])?);
+            Ok(line)
+        };
         if matches!(cmd, HomeLockCommand::Unlock) {
+            let folder = elastos_server::sources::default_data_dir();
+            eprintln!("This Home's data folder: {}", folder.display());
             eprintln!("{LOST_PASSPHRASE}");
         }
-        eprint!("Home passphrase: ");
-        std::io::stderr().flush()?;
-        // Ctrl-D can deliver part of a line. Keep both signals live until
-        // newline or EOF, and decode only after joining any split UTF-8.
-        let mut bytes = zeroize::Zeroizing::new([0u8; LIMIT]);
-        let mut used = 0;
-        while used < LIMIT {
-            let count = tokio::select! {
-                biased;
-                _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
-                _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
-                result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
-                    nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
-                }) => match result {
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    result => result?,
-                },
-            };
-            if count == 0 {
-                break;
-            }
-            if let Some(end) = bytes[used..used + count].iter().position(|b| *b == b'\n') {
-                used += end + 1;
-                break;
-            }
-            used += count;
+        line = ask("Home passphrase: ").await?;
+        // Nobody sees what they type, and Home cannot reset it. So a new one is
+        // typed twice, as on the page.
+        if matches!(cmd, HomeLockCommand::WrapKeys { .. }) {
+            let new = usable(&line)?;
+            eprintln!();
+            let again = ask("Type it again: ").await?;
+            anyhow::ensure!(
+                usable(&again).is_ok_and(|again| again.as_str() == new.as_str()),
+                "The two passphrases differ, so Home keeps its keys as they are. Run this command again."
+            );
         }
-        line.push_str(std::str::from_utf8(&bytes[..used])?);
     } else {
         stdin.lock().take(LIMIT as u64).read_line(&mut line)?;
     }
-    anyhow::ensure!(
-        line.len() < LIMIT && elastos_server::HomePassphrase::from_stdin_line(&line).is_ok(),
-        "Use 12 to 128 characters"
-    );
+    usable(&line)?;
     Ok(line)
 }
+
+/// What a rotation ends, and what it does not. Sign-ins have a record of their own.
+const ROTATED_NEXT: &str = "Restart Home now. The new key counts from then on, and all earlier permissions end. Everybody who is signed in stays signed in.";
 
 pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
@@ -891,7 +929,6 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 "  New public key: {}",
                 done.new_public_key.as_deref().unwrap_or("-")
             );
-            println!("  Epoch advanced: all prior tokens invalidated.");
             println!(
                 "  Keys of the Runtimes that run apps, also rotated: {}",
                 done.rotated.len() - 1
@@ -907,7 +944,7 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 println!("  Home's audit record does not show this rotation, because it could not be written.");
             }
             println!();
-            println!("Restart the runtime to apply the new key.");
+            println!("{ROTATED_NEXT}");
         }
     }
 

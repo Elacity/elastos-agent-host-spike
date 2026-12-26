@@ -33,6 +33,7 @@ let protectReclaim = false;
 let preparationFailure = null;
 let useRefusal = null;
 let modelMemoryFit = "fits";
+let modelStartBlockedBy;
 const fixtureErrors = [];
 function preparation() {
   return phase === "unprepared" ? null : { operation_id: operation, cid: selectedCid, state: phase,
@@ -50,7 +51,7 @@ function catalog() {
     { name: "people", title: "People", role: "app", installed: true, launchable: true, launch_target: "people", interfaces: [], dependencies: [] },
     { name: "fixture-model", title: "Fixture model", role: "content", source: "signed-model-catalog",
       installed: false, launchable: false, cid: selectedCid, publisher_did: "did:key:zFixturePublisher", content_size_bytes: 1024,
-      signature_state: "catalog-signature-verified", model_memory_fit: modelMemoryFit, model_content: { format: "gguf" }, model_runtime: runtime() },
+      signature_state: "catalog-signature-verified", model_memory_fit: modelMemoryFit, model_start_blocked_by: modelStartBlockedBy, model_content: { format: "gguf" }, model_runtime: runtime() },
   ] };
 }
 const manifests = Object.fromEntries(await Promise.all(["marketplace", "system"].map(async name =>
@@ -104,7 +105,8 @@ const server = createServer(async (req, res) => {
         assert.deepEqual(input.input, { cid });
         if (protectReclaim) {
           json({
-            schema: "elastos.capsules.invoke-result/v1", status: "error", code: "preparation_unavailable",
+            schema: "elastos.capsules.invoke-result/v1", status: "error",
+            code: protectReclaim === "kept" ? "kept_by_another_person" : "preparation_unavailable",
             message: "Model preparation is unavailable.", capsule: input.capsule, interface: input.interface,
             method: input.method, request_id: input.request_id,
           }, 409);
@@ -151,15 +153,15 @@ try {
     const acquire = app === "marketplace" ? "Get" : "Download";
     const stop = app === "marketplace" ? "Stop" : "Cancel preparation";
     const copy = app === "marketplace"
-      ? { absent: "Not on this device yet", reclaimed: "Removed from this device" }
+      ? { absent: "Not on this Home yet", reclaimed: "Removed from this Home" }
       : { absent: "Ready to prepare", reclaimed: "Model removed from local cache." };
     const memory = app === "marketplace" ? {
-      fits: "Fits this device's memory. It needs some free memory to reply.",
-      insufficient: "Needs more memory than this device has. Choose a smaller model.",
-      unavailable: "Couldn't check this device's memory. Ask an admin of this Home to check the memory limits.",
+      fits: "Fits the memory of the computer that runs Home. It needs some free memory to reply.",
+      insufficient: "Needs more memory than the computer that runs Home has. Choose a smaller model.",
+      unavailable: "Couldn't check the memory of the computer that runs Home. Ask an admin of this Home to check the memory limits.",
     } : {
-      fits: "This device has enough memory for this model. Replies also need some of it free when the model runs.",
-      insufficient: "This device has less memory than this model requires. Choose a smaller model.",
+      fits: "The computer that runs Home has enough memory for this model. Replies also need some of it free when the model runs.",
+      insufficient: "The computer that runs Home has less memory than this model requires. Choose a smaller model.",
       unavailable: "This Home could not check the device memory. Ask an admin of this Home to check the memory limits, then try again.",
     };
     phase = "unprepared"; kept = false; failure = false; calls.length = 0;
@@ -209,7 +211,7 @@ try {
       assert.equal(await frame.locator("#store-sections .store-section-head").count(), 0, "Models omits group headings like every category");
       // A model is a standard store row: the row opens the detail and carries its facts, with no extra pill.
       const row = frame.locator(`.store-row[data-action="model-detail"][data-app="model:${cid}"]`);
-      assert.equal(await row.locator(".store-row-sub").innerText(), "1.0 KB · Fits this device");
+      assert.equal(await row.locator(".store-row-sub").innerText(), "1.0 KB · Fits this Home");
       assert.equal(await row.locator(".store-pill").count(), 0, "a model row has no Details pill");
       await row.click();
     }
@@ -230,7 +232,7 @@ try {
       assert.equal(await frame.locator('.modal-footer-actions [data-model-control="use"]').count(), 1, "Get sits next to Close");
       assert.equal(await frame.locator("[data-model-management] li", { hasText: "Download size: 1.0 KB" }).count(), 1, "the size is a Status row");
       assert.equal(await frame.locator(".technical-details li", { hasText: /^Publisher: did:key:zFixturePublisher$/ }).count(), 1);
-      assert.equal(await frame.getByText("Not on this device yet", { exact: true }).count(), 1);
+      assert.equal(await frame.getByText("Not on this Home yet", { exact: true }).count(), 1);
       assert.equal(await frame.getByRole("button", { name: "Get", exact: true }).isEnabled(), true);
     }
     await frame.getByText(memory.fits, { exact: true }).waitFor();
@@ -251,6 +253,20 @@ try {
     await refreshModels();
     await frame.getByText(memory.fits, { exact: true }).waitFor();
     assert.equal(await frame.getByRole("button", { name: acquire, exact: true }).isEnabled(), true);
+    // A Linux that keeps models from starting is named before the download.
+    const blocked = "This Linux keeps a model from starting until an admin of this computer allows it once. The install guide shows how: github.com/elastos/elastos-runtime/blob/HEAD/docs/INSTALL.md#models-on-linux";
+    assert.equal(await frame.getByText(blocked, { exact: true }).count(), 0, "nothing is said on a computer that starts models");
+    modelStartBlockedBy = "unprivileged_user_namespaces";
+    await refreshModels();
+    await frame.getByText(blocked, { exact: true }).waitFor();
+    await frame.getByText(copy.absent, { exact: true }).waitFor();
+    assert.equal(await frame.getByRole("button", { name: acquire, exact: true }).isEnabled(), true);
+    assert.equal(calls.filter(call => call.method === "content.use").length, 0, "it is said before anything is downloaded");
+    modelStartBlockedBy = "a reason this page does not know";
+    await refreshModels();
+    await frame.getByText(copy.absent, { exact: true }).waitFor();
+    assert.equal(await frame.locator(".model-start-blocked").count(), 0);
+    modelStartBlockedBy = undefined;
     for (const [state, cause, explanation] of [
       ["failed", "storage_service_unavailable", "The storage service is unavailable. Retry when it is running."],
       ["cancelled", "download_interrupted", "The download stopped before it finished. Retry."],
@@ -275,17 +291,17 @@ try {
     await refreshModels();
     await frame.getByText(copy.reclaimed, { exact: true }).waitFor();
     assert.equal(await frame.getByRole("button", { name: acquire, exact: true }).isEnabled(), true);
-    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).isEnabled(), false);
-    else assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).count(), 0);
+    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).isEnabled(), false);
+    else assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).count(), 0);
     phase = "unprepared";
     await refreshModels();
     await frame.getByText(copy.absent, { exact: true }).waitFor();
     for (const [code, explanation] of [
-      ["model_memory_insufficient", "This device has less memory than this model requires. Choose a smaller model."],
+      ["model_memory_insufficient", "The computer that runs Home has less memory than this model requires. Choose a smaller model."],
       ["model_memory_observation_unavailable", "This Home could not check the device memory. Ask an admin of this Home to check the memory limits, then try again."],
       ["memory_budget_unavailable", "This model exceeds the local model memory budget. Choose a smaller model or increase the budget, then Retry."],
       ["cache_budget_unavailable", "This model does not fit the local cache budget. Remove an unneeded model, choose a smaller model, or increase the budget, then Retry."],
-      ["request_expired", "This request is no longer valid. Check your device's clock, then try again."],
+      ["request_expired", "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again."],
       ["not_enough_free_space", "Not enough free disk space on this Home: this needs 3 GB plus 2 GB kept free. Free some space, then select Get again."],
     ]) {
       useRefusal = { code, ...(code === "not_enough_free_space" ? { message: explanation } : {}) };
@@ -320,7 +336,7 @@ try {
     assert.equal(calls.filter(c => c.method === "content.use").length, 1);
     assert.equal(kept, true, "Use saves Keep intent before preparation settles");
     if (app === "system") {
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).check();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).check();
       await frame.getByText("Keep choice saved for this preparation.", { exact: true }).waitFor();
       await refreshModels();
       await frame.locator('[data-model-management] input:enabled:checked').waitFor();
@@ -328,7 +344,7 @@ try {
     }
     await frame.getByRole("button", { name: stop, exact: true }).click();
     await frame.getByRole("button", { name: "Retry", exact: true }).waitFor();
-    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).isChecked(), false, "cancelled attempt releases pending choice");
+    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).isChecked(), false, "cancelled attempt releases pending choice");
     await frame.getByRole("button", { name: "Retry", exact: true }).click();
     await frame.getByRole("button", { name: stop, exact: true }).waitFor();
     phase = "admitted"; activationPending = app === "marketplace"; dispatchPending = true;
@@ -337,10 +353,10 @@ try {
       await frame.getByText("Finishing setup…", { exact: true }).waitFor();
       assert.equal(await frame.getByRole("button", { name: "Retry", exact: true }).count(), 0, "finishing setup offers no Retry");
     } else {
-      await frame.getByText("Available on this device. Model service unavailable.", { exact: true }).waitFor();
+      await frame.getByText("Available on this Home. Model service unavailable.", { exact: true }).waitFor();
     }
     for (const [reason, explanation] of [
-      ["unsupported_host", "Local AI is not supported on this device."],
+      ["unsupported_host", "Local AI is not supported on the computer that runs Home."],
       ["source_engine_required", "This source Home needs its local model engine. Install the engine through source setup, then Retry."],
       ["memory_budget_unavailable", "This model exceeds the local model memory budget. Choose a smaller model or increase the budget, then Retry."],
       ["cache_budget_unavailable", "This model does not fit the local cache budget. Remove an unneeded model, choose a smaller model, or increase the budget, then Retry."],
@@ -350,19 +366,19 @@ try {
       await frame.getByText(explanation, { exact: true }).waitFor();
       assert.equal(await frame.getByRole("button", { name: "Retry", exact: true }).count(), 1);
       assert.equal(await frame.getByRole("button", { name: "Open in Assistant", exact: true }).count(), 0);
-      if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).isChecked(), true);
+      if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).isChecked(), true);
     }
     dispatchUnavailableReason = null;
     activationFailure = true;
     await refreshModels();
-    await frame.getByText("Local AI could not start. The model stays on this device. Retry.", { exact: true }).waitFor();
+    await frame.getByText("Local AI could not start. The model stays on this Home. Retry.", { exact: true }).waitFor();
     assert.equal(await frame.getByRole("button", { name: "Retry", exact: true }).count(), 1);
     assert.equal(await frame.getByRole("button", { name: "Open in Assistant", exact: true }).count(), 0);
-    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).isChecked(), true);
+    if (app === "system") assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).isChecked(), true);
     const activationUses = calls.filter(c => c.method === "content.use").length;
     assert.equal(await frame.getByRole("button", { name: stop, exact: true }).count(), 0, "admitted content is not cancellable");
     activationPending = false; activationFailure = false; dispatchPending = false;
-    await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
+    await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
     assert.equal(calls.filter(c => c.method === "content.use").length, activationUses, "activation readiness uses status without another Use");
     if (app === "marketplace") {
       // The ready detail hands exactly this model and its live offer to Assistant through Home.
@@ -375,7 +391,7 @@ try {
         "invalid Keep acknowledgement preserves the current surface");
       mismatchRetention = false;
       await refreshModels();
-      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
+      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
       let releaseOpen;
       const openRetention = new Promise(resolveRetention => {
         delayRetention = reply => { releaseOpen = reply; resolveRetention(); };
@@ -395,35 +411,40 @@ try {
     await page.waitForTimeout(1750);
     assert.equal(calls.filter(c => c.method === "content.status").length, readyStatuses, "ready state stops polling");
     if (app === "system") {
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).check();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).check();
       await frame.locator('[data-model-management] input:enabled:checked').waitFor();
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).uncheck();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).uncheck();
       await frame.locator('[data-model-management] input:enabled:not(:checked)').waitFor();
-      const reclaimCopy = "This removes prepared model files from this device. Conversations stay. Other copies, if any, keep their files.";
+      const reclaimCopy = "This removes prepared model files from the computer that runs Home. Conversations stay. Other copies, if any, keep their files.";
       const reclaimBeforeDecline = calls.filter(c => c.method === "content.reclaim").length;
-      await frame.getByRole("button", { name: "Remove from this device", exact: true }).click();
+      await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByText(reclaimCopy, { exact: true }).waitFor();
       assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline, "first Remove asks before reclaim");
       assert.doesNotMatch(reclaimCopy, /only copy|will stop/i);
       await frame.locator('[data-model-control="reclaim-decline"]').click();
-      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
-      assert.equal(await frame.getByRole("button", { name: "Remove from this device", exact: true }).count(), 1);
+      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
+      assert.equal(await frame.getByRole("button", { name: "Remove from this Home", exact: true }).count(), 1);
       assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline, "decline leaves the admission");
       protectReclaim = true;
-      await frame.getByRole("button", { name: "Remove from this device", exact: true }).click();
+      await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByRole("button", { name: "Remove now", exact: true }).click();
       await frame.getByText("Stop the current reply in Assistant, then try Remove again.", { exact: true }).waitFor();
-      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
-      assert.equal(await frame.getByRole("button", { name: "Remove from this device", exact: true }).count(), 1, "busy reclaim keeps Remove");
+      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
+      assert.equal(await frame.getByRole("button", { name: "Remove from this Home", exact: true }).count(), 1, "busy reclaim keeps Remove");
       assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline + 1, "busy Remove now still invokes reclaim");
+      protectReclaim = "kept";
+      await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
+      await frame.getByRole("button", { name: "Remove now", exact: true }).click();
+      await frame.getByText("Another person on this Home keeps this model, so its files stay.", { exact: true }).waitFor({ timeout: 5000 });
+      assert.equal(await frame.getByText("Stop the current reply in Assistant, then try Remove again.", { exact: true }).count(), 0);
       protectReclaim = false;
-      await frame.getByRole("button", { name: "Remove from this device", exact: true }).click();
+      await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByRole("button", { name: "Remove now", exact: true }).click();
       await frame.getByText(copy.reclaimed, { exact: true }).waitFor();
-      assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline + 2, "Remove now dispatches reclaim once after the busy reject");
+      assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline + 3, "Remove now dispatches reclaim once after each refusal");
       phase = "admitted";
       await refreshModels();
-      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
+      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
       phase = "preparing";
       await refreshModels();
       await frame.getByRole("button", { name: stop, exact: true }).waitFor();
@@ -437,38 +458,38 @@ try {
         };
       });
       // Click does not wait for the checked state while the test holds the ack.
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).click();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).click();
       const pendingRetentionAck = await retentionReceived;
       assert.equal(pendingRetentionAck.admitted, false, "retention acknowledgement captures the pending preparation");
       assert.equal(pendingRetentionAck.kept, true);
       phase = "admitted";
       delayRetention = null; releaseRetention();
-      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this device$/ }).waitFor();
+      await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
       await frame.locator('[data-model-management] input:enabled:checked').waitFor();
       assert.equal(await frame.getByRole("button", { name: stop, exact: true }).count(), 0, "fresh admission replaces the pending preparation after retention settles");
       assert.equal(calls.filter(c => c.method === "content.use").length, usesBeforeRetentionRace, "admission during retention does not dispatch another Use");
       assert.equal(calls.filter(c => c.method === "content.status").length, statusesBeforeRetentionRace, "retention reads fresh admission before another status poll can hide stale state");
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).uncheck();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).uncheck();
       await frame.locator('[data-model-management] input:enabled:not(:checked)').waitFor();
       failure = true;
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).click();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).click();
       await frame.getByText("Model action could not be confirmed. Refresh to check its status.", { exact: true }).waitFor();
       assert.doesNotMatch(await frame.locator("body").innerText(), /\/secret|private runtime provider/);
       failure = false;
       await refreshModels();
       await frame.locator('[data-model-management] input:enabled').waitFor();
       mismatchRetention = true;
-      await frame.getByRole("checkbox", { name: "Keep on this device" }).click();
+      await frame.getByRole("checkbox", { name: "Keep on this Home" }).click();
       await frame.getByText("Model action could not be confirmed. Refresh to check its status.", { exact: true }).waitFor();
-      assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).isChecked(), false, "invalid retention reply leaves prior state intact");
+      assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).isChecked(), false, "invalid retention reply leaves prior state intact");
       assert.equal(await frame.getByText("Current status unavailable", { exact: true }).count(), 1);
       mismatchRetention = false;
       await refreshModels();
       await frame.locator('[data-model-management] input:enabled:checked').waitFor();
       assert.equal(await frame.getByRole("button", { name: "Refresh models" }).evaluate(n => n === document.activeElement), true, "refresh retains keyboard focus");
     } else {
-      assert.equal(await frame.getByRole("checkbox", { name: "Keep on this device" }).count(), 0);
-      assert.equal(await frame.getByRole("button", { name: "Remove from this device", exact: true }).count(), 0);
+      assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).count(), 0);
+      assert.equal(await frame.getByRole("button", { name: "Remove from this Home", exact: true }).count(), 0);
       assert.equal(await frame.locator(".technical-details li", { hasText: "Remove in System → Models" }).count(), 0, "Remove is named under Available actions");
       assert.equal(await frame.locator(".modal-body li", { hasText: "Remove in System → Models" }).count(), 1);
     }
@@ -495,7 +516,7 @@ try {
     if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-desktop.png` });
     await page.setViewportSize({ width: 390, height: 740 });
     await bounds();
-    if (app === "system") await frame.getByRole("checkbox", { name: "Keep on this device" }).scrollIntoViewIfNeeded();
+    if (app === "system") await frame.getByRole("checkbox", { name: "Keep on this Home" }).scrollIntoViewIfNeeded();
     if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-narrow.png` });
 
     await frame.locator("html").evaluate(node => node.dataset.elTheme = "light");
@@ -558,7 +579,7 @@ try {
       await refreshModels();
       useRefusal = { code: "request_expired" };
       await frame.getByRole("button", { name: "Retry", exact: true }).click();
-      await frame.getByText("This request is no longer valid. Check your device's clock, then try again.", { exact: true }).waitFor();
+      await frame.getByText("This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.", { exact: true }).waitFor();
       assert.equal(await frame.getByRole("button", { name: "Retry", exact: true }).isDisabled(), true,
         "a refusal of this invocation keeps the earlier uncertain preparation in recovery");
       const uncertainRequests = calls.filter(c => c.method === "content.use").slice(uncertainStart);

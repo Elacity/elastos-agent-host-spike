@@ -305,6 +305,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             AUTH,
+            "recovery_kit_saved_inner",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:their own kit, by the id of a file this Home gave them; it only ends a reminder",
+        ),
+        row(
+            AUTH,
             "full_recovery_bundle_import_inner",
             "require_home_launch_token_binding",
             1,

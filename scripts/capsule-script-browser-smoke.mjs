@@ -175,6 +175,7 @@ assert.deepEqual(failures, [], failures.join('\n'));
 // Each imported test owns its fixtures and contexts. Overlap two top-level
 // tests so the layout and paint sweeps share the bounded harness time.
 process.env.WALLET_VIEW_BROWSER_SMOKE='1';
+let loaded = false;
 await describe('capsule script browser regressions', { concurrency: 2 }, async () => {
   await import('./home-fullscreen-browser.test.mjs');
 
@@ -188,4 +189,7 @@ await describe('capsule script browser regressions', { concurrency: 2 }, async (
   await import('./wallet-connection-view-live-needs.test.mjs');
 
   await import('./wallet-connection-view-round5.test.mjs');
+  loaded = true;
 });
+// Node reports a suite that throws while it loads, and still ends with 0.
+assert.ok(loaded, 'every browser regression was loaded');

@@ -308,6 +308,35 @@ pub(crate) struct RuntimeMarketPurchaseRecord {
     pub(crate) updated_at: u64,
 }
 
+/// Before the publisher and the name of an app, in place of the asset folder
+/// (`elastos://<cid>`) that every other purchase records.
+const APP_PASS_URI: &str = "elastos-app:";
+
+/// What a purchase of an app's pass records as `asset_uri`. The pass belongs to
+/// the app and not to one version of it, so no bundle is named.
+pub(crate) fn app_pass_uri(publisher_did: &str, app_name: &str) -> String {
+    format!("{APP_PASS_URI}{publisher_did}/{app_name}")
+}
+
+impl RuntimeMarketPurchaseRecord {
+    /// The app whose pass this purchase buys. `None` when it buys content.
+    pub(crate) fn app_pass(&self) -> Option<&str> {
+        let app = self.asset_uri.strip_prefix(APP_PASS_URI)?;
+        app.split_once('/').map(|(_, name)| name)
+    }
+
+    /// The payment is out, so nothing may ask for it again.
+    pub(crate) fn is_paid(&self) -> bool {
+        match &self.progress {
+            RuntimeCustodyPurchaseProgress::Pending { confirmed_buy, .. } => {
+                confirmed_buy.is_some()
+            }
+            RuntimeCustodyPurchaseProgress::Complete { .. }
+            | RuntimeCustodyPurchaseProgress::Granted { .. } => true,
+        }
+    }
+}
+
 fn runtime_market_purchase_principal_hash(principal_id: &str) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update(principal_id.as_bytes());

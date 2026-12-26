@@ -65,6 +65,9 @@ pub(crate) use gateway_browser::gateway_browser_remote::forget_served_pages as f
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
 pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
+#[cfg(unix)]
+#[path = "gateway_app_rights.rs"]
+mod gateway_app_rights;
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
 #[path = "gateway_collaboration_presence.rs"]
@@ -145,17 +148,22 @@ pub(crate) use gateway_inspect_actions::submit_signed_agent_plan;
 pub(in crate::api) use gateway_inspect_actions::{
     clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
 };
+pub(crate) use gateway_inspect_actions::{
+    note_refused_plan, pick_model, plan_asks_model, ASK_MODEL,
+};
 #[cfg(test)]
 pub(crate) use gateway_tests::seams;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
 #[path = "gateway_marketplace_capsules.rs"]
 mod gateway_marketplace_capsules;
-use gateway_marketplace_capsules::capsules;
+use gateway_marketplace_capsules::{capsules, installing_runtime, refusal, refused};
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
 mod gateway_marketplace_listing;
+#[path = "gateway_marketplace_pass.rs"]
+mod gateway_marketplace_pass;
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
@@ -302,7 +310,8 @@ pub(in crate::api) use gateway_home_system::profile_readiness_for_principal;
 use gateway_home_system::*;
 pub(crate) use gateway_home_system::{
     authorize_home_engine_preparation_cancellation, authorize_home_service_engine,
-    authorize_home_service_exit, carrier_sender_did_is_contact_of, sync_runtime_services_mailboxes,
+    authorize_home_service_exit, carrier_sender_did_is_contact, carrier_sender_did_is_contact_of,
+    sync_runtime_services_mailboxes,
 };
 #[cfg(test)]
 pub(super) use gateway_home_token::agent_launch_grants_minted_for_test;
@@ -481,10 +490,6 @@ const WALLET_APPROVAL_REQUEST_TTL_SECS: u64 = 10 * 60;
 const WALLET_PRICE_CACHE_TTL_SECS: u64 = 90;
 const WALLET_PRICE_API_URL: &str = "https://api.coingecko.com/api/v3/simple/price";
 const WALLET_PRICE_SOURCE_ENV: &str = "ELASTOS_WALLET_PRICE_SOURCE";
-const WALLET_PRICE_HTTP_APPROVED_ENV: &str = "ELASTOS_WALLET_PRICE_HTTP_APPROVED";
-const WALLET_PRICE_POLICY_SCHEMA: &str = "elastos.wallet.price-policy/v1";
-const WALLET_PRICE_POLICY_ROOT: &str = "localhost://Local/Shared/System/Wallet";
-const WALLET_PRICE_POLICY_FILE: &str = "price-policy.json";
 const WALLET_PRICE_HTTP_REQUEST_ID: &str = "wallet-prices";
 const WALLET_PRICE_HTTP_APPROVE_ACTION_ID: &str = "wallet-price-http-approve:coingecko";
 const WALLET_PRICE_HTTP_DENY_ACTION_PREFIX: &str = "wallet-price-http-deny:";
@@ -559,6 +564,7 @@ use crate::auth::HOME_LAUNCH_TOKEN_DOMAIN;
 const HOME_LAUNCH_TOKEN_TTL_SECS: u64 = 12 * 60 * 60;
 const HOME_BROWSER_STATE_SCHEMA: &str = "elastos.home.browser-state/v1";
 const HOME_BROWSER_STATE_MAX_BYTES: usize = 64 * 1024;
+const HOME_BROWSER_OTHER_SESSIONS_MAX: usize = 8;
 const DOCUMENTS_CAPSULE_ID: &str = "documents";
 const LIBRARY_CAPSULE_ID: &str = "library";
 const CREATOR_CAPSULE_ID: &str = "creator";
@@ -872,16 +878,6 @@ struct CreatorChannelsResponse {
     reason: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WalletPricePolicy {
-    schema: String,
-    source: String,
-    external_http_approved: bool,
-    approved_by_principal_id: String,
-    approved_at: u64,
-}
-
 #[derive(Clone)]
 pub struct GatewayState {
     pub(crate) browser_internet: Arc<BrowserInternetService>,
@@ -970,9 +966,34 @@ async fn installs_for(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogRefreshRequest {
+pub(super) struct CatalogRefreshRequest {
     publisher_did: String,
     source: Option<String>,
+}
+
+/// One refresh by this Home, for its page and for `elastos catalog refresh`.
+pub(super) async fn refresh_catalog(
+    data_dir: &FsPath,
+    carrier: Option<&iroh::Endpoint>,
+    request: &CatalogRefreshRequest,
+) -> anyhow::Result<u64> {
+    use crate::app_catalog_sync::{places_of, refresh_from, saved_places, Origin};
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    let did = &request.publisher_did;
+    let named = request.source.as_deref();
+    let sources = crate::sources::load_trusted_sources(&dir)?;
+    let source = sources.source_named(named);
+    let unknown = || anyhow::anyhow!("Unknown catalog source");
+    if named.is_some() {
+        source.ok_or_else(unknown)?;
+    }
+    let saved = saved_places(&dir, did, named)?;
+    let runtime = app_admission_runtime(&dir).await?;
+    let mut places = places_of(carrier, did, &saved).await;
+    if places.is_empty() {
+        places.push(Origin::Source(source.ok_or_else(unknown)?));
+    }
+    Box::pin(refresh_from(&runtime, &dir, did, places)).await
 }
 
 async fn refresh_home_catalog(
@@ -980,26 +1001,12 @@ async fn refresh_home_catalog(
     headers: HeaderMap,
     Json(request): Json<CatalogRefreshRequest>,
 ) -> Response {
-    use crate::app_catalog_sync::{refresh_publisher_catalog, RefreshError};
+    use crate::app_catalog_sync::RefreshError;
     if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
-    let result = async {
-        let sources = crate::sources::load_trusted_sources(&dir)?;
-        let named = request.source.as_deref();
-        let known = match named {
-            None => crate::app_install::publisher_source(&dir, &request.publisher_did)?,
-            Some(_) => None,
-        };
-        let source = known
-            .as_ref()
-            .or_else(|| sources.source_named(named))
-            .ok_or_else(|| anyhow::anyhow!("Unknown catalog source"))?;
-        let runtime = app_admission_runtime(&dir).await?;
-        refresh_publisher_catalog(&runtime, &dir, &request.publisher_did, source).await
-    }
-    .await;
+    let carrier = state.carrier_endpoint.as_ref();
+    let result = refresh_catalog(&state.data_dir, carrier, &request).await;
     match result {
         Ok(sequence) => Json(serde_json::json!({"sequence": sequence})).into_response(),
         Err(error) => {
@@ -1101,7 +1108,8 @@ async fn install_home_app(
             tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let refusal = error.downcast_ref::<crate::bundle_admission::BundleRefusal>();
             let code = refusal.map_or("App update refused", |e| e.code());
-            let told = refusal.and_then(|e| e.advice());
+            // The terminal prints this, in the same words as Marketplace.
+            let told = app_install::told_to_owner(&error);
             (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -1378,8 +1386,14 @@ fn gateway_routes(
             post(super::auth_gateway::full_recovery_bundle_export),
         )
         .route(
+            "/api/auth/recovery/kit-saved",
+            post(super::auth_gateway::recovery_kit_saved),
+        )
+        .route(
             "/api/auth/recovery/full-import",
-            post(super::auth_gateway::full_recovery_bundle_import),
+            post(super::auth_gateway::full_recovery_bundle_import).layer(DefaultBodyLimit::max(
+                super::auth_gateway::RECOVERY_KIT_BODY_LIMIT,
+            )),
         )
         .route(
             "/api/auth/passkeys/:proof_binding_id/revoke",
@@ -1417,7 +1431,9 @@ fn gateway_routes(
         )
         .route(
             "/api/auth/owner-recovery/complete",
-            post(super::auth_gateway::owner_recovery_complete),
+            post(super::auth_gateway::owner_recovery_complete).layer(DefaultBodyLimit::max(
+                super::auth_gateway::RECOVERY_KIT_BODY_LIMIT,
+            )),
         )
         .route(
             "/api/auth/passkey/authenticate/begin",
@@ -1678,6 +1694,20 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
+        .route("/api/apps/system/app-rights", {
+            #[cfg(unix)]
+            let route = get(gateway_app_rights::read);
+            #[cfg(not(unix))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/apps/system/app-rights/withdraw", {
+            #[cfg(unix)]
+            let route = post(gateway_app_rights::take_back).layer(DefaultBodyLimit::max(1024));
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route("/api/apps/wallet/web-access", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_web_access::wallet_read)
@@ -1812,6 +1842,10 @@ fn gateway_routes(
         .route(
             "/api/apps/wallet/wallet/managed-approvals/:request_id/approve",
             post(wallet_app_managed_approval_approve),
+        )
+        .route(
+            "/api/apps/wallet/wallet/activity/check",
+            post(wallet_app_activity_check),
         )
         .route(
             "/api/apps/wallet/wallet/send/review",
@@ -2051,8 +2085,20 @@ fn gateway_routes(
             )),
         )
         .route("/api/apps/marketplace/capsules", get(capsules))
+        .route(
+            "/api/apps/marketplace/capsules/ask-publisher",
+            post(capsules),
+        )
         .route("/api/apps/marketplace/capsules/install", post(capsules))
         .route("/api/apps/marketplace/capsules/remove", post(capsules))
+        .route(
+            "/api/apps/marketplace/capsules/pass",
+            post(gateway_marketplace_pass::app_pass),
+        )
+        .route(
+            "/api/apps/marketplace/capsules/buy",
+            post(gateway_marketplace_pass::app_pass),
+        )
         .route("/api/apps/marketplace/channels", get(marketplace_channels))
         .route(
             "/api/apps/marketplace/items",
@@ -2096,6 +2142,7 @@ fn gateway_routes(
             "/api/apps/people/contacts/request",
             post(people_contact_request_create),
         )
+        .route("/api/apps/people/contacts/look", post(people_contact_look))
         .route(crate::custody_surface::ROUTE_SUMMARY, get(custody_summary))
         .route(
             crate::custody_surface::ROUTE_SIGNING_KEY,
@@ -2469,6 +2516,16 @@ fn gateway_private_error_text(what: &str, err: &anyhow::Error) -> String {
     format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
 }
 
+/// What a page hears when one of Home's helpers fails. One that has ended can
+/// answer nothing, so the person hears what helps.
+fn helper_failure_text(err: &elastos_runtime::provider::ProviderError) -> String {
+    if elastos_runtime::provider::is_bridge_transport_failure(err) {
+        "A part of Home has stopped. Stop Home and start it again.".into()
+    } else {
+        err.to_string()
+    }
+}
+
 fn gateway_internal_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -2651,6 +2708,7 @@ fn system_error_response(err: anyhow::Error) -> Response {
     let text = err.to_string();
     let status = if text.contains("home launch token")
         || text.contains("admin passkey required")
+        || text == SIGN_IN_WITH_PASSKEY
         || text.contains("proof-bound passkey session required")
         || text.contains("fresh passkey")
         || text.contains("passkey step-up")
@@ -2912,7 +2970,10 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     };
     let before = stored()?;
     let refused = publish(&changed).err().unwrap().to_string();
-    assert_eq!(refused, "Publish a newer app version");
+    assert_eq!(
+        refused,
+        "Publish a newer app version: raise `version` in capsule.json and build again"
+    );
     assert!(!changed.join("record.json").exists());
     // Home neither keeps nor offers what it refused. A name that some computers
     // cannot store is refused before the catalog has the app.
@@ -3068,7 +3129,18 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     // The very same files, installed as the app of somebody else.
     let mut anothers = listed("notes".into())?;
     anothers.publisher_did = crate::publisher_key::open_publisher_key(b)?.did().into();
+    // Home asks again for the publisher of an installed app, and of no other.
+    let ask = json!({"publisher_did": anothers.publisher_did, "app_name": "notes"});
+    let waits = || -> anyhow::Result<bool> {
+        let waiting = gateway_home_publisher_trust::waiting_publishers(b)?;
+        Ok(waiting.contains(ask["publisher_did"].as_str().unwrap()))
+    };
+    let refused = call(&buyer, "/ask-publisher", ask.clone(), 400).await?;
+    assert_eq!(refused["message"], "This app is not installed.");
+    assert!(!waits()?);
     crate::app_install::list_app_for_test(b, anothers)?;
+    call(&buyer, "/ask-publisher", ask.clone(), 200).await?;
+    assert!(waits()?);
     let taken = call(&buyer, "/install", published.clone(), 400).await?;
     assert_eq!(taken["code"], "installed_from_another_publisher");
     assert!(!b.join("capsules/by-cid").exists());

@@ -26,19 +26,21 @@ rights. The did provider and the wallet provider start through
 Seatbelt profile whose first lines are `(deny default)` and `(deny network*)`,
 using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
-operating system refuses that start. The model provider uses its own
-launcher and starts on macOS and Linux. macOS runs it with `sandbox-exec` under
-a Seatbelt profile that begins with `(allow default)`, then denies outbound
-network and file read and write except the paths that profile names. Linux
-x86_64 and aarch64 attach a seccomp filter to the model command: the filter
-allows Unix sockets for the private local engine path and refuses Internet
-sockets. Another Linux architecture refuses that start. The trusted shell helper
+operating system refuses that start. The model provider and the local AI engine
+start in boxes of their own: on macOS under Seatbelt profiles that begin with
+`(deny default)` and `(deny network*)`, on Linux x86_64 and aarch64 with Landlock
+and seccomp. [SECURITY.md](SECURITY.md#current-isolation-and-target-boundary) says
+more. The trusted shell helper
 also runs as a native host process. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys control sign-in; stored data and keys remain accessible to the Runtime
-account and root while Home is locked. Protection against hosted operators and
+Passkeys control sign-in. The Runtime account and root can read the files on the
+disk also while Home is locked. Once the owner has set a Home passphrase, the keys
+to private files and to the Wallet accounts that Home made are encrypted with it;
+until then, an updated Home keeps them readable beside the data.
+[Stored keys and recovery](SECURITY.md#stored-keys-and-recovery) says which
+data stays plain. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).
@@ -81,8 +83,9 @@ identity, accounts and user files. Homes that already trust this DID can use
 normal updates. See [release signer recovery](docs/INSTALL.md#compare-and-change-the-release-signer).
 
 The installer installs Runtime, sets up the Home profile, and opens Home. Its
-release acceptance evidence lives in GitHub issues. Keep the terminal open while you use Home. Add `$HOME/.local/bin` to PATH when you
-later run `elastos` from a new shell. You do not need a separate `elastos serve`
+release acceptance evidence lives in GitHub issues. Keep the terminal open while you use Home. To open Home again later, run
+`elastos home --browser`. If a new shell does not find `elastos`, add
+`$HOME/.local/bin` to PATH. You do not need a separate `elastos serve`
 process for this path. Home is the user-facing front door to the managed
 Runtime.
 

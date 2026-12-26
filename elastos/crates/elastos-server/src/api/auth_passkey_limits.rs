@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 const MAX_CLIENTS: usize = 256;
@@ -162,9 +162,78 @@ pub(in crate::api) fn admit_passkey_begin(
     }
 }
 
+/// The caller that the sign-in limits count. Behind the proxy that the operator
+/// named in `gateway_trusted_proxy` this is the last address in
+/// X-Forwarded-For, the one that proxy added. Any other request counts for its
+/// connection, so this computer keeps a limit of its own. Only the limits use
+/// this address. It never makes a caller a local one.
+pub(in crate::api) fn signin_source(
+    data_dir: &Path,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let mut source = peer?;
+    let proxied = || {
+        let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+        let ip = super::parse_forwarded_ip(last.to_str().ok()?.rsplit(',').next()?.trim())?;
+        let config = crate::config_file::read(data_dir).ok()?;
+        let proxy: IpAddr = config
+            .get("gateway_trusted_proxy")?
+            .as_str()?
+            .parse()
+            .ok()?;
+        let peer = source.ip().to_canonical();
+        let named = proxy.to_canonical() == peer || proxy.is_loopback() && peer.is_loopback();
+        (named && !ip.to_canonical().is_loopback()).then_some(ip)
+    };
+    if let Some(ip) = proxied() {
+        source.set_ip(ip);
+    }
+    Some(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_named_proxy_says_whose_attempt_it_is() {
+        let home = tempfile::tempdir().unwrap();
+        let source = |peer: &str, forwarded: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in forwarded {
+                headers.append("x-forwarded-for", value.parse().unwrap());
+            }
+            let peer = SocketAddr::new(peer.parse().unwrap(), 4242);
+            let source = signin_source(home.path(), &headers, Some(peer)).unwrap();
+            source.ip().to_string()
+        };
+        let visitor = ["203.0.113.8, 198.51.100.7"];
+        assert_eq!(source("127.0.0.1", &visitor), "127.0.0.1", "nothing named");
+        let name = |proxy: &str| {
+            let config = format!("gateway_trusted_proxy = \"{proxy}\"\n");
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+        };
+        name("127.0.0.1");
+        assert_eq!(source("127.0.0.1", &visitor), "198.51.100.7");
+        assert_eq!(source("::1", &visitor), "198.51.100.7");
+        assert_eq!(
+            source("127.0.0.1", &["203.0.113.8", "2001:db8::7"]),
+            "2001:db8::7",
+            "the last of several headers"
+        );
+        // No address of a visitor: the attempt counts for its connection.
+        for unusable in [&[][..], &["198.51.100.7, unknown"], &["127.0.0.1"]] {
+            assert_eq!(source("127.0.0.1", unusable), "127.0.0.1", "{unusable:?}");
+        }
+        assert_eq!(source("192.0.2.9", &visitor), "192.0.2.9", "another sender");
+        name("192.0.2.9");
+        assert_eq!(source("192.0.2.9", &visitor), "198.51.100.7");
+        assert_eq!(source("127.0.0.1", &visitor), "127.0.0.1");
+        name("not an address");
+        assert_eq!(source("127.0.0.1", &visitor), "127.0.0.1");
+        assert!(signin_source(home.path(), &HeaderMap::new(), None).is_none());
+    }
 
     #[test]
     fn full_signin_table_preserves_the_shared_home_unlock_budget() {

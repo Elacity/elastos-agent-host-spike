@@ -27,7 +27,12 @@ const MAX_COMPONENTS: u64 = 4 * 1024 * 1024;
 const MIGRATION: &str = ".elastos.installation-migrate";
 const HEAD: &str = "release-head.json";
 const RELEASE: &str = "release.json";
-pub(crate) const REPAIR: &str = "Installed release inputs require repair. Preserve the installation files and ask the operator to restore the verified signed pair.";
+pub(crate) const REPAIR: &str = concat!(
+    "Installed release inputs require repair. Keep the installation files and ask for help at ",
+    help_address!(),
+    "."
+);
+const SETUP: &str = "Installed component manifest verification failed. The program of Home and its other parts are not from the same release, for example after an installation that did not finish. Close Home, run `elastos setup`, then start Home again.";
 
 /// How one check reads the installed pair and the program it names.
 #[derive(Clone, Copy)]
@@ -256,15 +261,15 @@ fn read_signed_release_after_gate(
         },
     )
     .context("Installed release envelope verification failed")?;
-    let components = read_regular(&data.join("components.json"), MAX_COMPONENTS, false)
-        .context("Installed component manifest verification failed")?;
+    let components =
+        read_regular(&data.join("components.json"), MAX_COMPONENTS, false).context(SETUP)?;
     admit_descriptor(
         &release["payload"]["platforms"][crate::update::detect_release_platform()]["components"],
         &hex::encode(Sha256::digest(&components)),
         components.len() as u64,
     )
     .context(REPAIR)
-    .context("Installed component manifest verification failed")?;
+    .context(SETUP)?;
     Ok((installed, components, private))
 }
 

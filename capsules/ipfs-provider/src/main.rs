@@ -5,6 +5,7 @@
 //! Wire protocol: line-delimited JSON over stdin/stdout.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use elastos_common::durable_file::sync_parent;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -605,6 +606,18 @@ struct CoordFile {
     /// and is stopped under the startup lock so the repo restarts offline.
     #[serde(default)]
     offline: bool,
+    /// Set only for a daemon started on a config with `sync_block_files`. One
+    /// without it answers an add before the blocks are on the disk, so it is
+    /// not borrowed either and is stopped and started again in the same way.
+    #[serde(default)]
+    synced: bool,
+}
+
+impl CoordFile {
+    /// Whether the daemon was started as this release starts one.
+    fn is_current(&self) -> bool {
+        self.offline && self.synced
+    }
 }
 
 // ── Provider ────────────────────────────────────────────────────────
@@ -1048,9 +1061,11 @@ impl IpfsProvider {
             }
         }
 
-        // Borrow a running offline Kubo. One an earlier release started online
-        // is asked to stop through its API now, so an update ends its
-        // public-network activity; the next operation starts the repo offline.
+        // Borrow a running current Kubo. One that an earlier release started
+        // online, or without synced block files, is asked to stop through its
+        // API now; the next operation starts the repo as this release does.
+        // A record that no longer names this repo's Kubo goes, and the program
+        // that has its PID now is left alone.
         if let Some(coord) = read_coord_file(&self.data_dir) {
             if !is_pid_alive(coord.kubo_pid) {
                 eprintln!(
@@ -1058,7 +1073,7 @@ impl IpfsProvider {
                     coord.kubo_pid
                 );
                 remove_coord_file(&self.data_dir);
-            } else if coord.offline {
+            } else if offline_coord_is_live(&coord, &self.repo_dir) {
                 eprintln!(
                     "ipfs-provider: reusing existing Kubo (pid={}, api={})",
                     coord.kubo_pid, coord.api_port
@@ -1067,7 +1082,7 @@ impl IpfsProvider {
                 self.gateway_port = coord.gateway_port;
                 self.state = KuboState::Ready;
                 update_coord_last_used(&self.data_dir);
-            } else if let Err(error) = stop_online_kubo_with_lock(&self.data_dir, &self.repo_dir) {
+            } else if let Err(error) = settle_coord_with_lock(&self.data_dir, &self.repo_dir) {
                 eprintln!("ipfs-provider: {error}");
             }
         }
@@ -1141,7 +1156,7 @@ impl IpfsProvider {
             // Verify still alive and offline
             if let Some(coord) = read_coord_file(&self.data_dir) {
                 let alive = is_pid_alive(coord.kubo_pid);
-                if alive && coord.offline {
+                if alive && coord.is_current() {
                     self.api_port = coord.api_port;
                     self.gateway_port = coord.gateway_port;
                     update_coord_last_used(&self.data_dir);
@@ -1175,46 +1190,43 @@ impl IpfsProvider {
     fn start_kubo_with_lock(&mut self) -> Result<(), String> {
         let lockfile = open_startup_lock(&self.data_dir)?;
 
-        // Try exclusive lock (non-blocking)
-        if try_flock_exclusive(&lockfile) {
-            // We got the lock — check coord file again (another process may have finished)
+        // Another process that holds the lock starts Kubo, or it only looks
+        // after the record and leaves the start to this one.
+        let start = Instant::now();
+        while !try_flock_exclusive(&lockfile) {
+            if start.elapsed() > LOCKFILE_POLL_TIMEOUT {
+                return Err("Kubo startup timed out waiting for another process".to_string());
+            }
+            std::thread::sleep(LOCKFILE_POLL_INTERVAL);
             if let Some(coord) = read_coord_file(&self.data_dir) {
-                if coord.offline && is_pid_alive(coord.kubo_pid) {
+                if offline_coord_is_live(&coord, &self.repo_dir) {
                     self.api_port = coord.api_port;
                     self.gateway_port = coord.gateway_port;
                     self.state = KuboState::Ready;
-                    update_coord_last_used(&self.data_dir);
-                    // Lock is released on drop
                     return Ok(());
-                }
-                if coord.offline {
-                    remove_coord_file(&self.data_dir);
-                } else {
-                    retire_online_coord(&coord, &self.data_dir, &self.repo_dir)?;
-                }
-            }
-
-            // Start Kubo (lock is released on drop)
-            self.start_kubo()
-        } else {
-            // Another process is starting Kubo — poll coord file
-            eprintln!("ipfs-provider: another process is starting Kubo, waiting...");
-            let start = Instant::now();
-            loop {
-                std::thread::sleep(LOCKFILE_POLL_INTERVAL);
-                if let Some(coord) = read_coord_file(&self.data_dir) {
-                    if coord.offline && is_pid_alive(coord.kubo_pid) {
-                        self.api_port = coord.api_port;
-                        self.gateway_port = coord.gateway_port;
-                        self.state = KuboState::Ready;
-                        return Ok(());
-                    }
-                }
-                if start.elapsed() > LOCKFILE_POLL_TIMEOUT {
-                    return Err("Kubo startup timed out waiting for another process".to_string());
                 }
             }
         }
+
+        // We got the lock — check coord file again (another process may have finished)
+        if let Some(coord) = read_coord_file(&self.data_dir) {
+            if offline_coord_is_live(&coord, &self.repo_dir) {
+                self.api_port = coord.api_port;
+                self.gateway_port = coord.gateway_port;
+                self.state = KuboState::Ready;
+                update_coord_last_used(&self.data_dir);
+                // Lock is released on drop
+                return Ok(());
+            }
+            if coord.is_current() {
+                remove_coord_file(&self.data_dir);
+            } else {
+                retire_earlier_coord(&coord, &self.data_dir, &self.repo_dir)?;
+            }
+        }
+
+        // Start Kubo (lock is released on drop)
+        self.start_kubo()
     }
 
     fn start_kubo(&mut self) -> Result<(), String> {
@@ -1222,25 +1234,9 @@ impl IpfsProvider {
         let binary = self.kubo_binary.as_ref().ok_or("Kubo binary not found")?;
         self.state = KuboState::Starting;
 
-        // Init IPFS repo if absent
-        if !self.repo_dir.join("config").is_file() {
-            eprintln!(
-                "ipfs-provider: initializing IPFS repo at {}",
-                self.repo_dir.display()
-            );
-            let output = Command::new(binary)
-                .args(["init"])
-                .env("IPFS_PATH", &self.repo_dir)
-                .output()
-                .map_err(|e| format!("Failed to run kubo init: {}", e))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                // "already initialized" is not an error
-                if !stderr.contains("already") {
-                    self.state = KuboState::Error;
-                    return Err(format!("kubo init failed: {}", stderr));
-                }
-            }
+        if let Err(error) = set_up_repo(binary, &self.repo_dir) {
+            self.state = KuboState::Error;
+            return Err(error);
         }
 
         // Bind free ports
@@ -1333,6 +1329,7 @@ impl IpfsProvider {
             started_at: now_unix_secs(),
             last_used: now_unix_secs(),
             offline: true,
+            synced: true,
         };
         write_coord_file(&self.data_dir, &coord);
 
@@ -1506,7 +1503,7 @@ impl IpfsProvider {
                 return Err("bounded read backend is not ready".into());
             }
             let coord = read_coord_file(&self.data_dir)
-                .filter(|coord| coord.offline && is_pid_alive(coord.kubo_pid));
+                .filter(|coord| coord.is_current() && is_pid_alive(coord.kubo_pid));
             let Some(coord) = coord else {
                 self.state = KuboState::Cold;
                 return Err("bounded read backend is not ready".into());
@@ -1762,6 +1759,8 @@ impl IpfsProvider {
     // At 8 MiB the default importer has at most 32 chunks beneath the file.
     // The three RPCs share 20 s less startup time inside the bridge's 30 s.
     // Kubo checks other pins too. The 34-block limit bounds only our graph.
+    // Without root and CID, Home stopped before it learnt them: the pin has the
+    // publication's name. No such pin means that nothing was stored.
     fn remove_stored_copy(
         &mut self,
         root: &str,
@@ -1770,9 +1769,11 @@ impl IpfsProvider {
         shared: bool,
     ) -> Option<bool> {
         use serde_json::Value;
-        if !public_store::valid_cid_arg(root)
-            || !public_store::valid_cid_arg(cid)
-            || root == cid
+        let by_name = root.is_empty() && cid.is_empty();
+        if (!by_name
+            && (!public_store::valid_cid_arg(root)
+                || !public_store::valid_cid_arg(cid)
+                || root == cid))
             || id.len() != 32
             || !id.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -1798,6 +1799,28 @@ impl IpfsProvider {
             let body = read_whole_content(response.into_reader(), op, 16384).ok()?;
             Some((status, String::from_utf8(body).ok()?))
         };
+        let mut found = (root.to_owned(), cid.to_owned());
+        if by_name {
+            let (_, pins) = rpc(
+                "pin/ls",
+                &[("type", "recursive"), ("name", id), ("offline", "true")],
+            )?;
+            let pins: Value = serde_json::from_str(&pins).ok()?;
+            // Kubo leaves `Keys` out when it has none, and also answers with
+            // names that only contain this one.
+            let named = pins.as_object()?.get("Keys").and_then(Value::as_object);
+            let root = named
+                .into_iter()
+                .flatten()
+                .find(|(_, pin)| pin["Name"] == id)
+                .map(|(root, _)| root.clone());
+            match root {
+                Some(root) if public_store::valid_cid_arg(&root) => found.0 = root,
+                Some(_) => return None,
+                None => return Some(false),
+            }
+        }
+        let root = found.0.as_str();
         let (_, graph) = rpc(
             "refs",
             &[
@@ -1808,6 +1831,14 @@ impl IpfsProvider {
                 ("offline", "true"),
             ],
         )?;
+        if by_name {
+            let edge = format!("{root}:{id}:");
+            found.1 = graph.lines().find_map(|line| {
+                let row: Value = serde_json::from_str(line).ok()?;
+                Some(row["Ref"].as_str()?.strip_prefix(&edge)?.to_owned())
+            })?;
+        }
+        let cid = found.1.as_str();
         let mut blocks = std::collections::BTreeSet::from([root.to_owned()]);
         for line in graph.lines() {
             let row: Value = serde_json::from_str(line).ok()?;
@@ -2130,8 +2161,16 @@ impl IpfsProvider {
         write!(body, "\r\n--{}--\r\n", boundary).unwrap();
 
         let pin = pin.to_string();
-        let args = [("pin", pin.as_str()), ("wrap-with-directory", "true")];
-        let url = kubo_rpc_url(self.api_port, "add", if wrap { &args } else { &args[..1] });
+        let mut args = vec![("pin", pin.as_str())];
+        if wrap {
+            args.push(("wrap-with-directory", "true"));
+            // `remove_stored_copy` finds the copy by this name when the answer
+            // to this add never reached Home.
+            if pin == "true" {
+                args.push(("pin-name", filename));
+            }
+        }
+        let url = kubo_rpc_url(self.api_port, "add", &args);
 
         let resp = ureq::post(&url)
             .set(
@@ -2389,8 +2428,12 @@ fn now_unix_secs() -> u64 {
 }
 
 fn bind_free_port() -> Result<u16, String> {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind failed: {}", e))?;
+    #[cfg(not(test))]
+    let wanted = 0;
+    #[cfg(test)]
+    let wanted = tests::unshared_port();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", wanted))
+        .map_err(|e| format!("bind failed: {}", e))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {}", e))?
@@ -2546,11 +2589,20 @@ fn update_coord_last_used(data_dir: &Path) {
 
 // ── Process helpers ─────────────────────────────────────────────────
 
+/// Signals the one process with this number. For the system call 0 and the
+/// negative numbers mean many processes, so no signal goes to them.
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: i32) -> bool {
+    elastos_common::process_identity::valid_pid(pid).is_ok()
+        // SAFETY: a signal to one process by its number.
+        && unsafe { libc::kill(pid as i32, signal) == 0 }
+}
+
 fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) checks if process exists
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        // Signal 0 checks if the process exists.
+        signal_pid(pid, 0)
     }
     #[cfg(not(unix))]
     {
@@ -2636,7 +2688,27 @@ fn apply_local_store_config(
         Some(resolvers) => resolvers.retain(|_, resolver| resolver.as_str() != Some("auto")),
         None => *resolvers = json!({}),
     }
+    if let Some(spec) = config.pointer_mut("/Datastore/Spec") {
+        sync_block_files(spec);
+    }
     Ok(())
+}
+
+/// Kubo answers an add only once its block files are on the disk, so what Home
+/// then records as shared is there after a power cut. Kubo's own default is
+/// `"sync": false`. The value is not part of the layout it saves beside the
+/// repo (`datastore_spec`), so a repo that is there opens as before.
+fn sync_block_files(spec: &mut serde_json::Value) {
+    match spec {
+        serde_json::Value::Object(part) => {
+            if part.get("type").and_then(|kind| kind.as_str()) == Some("flatfs") {
+                part.insert("sync".into(), serde_json::Value::Bool(true));
+            }
+            part.values_mut().for_each(sync_block_files);
+        }
+        serde_json::Value::Array(parts) => parts.iter_mut().for_each(sync_block_files),
+        _ => {}
+    }
 }
 
 /// The config value at `path`, creating missing or null objects on the way
@@ -2657,6 +2729,86 @@ fn kubo_config_entry<'a>(
             .or_insert(serde_json::Value::Null);
     }
     Ok(node)
+}
+
+/// The files Kubo needs before it opens a repo. `kubo init` writes them once
+/// and does not bring them to the disk.
+const KUBO_SETUP_FILES: [&str; 4] = ["datastore_spec", "blocks/SHARDING", "version", "config"];
+
+/// Which of `KUBO_SETUP_FILES` a set-up that stopped left missing or empty.
+/// `blocks` itself is Kubo's to make, so its file counts only inside it.
+fn missing_setup_files(repo_dir: &Path) -> Vec<&'static str> {
+    KUBO_SETUP_FILES
+        .into_iter()
+        .filter(|name| {
+            let path = repo_dir.join(name);
+            match fs::read(&path) {
+                // A cut can leave a file of the right length with zeros in it.
+                Ok(bytes) => bytes.iter().all(|b| *b == 0 || b.is_ascii_whitespace()),
+                Err(error) => {
+                    error.kind() == io::ErrorKind::NotFound
+                        && (!name.contains('/') || path.parent().is_some_and(Path::is_dir))
+                }
+            }
+        })
+        .collect()
+}
+
+/// `kubo init` in a folder beside the repo, brought to the disk before it gets
+/// the repo's name: a stop leaves a whole repo or none. A repo that an earlier
+/// set-up left unfinished gets only the files it lacks; its identity and
+/// everything it holds stay.
+fn set_up_repo(binary: &Path, repo_dir: &Path) -> Result<(), String> {
+    let missing = missing_setup_files(repo_dir);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "ipfs-provider: initializing IPFS repo at {}",
+        repo_dir.display()
+    );
+    let fresh = repo_dir.with_extension("setup");
+    let failed = |e: io::Error| format!("Failed to set up the IPFS repo: {e}");
+    match fs::remove_dir_all(&fresh) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
+        _ => {}
+    }
+    let output = Command::new(binary)
+        .args(["init"])
+        .env("IPFS_PATH", &fresh)
+        .output()
+        .map_err(|e| format!("Failed to run kubo init: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("kubo init failed: {}", stderr));
+    }
+    sync_tree(&fresh).map_err(failed)?;
+    if repo_dir.exists() {
+        for name in missing {
+            if fresh.join(name).is_file() {
+                fs::rename(fresh.join(name), repo_dir.join(name)).map_err(failed)?;
+                sync_parent(&repo_dir.join(name)).map_err(failed)?;
+            }
+        }
+        fs::remove_dir_all(&fresh).map_err(failed)
+    } else {
+        fs::rename(&fresh, repo_dir).map_err(failed)?;
+        sync_parent(repo_dir).map_err(failed)
+    }
+}
+
+/// Brings every file and folder below `dir`, and `dir` itself, to the disk.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    sync_parent(&dir.join("config"))
 }
 
 /// Rewrites `repo/config` with `apply_local_store_config`, keeping it
@@ -2697,40 +2849,74 @@ fn rewrite_kubo_config(
         .map_err(|e| format!("Failed to write Kubo config: {e}"))
 }
 
-/// Init's migration: retires an online daemon now unless another process
-/// holds the startup lock, which then retires it on its own start.
-fn stop_online_kubo_with_lock(data_dir: &Path, repo_dir: &Path) -> Result<(), String> {
+/// Whether `coord` still names the current Kubo of `repo_dir`. After a restart
+/// its PID can belong to another program, so its API must answer with this
+/// repo's identity. While there is no clear answer, a daemon must hold the
+/// repo. Without a repo there is no identity to ask for, and the PID decides.
+fn offline_coord_is_live(coord: &CoordFile, repo_dir: &Path) -> bool {
+    coord.is_current()
+        && is_pid_alive(coord.kubo_pid)
+        && match api_identity(coord.api_port, repo_dir) {
+            ApiIdentity::ThisRepo => true,
+            ApiIdentity::OtherPeer => false,
+            ApiIdentity::NoAnswer => {
+                !repo_dir.join("config").exists() || !repo_lock_is_free(repo_dir)
+            }
+        }
+}
+
+/// Init's part of the start: retires an earlier daemon and drops a record that
+/// names no Kubo of this repo, unless another process holds the startup lock,
+/// which then does so on its own start.
+fn settle_coord_with_lock(data_dir: &Path, repo_dir: &Path) -> Result<(), String> {
     let lockfile = open_startup_lock(data_dir)?;
     if !try_flock_exclusive(&lockfile) {
         return Ok(());
     }
     match read_coord_file(data_dir) {
-        Some(coord) if !coord.offline => retire_online_coord(&coord, data_dir, repo_dir),
+        Some(coord) if !coord.is_current() => retire_earlier_coord(&coord, data_dir, repo_dir),
+        Some(coord) if !offline_coord_is_live(&coord, repo_dir) => {
+            eprintln!(
+                "ipfs-provider: pid {} is not this repo's Kubo; left running",
+                coord.kubo_pid
+            );
+            remove_coord_file(data_dir);
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
 
-/// Retires a coord file without `offline`, under the startup lock. A daemon
+/// Retires a coord file that is not current, under the startup lock. A daemon
 /// whose API answers with this repo's peer identity is asked to stop through
-/// that API and is never signalled. The coord goes without touching the
-/// process only when the API answers with another identity, or when no daemon
-/// holds this repo's lock. Otherwise (no stop within `KUBO_STOP_TIMEOUT`, no
-/// clear identity answer while the repo is locked) the coord stays and the
-/// offline start is refused, so a second daemon never opens the repo.
-fn retire_online_coord(coord: &CoordFile, data_dir: &Path, repo_dir: &Path) -> Result<(), String> {
+/// that API. Kubo then gives up its API and the repo, but with `--enable-gc`
+/// its process goes on; only then it gets the signal of the idle stop. The
+/// coord goes without touching the process only when the API answers with
+/// another identity, or when no daemon holds this repo's lock. Otherwise (no
+/// stop within `KUBO_STOP_TIMEOUT`, no clear identity answer while the repo is
+/// locked) the coord stays and the offline start is refused, so a second daemon
+/// never opens the repo.
+fn retire_earlier_coord(coord: &CoordFile, data_dir: &Path, repo_dir: &Path) -> Result<(), String> {
     let pid = coord.kubo_pid;
     if is_pid_alive(pid) {
         match api_identity(coord.api_port, repo_dir) {
             ApiIdentity::ThisRepo => {
-                eprintln!("ipfs-provider: stopping online Kubo pid={pid} through its API; it restarts offline");
+                eprintln!("ipfs-provider: stopping an earlier Kubo pid={pid} through its API; it restarts offline");
                 let _ = ureq::post(&kubo_rpc_url(coord.api_port, "shutdown", &[]))
                     .timeout(KUBO_API_CHECK_TIMEOUT)
                     .call();
                 let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
-                while !online_kubo_stopped(coord) {
+                loop {
+                    let api_closed = kubo_api_closed(coord);
+                    if api_closed && !is_pid_alive(pid) {
+                        break;
+                    }
+                    if api_closed && repo_lock_is_free(repo_dir) {
+                        signal_kubo_stop(pid);
+                    }
                     if Instant::now() >= deadline {
                         return Err(migration_refused(format!(
-                            "online Kubo pid {pid} did not stop through its API"
+                            "earlier Kubo pid {pid} did not stop through its API"
                         )));
                     }
                     std::thread::sleep(KUBO_STOP_POLL_INTERVAL);
@@ -2744,7 +2930,7 @@ fn retire_online_coord(coord: &CoordFile, data_dir: &Path, repo_dir: &Path) -> R
             }
             ApiIdentity::NoAnswer => {
                 return Err(migration_refused(format!(
-                    "online Kubo pid {pid} gave no clear identity answer and the repo is locked"
+                    "earlier Kubo pid {pid} gave no clear identity answer and the repo is locked"
                 )));
             }
         }
@@ -2824,12 +3010,20 @@ fn repo_lock_is_free(repo_dir: &Path) -> bool {
     }
 }
 
-/// Whether an online daemon asked to shut down is gone: its API refuses
-/// connections and its PID no longer runs.
-fn online_kubo_stopped(coord: &CoordFile) -> bool {
+/// Whether the API of a daemon that was asked to shut down refuses connections.
+fn kubo_api_closed(coord: &CoordFile) -> bool {
     let api = std::net::SocketAddr::from(([127, 0, 0, 1], coord.api_port));
     std::net::TcpStream::connect_timeout(&api, KUBO_STOP_POLL_INTERVAL).is_err()
-        && !is_pid_alive(coord.kubo_pid)
+}
+
+fn signal_kubo_stop(pid: u32) {
+    // SIGTERM on Unix
+    #[cfg(unix)]
+    signal_pid(pid, libc::SIGTERM);
+    #[cfg(not(unix))]
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .output();
 }
 
 /// The largest file any whole read may return (one shared constant with
@@ -3220,18 +3414,7 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
                         "ipfs-provider: Kubo idle for {}s (threshold {}s), stopping",
                         idle_secs, IDLE_TIMEOUT_SECS
                     );
-                    // SIGTERM on Unix
-                    #[cfg(unix)]
-                    {
-                        let pid_str = coord.kubo_pid.to_string();
-                        let _ = Command::new("kill").args(["-TERM", &pid_str]).output();
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = Command::new("taskkill")
-                            .args(["/PID", &coord.kubo_pid.to_string()])
-                            .output();
-                    }
+                    signal_kubo_stop(coord.kubo_pid);
                     remove_coord_file(&data_dir);
                 }
             }
@@ -3319,6 +3502,53 @@ fn write_response(stdout: &mut impl Write, response: &Response) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Above every system's limit, so that no program ever has it.
+    const NO_PID: u32 = i32::MAX as u32;
+
+    /// A port to be used a little later. A system hands out higher numbers for
+    /// port 0 and for outgoing connections, and the first port of a block stays
+    /// bound while this process lives, so nobody gets it in between. It is not
+    /// tried with a socket: a program that another test starts at that moment
+    /// would keep a copy of it, and the port would be in use.
+    pub(super) fn unshared_port() -> u16 {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const BLOCK: u16 = 300;
+        static OWN: std::sync::LazyLock<TcpListener> = std::sync::LazyLock::new(|| {
+            (12_000..30_000)
+                .step_by(usize::from(BLOCK))
+                .find_map(|first: u16| {
+                    let own = TcpListener::bind(("0.0.0.0", first)).ok()?;
+                    (first + 1..first + BLOCK)
+                        .all(|port| TcpStream::connect(("127.0.0.1", port)).is_err())
+                        .then_some(own)
+                })
+                .expect("a free block of ports")
+        });
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(next < BLOCK - 1, "the block of ports is used up");
+        OWN.local_addr().unwrap().port() + 1 + next
+    }
+
+    /// Listens on the port that a start has tried and let go. A program that
+    /// another test starts at that moment has a copy of the start's socket until
+    /// it runs its own code, so the port can stay in use for that long.
+    fn listen_on_let_go(port: u16) -> std::net::TcpListener {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return listener,
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("port {port}: {error}"),
+            }
+        }
+    }
 
     const ADD_PATH_RESPONSE: &[u8] =
         b"{\"Name\":\"release.tar.gz\",\"Hash\":\"QmStreamedFixture\",\"Size\":\"17\"}\n";
@@ -3843,10 +4073,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn private_ipfs_readiness_rejects_live_pid_with_dead_api() {
         let root = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut provider = bounded_cat_fixture_provider(root.path(), port);
+        let mut provider = bounded_cat_fixture_provider(root.path(), unshared_port());
         provider.state = KuboState::Cold;
         provider.kubo_binary = Some(root.path().join("must-not-execute"));
         let response =
@@ -3903,6 +4130,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         IpfsProvider {
@@ -3932,7 +4160,7 @@ mod tests {
                 remove_coord_file(root.path());
             } else {
                 let mut coord = read_coord_file(root.path()).unwrap();
-                coord.kubo_pid = 999999;
+                coord.kubo_pid = NO_PID;
                 assert!(!is_pid_alive(coord.kubo_pid));
                 write_coord_file(root.path(), &coord);
             }
@@ -4141,7 +4369,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "replacement was not started");
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = listen_on_let_go(port);
             listener.set_nonblocking(true).unwrap();
             let mut health = accept_bounded_fixture(&listener);
             let health_headers = read_bounded_fixture_headers(&mut health);
@@ -4199,8 +4427,9 @@ mod tests {
         assert!(!is_pid_alive(previous_pid));
     }
 
-    /// A Kubo stand-in: `init` writes a config with an identity, `daemon`
-    /// records its arguments, PID and API address, then sleeps; others succeed.
+    /// A Kubo stand-in: `init` writes a config with an identity and the other
+    /// files of a set-up, `daemon` records its arguments, PID and API address,
+    /// then sleeps; others succeed.
     #[cfg(unix)]
     fn kubo_fixture(root: &Path) -> PathBuf {
         kubo_fixture_with(root, "")
@@ -4209,24 +4438,38 @@ mod tests {
     /// `kubo_fixture` whose daemon ignores SIGTERM: only SIGKILL stops it.
     #[cfg(unix)]
     fn kubo_fixture_ignoring_term(root: &Path) -> PathBuf {
-        kubo_fixture_with(root, "trap '' TERM; ")
+        // Before the daemon says that it has started: a stop can follow at once.
+        kubo_fixture_script(root, "trap '' TERM; ", "")
     }
 
     #[cfg(unix)]
     fn kubo_fixture_with(root: &Path, daemon_prefix: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        kubo_fixture_script(root, "", daemon_prefix)
+    }
+
+    /// Written by a child. A file this process holds open for writing is also
+    /// open in every program another test starts at that moment, and until that
+    /// program runs its own code Linux refuses to start this one (Text file busy).
+    #[cfg(unix)]
+    fn kubo_fixture_script(root: &Path, daemon_first: &str, daemon_prefix: &str) -> PathBuf {
         // At `<data>/bin/kubo`, where Init finds the managed Kubo.
         fs::create_dir_all(root.join("bin")).unwrap();
         let kubo = root.join("bin/kubo");
-        fs::write(
-            &kubo,
-            format!("#!/bin/sh\ncase \"$1\" in\n\
-             init) mkdir -p \"$IPFS_PATH\" && printf '%s' '{{\"Identity\":{{\"PeerID\":\"fixture-peer\"}},\"Bootstrap\":[\"auto\"],\"DNS\":{{\"Resolvers\":{{\".\":\"auto\",\"eth.\":\"https://dns.example/dns-query\"}}}}}}' > \"$IPFS_PATH/config\";;\n\
-             daemon) printf '%s' \"$*\" > \"$IPFS_PATH.args\"; printf '%s' \"$$\" > \"$IPFS_PATH.pid\"; api=; prev=; for arg in \"$@\"; do [ \"$prev\" = --api ] && api=$arg; prev=$arg; done; printf '%s' \"$api\" > \"$IPFS_PATH.started\"; {daemon_prefix}exec sleep 60;;\n\
-             *) exit 0;;\nesac\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&kubo, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&kubo)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input
+            .write_all(format!("#!/bin/sh\ncase \"$1\" in\n\
+             init) mkdir -p \"$IPFS_PATH\" && printf '%s' '{{\"Identity\":{{\"PeerID\":\"fixture-peer\"}},\"Bootstrap\":[\"auto\"],\"DNS\":{{\"Resolvers\":{{\".\":\"auto\",\"eth.\":\"https://dns.example/dns-query\"}}}}}}' > \"$IPFS_PATH/config\" && printf '{{}}' > \"$IPFS_PATH/datastore_spec\" && mkdir -p \"$IPFS_PATH/blocks\" && printf 'fixture shards' > \"$IPFS_PATH/blocks/SHARDING\" && printf 18 > \"$IPFS_PATH/version\";;\n\
+             daemon) {daemon_first}printf '%s' \"$*\" > \"$IPFS_PATH.args\"; printf '%s' \"$$\" > \"$IPFS_PATH.pid\"; api=; prev=; for arg in \"$@\"; do [ \"$prev\" = --api ] && api=$arg; prev=$arg; done; printf '%s' \"$api\" > \"$IPFS_PATH.started\"; {daemon_prefix}exec sleep 60;;\n\
+             *) exit 0;;\nesac\n").as_bytes())
+            .unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
         kubo
     }
 
@@ -4246,7 +4489,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "offline daemon was not started");
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = listen_on_let_go(port);
             listener.set_nonblocking(true).unwrap();
             let mut health = accept_bounded_fixture(&listener);
             assert!(read_bounded_fixture_headers(&mut health).starts_with("POST /api/v0/id"));
@@ -4279,8 +4522,9 @@ mod tests {
     /// `daemon --api` on its own repo, its API answers `/id` with `peer`, and
     /// the coord file has no `offline`. The API thread owns the stand-in and
     /// reaps it once stopped, so its PID is then gone. With
-    /// `honours_shutdown`, `/api/v0/shutdown` stops it and closes the API, as
-    /// Kubo does; without, the call is answered and ignored.
+    /// `honours_shutdown`, `/api/v0/shutdown` closes the API and the process
+    /// goes on until it is signalled, as Kubo's does with `--enable-gc`;
+    /// without, the call is answered and ignored.
     fn online_daemon_coord(
         root: &Path,
         kubo: &Path,
@@ -4329,8 +4573,12 @@ mod tests {
                 }
             }
             drop(listener);
-            let _ = daemon.kill();
-            daemon.wait().unwrap();
+            while daemon.try_wait().unwrap().is_none() {
+                if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = daemon.kill();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         });
         OnlineDaemon { pid, stop, api }
     }
@@ -4468,6 +4716,158 @@ mod tests {
         );
     }
 
+    /// The daemon of `kubo_fixture`, refusing an unfinished repo as Kubo does.
+    #[cfg(unix)]
+    const NEEDS_A_WHOLE_REPO: &str = "for file in config datastore_spec version blocks/SHARDING; do [ -s \"$IPFS_PATH/$file\" ] || exit 1; done; ";
+
+    /// The first set-up stopped and left its files without their contents. The
+    /// next share starts the store on the same repo.
+    #[test]
+    #[cfg(unix)]
+    fn a_repo_that_an_unfinished_set_up_left_gets_the_files_it_lacks() {
+        let cases: [(&str, &[u8]); 5] = [
+            ("version", b""),
+            ("datastore_spec", b""),
+            ("blocks/SHARDING", b""),
+            ("version", b"\0\0\0"),
+            ("config", b""),
+        ];
+        for (name, left) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = cold_fixture_provider(root.path());
+            provider.kubo_binary = Some(kubo_fixture_with(root.path(), NEEDS_A_WHOLE_REPO));
+            let repo = provider.repo_dir.clone();
+            fs::create_dir_all(repo.join("blocks")).unwrap();
+            let files: [(&str, &[u8]); 6] = [
+                ("config", br#"{"Identity":{"PeerID":"mine"}}"#),
+                ("datastore_spec", br#"{"type":"mine"}"#),
+                ("version", b"17"),
+                ("blocks/SHARDING", b"my shards"),
+                ("blocks/held.data", b"held block"),
+                (name, left),
+            ];
+            for (file, bytes) in files {
+                fs::write(repo.join(file), bytes).unwrap();
+            }
+            let health = answer_fixture_health(repo.clone());
+            let result = provider.ensure_kubo();
+            stop_fixture_daemon(&mut provider);
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            health.join().unwrap();
+            // Only the empty file is new. The rest is the person's repo.
+            let read = |file: &str| fs::read_to_string(repo.join(file)).unwrap();
+            for (file, kept, new) in [
+                ("datastore_spec", r#"{"type":"mine"}"#, "{}"),
+                ("version", "17", "18"),
+                ("blocks/SHARDING", "my shards", "fixture shards"),
+                ("blocks/held.data", "held block", ""),
+            ] {
+                assert_eq!(read(file), if file == name { new } else { kept }, "{name}");
+            }
+            let peer = if name == "config" {
+                "fixture-peer"
+            } else {
+                "mine"
+            };
+            assert!(read("config").contains(peer), "{name}: {}", read("config"));
+            assert!(!repo.with_extension("setup").exists(), "{name}");
+        }
+    }
+
+    /// Kubo's set-up stops halfway. The repo has no name until it is whole, so
+    /// the next start sets it up again.
+    #[test]
+    #[cfg(unix)]
+    fn a_set_up_that_stops_leaves_no_repo_and_the_next_one_is_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        let stopping = root.path().join("stopping-kubo");
+        fs::write(
+            &stopping,
+            "#!/bin/sh\nmkdir -p \"$IPFS_PATH\"; : > \"$IPFS_PATH/config\"; : > \"$IPFS_PATH/version\"; kill -9 $$\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stopping, fs::Permissions::from_mode(0o700)).unwrap();
+        provider.kubo_binary = Some(stopping);
+        assert!(provider.ensure_kubo().is_err());
+        assert!(!provider.repo_dir.exists(), "half a repo got its name");
+
+        provider.kubo_binary = Some(kubo_fixture_with(root.path(), NEEDS_A_WHOLE_REPO));
+        let health = answer_fixture_health(provider.repo_dir.clone());
+        let result = provider.ensure_kubo();
+        stop_fixture_daemon(&mut provider);
+        result.unwrap();
+        health.join().unwrap();
+        assert!(missing_setup_files(&provider.repo_dir).is_empty());
+        assert!(!provider.repo_dir.with_extension("setup").exists());
+    }
+
+    /// The shipped Kubo on a repo whose set-up files lost their contents: it
+    /// starts again and still has what it held, with synced block files.
+    #[cfg(feature = "kubo-integration")]
+    #[test]
+    fn real_kubo_opens_a_repo_whose_set_up_files_were_empty() {
+        let binary = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        provider.kubo_binary = Some(binary);
+        let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.ensure_kubo().unwrap();
+            let added = provider.kubo_add_bytes(b"held", "held.txt", true, false);
+            let cid = added.unwrap()["cid"].as_str().unwrap().to_owned();
+            for name in KUBO_SETUP_FILES {
+                stop_fixture_daemon(&mut provider);
+                remove_coord_file(root.path());
+                provider.state = KuboState::Cold;
+                fs::write(provider.repo_dir.join(name), b"").unwrap();
+                provider
+                    .ensure_kubo()
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(provider.local_whole_bytes(&cid, 4).unwrap(), b"held");
+                let config: serde_json::Value =
+                    serde_json::from_slice(&fs::read(provider.repo_dir.join("config")).unwrap())
+                        .unwrap();
+                let blocks = &config["Datastore"]["Spec"]["mounts"][0];
+                assert_eq!(blocks["type"], "flatfs", "{config}");
+                assert_eq!(blocks["sync"], true, "{name}");
+                directory_hash::check_capacity(&provider, 1).unwrap();
+            }
+        }));
+        stop_fixture_daemon(&mut provider);
+        checks.unwrap();
+    }
+
+    /// What `kubo init` 0.40.1 writes, also with its older profile that wraps
+    /// each part: block files go to the disk before Kubo answers, and nothing
+    /// else about the store changes.
+    #[test]
+    fn local_store_config_brings_block_files_to_the_disk() {
+        let blocks = serde_json::json!({"type": "flatfs", "path": "blocks", "sync": false,
+            "shardFunc": "/repo/flatfs/shard/v1/next-to-last/2"});
+        let mut synced = blocks.clone();
+        synced["sync"] = serde_json::json!(true);
+        let spec = |blocks: serde_json::Value| {
+            serde_json::json!({"type": "mount", "mounts": [
+                blocks,
+                {"mountpoint": "/", "type": "levelds", "path": "datastore", "compression": "none"},
+            ]})
+        };
+        let wrap = |blocks| serde_json::json!({"mountpoint": "/blocks", "type": "measure", "child": blocks});
+        for (before, after) in [
+            (spec(blocks.clone()), spec(synced.clone())),
+            (spec(wrap(blocks)), spec(wrap(synced))),
+        ] {
+            let mut config =
+                serde_json::json!({"Datastore": {"StorageMax": "10GB", "Spec": before}});
+            apply_local_store_config(&mut config, 4242).unwrap();
+            assert_eq!(
+                config["Datastore"],
+                serde_json::json!({"StorageMax": "10GB", "Spec": after})
+            );
+        }
+    }
+
     /// Kubo writes to its stderr for as long as it runs. A full pipe would stop
     /// it, and every later call with it.
     #[test]
@@ -4492,13 +4892,17 @@ mod tests {
         assert!(said.exists(), "the daemon stopped at a full pipe");
     }
 
-    /// An update leaves the online daemon of an earlier release running. Every
-    /// path that borrows a running daemon must stop it and start the same repo
-    /// offline instead.
+    /// An update leaves the daemon of an earlier release running: an online
+    /// one, or an offline one that answers an add before its block files are on
+    /// the disk. Every path that borrows a running daemon must stop it and start
+    /// the same repo offline, with synced block files, instead.
     #[test]
     #[cfg(unix)]
-    fn online_daemon_is_stopped_and_the_repo_restarted_offline() {
-        for path in ["init", "ready reuse", "lock acquisition"] {
+    fn an_earlier_daemon_is_stopped_and_the_repo_restarted_offline_and_synced() {
+        for (path, offline) in ["init", "ready reuse", "lock acquisition"]
+            .into_iter()
+            .flat_map(|path| [(path, false), (path, true)])
+        {
             let root = tempfile::tempdir().unwrap();
             let mut provider = cold_fixture_provider(root.path());
             provider.kubo_binary = Some(kubo_fixture(root.path()));
@@ -4506,11 +4910,14 @@ mod tests {
             fs::write(provider.repo_dir.join("blocks/held.data"), b"held block").unwrap();
             fs::write(
                 provider.repo_dir.join("config"),
-                br#"{"Identity":{"PeerID":"kept"}}"#,
+                br#"{"Identity":{"PeerID":"kept"},"Datastore":{"Spec":{"type":"flatfs","sync":false}}}"#,
             )
             .unwrap();
             let kubo = provider.kubo_binary.clone().unwrap();
             let online = online_daemon_coord(root.path(), &kubo, "kept", true);
+            let mut coord = read_coord_file(root.path()).unwrap();
+            coord.offline = offline;
+            write_coord_file(root.path(), &coord);
             match path {
                 "init" => {
                     provider.initialized = false;
@@ -4522,6 +4929,9 @@ mod tests {
                     assert!(!online.running(), "{path}: still running");
                     // Init may find this machine's own Kubo; keep the stand-in.
                     provider.kubo_binary = Some(kubo_fixture(root.path()));
+                    // The start asks for the lock once. A program that another
+                    // test started during Init can still hold a copy of it.
+                    wait_for_startup_unlock(&root.path().join("ipfs-startup.lock")).unwrap();
                 }
                 "ready reuse" => {
                     provider.state = KuboState::Ready;
@@ -4542,7 +4952,10 @@ mod tests {
                 "{path}: online daemon {online_pid} kept running"
             );
             let coord = read_coord_file(root.path()).unwrap();
-            assert!(coord.offline && coord.api_port == port, "{path}: {coord:?}");
+            assert!(
+                coord.is_current() && coord.api_port == port,
+                "{path}: {coord:?}"
+            );
             assert_eq!(provider.api_port, port, "{path}");
             assert!(fs::read_to_string(provider.repo_dir.with_extension("args"))
                 .unwrap()
@@ -4556,7 +4969,30 @@ mod tests {
                 serde_json::from_slice(&fs::read(provider.repo_dir.join("config")).unwrap())
                     .unwrap();
             assert_eq!(config["Identity"]["PeerID"], "kept", "{path}");
+            assert_eq!(config["Datastore"]["Spec"]["sync"], true, "{path}");
         }
+    }
+
+    /// The process that holds the startup lock leaves without a daemon, as Init
+    /// does once it has looked after the record. The waiting one starts it.
+    #[test]
+    #[cfg(unix)]
+    fn a_lock_waiter_starts_the_store_when_the_lock_comes_free() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        provider.kubo_binary = Some(kubo_fixture(root.path()));
+        let held = open_startup_lock(root.path()).unwrap();
+        assert!(try_flock_exclusive(&held));
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(LOCKFILE_POLL_INTERVAL * 3);
+            drop(held);
+        });
+        let health = answer_fixture_health(provider.repo_dir.clone());
+        let result = provider.ensure_kubo();
+        stop_fixture_daemon(&mut provider);
+        holder.join().unwrap();
+        result.unwrap();
+        assert_eq!(health.join().unwrap(), provider.api_port);
     }
 
     /// While another process holds the startup lock, a waiting provider never
@@ -4583,6 +5019,7 @@ mod tests {
                     started_at: 1,
                     last_used: 1,
                     offline: true,
+                    synced: true,
                 },
             );
             drop(held);
@@ -4640,6 +5077,70 @@ mod tests {
             health.join().unwrap();
             assert!(other_running, "{case}: an unrelated process was signalled");
             assert!(read_coord_file(root.path()).unwrap().offline, "{case}");
+        }
+    }
+
+    /// After a restart the PID in the record belongs to another program, and
+    /// nothing or another repo's Kubo answers at its port. The store starts and
+    /// the other program goes on; after Init alone the record is gone too, so
+    /// an idle Home never reaches that program either.
+    #[test]
+    #[cfg(unix)]
+    fn a_record_that_names_another_program_is_dropped_and_the_store_starts() {
+        for case in ["nothing answers", "stale lock file", "other repo"] {
+            for init in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let mut provider = cold_fixture_provider(root.path());
+                let kubo = kubo_fixture(root.path());
+                fs::create_dir_all(&provider.repo_dir).unwrap();
+                fs::write(
+                    provider.repo_dir.join("config"),
+                    br#"{"Identity":{"PeerID":"mine"}}"#,
+                )
+                .unwrap();
+                if case == "stale lock file" {
+                    fs::write(provider.repo_dir.join("repo.lock"), b"").unwrap();
+                }
+                let (sleeper, other) = if case == "other repo" {
+                    let other = online_daemon_coord(root.path(), &kubo, "someone-else", true);
+                    (None, Some(other))
+                } else {
+                    let sleeper = Command::new("sleep").arg("60").spawn().unwrap();
+                    write_old_coord(root.path(), sleeper.id(), bind_free_port().unwrap());
+                    (Some(sleeper), None)
+                };
+                let mut coord = read_coord_file(root.path()).unwrap();
+                (coord.offline, coord.synced) = (true, true);
+                write_coord_file(root.path(), &coord);
+                let after_init = init.then(|| {
+                    provider.initialized = false;
+                    let config = serde_json::json!({"base_path": root.path()});
+                    assert!(matches!(provider.init(config), Response::Ok { .. }));
+                    (provider.state, read_coord_file(root.path()).is_none())
+                });
+                // Init may find this machine's own Kubo; keep the stand-in.
+                provider.kubo_binary = Some(kubo);
+                let health = answer_fixture_health(provider.repo_dir.clone());
+                let result = provider.ensure_kubo();
+                stop_fixture_daemon(&mut provider);
+                let other_running = is_pid_alive(coord.kubo_pid);
+                if let Some(mut sleeper) = sleeper {
+                    let _ = sleeper.kill();
+                    sleeper.wait().unwrap();
+                }
+                if let Some(other) = other {
+                    other.finish();
+                }
+                result.unwrap_or_else(|e| panic!("{case}, init {init}: {e}"));
+                if after_init.is_some() {
+                    assert_eq!(after_init, Some((KuboState::Cold, true)), "{case}");
+                }
+                let port = health.join().unwrap();
+                assert!(other_running, "{case}: another program was signalled");
+                let now = read_coord_file(root.path()).unwrap();
+                assert!(now.offline && now.api_port == port, "{case}: {now:?}");
+                assert_eq!(provider.api_port, port, "{case}");
+            }
         }
     }
 
@@ -4902,11 +5403,20 @@ mod tests {
     /// The shipped Kubo, run as the provider runs it. Needs
     /// `ELASTOS_TEST_KUBO=<kubo 0.40.1 binary>`: an online daemon (as an
     /// earlier release left it) is replaced by an offline one on the same repo,
-    /// which has no swarm and fails a missing CID at once.
+    /// which has no swarm and fails a missing CID at once. So is an offline
+    /// daemon that does not sync its block files.
     #[test]
     #[ignore = "needs ELASTOS_TEST_KUBO"]
     #[cfg(unix)]
     fn real_kubo_online_daemon_is_restarted_offline_and_misses_fast() {
+        for flags in [&[][..], &["--enable-gc"], &["--enable-gc", "--offline"]] {
+            real_kubo_replaces_an_earlier_daemon(flags);
+        }
+    }
+
+    #[cfg(unix)]
+    fn real_kubo_replaces_an_earlier_daemon(flags: &[&str]) {
+        let offline = flags.contains(&"--offline");
         let kubo = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
         let root = tempfile::tempdir().unwrap();
         let mut provider = cold_fixture_provider(root.path());
@@ -4927,6 +5437,7 @@ mod tests {
         let old_port = bind_free_port().unwrap();
         let mut online = Command::new(&kubo)
             .args(["daemon", "--api", &format!("/ip4/127.0.0.1/tcp/{old_port}")])
+            .args(flags)
             .env("IPFS_PATH", &provider.repo_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -4945,16 +5456,15 @@ mod tests {
             assert!(Instant::now() < deadline, "online daemon did not start");
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(ureq::post(&kubo_rpc_url(old_port, "swarm/peers", &[]))
-            .call()
-            .is_ok());
+        let swarm = ureq::post(&kubo_rpc_url(old_port, "swarm/peers", &[])).call();
+        assert_eq!(swarm.is_ok(), !offline);
         // The ownership probe sees the running daemon's repo lock.
         assert!(!repo_lock_is_free(&provider.repo_dir));
         fs::write(
             coord_file_path(root.path()),
             serde_json::to_vec(&serde_json::json!({
                 "kubo_pid": online_pid, "api_port": old_port, "gateway_port": 0,
-                "started_at": 1, "last_used": now_unix_secs(),
+                "started_at": 1, "last_used": now_unix_secs(), "offline": offline,
             }))
             .unwrap(),
         )
@@ -4972,8 +5482,14 @@ mod tests {
                 return Err("online daemon kept running".into());
             }
             let coord = read_coord_file(root.path()).ok_or("no coord")?;
-            if !coord.offline || coord.api_port == old_port {
+            if !coord.is_current() || coord.api_port == old_port {
                 return Err(format!("not restarted offline: {coord:?}"));
+            }
+            let config = fs::read(provider.repo_dir.join("config")).map_err(|e| e.to_string())?;
+            let config: serde_json::Value =
+                serde_json::from_slice(&config).map_err(|e| e.to_string())?;
+            if config["Datastore"]["Spec"]["mounts"][0]["sync"] != true {
+                return Err(format!("block files not synced: {}", config["Datastore"]));
             }
             match ureq::post(&kubo_rpc_url(coord.api_port, "swarm/peers", &[])).call() {
                 Err(ureq::Error::Status(_, resp)) => {
@@ -5585,6 +6101,7 @@ mod tests {
             started_at: 1000,
             last_used: 2000,
             offline: true,
+            synced: true,
         };
 
         write_coord_file(&data_dir, &coord);
@@ -5609,8 +6126,13 @@ mod tests {
 
     #[test]
     fn test_stale_pid_reaping() {
-        // PID 999999 should not be alive
-        assert!(!is_pid_alive(999999));
+        assert!(!is_pid_alive(NO_PID));
+        // A stop signal takes the same way. These mean this group, every
+        // process of this person, and this group by its number.
+        #[cfg(unix)]
+        for many in [0, u32::MAX, unsafe { -libc::getpgrp() } as u32] {
+            assert!(!is_pid_alive(many), "{many} names no single process");
+        }
     }
 
     #[test]
@@ -6405,6 +6927,45 @@ mod tests {
         assert!(server.finish().is_empty());
     }
 
+    /// Home stopped before the store answered, so it knows only the name it
+    /// gave the copy. A pin whose name merely contains that one is not it.
+    #[test]
+    fn stored_copy_without_a_known_place_is_found_by_its_pin_name() {
+        let id = "a".repeat(32);
+        let named = format!(
+            r#"{{"Keys":{{"other":{{"Type":"recursive","Name":"x{id}"}},"root":{{"Type":"recursive","Name":"{id}"}}}}}}"#
+        );
+        let another = format!(r#"{{"Keys":{{"other":{{"Type":"recursive","Name":"x{id}"}}}}}}"#);
+        for (pins, calls, deleted) in [
+            (named, 4, true),
+            (another, 1, false),
+            ("{}".into(), 1, false),
+        ] {
+            let edge = format!(r#"{{"Ref":"root:{id}:file","Err":""}}"#);
+            let server = canned_kubo(move |line| {
+                if line.contains("/pin/ls?") {
+                    now_answer("200 OK", &pins)
+                } else if line.contains("/refs?arg=root&") {
+                    now_answer("200 OK", &edge)
+                } else if line.contains("/pin/rm?arg=root") {
+                    now_answer("200 OK", r#"{"Pins":["root"]}"#)
+                } else {
+                    now_answer("200 OK", "{\"Hash\":\"root\"}\n{\"Hash\":\"file\"}")
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = bounded_cat_fixture_provider(dir.path(), server.port);
+            let result = store.handle(request(
+                serde_json::json!({"op":"runtime_remove_stored_copy",
+                "root":"", "cid":"", "id":id, "shared":false}),
+            ));
+            let asked = server.finish();
+            assert_eq!(serde_json::to_value(result).unwrap()["data"], deleted);
+            assert_eq!(asked.len(), calls);
+            assert!(asked[0].0.contains(&format!("type=recursive&name={id}")));
+        }
+    }
+
     #[test]
     fn stored_copy_retry_requires_confirmed_unpin_and_a_complete_removal_reply() {
         let unpinned = r#"{"Pins":["root"]}"#;
@@ -6496,31 +7057,24 @@ mod tests {
         let mut store = cold_fixture_provider(dir.path());
         store.kubo_binary = Some(binary.into());
         let test = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.ensure_kubo().unwrap();
-            let url = kubo_rpc_url(store.api_port, "refs/local", &[]);
             // As many distinct dag-pb leaves as a 4 GiB model at 256 KiB per chunk.
             // Small chunks exercise the pin walk without storing a model in CI.
-            let mut model = directory_part_header("fixture", "model");
-            for i in 0..16_384_u64 {
-                model.extend_from_slice(&i.to_le_bytes().repeat(8));
-            }
-            model.extend_from_slice(b"\r\n--fixture--\r\n");
-            let add_model = kubo_rpc_url(
-                store.api_port,
-                "add",
-                &[
-                    ("pin", "true"),
-                    ("cid-version", "0"),
-                    ("raw-leaves", "false"),
-                    ("chunker", "size-64"),
-                ],
-            );
-            let reply = ureq::post(&add_model)
-                .set("Content-Type", "multipart/form-data; boundary=fixture")
-                .timeout(HTTP_TIMEOUT)
-                .send_bytes(&model)
+            // They go in before the store runs, which syncs each block file.
+            let binary = store.kubo_binary.clone().unwrap();
+            set_up_repo(&binary, &store.repo_dir).unwrap();
+            let leaves = (0..16_384_u64).flat_map(|i| i.to_le_bytes().repeat(8));
+            fs::write(dir.path().join("model"), leaves.collect::<Vec<u8>>()).unwrap();
+            let added = Command::new(&binary)
+                .args(["add", "-Q", "--pin=true", "--cid-version=0"])
+                .args(["--raw-leaves=false", "--chunker=size-64"])
+                .arg(dir.path().join("model"))
+                .env("IPFS_PATH", &store.repo_dir)
+                .output()
                 .unwrap();
-            let model_cid = parse_add_response(&reply.into_string().unwrap()).unwrap();
+            assert!(added.status.success(), "{added:?}");
+            let model_cid = String::from_utf8(added.stdout).unwrap().trim().to_owned();
+            store.ensure_kubo().unwrap();
+            let url = kubo_rpc_url(store.api_port, "refs/local", &[]);
             // Compare raw block keys with the initial isolated repository.
             let limit = 2 * 1024 * 1024;
             let oversized = io::repeat(0).take(limit + 1);
@@ -6621,6 +7175,14 @@ mod tests {
             assert_eq!(error_code(&store.unpin(root)), "ok");
             assert_eq!(store.remove_stored_copy(root, cid, &a, false), Some(true));
             assert_eq!(local(), initial);
+            // Home stopped before it learnt where the copy is.
+            for (id, other) in [(&a, &b), (&b, &a)] {
+                store.kubo_add_bytes(&payload, id, true, true).unwrap();
+                assert_eq!(store.remove_stored_copy("", "", other, false), Some(false));
+                assert_ne!(local(), initial);
+                assert_eq!(store.remove_stored_copy("", "", id, false), Some(true));
+                assert_eq!(local(), initial);
+            }
             assert_eq!(
                 to_value(store.pin_status(&model_cid)).unwrap()["data"]["pinned"],
                 true
@@ -7073,14 +7635,6 @@ mod tests {
         public_config_with(root, swarm_port, &[PUBLIC_TEST_BOOTSTRAP], &[])
     }
 
-    fn free_swarm_port() -> u16 {
-        std::net::TcpListener::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     fn request(json: serde_json::Value) -> Request {
         parse_request(&json.to_string()).unwrap()
     }
@@ -7103,7 +7657,7 @@ mod tests {
     #[cfg(unix)]
     fn public_fixture_provider(root: &Path) -> IpfsProvider {
         let mut provider = IpfsProvider::new();
-        let response = provider.init(public_config(root, free_swarm_port()));
+        let response = provider.init(public_config(root, unshared_port()));
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");
         provider.kubo_binary = Some(kubo_fixture(root));
         provider
@@ -7114,7 +7668,7 @@ mod tests {
     #[cfg(unix)]
     fn public_ready_provider(root: &Path, port: u16) -> IpfsProvider {
         let mut provider = IpfsProvider::new();
-        let response = provider.init(public_config(root, free_swarm_port()));
+        let response = provider.init(public_config(root, unshared_port()));
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");
         provider.kubo_child = Some(Command::new("sleep").arg("60").spawn().unwrap());
         provider.state = KuboState::Ready;
@@ -7161,7 +7715,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = listen_on_let_go(port);
             listener.set_nonblocking(true).unwrap();
             let (mut requests, mut held) = (Vec::new(), Vec::new());
             while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -7465,9 +8019,17 @@ mod tests {
             "Provide": {"DHT": {}},
             "Gateway": {"NoFetch": false, "NoDNSLink": false, "PublicGateways": null},
             "Peering": {"Peers": null},
-            "Swarm": {"ConnMgr": {}},
+            "Swarm": {
+                "DisableNatPortMap": false,
+                "RelayService": {"Enabled": true},
+                "Transports": {"Network": {"WebRTCDirect": true, "WebTransport": true}},
+                "ConnMgr": {},
+                "ResourceMgr": {},
+            },
             "Discovery": {"MDNS": {"Enabled": true}},
             "AutoConf": {},
+            "AutoNAT": {"ServiceMode": "enabled"},
+            "AutoTLS": {"Enabled": true},
             "Plugins": {"Plugins": null},
         });
         let settings = PublicInit {
@@ -7496,13 +8058,57 @@ mod tests {
                  "Addrs": ["/ip4/198.51.100.7/tcp/4001", "/ip6/2001:db8::7/udp/4001/quic-v1"]},
                 {"ID": "QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ", "Addrs": []},
             ]},
-            "Swarm": {"ConnMgr": {"Type": "basic", "LowWater": 20, "HighWater": 40,
-                "GracePeriod": "30s"}},
+            "Swarm": {
+                "DisableNatPortMap": true,
+                "RelayService": {"Enabled": false},
+                "Transports": {"Network": {"WebRTCDirect": false, "WebTransport": false}},
+                "ConnMgr": {"Type": "basic", "LowWater": 10, "HighWater": 25, "GracePeriod": "30s"},
+                "ResourceMgr": {"MaxMemory": "256MB", "MaxFileDescriptors": 1024},
+            },
             "Discovery": {"MDNS": {"Enabled": false}},
             "AutoConf": {"Enabled": false},
+            "AutoNAT": {"ServiceMode": "disabled"},
+            "AutoTLS": {"Enabled": false},
             "Plugins": {"Plugins": {"telemetry": {"Config": {"Mode": "off"}}}},
         });
         assert_eq!(config, expected);
+    }
+
+    fn seed_other_public_kubo_config(config_path: &Path) {
+        let mut stale: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        stale["Swarm"]["DisableNatPortMap"] = serde_json::json!(false);
+        stale["Swarm"]["RelayService"] = serde_json::json!({"Enabled": true});
+        stale["Swarm"]["Transports"]["Network"] =
+            serde_json::json!({"WebRTCDirect": true, "WebTransport": true});
+        stale["Swarm"]["ConnMgr"]["LowWater"] = serde_json::json!(200);
+        stale["Swarm"]["ConnMgr"]["HighWater"] = serde_json::json!(400);
+        stale["Swarm"]["ResourceMgr"] = serde_json::json!({});
+        stale["AutoNAT"] = serde_json::json!({"ServiceMode": "enabled"});
+        stale["AutoTLS"] = serde_json::json!({"Enabled": true});
+        stale["Discovery"]["MDNS"]["Enabled"] = serde_json::json!(true);
+        fs::write(config_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+    }
+
+    fn check_public_kubo_config(config: &serde_json::Value) -> Result<(), String> {
+        if config["Swarm"]["DisableNatPortMap"] != serde_json::json!(true)
+            || config["Swarm"]["RelayService"]["Enabled"] != serde_json::json!(false)
+            || config["Swarm"]["Transports"]["Network"]["WebRTCDirect"] != serde_json::json!(false)
+            || config["Swarm"]["Transports"]["Network"]["WebTransport"] != serde_json::json!(false)
+            || config["Swarm"]["ConnMgr"]["LowWater"] != serde_json::json!(10)
+            || config["Swarm"]["ConnMgr"]["HighWater"] != serde_json::json!(25)
+            || config["Swarm"]["ConnMgr"]["GracePeriod"] != serde_json::json!("30s")
+            || config["Swarm"]["ResourceMgr"]["MaxMemory"] != serde_json::json!("256MB")
+            || config["Swarm"]["ResourceMgr"]["MaxFileDescriptors"] != serde_json::json!(1024)
+            || config["AutoNAT"]["ServiceMode"] != serde_json::json!("disabled")
+            || config["AutoTLS"]["Enabled"] != serde_json::json!(false)
+            || config["Discovery"]["MDNS"]["Enabled"] != serde_json::json!(false)
+        {
+            return Err(format!(
+                "unexpected public swarm/autonat/autotls config: {config}"
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -7521,6 +8127,7 @@ mod tests {
         started.unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&fs::read(repo.join("config")).unwrap()).unwrap();
+        check_public_kubo_config(&config).unwrap();
         assert_eq!(config["Identity"]["PeerID"], "fixture-peer");
         assert_eq!(config["Addresses"]["Gateway"], serde_json::json!([]));
         assert_eq!(config["Gateway"]["NoFetch"], true);
@@ -7553,6 +8160,19 @@ mod tests {
             fs::metadata(&repo).unwrap().permissions().mode() & 0o777,
             0o700
         );
+
+        // A repo that is there gets the same settings again before its next start.
+        let _ = fs::remove_file(repo.with_extension("started"));
+        seed_other_public_kubo_config(&repo.join("config"));
+        let mut provider2 = public_fixture_provider(root.path());
+        let api2 = serve_fixture_api(repo.clone(), false);
+        let restarted = provider2.public_start(Instant::now() + Duration::from_secs(15));
+        provider2.handle(Request::Shutdown);
+        api2.finish();
+        restarted.unwrap();
+        let config2: serde_json::Value =
+            serde_json::from_slice(&fs::read(repo.join("config")).unwrap()).unwrap();
+        check_public_kubo_config(&config2).unwrap();
     }
 
     #[test]
@@ -7636,7 +8256,7 @@ mod tests {
         kubo_fixture(root.path());
         let api = serve_fixture_api(repo.clone(), false);
         let (mut input, serving) = serve_over_pipe(IpfsProvider::new());
-        let init = serde_json::json!({"op": "init", "config": public_config(root.path(), free_swarm_port())});
+        let init = serde_json::json!({"op": "init", "config": public_config(root.path(), unshared_port())});
         writeln!(input, "{init}\n{{\"op\":\"ensure_started\"}}").unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while !public_coord_path(root.path()).exists() || !repo.with_extension("started").exists() {
@@ -7675,7 +8295,7 @@ mod tests {
         let repo = root.path().join(PUBLIC_REPO_DIR);
         kubo_fixture(root.path());
         let api = serve_fixture_api(repo.clone(), false);
-        let init = serde_json::json!({"op": "init", "config": public_config(root.path(), free_swarm_port())});
+        let init = serde_json::json!({"op": "init", "config": public_config(root.path(), unshared_port())});
         let input = format!("{init}\n{{\"op\":\"ensure_started\"}}\n");
         let mut provider = IpfsProvider::new();
         let mut output = Vec::new();
@@ -7746,6 +8366,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         let private_coord = fs::read(coord_file_path(root.path())).unwrap();
@@ -8525,8 +9146,6 @@ mod tests {
             "/ip6/::/ipcidr/0",
         ]);
         config["DNS"]["Resolvers"] = serde_json::json!({".": "https://127.0.0.1:9/dns-query"});
-        config["Swarm"]["DisableNatPortMap"] = serde_json::json!(true);
-        config["AutoTLS"]["Enabled"] = serde_json::json!(false);
     }
 
     /// The shipped Kubo in both modes on one data root. Needs
@@ -8544,7 +9163,7 @@ mod tests {
         let mut public = IpfsProvider::new();
         let init = public.init(public_config_with(
             root.path(),
-            free_swarm_port(),
+            unshared_port(),
             &KUBO_DEFAULT_BOOTSTRAP,
             &[],
         ));
@@ -8614,6 +9233,7 @@ mod tests {
             if shown["Addresses"]["Gateway"] != serde_json::json!([]) {
                 return Err(format!("gateway: {}", shown["Addresses"]["Gateway"]));
             }
+            check_public_kubo_config(&shown)?;
             let pid = public.kubo_child.as_ref().ok_or("no child")?.id();
 
             // A CAR whose header root differs is refused before any RPC.
@@ -8644,19 +9264,41 @@ mod tests {
             if !matches!(&status, Response::Ok { data: Some(data) } if data["pinned"] == true) {
                 return Err(format!("pin status: {status:?}"));
             }
-            // The daemon holds no connection outside loopback.
-            if let Ok(out) = Command::new("lsof")
+            // The daemon holds no connection outside loopback and binds no mDNS UDP:5353 socket.
+            match Command::new("lsof")
                 .args(["-a", "-n", "-P", "-i", "-p", &pid.to_string()])
                 .output()
             {
-                let remote: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter(|line| line.contains("->") && !line.contains("->127.0.0.1:"))
-                    .map(str::to_owned)
-                    .collect();
-                if !remote.is_empty() {
-                    return Err(format!("non-loopback connections: {remote:?}"));
+                Ok(out) => {
+                    if !out.status.success() {
+                        return Err(format!(
+                            "lsof exited with {:?}: {}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let remote: Vec<String> = stdout
+                        .lines()
+                        .filter(|line| line.contains("->") && !line.contains("->127.0.0.1:"))
+                        .map(str::to_owned)
+                        .collect();
+                    if !remote.is_empty() {
+                        return Err(format!("non-loopback connections: {remote:?}"));
+                    }
+                    let mdns_sockets: Vec<String> = stdout
+                        .lines()
+                        .filter(|line| line.contains("UDP") && line.contains(":5353"))
+                        .map(str::to_owned)
+                        .collect();
+                    if !mdns_sockets.is_empty() {
+                        return Err(format!(
+                            "unexpected mDNS UDP:5353 listeners: {mdns_sockets:?}"
+                        ));
+                    }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("lsof invocation failed: {err}")),
             }
             Ok(())
         })();

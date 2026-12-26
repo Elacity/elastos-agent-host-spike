@@ -223,7 +223,9 @@ pub(super) async fn signin_begin(
     let result = async {
         let local =
             super::super::auth_gateway::local_first_owner_registration(&headers, peer.map(|p| p.0));
-        let source = peer.map(|p| p.0.ip());
+        let source =
+            super::super::auth_gateway::signin_source(&state.data_dir, &headers, peer.map(|p| p.0))
+                .map(|peer| peer.ip());
         let _issue = gateway_walletconnect::issue_lock(&state).await;
         if input.connector == "wallet-walletconnect" {
             gateway_walletconnect::preflight(&state, local, None, None, source).await?;

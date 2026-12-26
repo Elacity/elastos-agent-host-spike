@@ -123,13 +123,27 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
     !is_interactive_frontdoor_command(argv)
 }
 
+/// A script, a Makefile or `sudo` runs this command in a terminal. A command
+/// that leaves their group cannot read an answer from the terminal any more,
+/// and Ctrl+C no longer reaches it. A shell gives each command a group of its
+/// own, so there nothing is left behind.
+#[cfg(unix)]
+fn shares_a_terminal() -> bool {
+    // SAFETY: both calls only read this process's own numbers.
+    std::io::stdin().is_terminal() && unsafe { libc::getpgrp() != libc::getpid() }
+}
+
+#[cfg(unix)]
+fn is_host(argv: &[String]) -> bool {
+    matches!(argv.first().map(String::as_str), Some("gateway" | "serve"))
+        || (matches!(argv.first().map(String::as_str), None | Some("home"))
+            && argv.iter().any(|arg| arg == "--browser"))
+}
+
 #[cfg(unix)]
 fn process_group_grace(argv: &[String]) -> std::time::Duration {
     // Hosts drain HTTP for up to two seconds before retiring services and slots.
-    let host = matches!(argv.first().map(String::as_str), Some("gateway" | "serve"))
-        || (matches!(argv.first().map(String::as_str), None | Some("home"))
-            && argv.iter().any(|arg| arg == "--browser"));
-    std::time::Duration::from_secs(if host { 15 } else { 2 })
+    std::time::Duration::from_secs(if is_host(argv) { 15 } else { 2 })
 }
 
 #[derive(Subcommand, Debug)]
@@ -146,9 +160,9 @@ enum CatalogCommand {
 #[derive(Parser)]
 #[command(name = "elastos")]
 #[command(about = "ElastOS - sovereign Home and runtime\n\n\
-    Run `elastos` with no subcommand to open Home.\n\
+    Run `elastos home --browser` to open Home.\n\
     All resource access is capability-gated by the local control plane.")]
-#[command(version = ELASTOS_VERSION)]
+#[command(version = ELASTOS_VERSION, after_help = elastos_server::ASK_FOR_HELP)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -273,9 +287,9 @@ enum Commands {
         /// Path to capsule directory
         path: PathBuf,
         /// Offer this app from your Home. Home signs a copy with your key and leaves the folder as it is
-        #[arg(long, requires = "key")]
+        #[arg(long)]
         bundle: bool,
-        #[arg(long, requires = "bundle", help = "This Home's publisher/signing.key")]
+        #[arg(long, requires = "bundle", help = "Home's signing.key, not needed")]
         key: Option<PathBuf>,
     },
 
@@ -388,6 +402,10 @@ enum Commands {
         #[arg(long)]
         no_head: bool,
 
+        /// Share again on a channel that you revoked, and make it active
+        #[arg(long)]
+        reactivate: bool,
+
         /// Keep an immediate public link alive until Ctrl+C
         #[arg(long)]
         public: bool,
@@ -475,8 +493,8 @@ enum Commands {
         /// Name of the capsule to create
         name: String,
 
-        /// Capsule type: wasm (default), bus2 (draft), or content/data object
-        #[arg(long, default_value = "wasm")]
+        /// Capsule type: bus2 (default, as `elastos capsule init`), content, or wasm (Bus v1)
+        #[arg(long, default_value = "bus2")]
         r#type: String,
     },
 
@@ -822,6 +840,12 @@ enum CapsuleSubcommand {
         #[arg(long)]
         publisher: Option<String>,
     },
+
+    /// Remove a service you approved in Inbox and keep its saved data
+    RemoveService {
+        /// The content ID that stage-bundle printed
+        cid: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -838,7 +862,7 @@ enum SharesCommand {
         /// Channel name
         channel: String,
     },
-    /// Mark a channel as archived (read-only, hidden from default listings)
+    /// Mark a channel as archived. It stays in the list, and a new share makes it active again
     Archive {
         /// Channel name
         channel: String,
@@ -848,7 +872,7 @@ enum SharesCommand {
         /// Channel name
         channel: String,
     },
-    /// Mark a channel as revoked with a reason
+    /// Mark a channel as revoked in this Home, with a reason. Other Homes are not told
     Revoke {
         /// Channel name
         channel: String,
@@ -1126,34 +1150,7 @@ pub(crate) enum WebspaceCommand {
         json: bool,
     },
     /// Register or update an external WebSpace resolver adapter
-    RegisterAdapter {
-        /// Resolver/provider identifier used by mounted WebSpaces
-        resolver: String,
-        /// Human label for operator UX
-        #[arg(long)]
-        label: Option<String>,
-        /// Endpoint URI or provider-qualified route; credentials are redacted in status output
-        #[arg(long)]
-        endpoint_uri: Option<String>,
-        /// Provider id that owns this adapter, when available
-        #[arg(long)]
-        provider: Option<String>,
-        /// Adapter state: configured, connected, unavailable, or disabled
-        #[arg(long)]
-        state: Option<String>,
-        /// Adapter capability label, repeatable; defaults to metadata_index
-        #[arg(long = "capability")]
-        capabilities: Vec<String>,
-        /// Mark new mounts through this adapter mutable by default
-        #[arg(long)]
-        mutable_default: bool,
-        /// Operator-facing description
-        #[arg(long)]
-        description: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    RegisterAdapter(RegisterAdapterArgs),
     /// Remove an external WebSpace resolver adapter registration
     UnregisterAdapter {
         /// Resolver/provider identifier to remove
@@ -1163,25 +1160,7 @@ pub(crate) enum WebspaceCommand {
         json: bool,
     },
     /// Record a safe external WebSpace resolver adapter health check
-    CheckAdapter {
-        /// Resolver/provider identifier to check
-        resolver: String,
-        /// Health result: ok, failed, skipped, or unknown
-        #[arg(long)]
-        result: Option<String>,
-        /// Optional adapter state override: configured, connected, unavailable, or disabled
-        #[arg(long)]
-        state: Option<String>,
-        /// Short opaque failure code; credentials/messages are rejected
-        #[arg(long)]
-        error_code: Option<String>,
-        /// Adapter capability label, repeatable; updates capabilities when supplied
-        #[arg(long = "capability")]
-        capabilities: Vec<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    CheckAdapter(CheckAdapterArgs),
     /// Show WebSpace resolver metadata health without exposing provider credentials
     Health {
         /// Optional WebSpace moniker to inspect
@@ -1191,33 +1170,7 @@ pub(crate) enum WebspaceCommand {
         json: bool,
     },
     /// Persistently mount an external namespace under localhost://WebSpaces/<moniker>
-    Mount {
-        /// Local WebSpace moniker, for example Cloud
-        moniker: String,
-        /// External target URI, for example cloud://drive or https://example.com
-        target_uri: String,
-        /// Optional namespace URI override, for example cloud://
-        #[arg(long)]
-        namespace_uri: Option<String>,
-        /// Resolver/provider identifier required for live access
-        #[arg(long)]
-        resolver: Option<String>,
-        /// Operator-facing description
-        #[arg(long)]
-        description: Option<String>,
-        /// Mark the mount mutable. Content writes still require provider-to-provider support.
-        #[arg(long)]
-        mutable: bool,
-        /// Cache policy label, for example metadata-only
-        #[arg(long)]
-        cache_policy: Option<String>,
-        /// Sync policy label, for example manual
-        #[arg(long)]
-        sync_policy: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Mount(MountArgs),
     /// Remove a persistent WebSpace mount
     Unmount {
         /// Local WebSpace moniker to remove
@@ -1304,33 +1257,118 @@ pub(crate) enum WebspaceCommand {
         json: bool,
     },
     /// Create a mutable metadata fork of a WebSpace handle under a new moniker
-    Fork {
-        /// Source moniker or handle path to fork
-        source: String,
-        /// New local WebSpace moniker
-        moniker: String,
-        /// Optional target URI override for the fork
-        #[arg(long)]
-        target_uri: Option<String>,
-        /// Optional resolver/provider override
-        #[arg(long)]
-        resolver: Option<String>,
-        /// Operator-facing description
-        #[arg(long)]
-        description: Option<String>,
-        /// Keep the fork readonly instead of mutable
-        #[arg(long)]
-        readonly: bool,
-        /// Cache policy label, for example metadata-only
-        #[arg(long)]
-        cache_policy: Option<String>,
-        /// Sync policy label, for example manual
-        #[arg(long)]
-        sync_policy: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Fork(ForkArgs),
+}
+
+// The fields of the larger commands, each in a type of its own. As parts of one enum
+// they made the parser of a debug build larger than the stack of a test thread.
+#[derive(clap::Args)]
+pub(crate) struct RegisterAdapterArgs {
+    /// Resolver/provider identifier used by mounted WebSpaces
+    resolver: String,
+    /// Human label for operator UX
+    #[arg(long)]
+    label: Option<String>,
+    /// Endpoint URI or provider-qualified route; credentials are redacted in status output
+    #[arg(long)]
+    endpoint_uri: Option<String>,
+    /// Provider id that owns this adapter, when available
+    #[arg(long)]
+    provider: Option<String>,
+    /// Adapter state: configured, connected, unavailable, or disabled
+    #[arg(long)]
+    state: Option<String>,
+    /// Adapter capability label, repeatable; defaults to metadata_index
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    /// Mark new mounts through this adapter mutable by default
+    #[arg(long)]
+    mutable_default: bool,
+    /// Operator-facing description
+    #[arg(long)]
+    description: Option<String>,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct CheckAdapterArgs {
+    /// Resolver/provider identifier to check
+    resolver: String,
+    /// Health result: ok, failed, skipped, or unknown
+    #[arg(long)]
+    result: Option<String>,
+    /// Optional adapter state override: configured, connected, unavailable, or disabled
+    #[arg(long)]
+    state: Option<String>,
+    /// Short opaque failure code; credentials/messages are rejected
+    #[arg(long)]
+    error_code: Option<String>,
+    /// Adapter capability label, repeatable; updates capabilities when supplied
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct MountArgs {
+    /// Local WebSpace moniker, for example Cloud
+    moniker: String,
+    /// External target URI, for example cloud://drive or https://example.com
+    target_uri: String,
+    /// Optional namespace URI override, for example cloud://
+    #[arg(long)]
+    namespace_uri: Option<String>,
+    /// Resolver/provider identifier required for live access
+    #[arg(long)]
+    resolver: Option<String>,
+    /// Operator-facing description
+    #[arg(long)]
+    description: Option<String>,
+    /// Mark the mount mutable. Content writes still require provider-to-provider support.
+    #[arg(long)]
+    mutable: bool,
+    /// Cache policy label, for example metadata-only
+    #[arg(long)]
+    cache_policy: Option<String>,
+    /// Sync policy label, for example manual
+    #[arg(long)]
+    sync_policy: Option<String>,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ForkArgs {
+    /// Source moniker or handle path to fork
+    source: String,
+    /// New local WebSpace moniker
+    moniker: String,
+    /// Optional target URI override for the fork
+    #[arg(long)]
+    target_uri: Option<String>,
+    /// Optional resolver/provider override
+    #[arg(long)]
+    resolver: Option<String>,
+    /// Operator-facing description
+    #[arg(long)]
+    description: Option<String>,
+    /// Keep the fork readonly instead of mutable
+    #[arg(long)]
+    readonly: bool,
+    /// Cache policy label, for example metadata-only
+    #[arg(long)]
+    cache_policy: Option<String>,
+    /// Sync policy label, for example manual
+    #[arg(long)]
+    sync_policy: Option<String>,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -1386,7 +1424,7 @@ enum ConfigCommand {
     Show,
     /// Set a configuration value
     Set {
-        /// Key to set (e.g. "gateway_allowed_hosts", "carrier_bind_addr")
+        /// Setting to change, for example gateway_allowed_hosts. An unknown name shows all of them
         key: String,
         /// Value to set
         value: String,
@@ -1569,6 +1607,8 @@ fn main() -> anyhow::Result<()> {
         let inherited = libc::umask(0o022);
         libc::umask(inherited | 0o022);
     }
+    #[cfg(unix)]
+    elastos_server::update_controller::take_inherited_lease();
     // Browser helpers (VZ supervisor, local exit) inherit this; macOS starts
     // Terminal launches at 256 fds, too few for the 128-session web egress.
     #[cfg(unix)]
@@ -1588,7 +1628,17 @@ async fn run() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let argv: Vec<String> = std::env::args().skip(1).collect();
-        if should_isolate_process_group(&argv) {
+        if should_isolate_process_group(&argv) && shares_a_terminal() {
+            // Ctrl+C reaches the whole group here, as it does for the front door. A
+            // host keeps a stop that comes while it still starts, and ends in order.
+            if is_host(&argv) {
+                let mut stop = elastos_server::stop_request::StopSignals::listen()?;
+                tokio::spawn(async move {
+                    stop.recv().await;
+                    elastos_server::stop_request::note_stop();
+                });
+            }
+        } else if should_isolate_process_group(&argv) {
             // Non-interactive and operator flows still isolate their process group so
             // shutdown can reliably terminate spawned subprocesses. Interactive
             // front-door flows must retain the shell's foreground TTY ownership.
@@ -1705,7 +1755,8 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
             | CapsuleSubcommand::Sign { .. }
             | CapsuleSubcommand::Dev { .. }
             | CapsuleSubcommand::Install { .. }
-            | CapsuleSubcommand::Remove { .. } => AsAlways,
+            | CapsuleSubcommand::Remove { .. }
+            | CapsuleSubcommand::RemoveService { .. } => AsAlways,
         },
         Commands::Inbox { .. }
         | Commands::Keys(_)
@@ -1747,6 +1798,38 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
     }
 }
 
+/// `elastos catalog refresh`: by the running Home, or here when none runs.
+async fn refresh_catalog(publisher: &str) -> anyhow::Result<()> {
+    use elastos_server::app_catalog_sync::{
+        refresh_by_running_home, refresh_publisher_catalog, saved_places, RefreshError,
+        HOME_FINDS_PUBLISHERS,
+    };
+    let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
+    let saved = saved_places(&dir, publisher, None)?;
+    anyhow::ensure!(!saved.is_empty(), "No trusted source for this publisher");
+    let sequence = match refresh_by_running_home(&dir, publisher).await? {
+        Some(sequence) => sequence,
+        None => {
+            let runtime = create_runtime(dir.join("storage")).await?;
+            let refresh = refresh_publisher_catalog(&runtime, &dir, publisher, &saved);
+            refresh.await.map_err(|error| match error.downcast_ref() {
+                Some(RefreshError::Download) => error.context(HOME_FINDS_PUBLISHERS),
+                _ => error,
+            })?
+        }
+    };
+    println!("{}", serde_json::json!({"sequence": sequence}));
+    Ok(())
+}
+
+/// Starts the work of one command on the heap. A debug build gives the work of
+/// every command a place of its own on the stack of [`run_cli`]; all together
+/// they are more than the thread of a test has.
+#[inline(never)]
+fn on_the_heap<F: std::future::Future>(start: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(start())
+}
+
 async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
@@ -1783,14 +1866,16 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             if let Some(bundle) = bundle {
                 return run_cmd::run_bundle(&bundle).await;
             }
-            return run_cmd::run_capsule(
-                path,
-                cid,
-                with,
-                carrier_addr,
-                dev_unsigned_component,
-                capsule_args,
-            )
+            return on_the_heap(move || {
+                run_cmd::run_capsule(
+                    path,
+                    cid,
+                    with,
+                    carrier_addr,
+                    dev_unsigned_component,
+                    capsule_args,
+                )
+            })
             .await;
         }
 
@@ -1800,7 +1885,8 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             capsule,
             cid,
         } => {
-            return serve_cmd::run_serve(addr, storage_path, capsule, cid).await;
+            return on_the_heap(move || serve_cmd::run_serve(addr, storage_path, capsule, cid))
+                .await;
         }
 
         Commands::Inbox { approve, deny } => {
@@ -1824,30 +1910,23 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             cid,
             provenance,
         } => {
-            return trust_cmd::run_verify(path, public_key, cid, provenance).await;
+            return on_the_heap(move || trust_cmd::run_verify(path, public_key, cid, provenance))
+                .await;
         }
 
         Commands::Catalog(CatalogCommand::Publisher(cmd)) => {
             return capsule_publish_cmd::run_catalog(cmd)
         }
         Commands::Catalog(CatalogCommand::Refresh { publisher }) => {
-            let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
-            let source =
-                elastos_server::app_catalog_sync::publisher_catalog_source(&dir, &publisher)?;
-            let runtime = create_runtime(dir.join("storage")).await?;
-            let sequence = elastos_server::app_catalog_sync::refresh_publisher_catalog(
-                &runtime, &dir, &publisher, &source,
-            )
-            .await?;
-            println!("{}", serde_json::json!({"sequence": sequence}));
-            return Ok(());
+            // Not on the stack of every other command.
+            return Box::pin(refresh_catalog(&publisher)).await;
         }
 
         Commands::Publish { path, key, bundle } => {
-            if let (true, Some(key)) = (bundle, key) {
+            if bundle {
                 return capsule_publish_cmd::signed(path, key);
             }
-            return capsule_publish_cmd::run_publish(path).await;
+            return on_the_heap(move || capsule_publish_cmd::run_publish(path)).await;
         }
 
         Commands::Share {
@@ -1855,15 +1934,17 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             channel,
             no_attest,
             no_head,
+            reactivate,
             public,
             public_timeout,
         } => {
-            return share_cmd::run_share(path, channel, no_attest, no_head, public, public_timeout)
+            let public = public.then_some(public_timeout);
+            return share_cmd::run_share(path, channel, no_attest, no_head, reactivate, public)
                 .await;
         }
 
         Commands::Chat { nick, connect } => {
-            return chat_cmd::run_chat(nick, connect).await;
+            return on_the_heap(move || chat_cmd::run_chat(nick, connect)).await;
         }
 
         Commands::Home {
@@ -1874,13 +1955,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             cli_launch_token,
         } => {
             if browser {
-                return gateway_entry::run_browser_home(no_open).await;
+                return on_the_heap(move || gateway_entry::run_browser_home(no_open)).await;
             }
-            return home_cmd::run(status, json, cli_launch_token).await;
+            return on_the_heap(move || home_cmd::run(status, json, cli_launch_token)).await;
         }
 
         Commands::UpdateController { receipt } => {
-            return elastos_server::update_controller::run(receipt).await;
+            return on_the_heap(move || elastos_server::update_controller::run(receipt)).await;
         }
 
         Commands::Tls(tls_cmd) => {
@@ -1908,7 +1989,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
 
         Commands::Identity(cmd) => {
-            return identity_cmd::run_identity(cmd).await;
+            return on_the_heap(move || identity_cmd::run_identity(cmd)).await;
         }
 
         Commands::Init { name, r#type } => {
@@ -1920,7 +2001,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
 
         Commands::Open { uri, browser, port } => {
-            return share_cmd::run_open(uri, browser, port).await;
+            return on_the_heap(move || share_cmd::run_open(uri, browser, port)).await;
         }
 
         Commands::Attest {
@@ -1928,31 +2009,31 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             key,
             content_digest,
         } => {
-            return trust_cmd::run_attest(cid, key, content_digest).await;
+            return on_the_heap(move || trust_cmd::run_attest(cid, key, content_digest)).await;
         }
 
         Commands::Shares(cmd) => {
-            return shares_cmd::run_shares(cmd).await;
+            return on_the_heap(move || shares_cmd::run_shares(cmd)).await;
         }
 
         Commands::Content(cmd) => {
-            return content_cmd::run(cmd).await;
+            return on_the_heap(move || content_cmd::run(cmd)).await;
         }
 
         Commands::Site(cmd) => {
-            return site_cmd::run(cmd).await;
+            return on_the_heap(move || site_cmd::run(cmd)).await;
         }
 
         Commands::Webspace(cmd) => {
-            return webspace_cmd::run(cmd).await;
+            return on_the_heap(move || webspace_cmd::run(cmd)).await;
         }
 
         Commands::Room(cmd) => {
-            return room_cmd::run_room(cmd).await;
+            return on_the_heap(move || room_cmd::run_room(cmd)).await;
         }
 
         Commands::Node(cmd) => {
-            return node_cmd::run_node(cmd).await;
+            return on_the_heap(move || node_cmd::run_node(cmd)).await;
         }
 
         Commands::SignPayload { domain, key } => {
@@ -2067,7 +2148,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             cache_dir,
             publish,
         } => {
-            return gateway_entry::run_gateway(addr, public, cache_dir, publish).await;
+            return on_the_heap(move || {
+                gateway_entry::run_gateway(addr, public, cache_dir, publish)
+            })
+            .await;
         }
 
         Commands::Capsule {
@@ -2111,9 +2195,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Remove { name, publisher }) => {
                 app_cmd::remove(&name, publisher).await?
             }
+            Some(CapsuleSubcommand::RemoveService { cid }) => app_cmd::remove_service(&cid).await?,
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
-                return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
+                return on_the_heap(move || {
+                    capsule_cmd::run_capsule(name, config, lifecycle, interactive)
+                })
+                .await;
             }
         },
 
@@ -2219,6 +2307,11 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 [runtime, sources, head, release].map(PathBuf::as_path),
                 check,
             )?;
+            if check {
+                let asked =
+                    elastos_server::setup::ask_source_before_replacing(&data_dir, sources, release);
+                Box::pin(asked).await?;
+            }
         }
 
         Commands::Version => {
@@ -2262,16 +2355,12 @@ fn print_first_run_welcome(data_dir: &std::path::Path) {
     );
     println!();
     println!("  Shell policy:    cli (interactive) with TTY, agent (rules) without");
-    println!("  User path:       elastos (opens Home)");
+    println!("  User path:       elastos home --browser (opens Home)");
     println!("  Operator path:   elastos serve, then elastos run / capsule");
     println!();
 }
 
-async fn setup_server_infrastructure(
-    runtime: &Runtime,
-) -> anyhow::Result<server_infra::ServerInfrastructure> {
-    server_infra::setup_server_infrastructure(runtime).await
-}
+use server_infra::setup_server_infrastructure;
 
 // z32_encode removed — now using iroh::PublicKey::to_string() directly for node IDs.
 
@@ -2374,9 +2463,11 @@ fn verified_ipfs_provider_binary() -> anyhow::Result<elastos_runtime::provider::
 
 async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     let binary = find_installed_provider_binary("tunnel-provider").ok_or_else(|| {
-        anyhow::anyhow!(
-            "tunnel-provider not found. Run: elastos setup --with tunnel-provider --with cloudflared"
-        )
+        anyhow::anyhow!(site_cmd::missing_site_program(
+            std::env::consts::OS,
+            "tunnel-provider",
+            "cloudflared,tunnel-provider",
+        ))
     })?;
     verify_component_binary("tunnel-provider", &binary)?;
     // The checked start pins cloudflared and places it beside the provider.
@@ -2651,12 +2742,12 @@ async fn serve_web_capsule_with(
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
 /// Used by both `Commands::Run` (for data capsules) and `Commands::Serve` (for web capsules).
+/// It serves only the address it was given. `elastos share --public` is the way to publish.
 async fn serve_web_capsule(
     runtime: Runtime,
     folders: AdmittedWebFolders,
     addr: &str,
     auto_open_browser: bool,
-    public_preview_timeout_secs: Option<u64>,
 ) -> anyhow::Result<()> {
     let snapshot = folders.snapshot()?;
     let serve_dir = snapshot.path().join("viewer");
@@ -2732,48 +2823,23 @@ async fn serve_web_capsule(
         .await?;
 
         let local_url = format!("http://{}", addr);
-        let mut public_tunnel = None;
-        let public_url = match public_preview_timeout_secs {
-            Some(timeout_secs) => match start_public_preview_tunnel(&local_url, timeout_secs).await
-            {
-                Ok((tunnel, public_url)) => {
-                    public_tunnel = Some(tunnel);
-                    Some(public_url)
-                }
-                Err(err) => {
-                    eprintln!(
-                    "Note: public preview unavailable ({}). Continuing with local preview only.",
-                    err
-                );
-                    None
-                }
-            },
-            None => None,
-        };
 
         println!();
         println!("Serving: {}", capsule_name);
-        let preview_url = |origin: &str| {
-            web_preview_url(origin, viewer_entrypoint.as_deref(), &manifest.entrypoint)
-        };
-        let local_preview = preview_url(&local_url)?;
-        let public_preview = public_url.as_deref().map(preview_url).transpose()?;
+        let local_preview = web_preview_url(
+            &local_url,
+            viewer_entrypoint.as_deref(),
+            &manifest.entrypoint,
+        )?;
         println!("  Local preview: {}", local_preview);
-        if let Some(public_url) = public_preview.as_ref() {
-            println!("  Public preview: {}", public_url);
-        }
-        if public_url.is_some()
-            && (std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok())
-        {
-            println!("  (remote session — public preview avoids port forwarding)");
-        } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
+        if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
             println!("  (remote session — use port forwarding or open on the device itself)");
         }
         // Bind first; apply() prints the health or refusal line when the file check finishes.
         println!();
 
         if auto_open_browser {
-            open_browser(public_preview.as_deref().unwrap_or(&local_preview));
+            open_browser(&local_preview);
         }
 
         let cleanup = tokio::spawn(async move {
@@ -2790,9 +2856,6 @@ async fn serve_web_capsule(
         let server_result = server.await;
         cleanup.abort();
 
-        if let Some(tunnel) = public_tunnel {
-            let _ = tunnel.shutdown().await;
-        }
         let collaboration_shutdown = async {
             if let Some(service) = collaboration_service.as_mut() {
                 service.shutdown().await?;
@@ -2844,67 +2907,6 @@ fn tunnel_status_detail(status: &TunnelStatus) -> String {
 
 fn tunnel_public_share_url(base_url: &str, cid: &str) -> String {
     format!("{}/ipfs/{}/", base_url.trim_end_matches('/'), cid)
-}
-
-async fn start_public_preview_tunnel(
-    target: &str,
-    timeout_secs: u64,
-) -> anyhow::Result<(TunnelBridge, String)> {
-    let tunnel = get_tunnel_bridge().await?;
-    let start_status = match tunnel.start(target).await {
-        Ok(status) => status,
-        Err(err) => {
-            let _ = tunnel.shutdown().await;
-            return Err(err);
-        }
-    };
-
-    if let Some(url) = start_status.url.as_deref() {
-        return Ok((tunnel, url.to_string()));
-    }
-    if !start_status.running {
-        let detail = tunnel_status_detail(&start_status);
-        let _ = tunnel.shutdown().await;
-        anyhow::bail!(
-            "tunnel-provider exited before publishing a public preview.{}",
-            detail
-        );
-    }
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            let last = tunnel.status().await.unwrap_or_default();
-            let detail = tunnel_status_detail(&last);
-            let _ = tunnel.shutdown().await;
-            anyhow::bail!(
-                "timed out after {}s waiting for a public preview.{}",
-                timeout_secs,
-                detail
-            );
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let status = match tunnel.status().await {
-            Ok(status) => status,
-            Err(err) => {
-                let _ = tunnel.shutdown().await;
-                return Err(err);
-            }
-        };
-
-        if let Some(url) = status.url.as_deref() {
-            return Ok((tunnel, url.to_string()));
-        }
-        if !status.running {
-            let detail = tunnel_status_detail(&status);
-            let _ = tunnel.shutdown().await;
-            anyhow::bail!(
-                "tunnel-provider exited before publishing a public preview.{}",
-                detail
-            );
-        }
-    }
 }
 
 pub(crate) async fn start_operator_public_share_tunnel(
@@ -3051,35 +3053,55 @@ fn find_free_local_addr() -> anyhow::Result<String> {
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
 
-/// Try to open a URL in the default browser.
+/// Try to open a URL in the default browser, and say so when nothing here can.
 pub(crate) fn open_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        let _ = url;
-    }
+    let url = url.to_string();
+    // Some openers run for as long as the browser does.
+    std::thread::spawn(move || {
+        let quick = std::time::Duration::from_secs(10);
+        open_with(browser_openers(), &url, quick, std::io::stderr());
+    });
+}
+
+fn browser_openers() -> Vec<std::process::Command> {
+    // Try WSL browser opener first, then xdg-open, also where NixOS has it
     #[cfg(target_os = "linux")]
-    {
-        // Try WSL browser opener first, then xdg-open
-        for cmd in &["wslview", "xdg-open"] {
-            if std::process::Command::new(cmd)
-                .arg(url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
+    let openers = vec![
+        std::process::Command::new("/usr/bin/wslview"),
+        std::process::Command::new("/usr/bin/xdg-open"),
+        std::process::Command::new("/run/current-system/sw/bin/xdg-open"),
+    ];
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
+    let openers = vec![std::process::Command::new("/usr/bin/open")];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let openers = Vec::new();
+    openers
+}
+
+/// Run one opener after the other until one opens `url`. An opener that was
+/// stopped, or that fails after more than `quick`, had opened a browser.
+fn open_with(
+    openers: Vec<std::process::Command>,
+    url: &str,
+    quick: std::time::Duration,
+    mut notice: impl std::io::Write,
+) {
+    for mut opener in openers {
+        let started = std::time::Instant::now();
+        let ended = opener
             .arg(url)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .status();
+        let failed = |ended: std::process::ExitStatus| ended.code().is_some_and(|code| code != 0);
+        if ended.is_ok_and(|ended| !failed(ended) || started.elapsed() > quick) {
+            return;
+        }
     }
+    let _ = writeln!(
+        notice,
+        "Home could not open a browser. Open this address yourself: {url}"
+    );
 }
 
 pub(crate) async fn create_runtime(
@@ -3168,6 +3190,63 @@ async fn create_runtime_with_vm(
 #[cfg(test)]
 mod tests {
     use super::verify_component_binary_with_data_dir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_tries_each_opener_and_names_the_address_when_none_opens_it() {
+        use std::process::Command;
+        use std::time::Duration;
+        const URL: &str = "http://localhost:1/home/";
+        const NOTICE: &str =
+            "Home could not open a browser. Open this address yourself: http://localhost:1/home/\n";
+        let folder = tempfile::tempdir().unwrap();
+        // Gives back which openers got the address, and what the person reads.
+        let run = |ends: &[&str], quick| {
+            let seen = folder.path().join("seen");
+            std::fs::write(&seen, "").unwrap();
+            let mut openers = vec![Command::new(folder.path().join("not-installed"))];
+            for end in ends {
+                let mut opener = Command::new("/bin/sh");
+                let script = format!("echo \"$0 $1\" >> \"$SEEN\"; {end}");
+                opener.args(["-c", &script, end]).env("SEEN", &seen);
+                openers.push(opener);
+            }
+            let mut notice = Vec::new();
+            super::open_with(openers, URL, quick, &mut notice);
+            let seen = std::fs::read_to_string(seen).unwrap();
+            (seen, String::from_utf8(notice).unwrap())
+        };
+        let long = Duration::from_secs(3600);
+        let got =
+            |ends: &[&str]| -> String { ends.iter().map(|end| format!("{end} {URL}\n")).collect() };
+        let none = String::new();
+        assert_eq!(run(&[], long), (none.clone(), NOTICE.into()));
+        let all_fail = ["exit 1", "exit 3"];
+        assert_eq!(run(&all_fail, long), (got(&all_fail), NOTICE.into()));
+        let second_opens = run(&["exit 1", "exit 0", "exit 2"], long);
+        assert_eq!(second_opens, (got(&["exit 1", "exit 0"]), none.clone()));
+        // Ctrl+C reaches an opener, too, and a browser can crash much later.
+        let stopped = run(&["kill -INT $$", "exit 0"], long);
+        assert_eq!(stopped, (got(&["kill -INT $$"]), none.clone()));
+        let late = run(&["exit 1", "exit 0"], Duration::ZERO);
+        assert_eq!(late, (got(&["exit 1"]), none));
+
+        let openers = super::browser_openers();
+        let programs: Vec<_> = openers.iter().map(Command::get_program).collect();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            programs,
+            [
+                "/usr/bin/wslview",
+                "/usr/bin/xdg-open",
+                "/run/current-system/sw/bin/xdg-open"
+            ]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(programs, ["/usr/bin/open"]);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert!(programs.is_empty());
+    }
 
     /// `run --bundle <cid>` is its own path: it takes the CID and nothing
     /// else, and cannot be combined with the fetch by `--cid`, with a
@@ -3366,6 +3445,36 @@ mod tests {
             }
         }
 
+        /// A new Home has a passphrase. So the command that the help and the two
+        /// first guides name for opening Home is one that such a Home takes.
+        #[test]
+        fn the_command_that_opens_home_works_with_a_passphrase() {
+            use super::super::{Cli, WithAPassphrase};
+            let read = |file: &str| {
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+                std::fs::read_to_string(root.join(file)).unwrap()
+            };
+            let help = Cli::command().get_about().unwrap().to_string();
+            for (text, before) in [
+                (help, "Run `"),
+                (read("README.md"), "To open Home again later, run\n`"),
+                (
+                    read("docs/GETTING_STARTED.md"),
+                    "To open Home again after you close it,\nrun `",
+                ),
+            ] {
+                assert!(!text.contains("later run `elastos` from"), "{text}");
+                let (_, rest) = text.split_once(before).expect(before);
+                let (command, _) = rest.split_once('`').unwrap();
+                let cli = Cli::try_parse_from(command.split(' ')).unwrap();
+                let command = cli.command.unwrap_or_else(|| panic!("{command}"));
+                assert_eq!(
+                    super::super::with_a_passphrase(&command),
+                    WithAPassphrase::AsAlways
+                );
+            }
+        }
+
         /// The full name of the command that a row runs.
         fn name_of<'a>(cli: &clap::Command, row: &[&'a str]) -> Vec<&'a str> {
             let mut command = cli;
@@ -3498,7 +3607,11 @@ mod tests {
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
         assert!(parsed(&["elastos", "capsule", "install"]).is_err());
-        for app in [["install", "some-cid"], ["remove", "notes"]] {
+        for app in [
+            ["install", "some-cid"],
+            ["remove", "notes"],
+            ["remove-service", "some-cid"],
+        ] {
             let command = parsed(&["elastos", "capsule", app[0], app[1]])
                 .unwrap()
                 .command;
@@ -3726,6 +3839,26 @@ mod tests {
                 panic!("expected source add");
             };
             assert_eq!(channel.as_deref(), expected);
+        }
+    }
+
+    /// The name of the source is optional: one word is the channel. The parser
+    /// finds no fault in how any command declares its words.
+    #[test]
+    fn a_channel_change_takes_one_word_and_every_command_is_well_formed() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+        for (more, named) in [(&[][..], None), (&["--name", "team"], Some("team"))] {
+            let words = ["elastos", "source", "switch-channel", "canary"];
+            let cli = super::Cli::try_parse_from([&words[..], more].concat()).unwrap();
+            let Some(super::Commands::Source(super::sources::SourceCommand::SwitchChannel {
+                name,
+                channel,
+            })) = cli.command
+            else {
+                panic!("expected a channel change");
+            };
+            assert_eq!((name.as_deref(), channel.as_str()), (named, "canary"));
         }
     }
 
@@ -4000,6 +4133,24 @@ mod tests {
             .expect("help exits through Clap")
             .to_string();
         assert!(help.contains("--no-open"), "{help}");
+    }
+
+    /// A person who needs help learns where to ask, and what never to send.
+    #[test]
+    fn the_command_help_says_where_to_ask() {
+        let help = super::Cli::try_parse_from(["elastos", "--help"])
+            .err()
+            .expect("help exits through Clap")
+            .to_string();
+        // Clap may break the lines.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "Help: ask at https://github.com/elastos/elastos-runtime/issues.",
+            "Everybody can read what you write there.",
+            "Nobody from ElastOS ever asks for your Recovery Kit, its password, your passphrase or a Wallet key.",
+        ] {
+            assert!(help.contains(said), "{said}: {help}");
+        }
     }
 
     #[test]
@@ -4491,7 +4642,18 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let (content_listener, content_addr) = match bound_explicit_lan_listener() {
+        // A number that is free at one address may be taken at another. The two
+        // sockets are chosen together, and held from here on.
+        let bound = (0..100).find_map(|_| {
+            let (content, addr) = match bound_explicit_lan_listener() {
+                Ok(bound) => bound,
+                Err(err) => return Some(Err(err)),
+            };
+            let decoy = std::net::TcpListener::bind(("127.0.0.1", addr.port())).ok()?;
+            Some(Ok((content, addr, decoy)))
+        });
+        let bound = bound.expect("the content port is free on loopback");
+        let (content_listener, content_addr, decoy_listener) = match bound {
             Ok(bound) => bound,
             Err(err) if lan_bind_error_skips(&err) => {
                 eprintln!("explicit LAN preview skipped: {err}");
@@ -4504,13 +4666,8 @@ mod tests {
         assert!(!content_addr.ip().is_loopback());
         assert!(!content_addr.ip().is_unspecified());
         assert_ne!(content_addr.port(), 0);
-        let decoy_addr = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            content_addr.port(),
-        );
-        let decoy_listener = tokio::net::TcpListener::bind(decoy_addr)
-            .await
-            .expect("the content port is free on loopback");
+        decoy_listener.set_nonblocking(true).unwrap();
+        let decoy_listener = tokio::net::TcpListener::from_std(decoy_listener).unwrap();
         let decoy_hits = Arc::new(AtomicUsize::new(0));
         let record_hits = Arc::clone(&decoy_hits);
         let decoy = tokio::spawn(async move {

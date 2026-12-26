@@ -4,8 +4,11 @@ A real Home writes its signed audit record, and `elastos security verify-audit` 
 tampers with the saved files the way a person with access to the disk could, and every change must be
 refused. Then it rotates the permission key and shows that an earlier permission no longer works.
 """
+import copy
+import http.cookiejar
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 
@@ -201,6 +204,68 @@ class Runtime:
         """The operation itself must succeed: a failed one also answers 200, with an error inside."""
         used = self.use(program, permission)
         assert used.status == 200 and used.json.get("status") == "ok", f"{when} does not work: {used}"
+
+
+NEWEST = 512  # so many entries of everybody the record keeps
+
+
+def owners_records_stay(case):
+    """A Home of its own, whose owner approved something. Another person of this Home signs in and refreshes their session
+    until the record is full of them. No entry of theirs takes one of the owner's away, and the check would notice. Only
+    that the owner's own sign-in was extended is not kept, on purpose: it says nothing new and would push out the rest."""
+    home = case.home("full-record").install().start()
+    home.enrol()
+    home.allow_guests()
+    home.step_up("home.publisher-trust.approve", {"request_id": "none", "did": "none", "fingerprint": "none"})
+    state = home.data / "ElastOS/System/Auth/auth-state.json"
+    mine = [event for event in json.loads(state.read_text())["audit"]
+            if event["principal_id"] == home.principal and event["event_type"] != "auth.session.refreshed"]
+    assert len(mine) >= 2, f"a sign-in and an approval left only {len(mine)} entries of the owner"
+    guest = copy.copy(home)
+    guest.jar, guest.token = http.cookiejar.CookieJar(), ""
+    guest.enrol("Guest")
+    for _ in range(NEWEST + 8):
+        guest.token = guest.ok("/api/auth/sessions/refresh", {})["home_token"]
+    everything = state.read_text()
+    kept = [event["principal_id"] for event in json.loads(everything)["audit"]]
+    if home.principal in kept or kept.count(guest.principal) < NEWEST // 2:
+        raise NoResult(f"the other person did not fill the record: {kept.count(guest.principal)} of {len(kept)} entries")
+    gone = [event["event_type"] for event in mine if event["event_id"] not in everything]
+    assert not gone, f"another person of this Home pushed the owner's entries out of the record: {gone}"
+    good, why, out = check(home)
+    assert good, f"the record is refused after another person filled it: {why}"
+    told = re.search(r"Owner's own: +(\d+) from before", out)
+    assert told and int(told[1]) >= len(mine), f"the check does not say that it holds the owner's own entries: {said(out)}"
+    # Without the owner's own list, or with another one than Home saved, the record is not whole, and the check says so.
+    home.stop()
+    whole, noted = state.read_bytes(), "Home noted that the list was missing"
+    content = json.loads(whole)
+    lists = [name for name, value in content.items() if name != "audit" and mine[0]["event_id"] in json.dumps(value)]
+    assert len(lists) == 1, f"the owner's entries are in {len(lists)} other places"
+
+    def without(content):
+        del content[lists[0]]
+
+    def shorter(content):
+        for part in ("events", "links"):
+            del content[lists[0]][part][0]
+
+    def other_words(content):
+        content[lists[0]]["events"][0]["reason"] = "nothing happened"
+
+    for change, what in ((shorter, "a record without one of the owner's own entries"),
+                         (other_words, "a record with other words in an entry of the owner"),
+                         (without, "a record without the owner's own entries")):
+        changed = json.loads(whole)
+        change(changed)
+        state.write_text(json.dumps(changed))
+        refused(home, "owner's list is missing or older", what)
+    # An older version of Home leaves the list out too, so the owner is not locked out. Home writes down what it found.
+    home.start()
+    LastingPermission(home).sign_in()
+    good, why, out = check(home)
+    assert good and noted in out, f"Home did not write down that the owner's list was missing: {why}"
+    home.stop()
 
 
 NO_ID = "this is not an id that an app was given"
@@ -468,11 +533,14 @@ with Case("SEC-AUD") as case:
         code, out, err = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
         assert code != 0, "a review record that nobody signed is accepted"
         assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
+        owners_records_stay(case)
         if REVIEW.is_file():
             assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
             reviewed(home)
             changed_review(home)
-            proven("a real Home's signed audit record and the signed review verify; every change is refused")
+            proven("a real Home's signed audit record and the signed review verify; every change is refused; "
+                   "another person who fills the record pushes out nothing of the owner's")
         else:  # a signed review is not a condition of v3, so the result says that there is none
             proven("a real Home's signed audit record verifies and every change is refused; "
+                   "another person who fills the record pushes out nothing of the owner's; "
                    "the source was reviewed internally, not signed")

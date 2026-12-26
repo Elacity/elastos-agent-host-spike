@@ -2229,6 +2229,7 @@ mod tests {
     fn publisher_key_refuses_a_fifo_without_reading_it() {
         if std::env::var_os("PUBLISHER_KEY_FIFO_CHILD").is_some() {
             let path = std::env::var("PUBLISHER_KEY_FIFO_DIR").unwrap();
+            println!("\nopening");
             let error = open_publisher_key(Path::new(&path)).unwrap_err();
             std::fs::write(Path::new(&path).join("fifo-error.txt"), error.to_string()).unwrap();
             return;
@@ -2251,11 +2252,28 @@ mod tests {
             .env("PUBLISHER_KEY_FIFO_DIR", data.path())
             .arg("--exact")
             .arg("publisher_key::tests::publisher_key_refuses_a_fifo_without_reading_it")
-            .arg("--test-threads=1")
-            .stdout(std::process::Stdio::null())
+            .args(["--test-threads=1", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        // The two seconds are for the open. How long this large program takes
+        // to start says nothing about it, so the child says when it is there,
+        // and the start has a limit of its own.
+        let said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (opening, opens) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(said).map_while(Result::ok) {
+                if line == "opening" {
+                    let _ = opening.send(());
+                }
+            }
+        });
+        if let Err(error) = opens.recv_timeout(Duration::from_secs(30)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not come to open the key: {error}");
+        }
         let started = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {

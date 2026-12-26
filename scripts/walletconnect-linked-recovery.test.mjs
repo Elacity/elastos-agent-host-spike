@@ -56,7 +56,7 @@ for(const engine of ['chromium','webkit']){
   r.fixture.setPermission('granted');await r.refresh();await r.state('internet-ready');
   assert.equal(r.frame,originalFrame,'Allow recovers the existing frame');
   assert.equal(await r.frame.locator('[data-action=inbox],[data-action=back-to-connection]').count(),0,'Allow ends the Inbox navigation step');
-  await r.click('connect');await r.state('qr-shown');await r.pair();await r.state('linked');
+  await r.click('connect');await r.qr();await r.pairAndLink();
   assert.equal(r.fixture.state.verified,2,'one explicit reconnect completes after the new Allow');
   assert.equal(r.frame,originalFrame,'reconnection preserves the open frame');
  });

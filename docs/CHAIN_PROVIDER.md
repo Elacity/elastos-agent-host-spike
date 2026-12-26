@@ -93,7 +93,20 @@ from/to/value/data request, reads `eth_getTransactionCount`, `eth_gasPrice`, and
 `eth_estimateGas` inside the provider boundary, then returns a signable
 `elastos.chain.unsigned_transaction_intent/v1` payload. The wallet-provider can
 sign that payload only after Runtime approval; ordinary apps do not receive the
-node RPC URL or wallet key material.
+node RPC URL or wallet key material. With `with_funds` the answer also holds
+`funds`: the lower of the latest and the pending balance, and on Base the fee
+that the chain takes for the data. Runtime removes `funds` before the payload is
+shown or signed.
+
+## Waiting For A Chain
+
+One queue serves every chain. A plain read (status, balance, gas price, code,
+transaction, receipt, and the reads for Browser) may take 5 seconds. When a
+chain gave no answer in that time, its plain reads are refused at once for 30
+seconds. `contract_call`, `estimate_gas` and `logs` are counted for themselves:
+how long they take depends on the question, so a late answer to one of them does
+not pause the balances. `prepare_transaction` and `broadcast_transaction` are
+always tried and may take 15 seconds for each request.
 
 ## Rights Method Configuration
 
@@ -150,7 +163,9 @@ A Home asks no chain address until its owner allows it. Runtime checks every
 host a request can reach against the list in System > Models > Web access, and
 refuses the request with `carrier_www_unavailable` before the helper sees it. A
 paid-content request also needs every host in its `evidence_rpc_urls`. A
-loopback node counts as an address too. The helper follows no redirect. When the
+loopback node counts as an address too. The helper follows no redirect. When a
+VPN app on this computer answers a name only with addresses from 198.18.0.0/15,
+the helper asks none of them and answers `real_address_unavailable`. When the
 owner removes a host, Runtime replaces the helper, which ends the open request
 and its connection. `elastos run chain-provider` serves no apps and has no owner to
 ask: the operator who starts it chooses its addresses.

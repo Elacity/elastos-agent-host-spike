@@ -346,32 +346,65 @@ pub(crate) fn watch_parent() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::wait_for_fixture;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
 
-    /// The child makes the file, or it ends and the test with it. How long a
-    /// busy machine takes to start it is not what these tests ask.
+    /// Looks for two seconds, every 10 ms. One look counts for 20 ms at most, so
+    /// a machine that stands still does not use up the time of the child.
+    async fn comes(mut look: impl FnMut() -> bool) -> bool {
+        let mut waited = Duration::ZERO;
+        while waited < Duration::from_secs(2) {
+            if look() {
+                return true;
+            }
+            let before = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += before.elapsed().min(Duration::from_millis(20));
+        }
+        look()
+    }
+
+    /// The child makes the file, or it ends and the test with it.
     async fn wait_for_file(path: &Path, child: &OwnedChild) {
-        wait_for_fixture("child did not become ready", || {
+        let ready = || {
             let ended = child.observed_exit().unwrap();
             assert!(
                 ended.is_none(),
                 "child ended before it was ready: {ended:?}"
             );
             path.exists()
-        })
-        .await;
+        };
+        assert!(comes(ready).await, "child did not become ready");
     }
 
     async fn wait_for_exit(child: &OwnedChild) -> ExitStatus {
-        wait_for_fixture("child did not exit", || {
-            child.observed_exit().unwrap().is_some()
-        })
-        .await;
+        let exited = || child.observed_exit().unwrap().is_some();
+        assert!(comes(exited).await, "child did not exit");
         child.observed_exit().unwrap().unwrap()
+    }
+
+    /// Gives `wait` its two seconds and a little more on the test's own clock.
+    async fn ends_after_two_seconds(wait: impl std::future::Future) {
+        let limit = Duration::from_millis(2100);
+        let ended = tokio::time::timeout(limit, wait).await;
+        assert!(ended.is_ok(), "the wait went on after two seconds");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "child did not become ready")]
+    async fn a_child_that_never_gets_ready_ends_the_wait_after_two_seconds() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = OwnedChild::spawn(Command::new("/bin/sleep").arg("60")).unwrap();
+        ends_after_two_seconds(wait_for_file(&temp.path().join("ready"), &child)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "child did not exit")]
+    async fn a_child_that_never_exits_ends_the_wait_after_two_seconds() {
+        let child = OwnedChild::spawn(Command::new("/bin/sleep").arg("60")).unwrap();
+        ends_after_two_seconds(wait_for_exit(&child)).await;
     }
 
     /// Stops a child that ignores TERM inside 30 ms of grace and 200 ms after

@@ -50,11 +50,14 @@ export async function runtimeView(t, app, state = {}) {
       if (request.headers()["x-elastos-home-token"] !== "fixture-token") return json({error:"missing fixture launch"}, 403);
       const input = request.postDataJSON();
       calls.push({ path: url.pathname, method: request.method(), input });
-      // A test may answer a route itself: an { body, status }, or "lost" when no answer arrives.
+      // A test may answer a route itself: an { body, status }, a { text, status } as Home
+      // writes a refusal, or "lost" when no answer arrives.
       const answer = await state.answer?.(`${request.method()} ${url.pathname}`, input);
       if (answer === "lost") return route.abort("failed");
       // Home refuses in plain words.
-      if (answer) return typeof answer.body === "string" ? plain(answer.body, answer.status) : json(answer.body, answer.status);
+      if (typeof answer?.body === "string") return plain(answer.body, answer.status);
+      if (answer?.text !== undefined) return plain(answer.text, answer.status);
+      if (answer) return json(answer.body, answer.status);
       if (url.pathname === "/api/apps/inbox/summary" && state.conflictSeen && state.summaryFailureAfterConflict) return route.abort("failed");
       if (url.pathname === "/api/apps/inbox/summary") {
         const snapshot = { notifications: { entries: structuredClone(state.entries), attention_count: state.entries.filter(e => e.severity === "attention").length, unread_count: state.entries.filter(e => !e.read).length } };
@@ -131,6 +134,7 @@ export async function runtimeView(t, app, state = {}) {
         return json({ available:true, pending_count:pending.length, approval_requests:pending,
           ...(dismissed ? { receipt_status:"dismissed", note:"Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request." } : {}) });
       }
+      if (url.pathname === "/api/apps/wallet/wallet/activity/check") return json({});
       if (url.pathname === "/api/apps/wallet/web-access") return json({ needs: [], can_allow: true });
       if (url.pathname === "/api/wallet/prices") return json({ prices: {}, unavailable: true });
       if (url.pathname === "/api/provider/chain/balance") return json(state.balance ? { status:"ok", data:{balance_hex:"0xde0b6b3a7640000"} } : { status: "unavailable" });
@@ -156,6 +160,8 @@ export async function runtimeView(t, app, state = {}) {
   await page.goto("https://runtime.test/");
   const frame = page.frameLocator("#app");
   await frame.locator(app === "inbox" ? "#inbox-shell" : ".wallet-shell").waitFor();
+  // Inbox shows its frame before it has read its list. Until then it has neither a request nor a button.
+  if (app === "inbox") await frame.locator(".entry-row, .entry-rail-card, #empty-state:not(.hidden)").first().waitFor();
   return { page, frame, calls, state, errors, async capture(name) {
     if (!process.env.WALLET_RUNTIME_SCREENS) return;
     checkProofSource();

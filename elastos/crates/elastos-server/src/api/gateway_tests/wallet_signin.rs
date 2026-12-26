@@ -1894,17 +1894,46 @@ async fn walletconnect_recovery_kit_import_retires_confirmation_relay() {
     )
     .await;
     let (id, cancel) = open_passkey_confirmation_relay(&state, &owner).await;
-    let (status, out) = call(
-        &gateway_router(state),
-        "/api/auth/recovery/full-import",
-        Some(&owner.home_token),
-        Some(json!({
-            "schema":"elastos.full-recovery-bundle.import.request/v1",
-            "principal_id":owner.principal_id, "localhost_root":bundle["localhost_root"],
-            "bundle":bundle, "reassign_to_current_principal":false
-        })),
+    let body_bytes = json!({
+        "schema":"elastos.full-recovery-bundle.import.request/v1",
+        "principal_id":owner.principal_id, "localhost_root":bundle["localhost_root"],
+        "bundle":bundle, "reassign_to_current_principal":false
+    })
+    .to_string();
+    let intent =
+        crate::api::auth_gateway::full_recovery_bundle_import_intent(body_bytes.as_bytes());
+    let approval = issue_passkey_step_up_token_for_test(
+        data.path(),
+        &owner.home_token,
+        HOME_CAPSULE_ID,
+        "auth.full-recovery-bundle.import",
+        &intent,
     )
-    .await;
+    .unwrap();
+    let response = gateway_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/recovery/full-import")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:49152".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header(HOST, "localhost:61180")
+                .header("origin", ORIGIN)
+                .header("x-elastos-home-token", owner.home_token.as_str())
+                .header("x-elastos-step-up-token", approval)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let out: Value = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({"text":String::from_utf8_lossy(&raw)}));
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(out["status"], "imported");
     assert!(auth::inactive_attempts(data.path()).unwrap().contains(&id));
@@ -2006,6 +2035,69 @@ async fn wallet_guest_lists_its_own_passkeys_without_exposing_other_accounts() {
             assert!(proof == first || proof == second);
         }
     }
+}
+
+// Behind the proxy that the operator named, each visitor has their own limit.
+async fn one_visitor_leaves_the_others_theirs(path: &str, limit: usize, admitted: StatusCode) {
+    let f = wallet_fixture::fixture();
+    install_real_approver(f.data.path(), &f.actor.principal_id, b"proxy-passkey");
+    wallet_fixture::enabled(&f);
+    std::fs::write(
+        f.data.path().join("config.toml"),
+        "gateway_trusted_proxy = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    let input = if path.contains("wallet") {
+        json!({"connector":"wallet-metamask","address":&f.address,"chain_id":20,"browser_secret":BROWSER})
+    } else {
+        json!({})
+    };
+    let start = |visitor: Option<&str>| {
+        let mut request = Request::builder()
+            .uri(path)
+            .method("POST")
+            .header(HOST, "localhost:61180")
+            .header("origin", ORIGIN)
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        if let Some(visitor) = visitor {
+            request = request.header("x-forwarded-for", visitor);
+        }
+        let request = request.body(Body::from(input.to_string())).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let visitor = Some("203.0.113.8");
+    for index in 0..limit {
+        assert_eq!(start(visitor).await, admitted, "start {index}");
+    }
+    let over = start(visitor).await;
+    assert_eq!(over, StatusCode::TOO_MANY_REQUESTS, "one visitor's limit");
+    for other in [Some("203.0.113.8, 198.51.100.7"), None] {
+        assert_eq!(start(other).await, admitted, "start of {other:?}");
+    }
+}
+
+#[tokio::test]
+async fn each_visitor_behind_the_named_proxy_has_a_passkey_limit() {
+    let path = "/api/auth/passkey/authenticate/begin";
+    one_visitor_leaves_the_others_theirs(path, 8, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn each_visitor_behind_the_named_proxy_has_a_wallet_limit() {
+    let path = "/api/auth/wallet/signin/begin";
+    one_visitor_leaves_the_others_theirs(path, 8, StatusCode::OK).await;
+}
+
+// No code is armed, so an admitted start is refused. The limit answers before.
+#[tokio::test]
+async fn each_visitor_behind_the_named_proxy_has_a_recovery_limit() {
+    let path = "/api/auth/owner-recovery/begin";
+    one_visitor_leaves_the_others_theirs(path, 4, StatusCode::FORBIDDEN).await;
 }
 
 // Exercise the real signed-out routes, stores and front-door peer identity.
@@ -2871,7 +2963,8 @@ async fn held_attach_server(
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    let done = comes_without_a_later_look(async || done()).await;
+    let limit = std::time::Duration::from_secs(2);
+    let done = comes_without_a_later_look(limit, async || done()).await;
     assert!(done, "{what}");
 }
 

@@ -18,7 +18,7 @@ use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabC
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
-    ComponentProvider, ModuleBundle, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    ComponentProvider, ModuleBundle, APP_ENDED, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
 };
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
@@ -112,9 +112,12 @@ impl Drop for Unstarted {
     }
 }
 
+/// The app a launch is counted for, and whether that app was there before it.
+type Held = StdMutex<Option<(String, bool)>>;
+
 tokio::task_local! {
     /// The app that the launch running this start is counted for.
-    static HELD: Arc<StdMutex<Option<String>>>;
+    static HELD: Arc<Held>;
 }
 
 /// A launch and its hold on the app it started or joined. It takes the answer
@@ -122,13 +125,13 @@ tokio::task_local! {
 /// app ends, ready or not.
 pub(crate) struct Launch {
     runtime: Arc<Runtime>,
-    held: Arc<StdMutex<Option<String>>>,
+    held: Arc<Held>,
 }
 
 impl Drop for Launch {
     fn drop(&mut self) {
         let held = self.held.lock().expect("held app").take();
-        let Some(id) = held.filter(|id| self.runtime.leave_opening(id)) else {
+        let Some((id, _)) = held.filter(|(id, _)| self.runtime.leave_opening(id)) else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -155,6 +158,12 @@ impl Launch {
         (started, launch)
     }
 
+    /// Whether this launch joined an app that another one had started.
+    pub(crate) fn joined(&self) -> bool {
+        let held = self.held.lock().expect("held app");
+        held.as_ref().is_some_and(|(_, joined)| *joined)
+    }
+
     /// Waits until the app is ready to run, and returns the status to tell. An
     /// app in a process of its own compiles there, after its launch let go of
     /// every lock; the worker's own deadline bounds that. A start that failed,
@@ -163,7 +172,7 @@ impl Launch {
     /// caller holds none.
     pub(crate) async fn opened(self) -> std::result::Result<&'static str, String> {
         let held = self.held.lock().expect("held app").clone();
-        let answer = held.and_then(|id| {
+        let answer = held.and_then(|(id, _)| {
             // The entry stays while this launch is counted.
             let openings = self.runtime.openings.lock().expect("openings");
             let answer = openings.get(&id)?.answer.clone();
@@ -187,6 +196,7 @@ impl Launch {
     }
 }
 /// Dock and Launcher name the Documents capsule. A document open names a file.
+/// Only a person of this Home can open Documents without one.
 pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
     "documents launch requires a selected document";
 /// The status of an activation whose guest is compiled, linked and handed to
@@ -442,6 +452,11 @@ fn single_v2_app(manifest: &CapsuleManifest) -> bool {
         && manifest.agent.is_none()
 }
 
+/// Home shows one Documents to a person, whatever its window policy says.
+fn one_for_a_person(manifest: &CapsuleManifest) -> bool {
+    (manifest.name == "documents" && manifest.uses_bounded_bus()) || single_v2_app(manifest)
+}
+
 /// Information about a running capsule (for API responses and lifecycle management)
 #[derive(Debug, Clone)]
 pub struct RunningCapsuleInfo {
@@ -473,6 +488,29 @@ pub struct RunningCapsuleInfo {
     /// When the activation ended; `None` while it is starting or running.
     pub ended_at: Option<std::time::Instant>,
 }
+
+/// How much of an app's own words Home shows after its end.
+const LAST_WORDS: usize = 300;
+
+impl RunningCapsuleInfo {
+    /// The words an app itself gave for its end, as a sentence for a person.
+    pub(crate) fn last_words(&self) -> Option<String> {
+        let (_, said) = self.cause.as_deref()?.split_once(APP_ENDED)?;
+        let said: String = said.chars().take(LAST_WORDS).collect();
+        Some(format!("The app ended: {said}"))
+    }
+
+    /// What its person reads when this app ended with an error. None while it
+    /// runs, and after a stop or a normal end.
+    pub(crate) fn error_for_its_person(&self) -> Option<String> {
+        let failed = self.ended_at.is_some() && self.status == CAPSULE_FAILED;
+        let because = || "The app ended because of an error.".into();
+        failed.then(|| self.last_words().unwrap_or_else(because))
+    }
+}
+
+/// Woken after an activation's entry says that it ended.
+static CAPSULE_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Which unsigned local capsules the Runtime admits.
 enum UnsignedCapsules {
@@ -3074,6 +3112,7 @@ impl ActivationContextHeld {
             false
         };
         drop(capsules);
+        CAPSULE_ENDED.notify_waiters();
 
         // Order: `mark_stopping` above decides the end, before this row is
         // visible and before the token is released. An effect already in
@@ -6310,7 +6349,9 @@ impl Runtime {
             )
             .into());
         }
-        if document_uri.is_none() && manifest.name == "documents" && manifest.uses_bounded_bus() {
+        let no_document =
+            document_uri.is_none() && manifest.name == "documents" && manifest.uses_bounded_bus();
+        if no_document && launcher_id.is_none() {
             return Err(
                 ElastosError::InvalidManifest(DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into()).into(),
             );
@@ -6346,6 +6387,13 @@ impl Runtime {
         if !archive_verified && serve_wasm.is_none() && agent_signer.is_none() {
             check_entrypoint_file(path, &manifest.entrypoint).await?;
         }
+        #[cfg(unix)]
+        let machine_files = match manifest.execution_type() {
+            CapsuleType::MicroVM => {
+                elastos_crosvm::BootFiles::of_folder(path, Some(&manifest)).await
+            }
+            _ => Default::default(),
+        };
 
         let folder_signer = if !admitted_launch
             && !manifest.is_component_capsule()
@@ -6617,7 +6665,7 @@ impl Runtime {
         if let Some(launcher) = principal_id.as_ref().filter(|_| {
             matches!(mode, LaunchMode::Detached)
                 && document_uri.is_none()
-                && single_v2_app(&manifest)
+                && one_for_a_person(&manifest)
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
@@ -6681,7 +6729,12 @@ impl Runtime {
                 )
                 .into())
             }
-            (None, _) => provider.load(path, manifest).await?,
+            (None, _) => {
+                let loaded = provider.load(path, manifest).await?;
+                #[cfg(unix)]
+                let loaded = machine_files.admit(provider.as_ref(), loaded).await?;
+                loaded
+            }
         };
         let component = self.component_provider.clone().filter(|_| foreign);
         let mut prepared = PreparedStart(component.map(|c| (c, handle.id.clone())));
@@ -6718,6 +6771,13 @@ impl Runtime {
             {
                 component
                     .deliver_launch_selector(&handle.id, principal, message)
+                    .await?;
+            } else if let (true, Some(person), Some(component)) =
+                (no_document, launcher_id, &self.component_provider)
+            {
+                // An empty message says that no file was chosen.
+                component
+                    .deliver_launch_selector(&handle.id, person, Vec::new())
                     .await?;
             }
         }
@@ -6767,6 +6827,26 @@ impl Runtime {
 
         let handle = self.unless_locked(handle).await?;
         Ok((handle, signer))
+    }
+
+    /// A press has shown its grant for the app of this name, which is checked
+    /// next. A worker for it is made ready beside that, unless the app runs
+    /// already and will only be shown again. Hold what this returns until the
+    /// checks have ended.
+    pub(crate) async fn expect_app(&self, name: Option<&str>) -> Option<Box<dyn Send + Sync>> {
+        let component = self.component_provider.as_ref()?;
+        let running = self.running_capsules.read().await;
+        let shown_again = running.values().any(|app| {
+            let single = |app: &CapsuleHandle| single_v2_app(&app.manifest);
+            app.ended_at.is_none()
+                && Some(app.name.as_str()) == name
+                && app.handle.as_ref().is_some_and(single)
+        });
+        drop(running);
+        if shown_again {
+            return None;
+        }
+        component.expect_app()
     }
 
     /// Compiles these folders' apps ahead of a press, in this order and one at
@@ -7287,7 +7367,7 @@ impl Runtime {
         let mut starts = root.starts;
         let parts = starts.take_parts();
         let (manifest, bytes) = starts.into_component();
-        self.check_admitted_app(&root.accepted.signer_did, bytes, &manifest, parts)
+        self.check_admitted_app(&root.accepted.signer_did, bytes, &manifest, parts, false)
             .await?;
         Ok(AdmittedApp {
             members: root.members,
@@ -7297,13 +7377,15 @@ impl Runtime {
     }
 
     /// The same admission for an app that is not on this Home yet, before any
-    /// of it is stored.
+    /// of it is stored. With `unbought` a person asks before they buy the pass,
+    /// so it is not asked for. That admits nothing: an install asks again.
     pub(crate) async fn admit_app_offer(
         &self,
         data_dir: &Path,
         signature: &Path,
         bundle: &CheckedBundle,
         report: &elastos_bundle_identity::WalkReport,
+        unbought: bool,
     ) -> std::result::Result<(), BundleRefusal> {
         let budget = crate::stage_cmd::STAGING_BUNDLE_WALK_BUDGET;
         let (accepted, _) = self
@@ -7311,7 +7393,8 @@ impl Runtime {
             .await?;
         let app = bundle_admission::admit_bundle_manifest(bundle)?;
         let parts = bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
-        self.check_admitted_app(&accepted.signer_did, app.component, &app.manifest, parts)
+        let (did, manifest) = (&accepted.signer_did, &app.manifest);
+        self.check_admitted_app(did, app.component, manifest, parts, unbought)
             .await
     }
 
@@ -7325,8 +7408,10 @@ impl Runtime {
         bytes: Vec<u8>,
         manifest: &CapsuleManifest,
         parts: Option<ModuleBundle>,
+        unbought: bool,
     ) -> std::result::Result<(), BundleRefusal> {
         match self.installer.get() {
+            _ if unbought => {}
             Some(person) => {
                 let held = self.check_pass(manifest, Some(person.as_str())).await;
                 held.map_err(bundle_access_refusal)?;
@@ -7342,7 +7427,11 @@ impl Runtime {
         component
             .check_startable(bytes, manifest.clone(), parts)
             .await
-            .map_err(|error| BundleRefusal::StartFailed(error.to_string()))
+            .map_err(|error| match &error {
+                ElastosError::Unavailable(_) => BundleRefusal::NotTried(error.to_string()),
+                _ if start_ended_by_stop(&error) => BundleRefusal::NotTried(error.to_string()),
+                _ => BundleRefusal::StartFailed(error.to_string()),
+            })
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of
@@ -7738,6 +7827,26 @@ impl Runtime {
             .enforce_capsule_access_gate(starts.manifest(), Some(&principal))
             .await
             .map_err(bundle_access_refusal)?;
+        // An installed app that is opened again is the copy that runs, whatever
+        // windows it declares: Home shows one copy of it. The turn is held
+        // through registration, so two first openings cannot both start one.
+        let _turn;
+        if listed.is_some() {
+            let turn = self.resident_turn_for_principal(principal.turn_key());
+            _turn = turn.lock_owned().await;
+            let app = crate::app_data::AppData::new(&accepted.signer_did, name);
+            let app = Some((app, capsule_cid.clone()));
+            let running = Box::pin(self.reuse_single_resident(name, app.as_ref(), &principal))
+                .await
+                .map_err(failed)?;
+            let joined = running.filter(|info| self.join_opening(&info.id));
+            if let Some(handle) = joined.and_then(|info| info.handle) {
+                // Waiting for the turn took time. An update in between decides.
+                self.recheck_active_app(&handle, &members, Some(data_dir), Some(listed))?;
+                let handle = self.unless_locked(handle).await;
+                return Ok((handle.map_err(|error| failed(error.into()))?, accepted));
+            }
+        }
         let parts = starts.take_parts();
         let (manifest, bytes) = starts.into_component();
         if manifest.access.is_some() {
@@ -8299,7 +8408,8 @@ impl Runtime {
 
     /// The turn for this person's Documents opens, when this start is one.
     /// Other capsules do not take it. The caller holds it across replacement
-    /// and registration, then drops it.
+    /// and registration, then drops it. A start without a file holds this turn
+    /// already, from before it looked for a running one.
     fn documents_resident_turn(
         &self,
         handle: &CapsuleHandle,
@@ -8440,7 +8550,7 @@ impl Runtime {
         guest: &BridgePrincipal,
     ) -> Result<()> {
         let refused = || ElastosError::Compute(EARLIER_FILES_LEFT.into());
-        if single_v2_app(app) {
+        if one_for_a_person(app) {
             let same = |id: &str| guest.same_id(id);
             for earlier in self.live_residents_matching(&app.name, same).await {
                 let ended = self
@@ -8474,7 +8584,8 @@ impl Runtime {
     /// Under the caller's launch turn, keep the live resident with a visible frame.
     /// A name alone does not say which app runs: `app` is the publisher's app and
     /// the files a start from a signed bundle asks for, and only a copy of those
-    /// counts. Without it only a program that did not come as a bundle counts.
+    /// counts, whatever windows it declares. Without it only a one-window program
+    /// that did not come as a bundle counts.
     async fn reuse_single_resident(
         &self,
         name: &str,
@@ -8498,6 +8609,7 @@ impl Runtime {
             .into_iter()
             .filter(|info| {
                 name == "documents"
+                    || app.is_some()
                     || info
                         .handle
                         .as_ref()
@@ -8640,7 +8752,10 @@ impl Runtime {
         handle.args = args;
 
         if let Some(component) = detached_component {
-            let documents_turn = self.documents_resident_turn(handle, principal_id.as_deref());
+            let documents_turn = match component.launch_document(&handle.id).await {
+                Some(_) => self.documents_resident_turn(handle, principal_id.as_deref()),
+                None => None,
+            };
             let _documents_guard = match documents_turn.as_ref() {
                 Some(turn) => Some(turn.lock().await),
                 None => None,
@@ -8754,7 +8869,7 @@ impl Runtime {
                 };
                 openings.insert(id.0.clone(), opening);
                 drop(openings);
-                self.hold_opening(&id.0);
+                self.hold_opening(&id.0, false);
             }
             self.watch_activation(id, handle.clone(), component, held, opened);
             drop(_documents_guard);
@@ -9343,9 +9458,10 @@ impl Runtime {
     }
 
     /// Gives a counted app to the launch that runs this start.
-    fn hold_opening(&self, id: &str) {
-        let held = HELD.try_with(|held| held.lock().expect("held app").replace(id.to_owned()));
-        if let Ok(Some(before)) = held {
+    fn hold_opening(&self, id: &str, joined: bool) {
+        let now = (id.to_owned(), joined);
+        let held = HELD.try_with(|held| held.lock().expect("held app").replace(now));
+        if let Ok(Some((before, _))) = held {
             // It joined an app that had to be replaced.
             self.leave_opening(&before);
         }
@@ -9391,7 +9507,7 @@ impl Runtime {
         }
         opening.waiting += 1;
         drop(openings);
-        self.hold_opening(id);
+        self.hold_opening(id, true);
         true
     }
 
@@ -9734,6 +9850,22 @@ impl Runtime {
         };
         self.purge_unknown_sessions(&removed);
         info
+    }
+
+    /// Waits until this activation's entry says that it ended, and returns the
+    /// entry. None: it is off the list already.
+    pub(crate) async fn until_ended(&self, id: &str) -> Option<RunningCapsuleInfo> {
+        loop {
+            // Registered before the entry is read, so no end is missed.
+            let ended = CAPSULE_ENDED.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let info = self.get_capsule(id).await;
+            if info.as_ref().is_none_or(|info| info.ended_at.is_some()) {
+                return info;
+            }
+            ended.await;
+        }
     }
 
     /// Drops names whose purge time has come. A live session's name has none.
@@ -11313,6 +11445,9 @@ pub(crate) mod tests {
     /// on the real clock, so each row waits this out in real time.
     const ROW_RETENTION: std::time::Duration = std::time::Duration::from_secs(1);
 
+    /// A row that this machine made too late starts again, at most this often.
+    const ROW_STARTS: u32 = 5;
+
     /// A Runtime with a component provider and no compute providers, for the
     /// sweeper rows.
     async fn retention_runtime(temp_dir: &tempfile::TempDir) -> (Runtime, Arc<ComponentProvider>) {
@@ -11728,15 +11863,21 @@ pub(crate) mod tests {
     }
 
     /// The instant the end recorded, read from the registry map itself: a
-    /// listing would prune.
-    async fn recorded_end(runtime: &Runtime, id: &str) -> std::time::Instant {
-        runtime
-            .running_capsules
-            .read()
-            .await
-            .get(id)
-            .and_then(|info| info.ended_at)
-            .expect("the ended entry is kept at its end")
+    /// listing would prune. `None` if this machine stood still for the whole
+    /// retention since `before`, an instant before the end: the entry may
+    /// rightly be gone, and the row starts again.
+    async fn recorded_end(
+        runtime: &Runtime,
+        id: &str,
+        before: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let entries = runtime.running_capsules.read().await;
+        let ended_at = entries.get(id).and_then(|info| info.ended_at);
+        assert!(
+            ended_at.is_some() || before.elapsed() >= ROW_RETENTION,
+            "the ended entry is kept at its end"
+        );
+        ended_at
     }
 
     /// Reads the registry map itself, never a listing that would prune, until
@@ -11775,10 +11916,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_ended_entry_is_removed_at_its_retention_without_a_reader() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (runtime, component) = retention_runtime(&temp_dir).await;
-        let (held, id) = retained_activation(&runtime, component, "retained").await;
-        held.end_instance(CAPSULE_FAILED, "test end").await;
-        let ended_at = recorded_end(&runtime, &id).await;
+        let mut starts = 0..ROW_STARTS;
+        let (runtime, id, ended_at) = loop {
+            starts.next().expect("every start of this row was too late");
+            let (runtime, component) = retention_runtime(&temp_dir).await;
+            let (held, id) = retained_activation(&runtime, component, "retained").await;
+            let before = std::time::Instant::now();
+            held.end_instance(CAPSULE_FAILED, "test end").await;
+            if let Some(ended_at) = recorded_end(&runtime, &id, before).await {
+                break (runtime, id, ended_at);
+            }
+        };
         assert_swept(
             swept_at(&runtime, &id).await,
             ended_at,
@@ -11793,18 +11941,25 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_fallback_end_removes_its_entry_at_retention_without_a_registry_read() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (runtime, component) = retention_runtime(&temp_dir).await;
-        let (held, id) = retained_activation(&runtime, component, "fallback-retained").await;
-        std::thread::spawn(move || {
-            let end_runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for the fallback end");
-            end_runtime.block_on(held.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
-        })
-        .join()
-        .expect("the fallback end runs");
-        let ended_at = recorded_end(&runtime, &id).await;
+        let mut starts = 0..ROW_STARTS;
+        let (runtime, id, ended_at) = loop {
+            starts.next().expect("every start of this row was too late");
+            let (runtime, component) = retention_runtime(&temp_dir).await;
+            let (held, id) = retained_activation(&runtime, component, "fallback-retained").await;
+            let before = std::time::Instant::now();
+            std::thread::spawn(move || {
+                let end_runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime for the fallback end");
+                end_runtime.block_on(held.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
+            })
+            .join()
+            .expect("the fallback end runs");
+            if let Some(ended_at) = recorded_end(&runtime, &id, before).await {
+                break (runtime, id, ended_at);
+            }
+        };
         assert_swept(swept_at(&runtime, &id).await, ended_at, "fallback end");
     }
 
@@ -11816,32 +11971,38 @@ pub(crate) mod tests {
     #[test]
     fn a_lost_end_removes_its_entry_at_retention_without_a_registry_read() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let start = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the runtime the activation starts on");
-        let (runtime, held, id) = start.block_on(async {
-            let (runtime, component) = retention_runtime(&temp_dir).await;
-            let (held, id) = retained_activation(&runtime, component, "lost-retained").await;
-            (runtime, held, id)
-        });
-        drop(start);
-        std::thread::spawn(move || {
-            let end_runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for the lost end");
-            end_runtime.block_on(held.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
-        })
-        .join()
-        .expect("the lost end runs");
-
         let after = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("the runtime the row reads on");
+        let mut starts = 0..ROW_STARTS;
+        let (runtime, id, ended_at) = loop {
+            starts.next().expect("every start of this row was too late");
+            let start = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the runtime the activation starts on");
+            let (runtime, held, id) = start.block_on(async {
+                let (runtime, component) = retention_runtime(&temp_dir).await;
+                let (held, id) = retained_activation(&runtime, component, "lost-retained").await;
+                (runtime, held, id)
+            });
+            drop(start);
+            let before = std::time::Instant::now();
+            std::thread::spawn(move || {
+                let end_runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime for the lost end");
+                end_runtime.block_on(held.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
+            })
+            .join()
+            .expect("the lost end runs");
+            if let Some(ended_at) = after.block_on(recorded_end(&runtime, &id, before)) {
+                break (runtime, id, ended_at);
+            }
+        };
         after.block_on(async {
-            let ended_at = recorded_end(&runtime, &id).await;
             assert_swept(swept_at(&runtime, &id).await, ended_at, "lost end");
         });
     }
@@ -11854,22 +12015,30 @@ pub(crate) mod tests {
     #[test]
     fn an_end_whose_start_runtime_shuts_down_before_the_deadline_removes_its_entry() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let start = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the runtime the activation starts and ends on");
-        let (runtime, id, ended_at) = start.block_on(async {
-            let (runtime, component) = retention_runtime(&temp_dir).await;
-            let (held, id) = retained_activation(&runtime, component, "shutdown-retained").await;
-            held.end_instance(CAPSULE_FAILED, "test end").await;
-            let ended_at = recorded_end(&runtime, &id).await;
-            (runtime, id, ended_at)
-        });
-        drop(start);
-        assert!(
-            std::time::Instant::now() < ended_at + ROW_RETENTION,
-            "the start runtime is gone before the entry's deadline"
-        );
+        let mut starts = 0..ROW_STARTS;
+        let (runtime, id, ended_at) = loop {
+            starts.next().expect("every start of this row was too late");
+            let start = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the runtime the activation starts and ends on");
+            let (runtime, id, ended_at) = start.block_on(async {
+                let (runtime, component) = retention_runtime(&temp_dir).await;
+                let (held, id) =
+                    retained_activation(&runtime, component, "shutdown-retained").await;
+                let before = std::time::Instant::now();
+                held.end_instance(CAPSULE_FAILED, "test end").await;
+                let ended_at = recorded_end(&runtime, &id, before).await;
+                (runtime, id, ended_at)
+            });
+            drop(start);
+            // The row is about a start runtime that is gone before the entry's
+            // deadline. A machine that stood still that long starts it again.
+            let in_time = |at: &std::time::Instant| at.elapsed() < ROW_RETENTION;
+            if let Some(ended_at) = ended_at.filter(in_time) {
+                break (runtime, id, ended_at);
+            }
+        };
 
         let after = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -16067,6 +16236,45 @@ pub(crate) mod tests {
             large_shown.contains("more content is not shown"),
             "{large_shown}"
         );
+        // Next shows what the first page left out, to the last byte.
+        component
+            .press_v2_frame(
+                Some(principal),
+                second.id.as_str(),
+                large.revision,
+                "document.2",
+            )
+            .await
+            .unwrap();
+        let first_page = large.revision;
+        let large = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), second.id.as_str())
+                    .await
+                    .filter(|frame| frame.revision > first_page)
+                {
+                    break frame;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let last_shown = format!("{large:?}");
+        assert!(
+            !last_shown.contains("more content is not shown"),
+            "{last_shown}"
+        );
+        let body = |shown: &str| -> usize {
+            let runs = shown.split(|ch| ch != 'b').map(str::len);
+            runs.filter(|run| *run > 8).sum()
+        };
+        assert_eq!(
+            body(&large_shown) + body(&last_shown),
+            target - marker.len(),
+            "{last_shown}"
+        );
         let running: Vec<_> = runtime
             .list_capsules()
             .await
@@ -16198,6 +16406,57 @@ pub(crate) mod tests {
             .stop_capsule_by_id(second.id.as_str())
             .await
             .unwrap();
+        runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
+    }
+
+    /// Its icon opens Documents without a file. The app says how to open one,
+    /// asks for nothing, and may read nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn documents_without_a_file_says_how_to_open_one() {
+        let principal = "person:local:reader";
+        let (runtime, _temp) = component_runtime().await;
+        let component = runtime.component_guests().unwrap();
+        let (manifest, bytes) = shipped_guest("documents");
+        let mut handle = component.load_admitted(bytes, manifest).await.unwrap();
+        component
+            .deliver_launch_selector(&handle.id, principal, Vec::new())
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut handle,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), handle.id.as_str())
+                    .await
+                {
+                    break frame;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let shown = format!("{frame:?}");
+        assert!(shown.contains("No document is open"), "{shown}");
+        assert!(shown.contains("open it in Library"), "{shown}");
+        let entry = runtime.get_capsule(handle.id.as_str()).await.unwrap();
+        assert!(entry.ended_at.is_none(), "{entry:?}");
+        let bounds = runtime.bridge_bounds_for_capsule(handle.id.as_str());
+        assert!(bounds.unwrap().is_empty());
         runtime
             .stop_capsule_by_id(handle.id.as_str())
             .await
@@ -16923,7 +17182,7 @@ pub(crate) mod tests {
         use axum::{body::Body, http::Request};
         use elastos_compute::providers::bus2_ui::{Block, Span};
         use elastos_runtime::session::{SessionRegistry, SessionType};
-        use std::time::{Duration, Instant};
+        use tokio::time::{pause, resume, Duration, Instant};
         use tower::ServiceExt;
 
         let (runtime, dir) = people_runtime().await;
@@ -16975,7 +17234,10 @@ pub(crate) mod tests {
             );
         };
 
+        // The apps start in real time. The reads and what they are measured by
+        // run on Tokio time, so a busy machine adds nothing to them.
         let (id, token) = open("guest").await;
+        pause();
         let early = read(&token);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!early.is_finished(), "answered before the app painted");
@@ -16987,7 +17249,9 @@ pub(crate) mod tests {
         assert!(painted.elapsed() < Duration::from_millis(500));
 
         // Signing out during the wait gets no frame, even once one exists.
+        resume();
         let (id, token) = open("leaver").await;
+        pause();
         let left = read(&token);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(sessions.invalidate_session(&token).await.is_some());
@@ -16995,7 +17259,9 @@ pub(crate) mod tests {
         assert_eq!(left.await.unwrap().0, 401);
 
         // An app that never paints answers empty inside the page's own limit.
+        resume();
         let (_, token) = open("silent").await;
+        pause();
         let asked = Instant::now();
         assert_eq!(read(&token).await.unwrap(), (200, 0, 0));
         assert!(asked.elapsed() < Duration::from_millis(1400));
@@ -17005,6 +17271,29 @@ pub(crate) mod tests {
         let asked = Instant::now();
         assert_eq!(read(&stranger.token).await.unwrap(), (200, 0, 0));
         assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
+    /// The paint itself ends the page's wait for it, not the next look. The
+    /// clock of this test moves only when nothing else can happen.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_paint_ends_the_wait_for_it_at_once() {
+        let component = ComponentProvider::new();
+        let host = component.host_state();
+        let waiting = tokio::spawn({
+            let host = host.clone();
+            async move { host.painted_v2_frame("app").await }
+        });
+        tokio::task::yield_now().await;
+        let asked = tokio::time::Instant::now();
+        component.testing_store_v2_frame("another", None, Vec::new());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "another app's paint");
+        component.testing_store_v2_frame("app", None, Vec::new());
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
+        told.expect("nobody said that the app has painted").unwrap();
+        // One that has painted already is not waited for.
+        host.painted_v2_frame("app").await;
+        assert_eq!(asked.elapsed(), std::time::Duration::ZERO);
     }
 
     /// Two Documents opens at once keep one resident and a frame that presses.

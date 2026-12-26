@@ -280,7 +280,7 @@ async function signSend(page, sent) {
   await page.press("1 ELA");
   page.modalNode.all().find((node) => node.tagName === "FORM").values = { amount: "1", to: "0x5678" };
   await page.press("Review");
-  await page.press("Sign");
+  await page.press("Send 0.000000000000000001 ELA");
 }
 
 for (const leaves of [true, false]) {
@@ -313,7 +313,7 @@ for (const leave of ["Close", "Back"]) {
     form.values = { amount: "1", to: "0x5678" };
     await page.press("Review");
     assert.equal(page.modalNode.textContent.includes(RLO), false, "the review shows the account name without its marks");
-    await page.press("Sign");
+    await page.press("Send 0.000000000000000001 ELA");
     assert.deepEqual(page.proofs.map((proof) => proof.operation), ["wallet.send"]);
     if (leave === "Close") page.flows.closeModal(); else await page.press("Back");
     page.proofs[0].resolve("late");

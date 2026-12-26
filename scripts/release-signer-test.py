@@ -1367,7 +1367,7 @@ class SignerTests(unittest.TestCase):
         row = components["external"]["localhost-provider"]["platforms"]["linux-amd64"]
         image = b"final raw VM image bytes"
         row.update(strategy="browser-vm-image", vm_image={"path": "rootfs.ext4", "size": len(image),
-                   "sha256": S.sha256(image), "cid": S.raw_cid(image),
+                   "sha256": S.sha256(image), "image_cid": S.raw_cid(image),
                    "kernel": {"path": "vmlinux", "size": 6, "sha256": S.sha256(b"kernel")},
                    "initrd": {"path": "initrd", "size": 6, "sha256": S.sha256(b"initrd")}})
         self.reapprove_components(components)
@@ -1375,7 +1375,8 @@ class SignerTests(unittest.TestCase):
         signed = S.parse_json(publication["components-x86_64-linux.json"].read_bytes())
         self.assertEqual(signed["external"]["localhost-provider"]["platforms"]["linux-amd64"]["vm_image"], row["vm_image"])
         for change in (lambda r: r.pop("vm_image"),
-                       lambda r: r["vm_image"].update(cid=S.raw_cid(b"changed")),
+                       lambda r: r["vm_image"].update(image_cid=S.raw_cid(b"changed")),
+                       lambda r: r["vm_image"].update(cid=S.raw_cid(image)),
                        lambda r: r["vm_image"].pop("kernel"),
                        lambda r: r["vm_image"]["initrd"].update(path="wrong")):
             invalid = copy.deepcopy(components)
@@ -1875,6 +1876,59 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(signed[:4], legacy_digests + record_digests)
         self.assertEqual(len(signed), 2 * len(records) + 2)
         self.assertEqual(set(release["platforms"]["x86_64-linux"]), {"binary", "components"})
+
+    def test_the_publisher_signs_for_each_app_that_an_agent_may_run_as(self):
+        components = self.current_shape()
+        archive, folder = b"agent app inert tarball", S.raw_cid(b"the folder of this app")
+        (self.root / "agent-host.tar.gz").write_bytes(archive)
+        self.manifest["files"]["agent-host.tar.gz"] = {
+            "sha256": S.sha256(archive), "size": len(archive), "cid": S.raw_cid(archive)}
+        row = {"cid": S.raw_cid(archive), "checksum": "sha256:" + S.sha256(archive), "size": len(archive),
+               "release_path": "agent-host.tar.gz", "install_path": "capsules/agent-host", "extract_path": "agent-host"}
+        components["external"]["agent-host"] = {"platforms": {"*": row}}
+        # The mark comes from the reviewed source, never from a builder's own components.
+        self.source_components = S.json_bytes({"external": {"localhost-provider": {}, "agent-host": {"agent_app": True}},
+                                               "profiles": {}})
+        oid = hashlib.sha1(b"blob " + str(len(self.source_components)).encode() + b"\0" + self.source_components).hexdigest()
+        prefix = f"/repos/{S.REPOSITORY}/git"
+        self.api[f"{prefix}/blobs/{oid}"] = {"sha": oid, "encoding": "base64", "size": len(self.source_components),
+                                             "content": base64.b64encode(self.source_components).decode()}
+        next(entry for entry in self.api[f"{prefix}/trees/{TREE}"]["tree"] if entry["path"] == "components.json")["sha"] = oid
+        walk = S.walk_installed_folder
+        def walked(helper, data, *args, **options):
+            return folder if data == archive else walk(helper, data, *args, **options)
+        with mock.patch.object(S, "walk_installed_folder", side_effect=walked):
+            self.reapprove_components(components)
+            prepared = self.prepare()
+        said = {"schema": "elastos.capsule.agent/v1", "name": "agent-host", "bundle_cid": folder, "signer_did": DID}
+        self.assertEqual(prepared.agent_apps, (said,))
+        release = S.parse_json(dict(S.sign_publication(prepared, FakeBackend()))["release.json"])["payload"]
+        signed, = release["agent_apps"]
+        self.assertEqual((signed["payload"], signed["signer_did"]), (said, DID))
+        self.assertIn("agent-host", [record["payload"]["name"] for record in release["capsule_records_v2"]])
+
+    def test_only_a_marked_and_released_folder_becomes_an_agent_app(self):
+        folder, archive = S.raw_cid(b"folder"), S.raw_cid(b"archive")
+        row = {"cid": archive, "checksum": "sha256:" + "0" * 64, "size": 3, "release_path": "agent-host.tar.gz",
+               "bundle_cid": folder}
+        def manifest(**more):
+            return {"external": {"agent-host": {"platforms": {"*": row}, **more}, "documents": {"platforms": {}}}}
+        records = S.capsule_record_payloads(manifest(), DID, "1.2.3")
+        self.assertEqual(S.agent_app_payloads(manifest(), records, DID), ())
+        self.assertEqual([app["bundle_cid"] for app in S.agent_app_payloads(manifest(agent_app=True), records, DID)], [folder])
+        for why, value, given in (
+                ("mark refused", manifest(agent_app="yes"), records),
+                ("mark refused", manifest(agent_app=False), records),
+                ("mark refused", manifest(agent_app=True, capsule_metadata={"platforms": {}}), records),
+                ("not released", manifest(agent_app=True), ()),
+                ("no folder CID", manifest(agent_app=True), ({**records[0], "bundle_cid": archive},))):
+            with self.subTest(why=why, value=value), self.assertRaisesRegex(ValueError, why):
+                S.agent_app_payloads(value, given, DID)
+
+    def test_a_release_with_no_agent_app_names_none(self):
+        self.current_shape()
+        release = S.parse_json(dict(S.sign_publication(self.prepare(), FakeBackend()))["release.json"])["payload"]
+        self.assertNotIn("agent_apps", release)
 
     def test_unchanged_capsule_keeps_byte_identical_record_across_releases(self):
         self.current_shape()

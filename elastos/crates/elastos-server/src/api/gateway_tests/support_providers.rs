@@ -1424,7 +1424,7 @@ impl Provider for MockChainProvider {
             Some("prepare_transaction") => {
                 let network = required_test_str(request, "network")?;
                 let chain_id = if network == "base-mainnet" { 8453 } else { 20 };
-                Ok(json!({
+                let mut answer = json!({
                     "status": "ok",
                     "data": {
                         "schema": "elastos.chain.unsigned_transaction_intent/v1",
@@ -1449,7 +1449,13 @@ impl Provider for MockChainProvider {
                         "requires_wallet_approval": true,
                         "wallet_intent": "transaction_intent"
                     }
-                }))
+                });
+                // 1000 coins, enough for what the tests send.
+                if request["with_funds"] == true {
+                    answer["data"]["funds"] =
+                        json!({"balance": "0x3635c9adc5dea00000", "data_fee": "0x0"});
+                }
+                Ok(answer)
             }
             Some("broadcast_transaction") => {
                 let signed_transaction = required_test_str(request, "signed_transaction")?;
@@ -3668,11 +3674,14 @@ fn assert_browser_close_request_contract(request: &serde_json::Value) {
     let request = request
         .as_object()
         .expect("Browser close request must be an object");
+    // The place of the profile is named for a page of this computer only.
+    let profile = request.get("profile");
     assert_eq!(
         request.len(),
-        4,
+        4 + usize::from(profile.is_some()),
         "Browser close request must match the adapter's strict shape"
     );
+    assert!(profile.is_none_or(|profile| profile["disk_path"].is_string()));
     assert_eq!(
         request.get("op").and_then(serde_json::Value::as_str),
         Some("close_page")
@@ -6023,7 +6032,7 @@ impl MockWalletProvider {
                     .filter(|account| {
                         account.get("principal_id").and_then(|value| value.as_str())
                             == Some(principal_id)
-                            && account.get("revoked_at").is_none()
+                            && account.get("revoked_at").is_none_or(Value::is_null)
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -6529,10 +6538,11 @@ impl MockWalletProvider {
                     .unwrap_or_else(|| format!("wallet-approval:mock-{}", approvals.len() + 1));
                 // Like the Wallet itself: an approval that lapsed is replaced
                 // by the fresh ask under the same identity; any other answer
-                // stays where it is.
+                // stays where it is, also one that another wallet got before.
                 approvals.retain(|approval| {
                     approval.get("request_id").and_then(Value::as_str) != Some(request_id.as_str())
                         || approval.get("status").and_then(Value::as_str) != Some("expired")
+                        || approval.get("approved_at").is_some_and(|at| !at.is_null())
                 });
                 if let Some(existing) = approvals.iter().find(|approval| {
                     approval.get("request_id").and_then(Value::as_str) == Some(request_id.as_str())
@@ -6687,6 +6697,13 @@ impl MockWalletProvider {
                     && approval["intent"] == "transaction_intent"
                     && approval["connector_id"] == "wallet-walletconnect";
                 let wallet_decline = approval["status"] == "approved" && request["reason"] == "Declined by wallet";
+                // Like the Wallet itself: a signed payment stays signed.
+                if approval["status"] == "completed"
+                    && request["reason"] == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON
+                {
+                    approval["rejection_reason"] = request["reason"].clone();
+                    return Ok(json!({"status": "ok", "data": {"approval_request": approval.clone()}}));
+                }
                 if approval["status"] != "pending" && !approved_send && !wallet_decline {
                     return Ok(json!({
                         "status": "error",

@@ -68,8 +68,11 @@ const MAX_STAGED_ROLLOVER_BYTES: usize =
 const MAX_ROLLOVER_CONSENT_BYTES: usize = 512;
 /// A member keeps the exact signed bytes, bounded by the descriptor cap (L14).
 const SERVED_DESCRIPTOR_FILE: &str = "custody-served-pool-descriptor.bin";
-/// The owner re-signs a descriptor this long before it expires.
-const RESIGN_BEFORE_EXPIRY_SECS: u64 = 7 * 86_400;
+/// The owner re-signs a descriptor this long before it expires, so a week
+/// after it was signed. While the owner's Home is off nobody can sign the next
+/// one, and items do not open once the last one ended. So this is also how
+/// long the Home may be off at any moment.
+const RESIGN_BEFORE_EXPIRY_SECS: u64 = 23 * 86_400;
 /// The text form of a pool address (E4): this prefix, then base64url without
 /// padding of its canonical bytes.
 pub(crate) const POOL_ADDRESS_TEXT_PREFIX: &str = "elastos-pool:";

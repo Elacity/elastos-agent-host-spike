@@ -288,11 +288,16 @@ fn prepare_intent(request: &Value) -> Result<Value> {
                 | "stream_id"
                 | "target"
                 | "viewport"
+                | "viewer"
                 | "display_mode"
                 | "guarantee_level"
         )),
         "Engine intent contains fields outside its Runtime grant"
     );
+    if let Some(viewer) = request.get_mut("viewer") {
+        let given: BrowserViewer = serde_json::from_value(viewer.take())?;
+        *viewer = json!(given.checked());
+    }
     request.remove("op");
     Ok(Value::Object(request))
 }
@@ -923,12 +928,15 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
                 == owner.page_id,
             "Engine Wallet launch request escaped its page"
         );
-        let engine_launch_request = json!({"url":url,"stream_session":browser_engine_stream_session(&stream),
+        let mut engine_launch_request = json!({"url":url,"stream_session":browser_engine_stream_session(&stream),
             "lifecycle_generation":owner.generation,"principal_id":principal,"profile":profile,
             "wallet":wallet,
             "viewport":intent["viewport"],"display_mode":mode,"guarantee_level":guarantee,
             "adapter_id":owner.adapter_id,"page_id":owner.page_id,"vm_id":owner.vm_id,
             "transport_authority":transport.authority,"transport_secret":transport.secret});
+        if let Some(viewer) = intent.get("viewer") {
+            engine_launch_request["viewer"] = viewer.clone();
+        }
         let request = remote_launch_request(engine_launch_request, verified_rootfs);
         Ok::<_, anyhow::Error>(Prepared {reservation:reservation.clone(),owner_launch_id,
             principal_id:principal,request,stream,authority:transport.authority,viewer})
@@ -1706,13 +1714,15 @@ pub(super) fn require_profile_placement(
     Ok(())
 }
 
+/// The chosen Engine of a contact, and whether that Home takes the time zone
+/// and the languages of the person's device. An earlier one refuses the field.
 pub(super) async fn select(
     gateway: &GatewayState,
     context: &HomeLaunchTokenContext,
     requested: Option<&str>,
     mode: BrowserDisplayMode,
     guarantee: BrowserGuaranteeLevel,
-) -> Result<Option<(Value, String, String)>> {
+) -> Result<Option<((Value, String, String), bool)>> {
     if !requested.is_some_and(|id| id.starts_with("remote-engine-")) {
         require_profile_placement(&gateway.data_dir, context.principal_id(), None)?;
         return Ok(None);
@@ -1769,7 +1779,8 @@ pub(super) async fn select(
         !local_profile.exists(),
         ProfileTransferRequired::BeforeRemotePlacement
     );
-    Ok(Some((grant, adapter_id, id)))
+    let takes_viewer = readiness["data"]["viewer_supported"] == true;
+    Ok(Some(((grant, adapter_id, id), takes_viewer)))
 }
 
 async fn selected_inventory(
@@ -1876,9 +1887,12 @@ pub(in crate::api::gateway) async fn prepare_consumer(
         ),
     )
     .await?;
-    let request = json!({"lifecycle_generation":reservation.generation(),"page_id":reservation.page_id(),"vm_id":reservation.vm_id(),
+    let mut request = json!({"lifecycle_generation":reservation.generation(),"page_id":reservation.page_id(),"vm_id":reservation.vm_id(),
         "profile_key":profile["profile_key"],"adapter_id":choice.1,"stream_id":stream_id,"target":stream["target"],
         "url":input["url"],"viewport":input["viewport"],"display_mode":input["display_mode"],"guarantee_level":input["guarantee_level"]});
+    if input["viewer"].is_object() {
+        request["viewer"] = input["viewer"].clone();
+    }
     let warm = gateway.carrier_endpoint.clone().map(|endpoint| {
         let grant = choice.0.clone();
         tokio::spawn(async move {
@@ -2410,6 +2424,23 @@ mod tests {
         assert!(require_profile_placement(root.path(), "alice", None).is_err());
         require_profile_placement(root.path(), "alice", Some("runtime-b")).unwrap();
         require_profile_placement(root.path(), "bob", None).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_place_of_a_profile_goes_to_no_other_computer() {
+        use crate::auth::{r4_fixture, PrincipalKind};
+        let root = tempfile::tempdir().unwrap();
+        r4_fixture::store(root.path(), PrincipalKind::Human);
+        let principal = r4_fixture::principal_id(PrincipalKind::Human);
+        let binding = pending_binding(0, principal);
+        let page = &binding.page_id;
+        let profile = || browser_profile_on_this_computer(root.path(), principal, page);
+        let is_here = || browser_page_is_on_this_computer(root.path(), principal, page);
+        assert!(is_here());
+        assert!(profile().unwrap()["disk_path"].is_string());
+        insert_consumer(root.path(), &binding).unwrap();
+        assert!(!is_here());
+        assert!(profile().is_none());
     }
     #[cfg(unix)]
     #[test]

@@ -560,6 +560,7 @@ APP_CAPSULES=(
     people
     browser
     documents
+    helper
     library
     creator
     custody

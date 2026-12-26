@@ -426,9 +426,11 @@ engine display_session.initial_offer
 Browser UI supports both roles without fallback. The display session declares
 the role; the UI follows that one role and fails closed on mismatched signaling.
 
-Browser internet starts off on both new and updated Homes. The current Inbox
-card states what the owner permits and how to stop it. Allow needs a passkey and
-is bound to Runtime's request ID and expiry. Browser Settings offers Manage in
+Browser internet starts off on both new and updated Homes. The question stands
+over the Browser window: it is Inbox's own page, and it states what the owner
+permits and how to stop it. Only owners see it; Browser tells a guest to ask the
+owner of this Home. The yes needs a passkey and is bound to Runtime's
+request ID and expiry. Browser Settings offers Manage in
 Inbox. Inbox confirms Turn Off and requires a passkey. Stop blocks later dispatch and cancels
 Runtime-owned streams; calls already accepted by a provider can finish. Home's
 approval display still has the trusted-display gap tracked in #178, as described
@@ -665,9 +667,18 @@ Browser status polling consumes that page state, including `can_go_back` and
 instead of a UI-side shadow model. Address-bar submits in an active hosted
 remote-display session use `browser_command: navigate` against the existing
 engine page; they do not close and reopen the compositor session.
+A website's question (alert, confirm, prompt, or leaving a half-filled page) is
+part of that state as `page_question`. Chromium holds back every other reply
+about the page until the answer, so an input that makes the page ask ends at
+once with the last known state. Browser shows the question and sends the
+person's answer as `page_answer`; until then other input is not accepted. The
+regular poll asks for the stored state (`?fast=1`). A page that is busy gives
+its last known state and stays open.
 The Browser UI pauses page-status polling while the user is actively editing the
 address bar, so engine status cannot overwrite a typed destination or steal the
 navigation flow; submit and Escape explicitly clear that edit lock.
+An open page gets every key except F6, which leads to the address field. Browser
+names that key when the page takes the keyboard.
 Debug mode (`?debug=1` or `?metrics=1`) also exposes WebRTC receive stats and
 rendered video-element counters such as decoded frames, dropped frames, received
 bytes, packet loss, and RTT. The hosted product WebRTC smoke emits the same
@@ -888,6 +899,20 @@ state: `browser_connect` default when present, then the Wallet
 `transaction_intent` default, then the first linked EVM account for that
 principal. If the principal has no EVM account, `eth_requestAccounts` fails
 closed with a no-account error instead of returning an empty connected result.
+Wallet-provider grants a site only a built-in account. When the default is an
+account of another wallet, account access is refused; Wallet says beside "Use by
+default" that sites in Browser need a built-in address.
+
+A page that asks for the same payment again gets the request that is still open,
+also when it is signed and not sent yet. After that one was rejected, ran out of
+time, was sent or can never be made, Wallet asks the person anew. The request
+says when the same payment was sent before. Runtime lists 128 payments and, for
+sites, keeps the hash of every sent one that left the list, in
+`sent-site-payments.json` beside it. While that file cannot be read, Runtime
+keeps the hashes in `sent-site-payments-2.json`, and a site gets no new request.
+A payment that another wallet may have sent is not asked anew; the end of this
+part says what happens to it.
+
 In the VM Browser path, the wallet bridge does not depend on page-visible HTTP
 to the Runtime gateway: dapp CSP can block it, and guest loopback is not the
 host Runtime. The Browser control service installs a CDP Runtime binding for
@@ -970,11 +995,13 @@ A payment request that ended before another wallet got it, or that the other
 wallet declined, gives its place in Runtime's list of 128 to the next payment.
 One that the other wallet may have sent stays there as long as Wallet's history
 holds it. Wallet takes no answer to a request that has left its history. When a
-payment that may have been sent leaves the list, Runtime notes its id in a file
-that it never shortens. The same request is then refused with "This payment may
-already have been sent. Check your wallet. To pay again, open this page in a new
-Browser window." A payment in Wallet, a purchase and a publication are refused in
-the same way, each with a sentence of its own.
+payment that may have been sent leaves the list, Runtime notes it in
+`transaction-effects-maybe-sent.json`, which it never shortens: a site's payment
+by the window and what it asked for, any other one by its id. The same page then
+gets no new request but the words "This payment may already have been sent. Check
+your wallet. To pay again, open this page in a new Browser window." A payment in
+Wallet, a purchase and a publication are refused in the same way, each with a
+sentence of its own.
 
 `scripts/browser-wallet-bridge-smoke.sh` is the browser-level wallet proof. It
 launches an actual page through Runtime proxy/local Exit, calls the injected

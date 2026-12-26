@@ -489,6 +489,7 @@ export function createReaderController({
   const previousButton = documentObject.getElementById("reader-previous");
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
+  const pageField = documentObject.getElementById("reader-page");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
@@ -499,6 +500,9 @@ export function createReaderController({
   let view = null;
   let pager = null;
   let index = 0;
+  // What stands in the place of a page that cannot be shown, and the page's own
+  // sheet, kept for the next one.
+  let problem = null;
   let closed = false;
   let closePromise = null;
   let failed = false;
@@ -525,6 +529,7 @@ export function createReaderController({
     } catch {}
     view = null;
     pager = null;
+    problem = null;
     controls.hidden = true;
   }
 
@@ -566,6 +571,52 @@ export function createReaderController({
     position.textContent = `${pager.unit} ${index + 1} of ${pager.count}`;
     previousButton.disabled = index === 0;
     nextButton.disabled = index + 1 >= pager.count;
+    pageField.hidden = pager.count < 2;
+    pageField.max = String(pager.count);
+    pageField.value = String(index + 1);
+    pageField.ariaLabel = `Go to ${pager.unit.toLowerCase()}`;
+  }
+
+  function clearProblem() {
+    if (!problem) return;
+    stage.removeChild(problem.panel);
+    if (problem.sheet) problem.sheet.hidden = false;
+    problem = null;
+  }
+
+  function showProblem(message) {
+    const sheet = stage.firstChild;
+    if (sheet) sheet.hidden = true;
+    const panel = documentObject.createElement("div");
+    panel.className = "view view-empty";
+    for (const text of [message, `This ${pager.unit.toLowerCase()} cannot be shown. The others are still here.`]) {
+      const line = documentObject.createElement("p");
+      line.textContent = text;
+      panel.appendChild(line);
+    }
+    stage.appendChild(panel);
+    problem = { panel, sheet };
+  }
+
+  /**
+   * Turns to a page. One that cannot be shown says so in its place, and the
+   * person goes on from there. A file of one page has nothing to go on to.
+   */
+  async function turnTo(target) {
+    let message = "";
+    try {
+      await pager.show(target);
+    } catch (error) {
+      if (pager?.count === 1) throw error;
+      message = messageOf(error, PART_UNAVAILABLE);
+    }
+    // The page went away while this one was read.
+    if (!pager) return;
+    clearProblem();
+    if (message) showProblem(message);
+    index = target;
+    paintPosition();
+    setStatus(message, message ? "error" : "info");
   }
 
   // One move at a time: a key pressed while a page is still coming is ignored,
@@ -578,12 +629,7 @@ export function createReaderController({
     previousButton.disabled = true;
     nextButton.disabled = true;
     try {
-      await pager.show(target);
-      index = target;
-      paintPosition();
-      setStatus("");
-    } catch (error) {
-      await fail(messageOf(error, PART_UNAVAILABLE));
+      await turnTo(target);
     } finally {
       moving = false;
     }
@@ -951,10 +997,10 @@ export function createReaderController({
         // A right-to-left book turns its own way: Previous and Next swap
         // sides so Next always points the way the book goes on.
         controls.dir = pager.rightToLeft ? "rtl" : "ltr";
-        await pager.show(0);
-        paintPosition();
+        await turnTo(0);
+      } else {
+        setStatus("");
       }
-      setStatus("");
     } catch (error) {
       // The page went away or closed during a reopen: nothing to show.
       if (error?.stopped) return;
@@ -994,7 +1040,15 @@ export function createReaderController({
   nextButton.addEventListener("click", () => {
     void goTo(index + 1);
   });
+  pageField.addEventListener("change", () => {
+    if (!pager) return;
+    const target = Number(pageField.value) - 1;
+    if (Number.isInteger(target) && target >= 0 && target < pager.count) void goTo(target);
+    else pageField.value = String(index + 1);
+  });
   windowObject.addEventListener("keydown", (event) => {
+    // The arrows move in the number that is typed.
+    if (event.target && event.target === pageField) return;
     if (!pager || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     const back = pager.rightToLeft ? "ArrowRight" : "ArrowLeft";
     const on = pager.rightToLeft ? "ArrowLeft" : "ArrowRight";
@@ -1033,6 +1087,18 @@ export function createReaderController({
   };
 }
 
+// A browser can keep a failed look at a module, so each next one has an address
+// of its own. While the window is open, the next look is a minute away at most.
+async function homeNavigationClient() {
+  for (let tries = 0; ; tries += 1) {
+    try { return await import(`/apps/home/home-navigation-client.js${tries ? `?try=${tries}` : ""}`); }
+    catch (error) {
+      console.warn("Home cannot renew this window's access yet", error);
+      await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
+    }
+  }
+}
+
 /**
  * Lets Home renew this frame's launch authority before it expires (#532).
  * Home serves its navigation client at an absolute path, so it is loaded in
@@ -1041,7 +1107,7 @@ export function createReaderController({
  */
 function connectHomeNavigation(controller, locationLike) {
   const { mintId, homeToken } = readLaunchContext(locationLike);
-  return import("/apps/home/home-navigation-client.js")
+  return homeNavigationClient()
     .then(({ createHomeNavigationClient }) => {
       const navigation = createHomeNavigationClient({
         homeToken,

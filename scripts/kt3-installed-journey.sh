@@ -20,12 +20,19 @@ assert mode in ('warm', 'cold'), 'Choose warm (--offline) or cold (empty Cargo c
 source = Path(os.environ['ELASTOS_SOURCE']).resolve(strict=True)
 env = dict(os.environ, CARGO_NET_OFFLINE=str(mode == 'warm').lower())
 def process_table():
+    def birth(pid, printed):
+        # On Linux the start that ps prints moves each time the clock is put right.
+        # The kernel counts it from the start of the computer.
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[19]
+        except OSError:
+            return printed
     # ps is a leaf command. Popen's context handles its direct child on failure;
     # do not signal a numeric process group after communicate() has reaped it.
     out = subprocess.check_output(
         ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat=,lstart='],
         text=True, env=dict(env, LC_ALL='C'))
-    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4], ' '.join(p[5:]))
+    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4], birth(p[0], ' '.join(p[5:])))
             for row in out.splitlines() if len(p := row.split()) == 10}
 
 class ProcessTree:

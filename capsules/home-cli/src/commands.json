@@ -61,7 +61,7 @@
       "aliases": ["exit-nodes"],
       "usage": "exits",
       "summary": "Advanced Browser Exit offers",
-      "description": "Show Browser Exit options from this device and People.",
+      "description": "Show Browser Exit options from this Home and People.",
       "surface": ["home-cli"]
     },
     {

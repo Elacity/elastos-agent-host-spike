@@ -19,6 +19,8 @@ pub struct Answer<T> {
 #[serde(default)]
 pub struct Done {
     pub message: String,
+    /// Of an ID: a request to this person may go out.
+    pub new: bool,
 }
 
 /// The whole picture, or only `seen` when Home waited and nothing changed.
@@ -34,6 +36,8 @@ pub struct Summary {
     pub id: String,
     /// Contact requests that wait for an answer in Inbox.
     pub requests: usize,
+    /// Community shows this person to everybody there.
+    pub in_community: bool,
     pub contacts: Contacts,
     pub public: Public,
 }
@@ -53,6 +57,8 @@ pub struct Profile {
 pub struct Contacts {
     /// All of them, and those that match `find`. `rows` can hold fewer.
     pub all: usize,
+    /// Those who are contacts. The others wait for an answer, or it is over.
+    pub connected: usize,
     pub found: usize,
     pub undelivered: bool,
     pub rows: Vec<Contact>,
@@ -91,16 +97,16 @@ pub struct Visible {
 }
 
 impl Contact {
-    /// One short status. A request that cannot be delivered says so. Presence
-    /// is shown only for a connected contact, and no basis for it is not the
-    /// same as offline. A relationship this app does not know is a state it
-    /// cannot describe, so it says that.
+    /// One short status. A request that cannot be delivered says so. Only a
+    /// sign of life of a connected contact says something: without one they may
+    /// be offline or may not show themselves in Community, and Home cannot tell
+    /// which. A relationship this app does not know is a state it cannot
+    /// describe, so it says that.
     pub fn status(&self) -> String {
         match self.relationship.as_str() {
             "connected" => match self.reachable {
                 Some(true) => "Online now".into(),
-                Some(false) => "Offline".into(),
-                None => String::new(),
+                Some(false) | None => String::new(),
             },
             "requested" if self.undelivered => "Not delivered".into(),
             "requested" => "Request sent".into(),

@@ -322,16 +322,29 @@ pub(crate) enum WorkerApplyGuard {
     None,
     /// A local Stop settled after owned closure, or retains explicit uncertainty.
     LocalStopSettlement,
+    /// A local run waits behind another answer, or has its turn now. Its time
+    /// ends at this deadline instead of the one it was stored with.
+    LocalTurn {
+        deadline_ms: u64,
+    },
     HttpArtifactBackendState {
         backend_state: Value,
     },
 }
 
 enum WorkerControl {
-    LocalText { cancel_tx: watch::Sender<bool> },
+    LocalText {
+        cancel_tx: watch::Sender<bool>,
+        /// Set once the run had to wait for its turn.
+        deadline_ms: Option<u64>,
+    },
     HttpArtifactCreate,
-    HttpArtifactStatus { job_id: String },
-    HttpArtifactCancel { job_id: String },
+    HttpArtifactStatus {
+        job_id: String,
+    },
+    HttpArtifactCancel {
+        job_id: String,
+    },
 }
 
 pub(crate) struct WorkerRecord {
@@ -558,6 +571,11 @@ pub trait AdapterExecutor {
         false
     }
 
+    /// The deadline of a local run that had to wait for its turn.
+    fn local_turn_deadline_ms(&self, _run_id: &str) -> Option<u64> {
+        None
+    }
+
     fn reconcile(
         &self,
         adapter: &AdapterConfig,
@@ -681,6 +699,15 @@ impl LiveAdapterExecutor {
             .unwrap_or(false)
     }
 
+    pub(crate) fn set_local_turn_deadline(&self, run_id: &str, deadline: u64) {
+        let mut workers = self.workers.lock().unwrap();
+        if let Some(WorkerControl::LocalText { deadline_ms, .. }) =
+            workers.get_mut(run_id).map(|record| &mut record.control)
+        {
+            *deadline_ms = Some(deadline);
+        }
+    }
+
     pub(crate) fn has_local_text_worker(&self, run_id: &str) -> bool {
         self.workers
             .lock()
@@ -791,6 +818,7 @@ impl LiveAdapterExecutor {
                 generation,
                 control: WorkerControl::LocalText {
                     cancel_tx: cancel_tx.clone(),
+                    deadline_ms: None,
                 },
                 join_handle: None,
                 retired_handles: Vec::new(),
@@ -1207,6 +1235,13 @@ impl AdapterExecutor for LiveAdapterExecutor {
         self.has_local_text_worker(run_id)
     }
 
+    fn local_turn_deadline_ms(&self, run_id: &str) -> Option<u64> {
+        match &self.workers.lock().unwrap().get(run_id)?.control {
+            WorkerControl::LocalText { deadline_ms, .. } => *deadline_ms,
+            _ => None,
+        }
+    }
+
     fn reconcile(
         &self,
         adapter: &AdapterConfig,
@@ -1474,7 +1509,7 @@ fn cancel_local_text(
     let Some(record) = workers.get_mut(run_id.as_str()) else {
         return Ok(CancelResult::SettlementUnknown { events: Vec::new() });
     };
-    let WorkerControl::LocalText { cancel_tx } = &record.control else {
+    let WorkerControl::LocalText { cancel_tx, .. } = &record.control else {
         return Ok(CancelResult::SettlementUnknown { events: Vec::new() });
     };
     let _ = cancel_tx.send(true);
@@ -1868,6 +1903,23 @@ async fn run_local_text_worker_run(
             if engine.sha256.is_empty() || model.sha256.is_empty() {
                 return Err(map_local_llama_fault(LocalLlamaFault::Failed));
             }
+            // The local models share one engine. A run that does not get it now
+            // says so, and its own time starts when its turn comes.
+            let runtime_ms = task.offer.policy.runtime_ms_limit;
+            let turn = engines.free_turn();
+            let waits = turn.is_none();
+            if waits {
+                task.deadline_ms = now_ms().saturating_add(LOCAL_TURN_WAIT_MS);
+                let deadline_ms = task.deadline_ms.saturating_add(runtime_ms);
+                report_local_turn(
+                    &task.run_id,
+                    task.generation,
+                    &task.updates,
+                    "waiting",
+                    deadline_ms,
+                )
+                .await?;
+            }
             let run = tokio::select! {
                 biased;
                 _ = task.cancel_rx.wait_for(|cancelled| *cancelled) => {
@@ -1875,12 +1927,32 @@ async fn run_local_text_worker_run(
                 }
                 run = tokio::time::timeout(
                     remaining_run_timeout(task.deadline_ms)?,
-                    engines.begin_run(),
+                    async move {
+                        match turn {
+                            Some(turn) => Ok(engines.begin_turn(turn).await),
+                            None => engines.begin_run().await,
+                        }
+                    },
                 ) => run
-                    .map_err(|_| map_local_llama_fault(LocalLlamaFault::Timeout))?
+                    .map_err(|_| if waits {
+                        local_turn_never_came()
+                    } else {
+                        map_local_llama_fault(LocalLlamaFault::Timeout)
+                    })?
                     .map_err(map_local_llama_fault)?,
             };
             let run: &mut LocalRun = local_run.insert(run);
+            if waits {
+                task.deadline_ms = now_ms().saturating_add(runtime_ms);
+                report_local_turn(
+                    &task.run_id,
+                    task.generation,
+                    &task.updates,
+                    "started",
+                    task.deadline_ms,
+                )
+                .await?;
+            }
             let endpoint = engines
                 .endpoint_with_timeout(
                     offer_id,
@@ -2416,9 +2488,9 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
         ),
         LocalLlamaFault::UserNamespacesRestricted { apparmor } => AdapterFault::backend_failed(
             if apparmor {
-                "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+                "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. How to allow them: github.com/elastos/elastos-runtime/blob/HEAD/docs/INSTALL.md#models-on-linux"
             } else {
-                "Linux restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+                "This Linux keeps a model from starting. An admin of this computer has to allow unprivileged user namespaces in the settings of this Linux."
             },
             "local llama engine host namespace policy refused isolation",
         ),
@@ -2494,6 +2566,45 @@ pub(crate) async fn cancel_local_execution(
     }
 }
 
+/// How long a run waits for the answers in front of it. Each of them has its
+/// own limit, so this only ends a wait in which something went wrong.
+const LOCAL_TURN_WAIT_MS: u64 = 10 * 60 * 1000;
+
+async fn report_local_turn(
+    run_id: &str,
+    generation: u64,
+    updates: &mpsc::Sender<WorkerUpdate>,
+    kind: &'static str,
+    deadline_ms: u64,
+) -> std::result::Result<(), AdapterFault> {
+    send_worker_apply_update(
+        run_id,
+        generation,
+        WorkerApplyGuard::LocalTurn { deadline_ms },
+        ReconcileResult::StillRunning {
+            events: vec![EventSeed {
+                kind,
+                data: json!({}),
+            }],
+            backend_state: serialize_local_text_backend_state(false)?,
+            status: RunStatus::Running,
+        },
+        updates,
+    )
+    .await
+}
+
+fn local_turn_never_came() -> AdapterFault {
+    AdapterFault {
+        error: RunError {
+            class: ErrorClass::RateLimited,
+            code: "model_busy".to_string(),
+            message: "Model is busy.".to_string(),
+        },
+        detail: Some("no turn on the local engine within the wait limit".to_string()),
+    }
+}
+
 fn local_cancelled() -> ReconcileResult {
     ReconcileResult::Terminal {
         events: Vec::new(),
@@ -2552,10 +2663,15 @@ fn text_generation_request_body(
             "enable_thinking": enable_thinking,
         });
     }
-    if offer.id == "model:venice" {
-        body["venice_parameters"] = json!({
-            "include_venice_system_prompt": false,
-        });
+    // Both providers do these two things unless the request says no.
+    if let AdapterConfig::OpenAiCompatibleText { api_url, .. } = &offer.adapter {
+        if api_url.starts_with("https://api.venice.ai/") {
+            body["venice_parameters"] = json!({
+                "include_venice_system_prompt": false,
+            });
+        } else if api_url.starts_with("https://openrouter.ai/") {
+            body["provider"] = json!({"allow_fallbacks": false});
+        }
     }
     body
 }
@@ -3900,7 +4016,12 @@ mod tests {
             assert_eq!(error.class, ErrorClass::BackendFailed);
             assert!(error.message.contains("unprivileged user namespaces"));
             assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
-            assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+            // The steps of the install guide are for Ubuntu, so only Ubuntu leads there.
+            if apparmor {
+                assert!(error.message.ends_with("/docs/INSTALL.md#models-on-linux"));
+            } else {
+                assert_eq!(error.message, "This Linux keeps a model from starting. An admin of this computer has to allow unprivileged user namespaces in the settings of this Linux.");
+            }
             assert!(!error.message.contains("child pid"));
             assert!(!error.message.contains("Check its installation"));
             assert_eq!(error.message.trim(), error.message);
@@ -4039,10 +4160,14 @@ mod tests {
             if code == "backend_failed" {
                 assert_eq!(error.class, ErrorClass::BackendFailed);
                 assert!(error.message.contains("user namespaces"));
-                assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
                 let apparmor = serde_json::to_value(fault).unwrap()["apparmor"]
                     .as_bool()
                     .unwrap();
+                assert!(error.message.ends_with(if apparmor {
+                    "/docs/INSTALL.md#models-on-linux"
+                } else {
+                    "An admin of this computer has to allow unprivileged user namespaces in the settings of this Linux."
+                }));
                 assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
                 assert!(!error.message.contains("Check its installation"));
                 assert!(!error.message.contains("child pid"));
@@ -4063,6 +4188,181 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    /// A run of 30 seconds for one of the local models.
+    fn local_question(
+        engines: &crate::local_llama::LocalLlamaEngines,
+        name: &str,
+        deadline_ms: u64,
+        cancel_rx: watch::Receiver<bool>,
+        updates: mpsc::Sender<WorkerUpdate>,
+    ) -> LocalTextWorkerTask {
+        let mut offer = offer();
+        offer.policy.runtime_ms_limit = 30_000;
+        let artifact = || LocalArtifactConfig {
+            path: "runtime-owned".into(),
+            sha256: "runtime-owned".into(),
+        };
+        LocalTextWorkerTask {
+            request_id: name.into(),
+            hosted_socket: None,
+            run_id: format!("run-{name}"),
+            generation: 1,
+            backend: LocalTextBackend::LocalLlama {
+                engines: engines.clone(),
+                offer_id: format!("local-text-{name}"),
+                engine: artifact(),
+                model: artifact(),
+                settings: LocalLlamaSettings {
+                    context_size: 256,
+                    parallel: 1,
+                    threads: 1,
+                    batch_threads: 1,
+                    gpu_layers: 0,
+                    health_timeout_ms: 30_000,
+                    shutdown_timeout_ms: 5_000,
+                    enable_thinking: false,
+                },
+                requested_output_tokens: None,
+            },
+            offer,
+            deadline_ms,
+            messages: vec![json!({"role": "user", "content": "hello"})],
+            cancel_rx,
+            updates,
+        }
+    }
+
+    /// Two people ask two local models at the same moment. One run gets the
+    /// engine. The other one says that it waits, and the first answer takes
+    /// nothing from its time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn of_two_local_runs_that_begin_together_one_waits_for_its_turn() {
+        let engines = crate::local_llama::LocalLlamaEngines::default();
+        let (updates, mut update_rx) = mpsc::channel(1);
+        let asked_ms = now_ms();
+        let mut stops = Vec::new();
+        let mut stop_senders = Vec::new();
+        let mut workers = Vec::new();
+        for name in ["first-question", "second-question"] {
+            // Each run halts where it looks for a Stop: it has looked for the
+            // engine by then, and does not go on before both have.
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (halted_tx, halted) = std::sync::mpsc::channel();
+            let (go_on, go) = std::sync::mpsc::channel::<()>();
+            let stop = std::thread::spawn(move || {
+                cancel_tx.send_modify(|_| {
+                    halted_tx.send(()).unwrap();
+                    let _ = go.recv();
+                });
+                cancel_tx
+            });
+            halted.recv().unwrap();
+            stops.push((stop, go_on));
+            let deadline_ms = asked_ms.saturating_add(30_000);
+            let mut task = local_question(&engines, name, deadline_ms, cancel_rx, updates.clone());
+            workers.push(std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run_local_text_worker_inner(&mut task))
+                    .unwrap_err()
+            }));
+        }
+        drop(updates);
+
+        let mut turns = Vec::new();
+        let mut turn_ms = 0;
+        while let Some(update) = tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, update_rx.recv())
+            .await
+            .expect("neither of two questions asked at once says that it waits")
+        {
+            let WorkerUpdate::Apply {
+                run_id,
+                guard: WorkerApplyGuard::LocalTurn { deadline_ms },
+                result: ReconcileResult::StillRunning { events, .. },
+                acknowledge,
+                ..
+            } = update
+            else {
+                panic!("a run without its turn reports nothing else");
+            };
+            if turns.is_empty() {
+                // The first answer goes on for a while, and then it ends.
+                while now_ms() <= asked_ms {
+                    tokio::task::yield_now().await;
+                }
+                turn_ms = now_ms();
+                for (stop, go_on) in stops.drain(..) {
+                    drop(go_on);
+                    stop_senders.push(stop.join().unwrap());
+                }
+            } else {
+                assert!(deadline_ms >= turn_ms + 30_000);
+            }
+            turns.push((run_id, events[0].kind));
+            acknowledge.send(WorkerApplyAck::Applied).unwrap();
+        }
+        let waited = turns[0].0.clone();
+        assert_eq!(turns, [(waited.clone(), "waiting"), (waited, "started")]);
+        // This fixture has no engine to ask. Both runs got that far in time.
+        for worker in workers {
+            assert_eq!(
+                worker.join().unwrap().error.class,
+                ErrorClass::BackendFailed
+            );
+        }
+    }
+
+    /// The time of a run behind another answer starts when its turn comes, and
+    /// the run says that it waits and that it has begun.
+    #[tokio::test]
+    async fn a_local_run_behind_another_answer_starts_its_time_with_its_turn() {
+        let engines = crate::local_llama::LocalLlamaEngines::default();
+        let first = engines.begin_run().await.unwrap();
+        let (updates, mut update_rx) = mpsc::channel(1);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let stored_deadline_ms = now_ms().saturating_add(50);
+        let mut task = local_question(
+            &engines,
+            "second-question",
+            stored_deadline_ms,
+            cancel_rx,
+            updates,
+        );
+        let worker =
+            tokio::spawn(async move { run_local_text_worker_inner(&mut task).await.unwrap_err() });
+        let mut first = Some(first);
+        let mut turns = Vec::new();
+        while let Some(update) = update_rx.recv().await {
+            let WorkerUpdate::Apply {
+                guard: WorkerApplyGuard::LocalTurn { deadline_ms },
+                result: ReconcileResult::StillRunning { events, .. },
+                acknowledge,
+                ..
+            } = update
+            else {
+                panic!("a run without its turn reports nothing else");
+            };
+            turns.push(events[0].kind);
+            acknowledge.send(WorkerApplyAck::Applied).unwrap();
+            if let Some(answer) = first.take() {
+                // The first answer ends after the time the run was stored with.
+                while now_ms() <= stored_deadline_ms {
+                    tokio::task::yield_now().await;
+                }
+                assert!(deadline_ms > now_ms());
+                drop(answer);
+            } else {
+                assert!(deadline_ms >= stored_deadline_ms.saturating_add(29_000));
+            }
+        }
+        assert_eq!(turns, ["waiting", "started"]);
+        // This fixture has no engine to ask. The run got that far.
+        assert_eq!(worker.await.unwrap().error.class, ErrorClass::BackendFailed);
     }
 
     #[cfg(unix)]
@@ -4922,8 +5222,20 @@ mod tests {
                 break;
             }
             buffer.extend_from_slice(&chunk[..read]);
-            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
+            // The body can come later than the headers.
+            if let Some(end) = buffer.windows(4).position(|part| part == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buffer[..end]);
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= end + 4 + length {
+                    break;
+                }
             }
         }
         String::from_utf8_lossy(&buffer).into_owned()
@@ -5176,7 +5488,7 @@ mod tests {
             let input = decision_input();
             let offer = openai_offer(&url);
             let result = runtime.block_on(async {
-                let worker = run_decision_worker(
+                let mut worker = std::pin::pin!(run_decision_worker(
                     &url,
                     None,
                     "typesafe/jev-1.13",
@@ -5187,18 +5499,20 @@ mod tests {
                     "run:fixture",
                     "fixture-request",
                     None,
-                );
+                ));
                 let interrupt = async {
                     ready_rx.await.unwrap();
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    cancel_tx.send(true).unwrap();
                 };
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    tokio::join!(worker, interrupt).0
-                })
-                .await
-                .unwrap()
-                .unwrap()
+                tokio::select! {
+                    result = &mut worker => panic!("ended before its cancellation: {result:?}"),
+                    () = interrupt => cancel_tx.send(true).unwrap(),
+                }
+                // The second is for the cancellation, not for the way to the server.
+                tokio::time::timeout(Duration::from_secs(1), worker)
+                    .await
+                    .unwrap()
+                    .unwrap()
             });
             release_tx.send(()).unwrap();
             server.join().unwrap();
@@ -5270,21 +5584,6 @@ mod tests {
             body.extend_from_slice(b"data: [DONE]\n\n");
         }
         body
-    }
-
-    fn wait_for_request_count(server: &TestServer, expected: usize) {
-        let started = Instant::now();
-        loop {
-            if server.requests.lock().unwrap().len() >= expected {
-                return;
-            }
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "timed out waiting for {expected} request(s); saw {}",
-                server.requests.lock().unwrap().len()
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     fn assert_no_request_while_registry_gate_is_held(server: &TestServer) {
@@ -5366,18 +5665,27 @@ mod tests {
                 "chat_template_kwargs": { "enable_thinking": false },
             })
         );
-        let mut venice = openai_offer("https://api.venice.ai/api/v1/chat/completions");
-        venice.id = "model:venice".to_string();
-        let venice_body = text_generation_request_body(
-            &venice,
-            "hosted",
-            &[json!({"role": "user", "content": "hello"})],
-            None,
-        );
-        assert_eq!(
-            venice_body["venice_parameters"],
-            json!({ "include_venice_system_prompt": false })
-        );
+        // A connection carries its provider's switch whatever its own id is.
+        for id in ["model:venice", "model:hosted-0123"] {
+            let mut venice = openai_offer("https://api.venice.ai/api/v1/chat/completions");
+            venice.id = id.to_string();
+            let venice_body = text_generation_request_body(
+                &venice,
+                "hosted",
+                &[json!({"role": "user", "content": "hello"})],
+                None,
+            );
+            assert_eq!(
+                venice_body["venice_parameters"],
+                json!({ "include_venice_system_prompt": false })
+            );
+            assert!(venice_body.get("provider").is_none());
+        }
+        let openrouter = openai_offer("https://openrouter.ai/api/v1/chat/completions");
+        let messages = [json!({"role": "user", "content": "hello"})];
+        let openrouter = text_generation_request_body(&openrouter, "hosted", &messages, None);
+        assert_eq!(openrouter["provider"], json!({"allow_fallbacks": false}));
+        assert!(openrouter.get("venice_parameters").is_none());
         assert!(hosted.get("venice_parameters").is_none());
         assert_eq!(
             responses,
@@ -6197,8 +6505,9 @@ mod tests {
             update_rx.try_recv().is_err(),
             "worker must not emit updates before ownership is recorded"
         );
+        // From here on every step is waited for by its own event. The run's
+        // answer shows that its one request came, and its deadline ends the wait.
         drop(registry_guard);
-        wait_for_request_count(&server, 1);
 
         let first = result_rx.recv().unwrap();
         let second = result_rx.recv().unwrap();
@@ -6226,13 +6535,7 @@ mod tests {
         let mut saw_terminal = 0usize;
         let mut saw_exited = 0usize;
         loop {
-            let update = runtime
-                .handle
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(1), update_rx.recv()).await
-                })
-                .unwrap()
-                .unwrap();
+            let update = runtime.handle.block_on(update_rx.recv()).unwrap();
             match update {
                 WorkerUpdate::Apply {
                     run_id: update_run_id,
@@ -6336,11 +6639,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let first_update = match recv_runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), update_rx.recv()).await
-        }) {
-            Ok(Some(update)) => update,
-            Ok(None) => match result_rx.recv_timeout(Duration::from_secs(1)) {
+        // The channel closes when the worker ends, at the latest at its deadline.
+        let first_update = match recv_runtime.block_on(update_rx.recv()) {
+            Some(update) => update,
+            None => match result_rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Ok(result)) => panic!(
                     "first coalesced delta update channel closed; worker returned result: {result:?}"
                 ),
@@ -6349,17 +6651,6 @@ mod tests {
                 ),
                 Err(err) => panic!(
                     "first coalesced delta update channel closed; worker result unavailable: {err}"
-                ),
-            },
-            Err(_) => match result_rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Ok(result)) => panic!(
-                    "timed out waiting for first coalesced delta update; worker returned result: {result:?}"
-                ),
-                Ok(Err(fault)) => panic!(
-                    "timed out waiting for first coalesced delta update; worker fault: {fault:?}"
-                ),
-                Err(err) => panic!(
-                    "timed out waiting for first coalesced delta update; worker result unavailable: {err}"
                 ),
             },
         };

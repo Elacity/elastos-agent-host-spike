@@ -64,6 +64,26 @@ pub fn serve_is_subordinate_runtime() -> bool {
 pub const OPERATOR_RUNTIME_REQUIRED_MESSAGE: &str =
     "This command requires a running runtime.\n\n  elastos serve\n\nThen run this command again.";
 pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TERMINAL";
+
+/// Why a command found no Runtime of `elastos serve`, and the way on. Beside a
+/// Home with pages a second one does not start, so the way on is the page.
+pub async fn operator_runtime_required(data_dir: &Path) -> anyhow::Error {
+    match read_attachable_runtime_coords(data_dir, AttachableRuntimeKind::Gateway).await {
+        Some(home) => anyhow::anyhow!(
+            "{} To run this command instead, stop Home and start it with `elastos serve`.",
+            already_runs(&home)
+        ),
+        None => anyhow::anyhow!(OPERATOR_RUNTIME_REQUIRED_MESSAGE),
+    }
+}
+
+fn already_runs(home: &RuntimeCoords) -> String {
+    let page = match home.home_url.as_str() {
+        "" => "it",
+        url => url,
+    };
+    format!("Home already runs. Open {page} in your browser and use its pages.")
+}
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
@@ -117,8 +137,9 @@ fn acquire_managed_runtime_start_lock(data_dir: &Path) -> anyhow::Result<Managed
     };
     // Consecutive launches can share both a process and a millisecond.
     let owner_token = format!(
-        "{{\"pid\":{},\"created_at_ms\":{},\"owner\":\"{:032x}\"}}\n",
+        "{{\"pid\":{},\"process_start\":\"{}\",\"created_at_ms\":{},\"owner\":\"{:032x}\"}}\n",
         std::process::id(),
+        crate::update_controller::child::process_start(std::process::id()).unwrap_or_default(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -170,6 +191,33 @@ fn managed_runtime_start_marker_is_stale(path: &Path) -> bool {
         .is_some_and(|elapsed| elapsed > MANAGED_RUNTIME_START_LOCK_LIFETIME)
 }
 
+/// A launch whose process was ended leaves its marker, and the next launch would
+/// wait for it. A new Home calls this before it opens an app. A launch from a
+/// terminal that still runs keeps its marker.
+#[cfg(unix)]
+fn drop_ended_start_marker(data_dir: &Path) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        pid: u32,
+        #[serde(default)]
+        process_start: String,
+    }
+    let path = managed_runtime_start_lock_path(data_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let _edit = lock_start_marker_edits(&path)?;
+    // The marker is written under this lock, so nobody is still writing a cut one.
+    let ended = match serde_json::from_slice::<Marker>(&std::fs::read(&path)?) {
+        Ok(marker) => gateway_children::process_ended(marker.pid, &marker.process_start)?,
+        Err(_) => true,
+    };
+    if ended {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, test))]
 impl Drop for ManagedRuntimeStartGuard {
     fn drop(&mut self) {
@@ -198,12 +246,12 @@ enum StartWait<T, E> {
 }
 
 #[cfg(any(unix, test))]
-/// Polls `probe` every 200 ms until it returns a value, `exited` reports an exit,
+/// Polls `ask_ready` every 200 ms until it returns a value, `exited` reports an exit,
 /// or `budget` has passed.
 async fn poll_until_ready<T, E, Fut>(
     budget: Duration,
     mut exited: impl FnMut() -> anyhow::Result<Option<E>>,
-    mut probe: impl FnMut() -> Fut,
+    mut ask_ready: impl FnMut() -> Fut,
 ) -> anyhow::Result<StartWait<T, E>>
 where
     Fut: Future<Output = Option<T>>,
@@ -213,7 +261,7 @@ where
         if let Some(status) = exited()? {
             return Ok(StartWait::Exited(status));
         }
-        if let Some(ready) = probe().await {
+        if let Some(ready) = ask_ready().await {
             return Ok(StartWait::Ready(ready));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -261,7 +309,7 @@ fn own_managed_runtimes(_data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn current_process_child_pids() -> Vec<u32> {
     let parent_pid = std::process::id();
-    let Ok(output) = std::process::Command::new("ps")
+    let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
         .output()
     else {
@@ -293,7 +341,7 @@ fn current_process_child_pids() -> Vec<u32> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
-    let Ok(output) = std::process::Command::new("ps")
+    let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
     else {
@@ -477,7 +525,31 @@ impl Drop for TermiosGuard {
     }
 }
 
+/// Where the Runtime of a Home in this terminal is written down.
+static TERMINAL_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// From now on this process, and what it starts, uses the Runtime of the Home
+/// in this terminal and prints no notices about it into its screen.
+pub fn use_terminal_home(data_dir: &Path) {
+    let _ = TERMINAL_HOME.set(home_runtime_coord_path(data_dir));
+}
+
+/// What `use_terminal_home` means for a program that this process starts.
+/// The environment of this process stays as it is: its threads read it.
+pub fn terminal_home_environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    let Some(path) = TERMINAL_HOME.get() else {
+        return Vec::new();
+    };
+    vec![
+        ("ELASTOS_RUNTIME_COORDS_FILE", path.clone().into()),
+        ("ELASTOS_QUIET_RUNTIME_NOTICES", "1".into()),
+    ]
+}
+
 pub fn runtime_coord_path(data_dir: &Path) -> PathBuf {
+    if let Some(path) = TERMINAL_HOME.get() {
+        return path.clone();
+    }
     if let Some(path) = std::env::var_os("ELASTOS_RUNTIME_COORDS_FILE") {
         return PathBuf::from(path);
     }
@@ -1083,7 +1155,7 @@ async fn validate_runtime_coords(coords: RuntimeCoords) -> Option<RuntimeCoords>
         return None;
     }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -1126,7 +1198,7 @@ async fn attach_secret_matches(
 async fn runtime_version_from_health(api_url: &str) -> Option<String> {
     let api_base = LoopbackHttpBaseUrl::parse(api_url).ok()?;
 
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
@@ -1144,6 +1216,49 @@ async fn runtime_version_from_health(api_url: &str) -> Option<String> {
     json.get("version")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+}
+
+/// This Home's Runtime goes on, and the open apps with it, but it gave no answer
+/// for as long as a new one may take to start. Home's page shows this sentence.
+#[derive(Debug)]
+pub struct RuntimeLeftRunning;
+
+impl std::fmt::Display for RuntimeLeftRunning {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Runtime gave no answer for {} seconds. It was left running, and so were the open apps. Try again in a moment. If this goes on, save your work and restart Home.",
+            RUNTIME_READY_TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RuntimeLeftRunning {}
+
+#[cfg(unix)]
+fn left_running(pid: u32) -> anyhow::Error {
+    tracing::warn!(pid, "Runtime gave no answer in time and was left running");
+    RuntimeLeftRunning.into()
+}
+
+/// The version named by a Runtime that has just answered. The open apps run in
+/// it, so an answer that does not come ends nothing: it is asked again for as
+/// long as a new one may take to start. `None` if its process ended meanwhile.
+#[cfg(unix)]
+async fn version_of_answering_runtime(coords: &RuntimeCoords) -> anyhow::Result<Option<String>> {
+    use crate::update_controller::child::observe_exit;
+    // Home does not collect its children, so an ended one still has its number.
+    let ended = || !pid_is_alive(coords.pid) || matches!(observe_exit(coords.pid), Ok(Some(_)));
+    let asked = poll_until_ready(
+        RUNTIME_READY_TIMEOUT,
+        || Ok(ended().then_some(())),
+        || runtime_version_from_health(&coords.api_url),
+    );
+    match asked.await? {
+        StartWait::Ready(version) => Ok(Some(version)),
+        StartWait::Exited(()) => Ok(None),
+        StartWait::TimedOut => Err(left_running(coords.pid)),
+    }
 }
 
 /// Ends a Runtime which coordinates name, and only one that this Home's gateway
@@ -1195,7 +1310,7 @@ async fn end_named_runtime(coords: &RuntimeCoords, coords_path: &Path) {
 /// no door to this one, so its apps could not use messages. Called once,
 /// before Home is ready: later on, ending it would end the apps a person is
 /// using. A Runtime that no earlier gateway recorded is left alone, and Home
-/// starts all the same.
+/// starts all the same. The marker of a launch that ended goes as well.
 #[cfg(unix)]
 pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) {
     let path = home_runtime_coord_path(data_dir);
@@ -1204,6 +1319,9 @@ pub(crate) async fn stop_earlier_home_runtime(data_dir: &Path) {
             stop_if_recorded_earlier(data_dir, &coords, &path).await
         }
         _ => {}
+    }
+    if let Err(error) = drop_ended_start_marker(data_dir) {
+        tracing::warn!(%error, "the start marker of an earlier launch stays until its time is over");
     }
 }
 
@@ -1270,7 +1388,7 @@ fn require_attach_target(coords: &RuntimeCoords) -> anyhow::Result<LoopbackHttpB
 }
 
 fn attach_http_client() -> anyhow::Result<reqwest::Client> {
-    crate::tls_provider::reqwest_client_builder()
+    crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(Into::into)
@@ -1326,13 +1444,7 @@ pub async fn refuse_with_a_passphrase(data_dir: &Path) -> anyhow::Result<()> {
     let way_on = match running_home(&home).await {
         None => START_ITS_PAGES.to_string(),
         Some(home) if home.is_operator_runtime() => SERVED_WITHOUT_PAGES.to_string(),
-        Some(home) => {
-            let page = match home.home_url.as_str() {
-                "" => "it",
-                url => url,
-            };
-            format!("Home already runs. Open {page} in your browser and use its pages.")
-        }
+        Some(home) => already_runs(&home),
     };
     anyhow::bail!("{HOME_HAS_A_PASSPHRASE} {way_on}")
 }
@@ -1434,6 +1546,21 @@ async fn home_says_it_is_open(
     open.ok_or_else(|| anyhow::anyhow!("the answer does not say whether Home is open"))
 }
 
+/// Whether the running Home is open, for a command that only shows it. Home
+/// keeps every session it opens, so this one ends here.
+pub async fn ask_whether_home_is_open(coords: &RuntimeCoords) -> anyhow::Result<bool> {
+    let mut session = None;
+    let open = home_says_it_is_open(coords, &mut session).await;
+    if let Some(token) = session {
+        let _ = attach_http_client()?
+            .post(require_attach_target(coords)?.join("/api/auth/detach")?)
+            .bearer_auth(token)
+            .send()
+            .await;
+    }
+    open
+}
+
 /// Tells Home that the program of this client session ends, so that its open
 /// questions leave the owner's Inbox.
 pub async fn take_back_questions(api_url: &str, client_token: &str) -> anyhow::Result<()> {
@@ -1465,9 +1592,9 @@ pub async fn attach_client_token_to_operator_runtime(
     data_dir: &Path,
 ) -> anyhow::Result<(RuntimeCoords, String)> {
     let coords_path = runtime_coord_path(data_dir);
-    let coords = read_operator_runtime_coords(&coords_path)
-        .await
-        .ok_or_else(|| anyhow::anyhow!(OPERATOR_RUNTIME_REQUIRED_MESSAGE))?;
+    let Some(coords) = read_operator_runtime_coords(&coords_path).await else {
+        return Err(operator_runtime_required(data_dir).await);
+    };
     if let Some(reason) = operator_runtime_staleness_reason(&coords).await? {
         anyhow::bail!("{}", reason);
     }
@@ -1585,6 +1712,67 @@ pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeC
     ensure_runtime_for_home_after(data_dir, None).await
 }
 
+/// One terminal's use of the program that Home, Chat and interactive apps of
+/// several terminals share while no Home with pages runs.
+pub struct TerminalUse(std::fs::File);
+
+impl TerminalUse {
+    /// Call it before that program is looked for. If the last terminal is just
+    /// ending it, this waits until it is gone.
+    pub fn begin(data_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(data_dir.join("terminal-use.lock"))?;
+        file.lock_shared()?;
+        Ok(Self(file))
+    }
+
+    /// The terminal is left. The program that this process started for it ends
+    /// too and gives this Home free. One that was only joined goes on, and so
+    /// does one that another terminal still uses.
+    pub async fn end(self, data_dir: &Path, coords: &RuntimeCoords) -> anyhow::Result<()> {
+        let holder = crate::host_lock::active_host_process(data_dir)?;
+        if holder.is_none_or(|holder| holder.pid != coords.pid) {
+            return Ok(());
+        }
+        self.0.unlock()?;
+        if self.0.try_lock().is_err() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        gateway_children::end_own_child(coords.pid).await?;
+        Ok(())
+    }
+}
+
+/// What helps when the program that holds this Home was started for a terminal.
+/// A window that is closed does not end it, and nothing else names it.
+pub(crate) fn held_for_a_terminal(
+    data_dir: &Path,
+    holder: &crate::host_lock::HostProcessInfo,
+) -> Option<String> {
+    let started = [
+        (home_runtime_coord_path(data_dir), RUNTIME_KIND_MANAGED_HOME),
+        (runtime_coord_path(data_dir), RUNTIME_KIND_MANAGED_CHAT),
+    ];
+    let named = started.into_iter().any(|(path, kind)| {
+        read_private_runtime_coords(&path)
+            .is_some_and(|coords| coords.pid == holder.pid && coords.runtime_kind == kind)
+    });
+    named.then(|| {
+        format!(
+            "Home still runs for a terminal (process {pid}). If `elastos` or `elastos chat` is open in one, leave it there. If not, run `kill {pid}`. Then open Home again.",
+            pid = holder.pid
+        )
+    })
+}
+
 /// `early` is the check of the running program, when the caller has begun it.
 pub(crate) async fn ensure_runtime_for_home_after(
     data_dir: &Path,
@@ -1688,10 +1876,11 @@ fn stamp_managed_runtime(
 }
 
 fn runtime_notices_enabled() -> bool {
-    std::env::var("ELASTOS_QUIET_RUNTIME_NOTICES")
-        .ok()
-        .as_deref()
-        != Some("1")
+    TERMINAL_HOME.get().is_none()
+        && std::env::var("ELASTOS_QUIET_RUNTIME_NOTICES")
+            .ok()
+            .as_deref()
+            != Some("1")
 }
 
 /// A managed child has its own Home and shares the gateway's provider binaries.
@@ -1727,8 +1916,35 @@ fn managed_runtime_command(
         .env("ELASTOS_RUNTIME_KIND", runtime_kind)
         .env("ELASTOS_RUNTIME_BINARY_SHA256", binary_sha256)
         .env("ELASTOS_RUNTIME_POLICY_SHA256", policy_sha256)
-        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", dependency_sha256);
+        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", dependency_sha256)
+        .envs(terminal_home_environment());
     child
+}
+
+/// After an update Home answers while its updater still checks the new files and
+/// removes the saved copies. The release is not final before that, so no app
+/// starts. What a person opens meanwhile waits here for the updater.
+#[cfg(unix)]
+pub(crate) async fn wait_for_own_update(data_dir: &Path) -> anyhow::Result<()> {
+    // Without an installed program there is no update; the start checks say so.
+    let source = crate::setup::installed_release_source(data_dir);
+    let program = source.ok().flatten();
+    let program = program.and_then(|source| crate::binaries::installed_program(&source).ok());
+    let Some(program) = program else {
+        return Ok(());
+    };
+    let finishing = || crate::install_transaction::own_update_is_finishing(data_dir, &program);
+    let ended = poll_until_ready(
+        crate::release_closure::RUNTIME_PUBLICATION_TIMEOUT,
+        || Ok(None::<()>),
+        || async { (!finishing()).then_some(()) },
+    )
+    .await?;
+    anyhow::ensure!(
+        matches!(ended, StartWait::Ready(())),
+        "Home is finishing the update. Try again in a moment."
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1739,6 +1955,7 @@ async fn ensure_managed_runtime(
     surface_name: &str,
     mut early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<RuntimeCoords> {
+    wait_for_own_update(data_dir).await?;
     let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
     // Home boot can issue concurrent app/system/browser requests. Serialize the
     // check/start sequence across processes so only one managed runtime can be
@@ -1815,7 +2032,7 @@ async fn ensure_managed_runtime(
                 // same managed runtime. Restarting would
                 // kill all existing sessions. Always reuse the running runtime.
                 {
-                    match runtime_version_from_health(&coords.api_url).await {
+                    match version_of_answering_runtime(&coords).await? {
                         Some(actual) if actual == expected => {
                             if fits(&coords)? {
                                 let child = managed_runtime_child_home_dir(data_dir, runtime_kind);
@@ -1846,15 +2063,8 @@ async fn ensure_managed_runtime(
                             }
                             terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
                         }
-                        None => {
-                            if runtime_notices_enabled() {
-                                eprintln!(
-                                "Managed {} runtime version unknown (expected {}). Restarting...",
-                                surface_name, expected
-                            );
-                            }
-                            terminate_managed_chat_runtime(data_dir, &coords, &coords_path).await?;
-                        }
+                        // It ended by itself. A new one is started below.
+                        None => {}
                     }
                 }
             }
@@ -1892,6 +2102,9 @@ async fn ensure_managed_runtime(
         )
         .await
         else {
+            if own_managed_runtimes(data_dir, runtime_kind).contains(pid) {
+                return Err(left_running(*pid));
+            }
             anyhow::bail!(
                 "managed {} runtime child {} did not become ready within {} seconds",
                 surface_name,
@@ -2295,6 +2508,163 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             child.wait().unwrap();
         }
     }
+}
+
+/// The Runtime of the open apps answers twice at once, and then not in time. It
+/// goes on running and is asked again. Only an answer ends it, and only one
+/// that names another version. While it stays silent, a second try says the same
+/// as the first.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_late_answer_does_not_end_the_runtime_of_the_open_apps() {
+    use axum::{response::IntoResponse as _, routing::get, Json, Router};
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if !crate::binaries::run_isolated(
+        "runtime_control::a_late_answer_does_not_end_the_runtime_of_the_open_apps",
+    ) {
+        return;
+    }
+    // This process has no Home of its own, whatever is installed here. Where
+    // Home goes on to start a new Runtime, it says that its programs are missing.
+    let empty = tempfile::tempdir().unwrap();
+    for name in ["HOME", "XDG_DATA_HOME", "ELASTOS_DATA_DIR", "PATH"] {
+        std::env::set_var(name, empty.path());
+    }
+    for name in [
+        "ELASTOS_CAPSULE_BIN_DIR",
+        "ELASTOS_LOCALHOST_PROVIDER_BIN",
+        "ELASTOS_DID_PROVIDER_BIN",
+    ] {
+        std::env::remove_var(name);
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        SameVersion,
+        AnotherVersion,
+        Ends,
+        Silent,
+    }
+    let install = crate::binaries::InstallableRuntime::of(&std::env::current_exe().unwrap());
+    let mut wrong = Vec::new();
+    for then in [
+        Then::SameVersion,
+        Then::AnotherVersion,
+        Then::Ends,
+        Then::Silent,
+    ] {
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
+        let data = fixture.data.clone();
+        let allow = managed_home_allow_resources();
+        let coords = |api_url: String, pid: u32, runtime_kind: &str| RuntimeCoords {
+            api_url,
+            attach_secret: "secret".into(),
+            pid,
+            runtime_kind: runtime_kind.into(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: "open apps".into(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        let nowhere = "http://127.0.0.1:1".to_string();
+        let gateway = coords(nowhere, std::process::id(), RUNTIME_KIND_GATEWAY);
+        let _published = publish_gateway_runtime_coords(&data, gateway).unwrap();
+        let owner = gateway_children::Owner::read(&data).unwrap();
+        let coords_path = home_runtime_coord_path(&data);
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child =
+            gateway_children::StartingChild::new(child, Some(&owner), &coords_path).unwrap();
+        child.ready();
+        let pid = child.child.id();
+
+        let asked = AtomicUsize::new(0);
+        let health = std::sync::Arc::new(move || {
+            let version = match (asked.fetch_add(1, Ordering::SeqCst), then) {
+                (0, _) | (2.., Then::SameVersion) => Some(env!("ELASTOS_VERSION")),
+                (2.., Then::AnotherVersion) => Some("0.0.1"),
+                (1, Then::Ends) => {
+                    // SAFETY: a signal to this test's own child, not collected yet.
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                    None
+                }
+                (1, Then::Silent) => {
+                    // No answer comes any more, so the clock may run ahead.
+                    tokio::time::pause();
+                    None
+                }
+                _ => None,
+            };
+            let answer = version.map(|version| {
+                Json(serde_json::json!({"status": "ok", "version": version})).into_response()
+            });
+            async move {
+                match answer {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            }
+        });
+        let attach = || async { Json(serde_json::json!({"token": "test"})) };
+        let server = Router::new()
+            .route("/api/health", get(move || health()))
+            .route("/api/auth/attach", axum::routing::post(attach));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let (_key, did) = elastos_identity::load_or_create_did(&data).unwrap();
+        let running = RuntimeCoords {
+            binary_sha256: fixture.binary_sha256(),
+            policy_sha256: managed_runtime_policy_sha256(&data, allow, &did).unwrap(),
+            dependency_sha256: managed_runtime_dependency_sha256(),
+            ..coords(api_url, pid, RUNTIME_KIND_MANAGED_HOME)
+        };
+        write_runtime_coords(&coords_path, &running).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let launch =
+            || ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home", None);
+        let found = launch()
+            .await
+            .map(|found| found.pid)
+            .map_err(|error| format!("{error:#}"));
+        let waited = started.elapsed();
+        let mut again = None;
+        if matches!(then, Then::Silent) {
+            again = launch().await.err();
+            tokio::time::resume();
+        }
+        server.abort();
+        let ended = child.child.try_wait().unwrap().is_some();
+        let _ = child.child.kill();
+        child.child.wait().unwrap();
+        let said = |words: &str| found.as_ref().is_err_and(|error| error.contains(words));
+        let starts_a_new_one = said("prerequisites not installed");
+        let right = match then {
+            Then::SameVersion => !ended && found == Ok(pid),
+            Then::AnotherVersion => ended && starts_a_new_one,
+            Then::Ends => starts_a_new_one && waited < RUNTIME_READY_TIMEOUT / 2,
+            Then::Silent => {
+                !ended
+                    && said("It was left running")
+                    && waited >= RUNTIME_READY_TIMEOUT
+                    && again
+                        .as_ref()
+                        .is_some_and(|error| error.is::<RuntimeLeftRunning>())
+            }
+        };
+        if !right || managed_runtime_start_lock_path(&data).exists() {
+            wrong.push(format!(
+                "{then:?}: ended {ended}, {found:?} after {waited:?}, then {again:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The launch's other work ends first, and a Runtime is there that answers.
@@ -2858,6 +3228,54 @@ mod tests {
         ));
     }
 
+    // A Home that was ended in the middle of a launch leaves its marker. The next
+    // Home drops it, so its first launch owns the start at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_home_drops_the_start_marker_of_an_ended_launch() {
+        let data = tempfile::tempdir().unwrap();
+        let path = managed_runtime_start_lock_path(data.path());
+        let ManagedRuntimeStart::Owner(running) =
+            acquire_managed_runtime_start_lock(data.path()).unwrap()
+        else {
+            panic!("first launch must own the lock");
+        };
+        let written = std::fs::read(&path).unwrap();
+        stop_earlier_home_runtime(data.path()).await;
+        let kept = "a launch that still runs keeps its marker";
+        assert_eq!(std::fs::read(&path).unwrap(), written, "{kept}");
+        let marker = |pid: u32, start: Option<&str>| {
+            let mut marker: serde_json::Value = serde_json::from_slice(&written).unwrap();
+            marker["pid"] = pid.into();
+            match start {
+                Some(start) => marker["process_start"] = start.into(),
+                None => drop(marker.as_object_mut().unwrap().remove("process_start")),
+            }
+            serde_json::to_vec(&marker).unwrap()
+        };
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let own = std::process::id();
+        for (case, left) in [
+            ("ended", marker(ended.id(), Some("an ended start"))),
+            (
+                "the number is in use again",
+                marker(own, Some("an earlier start")),
+            ),
+            ("cut", written[..written.len() / 2].to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            std::fs::write(&path, left).unwrap();
+            stop_earlier_home_runtime(data.path()).await;
+            assert!(!path.exists(), "{case}");
+        }
+        // An earlier version wrote no start. Its process may still be at work.
+        std::fs::write(&path, marker(own, None)).unwrap();
+        stop_earlier_home_runtime(data.path()).await;
+        assert!(path.exists());
+        drop(running);
+    }
+
     #[test]
     fn runtime_start_failure_summary_surfaces_setup_guidance_for_checksum_mismatch() {
         let summary = summarize_runtime_start_failure_contents(
@@ -3213,6 +3631,57 @@ mod tests {
         }
     }
 
+    /// The Home of a terminal tells the programs it starts where its Runtime is,
+    /// and changes nothing in its own environment. It holds for the whole
+    /// process, so this test is a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_home_tells_the_programs_it_starts_and_keeps_its_environment() {
+        const CHILD: &str = "TERMINAL_HOME_FIXTURE";
+        const NAMES: [&str; 2] = [
+            "ELASTOS_RUNTIME_COORDS_FILE",
+            "ELASTOS_QUIET_RUNTIME_NOTICES",
+        ];
+        if std::env::var_os(CHILD).is_none() {
+            let test = "runtime_control::tests::a_terminal_home_tells_the_programs_it_starts_and_keeps_its_environment";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove(NAMES[0])
+                .env_remove(NAMES[1])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let started = || {
+            let command = managed_runtime_command(
+                Path::new("/elastos"),
+                "127.0.0.1:1",
+                RUNTIME_KIND_MANAGED_HOME,
+                "a",
+                "b",
+                "c",
+            );
+            NAMES.map(|name| {
+                let mut set = command.get_envs();
+                let (_, value) = set.find(|(key, _)| *key == name)?;
+                Some(value?.to_os_string())
+            })
+        };
+        assert!(runtime_notices_enabled());
+        assert_eq!(started(), [None, None]);
+        assert!(runtime_coord_path(tmp.path()).ends_with("runtime-coords.json"));
+
+        use_terminal_home(tmp.path());
+        let home = tmp.path().join("home-runtime-coords.json");
+        assert_eq!(runtime_coord_path(tmp.path()), home);
+        assert!(!runtime_notices_enabled());
+        assert_eq!(started(), [Some(home.into()), Some("1".into())]);
+        assert_eq!(NAMES.map(std::env::var_os), [None, None]);
+    }
+
     #[test]
     fn home_runtime_coord_path_uses_data_dir_and_not_env_override() {
         let _guard = COORDS_ENV_LOCK
@@ -3468,7 +3937,6 @@ mod tests {
     fn sign_managed_provider_home_with(
         extra: &[(&str, &str)],
     ) -> crate::installed_release::tests::Fixture {
-        use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
         let platform = crate::setup::detect_platform();
@@ -3484,10 +3952,9 @@ mod tests {
         .chain(extra.iter().copied())
         {
             let path = bin_dir.join(name);
-            std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
             // fexecve refuses a script with no execute bit.
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_from_child(&path, script, 0o755);
             let folder = fixture.data.join("capsules").join(name);
             std::fs::create_dir_all(&folder).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(match name {
@@ -3542,8 +4009,7 @@ mod tests {
             );
         }
         let shell = bin_dir.join("shell");
-        std::fs::write(&shell, script).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_from_child(&shell, script, 0o755);
         external.insert(
             "shell".to_string(),
             serde_json::json!({

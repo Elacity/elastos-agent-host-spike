@@ -141,6 +141,19 @@ for target_dir in home/browser wallet/browser library/browser inbox/browser syst
   fi
 done
 
+# Wallet and Home say what a payment moves in the same words.
+for target_dir in wallet/browser home/browser; do
+  text_target="capsules/$target_dir/transaction-text.js"
+  if [[ "$MODE" == "--check" ]]; then
+    if ! cmp -s capsules/_shared/transaction-text.js "$text_target"; then
+      echo "[vendor-ui] DRIFT: $text_target" >&2
+      FAILED=1
+    fi
+  else
+    cp capsules/_shared/transaction-text.js "$text_target"
+  fi
+done
+
 # Connection windows and Home use the same pure presentation assets.
 for target_dir in wallet-metamask/browser wallet-unisat/browser wallet-walletconnect/browser home/browser; do
   for asset in wallet-connection-loading.mjs wallet-connection-view.mjs wallet-connection-screens.mjs wallet-connection-view.css connection-wallet.png connection-walletconnect.png connection-metamask.png connection-unisat.png; do

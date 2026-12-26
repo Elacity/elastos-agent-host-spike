@@ -819,6 +819,211 @@ use crate::api::gateway::gateway_browser::{
     BrowserLaunchEffect, BrowserLaunchLifecycle, ACTIVE_HEARTBEAT_STALE_TTL,
 };
 
+/// The mock Engine, except that it keeps the first `op` until `release`.
+struct HeldEngineProvider {
+    op: &'static str,
+    requests: TokioMutex<Vec<serde_json::Value>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Provider for HeldEngineProvider {
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["browser-engine"]
+    }
+    fn name(&self) -> &'static str {
+        "mock-browser-engine"
+    }
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        MockBrowserEngineProvider.handle(request).await
+    }
+    async fn send_raw(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        if request["op"] == self.op {
+            let first = {
+                let mut requests = self.requests.lock().await;
+                requests.push(request.clone());
+                requests.len() == 1
+            };
+            if first {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+        MockBrowserEngineProvider.send_raw(request).await
+    }
+}
+
+async fn held_engine_test_state(
+    data_dir: &std::path::Path,
+    op: &'static str,
+) -> (GatewayState, Arc<HeldEngineProvider>) {
+    let state = browser_engine_attached_test_state(data_dir).await;
+    let provider = Arc::new(HeldEngineProvider {
+        op,
+        requests: TokioMutex::new(Vec::new()),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry
+        .unregister_sub_provider("browser-engine")
+        .await
+        .unwrap();
+    registry
+        .register_sub_provider("browser-engine", provider.clone())
+        .await
+        .unwrap();
+    (state, provider)
+}
+
+async fn browser_page_status_code(app: axum::Router, token: String, uri: String) -> StatusCode {
+    let request = test_browser_request("localhost:61180", "null")
+        .uri(uri)
+        .header("x-elastos-home-token", token)
+        .body(Body::empty())
+        .unwrap();
+    app.oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn test_browser_quick_page_status_reaches_the_engine_and_waits_for_no_full_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let (state, engine) = held_engine_test_state(dir.path(), "page_status").await;
+    let app = gateway_router(state);
+    let opened = open_mock_browser_page_result(app.clone(), &token, "quick status").await;
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    let uri = format!("/api/apps/browser/pages/{page_id}/status");
+
+    let full = tokio::spawn(browser_page_status_code(
+        app.clone(),
+        token.clone(),
+        uri.clone(),
+    ));
+    engine.entered.notified().await;
+    let quick = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        browser_page_status_code(app.clone(), token.clone(), format!("{uri}?fast=1")),
+    )
+    .await
+    .expect("the quick state waits for no busy page");
+    assert_eq!(quick, StatusCode::OK);
+    engine.release.notify_one();
+    assert_eq!(full.await.unwrap(), StatusCode::OK);
+
+    let requests = engine.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].get("fast").is_none());
+    assert_eq!(requests[1]["fast"], true);
+}
+
+#[tokio::test]
+async fn test_browser_page_status_that_is_cut_off_leaves_the_next_one_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let (state, engine) = held_engine_test_state(dir.path(), "page_status").await;
+    let app = gateway_router(state);
+    let opened = open_mock_browser_page_result(app.clone(), &token, "cut status").await;
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    for query in ["", "?fast=1"] {
+        engine.requests.lock().await.clear();
+        let uri = format!("/api/apps/browser/pages/{page_id}/status{query}");
+        let cut = tokio::spawn(browser_page_status_code(
+            app.clone(),
+            token.clone(),
+            uri.clone(),
+        ));
+        engine.entered.notified().await;
+        cut.abort();
+        assert!(cut.await.unwrap_err().is_cancelled());
+        engine.release.notify_one();
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            browser_page_status_code(app.clone(), token.clone(), uri),
+        )
+        .await
+        .expect("a request that is cut off holds no later one");
+        assert_eq!(next, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_browser_close_that_is_cut_off_still_ends_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let (state, engine) = held_engine_test_state(dir.path(), "close_page").await;
+    let app = gateway_router(state);
+    let opened = open_mock_browser_page_result(app.clone(), &token, "cut close").await;
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    let request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri(format!("/api/apps/browser/pages/{page_id}/close"))
+        .header("x-elastos-home-token", token.clone())
+        .header(CONTENT_TYPE, "application/json")
+        .body(browser_close_body(browser_cleanup_id(&opened)))
+        .unwrap();
+    let cut = tokio::spawn(app.clone().oneshot(request));
+    engine.entered.notified().await;
+    cut.abort();
+    assert!(cut.await.unwrap_err().is_cancelled());
+    assert_eq!(browser_engine_cleanup_obligation_count(dir.path()).await, 1);
+
+    engine.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while browser_engine_cleanup_obligation_count(dir.path()).await != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the page ends without the tab that closed it");
+    assert!(!browser_principal_has_live_sessions(dir.path(), &authority.principal_id).await);
+    open_mock_browser_page_result(app, &token, "next open").await;
+    assert_eq!(
+        engine.requests.lock().await.len(),
+        1,
+        "the page was closed once"
+    );
+}
+
+#[tokio::test]
+async fn test_browser_close_names_the_profile_to_this_computers_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let (state, engine) = held_engine_test_state(dir.path(), "close_page").await;
+    engine.release.notify_one();
+    let app = gateway_router(state);
+    let opened = open_mock_browser_page_result(app.clone(), &token, "profile of a close").await;
+    let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+    let request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri(format!("/api/apps/browser/pages/{page_id}/close"))
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(browser_close_body(browser_cleanup_id(&opened)))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("disk_path"));
+
+    let requests = engine.requests.lock().await;
+    let profile = &requests[0]["profile"];
+    assert_eq!(profile["schema"], "elastos.browser.profile/v1");
+    let place = std::path::Path::new(profile["disk_path"].as_str().unwrap());
+    assert!(place.starts_with(dir.path()));
+    assert!(place.ends_with("BrowserProfiles/default/profile.ext4"));
+}
+
 async fn open_mock_browser_page_result(
     app: axum::Router,
     token: &str,
@@ -1571,6 +1776,7 @@ async fn test_browser_compatibility_auto_selects_a_compatible_engine() {
                 .body(Body::from(
                     json!({"url":"https://ela.city/",
                 "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
+                "viewer":{"time_zone":"Europe/Berlin","languages":["de-DE","de; q=1","de"]},
                 "viewport":{"width":900,"height":520}})
                     .to_string(),
                 ))
@@ -1595,6 +1801,11 @@ async fn test_browser_compatibility_auto_selects_a_compatible_engine() {
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0]["adapter_id"], "mock-jetson-engine");
     assert_eq!(launches[0]["guarantee_level"], "mechanism_microvm");
+    assert_eq!(
+        launches[0]["viewer"],
+        json!({"time_zone":"Europe/Berlin","languages":["de-DE","de"]}),
+        "the engine learns the time zone and languages of the person's device"
+    );
     let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
     let response = app
         .oneshot(
@@ -3997,6 +4208,129 @@ async fn test_exact_terminal_vz_settlement_releases_restart_reconciliation_oblig
     );
     assert!(!dir.path().join("browser-lifecycle").exists());
     assert!(!dir.path().join("browser-streams").exists());
+}
+
+/// A VPN app can answer every name with an address that it made up. Browser's
+/// way out asks none of those, so the page does not open, and the owner reads
+/// why. Home looks a name up only where Browser's way out does.
+#[tokio::test]
+async fn test_browser_open_names_a_vpn_app_that_hides_the_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let relay = json!({"schema": "elastos.browser.local-exit.config/v1"});
+    let proxied = json!({"upstream_http_proxy": {"url": "http://proxy.example:3128"}});
+    let hidden = ("hidden.example", "real_address_unavailable", 1);
+    for ((host, code, asked), config, remote_exit, background) in [
+        (hidden, Some(&relay), "", false),
+        (hidden, Some(&relay), "", true),
+        (
+            ("mixed.example", "provider_error", 1),
+            Some(&relay),
+            "",
+            false,
+        ),
+        (
+            ("open.example", "provider_error", 1),
+            Some(&relay),
+            "",
+            false,
+        ),
+        // The names go to a proxy. The page through another Home ends before
+        // the Engine here; page_on_own_connection_tests has the rule for it.
+        (
+            ("hidden.example", "provider_error", 0),
+            Some(&proxied),
+            "",
+            false,
+        ),
+        (
+            ("hidden.example", "provider_error", 0),
+            Some(&relay),
+            "exit-one",
+            false,
+        ),
+        (("hidden.example", "provider_error", 0), None, "", false),
+        (("198.18.0.5", "provider_error", 0), Some(&relay), "", false),
+        // The Engine named another cause.
+        (
+            ("profile-recovery.invalid", "profile_recovery_required", 0),
+            Some(&relay),
+            "",
+            false,
+        ),
+    ] {
+        let case = format!("{host} {config:?} {remote_exit:?} {background}");
+        let dir = tempfile::tempdir().unwrap();
+        write_browser_vz_transport_test_config(dir.path());
+        if let Some(config) = config {
+            let path = dir.path().join("config/browser-local-exit.json");
+            std::fs::write(path, config.to_string()).unwrap();
+        }
+        let authority = passkey_authority(dir.path());
+        let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+        let (state, _, _) = browser_engine_reconciliation_test_state(
+            dir.path(),
+            MockDispatchedBrowserLaunchFailure::TerminalVzSettlement,
+        )
+        .await;
+        let app = gateway_router(state);
+        ASKED.store(0, Ordering::SeqCst);
+        crate::tls_provider::TEST_LOOKUP.set(|name| {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            let found: &[[u8; 4]] = match name {
+                "hidden.example" => &[[198, 18, 0, 5], [198, 19, 0, 5]],
+                "mixed.example" => &[[198, 18, 0, 5], [10, 0, 0, 1]],
+                _ => &[[93, 184, 216, 34]],
+            };
+            Ok(found.iter().map(|ip| (*ip, 0).into()).collect())
+        });
+        let ask = async |request: axum::http::request::Builder, body: Body| {
+            let request = request
+                .header("x-elastos-home-token", token.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap().into_body();
+            let answer = axum::body::to_bytes(answer, usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap()
+        };
+        let open = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri("/api/apps/browser/open");
+        let page = json!({
+            "url": format!("https://{host}/"), "reason": "the VPN app is named",
+            "display_mode": "webrtc_remote_display", "guarantee_level": "mechanism_microvm",
+            "remote_exit_id": remote_exit, "async_open": background,
+        });
+        let mut answer = ask(open, Body::from(page.to_string())).await;
+        if background {
+            let status = answer["status_url"].as_str().unwrap().to_owned();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            answer = loop {
+                let read = test_browser_request("localhost:61180", "null").uri(&status);
+                let read = ask(read, Body::empty()).await;
+                if read["status"] == "failed" {
+                    break read["error"].clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{case}: {read}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+        }
+        crate::tls_provider::TEST_LOOKUP.set(crate::named_addresses::system_lookup);
+        assert_eq!(answer["code"], code, "{case}: {answer}");
+        assert_eq!(ASKED.load(Ordering::SeqCst), asked, "{case}");
+        let says = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+        assert_eq!(
+            answer["message"] == says,
+            code == "real_address_unavailable",
+            "{case}: {answer}"
+        );
+        if remote_exit.is_empty() {
+            assert_eq!(answer["outcome"]["state"], "terminal_post_effect_cleanup");
+            assert_eq!(answer["outcome"]["effects"]["vm_acquired"], false);
+        }
+        assert_eq!(browser_page_session_count(dir.path()).await, 0);
+    }
 }
 
 #[tokio::test]
@@ -7461,6 +7795,64 @@ async fn test_browser_close_typed_already_absent_is_terminal_without_retry_oblig
     assert_eq!(close_calls.lock().await.len(), 1);
 }
 
+/// A page was closed while the clock was an hour ahead. The clock is right
+/// again: the next page closes, and the one after it opens and closes too.
+#[tokio::test]
+async fn browser_opens_and_closes_again_after_the_clock_was_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let close_calls = Arc::new(TokioMutex::new(Vec::new()));
+    let app = gateway_router(
+        browser_engine_retrying_close_test_state(
+            dir.path(),
+            close_calls.clone(),
+            MockBrowserEngineCloseFailure::Adapter,
+            0,
+            None,
+            None,
+        )
+        .await,
+    );
+    let receipts = dir.path().join("Runtime/BrowserLifecycle/reaped-pages");
+    for turn in 0..3 {
+        let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+        let opened = open_mock_browser_page_result(app.clone(), &token, "clock was put back").await;
+        let page_id = opened["engine_page"]["page_id"].as_str().unwrap();
+        let close = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri(format!("/api/apps/browser/pages/{page_id}/close"))
+                    .header("x-elastos-home-token", token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(browser_close_body(browser_cleanup_id(&opened)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = close.status();
+        let body = axum::body::to_bytes(close.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "close {turn}: {body:?}");
+        assert_eq!(browser_engine_cleanup_obligation_count(dir.path()).await, 0);
+        let saved = std::fs::read_dir(&receipts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(saved.len(), turn + 1);
+        if turn == 0 {
+            let mut receipt: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&saved[0]).unwrap()).unwrap();
+            let hour_ahead = receipt["reaped_at_unix_ms"].as_u64().unwrap() + 3_600_000;
+            receipt["reaped_at_unix_ms"] = hour_ahead.into();
+            std::fs::write(&saved[0], serde_json::to_vec(&receipt).unwrap()).unwrap();
+        }
+    }
+    assert_eq!(close_calls.lock().await.len(), 3);
+}
+
 async fn assert_browser_unproved_cleanup_retains_exact_ownership(
     failure: MockBrowserEngineCloseFailure,
 ) {
@@ -9550,6 +9942,68 @@ async fn test_browser_readiness_denial_precedes_profile_and_launch_effects() {
     }
 }
 
+/// The Engine files cannot be loaded while an update holds the installation.
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_names_the_update_when_its_engine_waits_for_it() {
+    for (phase, code) in [
+        ("downloading", "browser_update_finishing"),
+        ("failed", "engine_not_ready"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = passkey_authority(dir.path());
+        let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+        let state = net_exit_test_state(dir.path()).await;
+        install_browser_home_fixture(dir.path());
+        crate::update_controller::publish_phase_for_test(dir.path(), phase, "99.0.0");
+        let inventory = MockBrowserEngineProvider
+            .send_raw(&json!({"op":"status","principal_id":"person:readiness"}))
+            .await
+            .unwrap()["data"]
+            .clone();
+        let readiness = json!({"schema":"elastos.browser.engine-readiness/v1","adapter_id":"mock-browser-engine",
+            "readiness":{"state":"unavailable","reason":"preparation_required"}});
+        state
+            .provider_registry
+            .as_ref()
+            .unwrap()
+            .register_sub_provider(
+                "browser-engine",
+                Arc::new(BrowserCompatibilityFixture {
+                    inventory,
+                    calls: Arc::default(),
+                    readiness_by_adapter: HashMap::from([(
+                        "mock-browser-engine".to_string(),
+                        json!({"status":"ok","data":readiness}),
+                    )]),
+                }),
+            )
+            .await
+            .unwrap();
+        let open = json!({"url":"https://readiness.invalid/", "adapter_id":"mock-browser-engine",
+            "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm"});
+        let response = gateway_router(state)
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/browser/open")
+                    .header("x-elastos-home-token", token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(open.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["code"], code, "{result}");
+        assert_eq!(result["outcome"]["state"], "terminal_pre_effect_failure");
+        assert_eq!(browser_page_session_count(dir.path()).await, 0);
+    }
+}
+
 const DISPLAY_ATTACH_TEST_OLD: &str = "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DISPLAY_ATTACH_TEST_NEW: &str = "display:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const DISPLAY_ATTACH_TEST_REQUEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -10753,7 +11207,7 @@ async fn test_browser_operator_inspection_fill_bootstrap_and_detach_scope() {
     let authority = passkey_authority_with_name(dir.path(), Some("operator-fill-owner"));
     let owner = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
-    let _service = register_browser_operator_sessions(dir.path(), sessions.clone());
+    let service = register_browser_operator_sessions(dir.path(), sessions.clone());
     let operator = sessions.create_session(SessionType::Capsule, None).await;
     let foreign = sessions.create_session(SessionType::Capsule, None).await;
     let state = browser_engine_attached_test_state(dir.path()).await;
@@ -11055,6 +11509,20 @@ async fn test_browser_operator_inspection_fill_bootstrap_and_detach_scope() {
             "operator detach preserves the owner's page"
         );
     }
+    // One that leaves before the owner answers takes its request with it.
+    let request = json!({"schema":"elastos.browser.operator-request/v1", "document_generation":invitation["document_generation"],
+        "actions":["click"],"duration_ms":30000,"max_actions":1,"reason":"Press the button"});
+    let pending = operator_request(app.clone(), "POST", &uri, &operator.token, None, request).await;
+    assert_eq!(pending.0, StatusCode::OK);
+    let id = pending.1["request_id"].as_str().unwrap();
+    let open = service.pending_for_test().list_pending().await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id.as_str(), id);
+    let detach = format!("{uri}/{id}/detach");
+    let left = operator_request(app, "POST", &detach, &operator.token, None, json!({})).await;
+    assert_eq!(left.0, StatusCode::OK);
+    let open = service.pending_for_test().list_pending().await;
+    assert!(open.is_empty(), "nobody waits for the owner's answer");
 }
 
 #[tokio::test]
@@ -11521,6 +11989,43 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
         *second_effect.cancelled.borrow(),
         "Inbox stops the remaining launch"
     );
+}
+
+/// Inbox shows the request to owners only. A guest reads whom to ask, and an
+/// owner is asked as before.
+#[tokio::test]
+async fn a_guest_who_opens_browser_is_told_to_ask_the_owner() {
+    const URL: &str = "/api/apps/browser/internet";
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let owner = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &owner);
+    let guest = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &guest);
+    let app = gateway_router(internet_test_state(dir.path()));
+    let ask = || Some(json!({"action": "request"}));
+    let (status, refused) = internet_route(&app, &guest, URL, ask()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "browser_internet_owner_required");
+    assert_eq!(
+        refused["message"],
+        "Ask the owner of this Home to allow Browser."
+    );
+    assert!(!dir.path().join("browser-internet.json").exists());
+    for asked in [false, true] {
+        if asked {
+            let (status, body) = internet_route(&app, &owner, URL, ask()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (_, seen) = internet_route(&app, &guest, URL, None).await;
+        assert_eq!(seen["ask_owner"], true, "{seen}");
+        let (_, seen) = internet_route(&app, &owner, URL, None).await;
+        assert!(seen.get("ask_owner").is_none(), "{seen}");
+        assert_eq!(seen["status"], if asked { "requested" } else { "off" });
+    }
 }
 
 #[tokio::test]
@@ -12145,8 +12650,13 @@ async fn browser_exit_inbox_keeps_off_during_and_after_a_local_request() {
                 );
                 if !enabled {
                     assert!(entry.get("secondary_action_ref").is_none());
+                    assert_eq!(entry["asked_in"], "browser");
                     continue;
                 }
+                assert!(
+                    entry.get("asked_in").is_none(),
+                    "Inbox has both answers: {entry}"
+                );
                 &entry["secondary_action_ref"]
             };
             assert_eq!(off["action_id"], "browser-internet-turn-off:shared");
@@ -12696,9 +13206,13 @@ async fn browser_internet_decisions_stay_in_inbox_as_read_history() {
         .find(|e| e["kind"] == "browser_internet_request")
         .unwrap();
     let notification_id = entry["id"].clone();
-    assert_eq!(entry["title"], "Allow Browser to use the internet?");
-    assert_eq!(entry["body"], "Browser opens websites using this computer's internet connection, or another connection you chose in Browser settings. Websites can see that connection's address. You can turn this off at any time here in Inbox.");
-    assert_eq!(summary["notifications"]["unread_count"], 1);
+    assert_eq!(entry["title"], "Let Browser open websites?");
+    assert_eq!(entry["body"], "Browser opens websites from this computer, or through another connection you chose in Browser settings. Websites can see the address they are opened from. You can turn this off at any time here in Inbox.");
+    // The question stands in Browser's window. It waits there and is no news.
+    assert_eq!(entry["asked_in"], "browser");
+    assert_eq!(entry["read"], false);
+    assert_eq!(summary["notifications"]["unread_count"], 0);
+    assert_eq!(summary["notifications"]["attention_count"], 0);
     let action = format!(
         "browser-internet-deny:{}",
         pending["request"]["request_id"].as_str().unwrap()
@@ -12742,6 +13256,7 @@ async fn browser_internet_decisions_stay_in_inbox_as_read_history() {
             "the selected request keeps its identity after the answer"
         );
         assert_eq!(entry["read"], true);
+        assert_eq!(entry["asked_in"], Value::Null, "a decision stays in Inbox");
         assert_eq!(entry["severity"], "info");
         assert_eq!(entry["created_at"], record["at"]);
         assert!(entry["action_ref"]["action_id"]
@@ -13803,6 +14318,39 @@ async fn browser_goes_on_with_the_permission_given_before_the_update() {
         home.inbox_entry().await["body"],
         "Browser cannot open websites. Turned off."
     );
+}
+
+/// The owner allowed Browser while the clock was an hour ahead, and the clock is right again.
+#[tokio::test]
+async fn browser_goes_on_with_a_permission_from_ahead_of_the_clock() {
+    use crate::saved_permission::fixture;
+    let home = SavedBrowserPermission::new();
+    let ahead = fixture::from_an_hour_ahead("browser");
+    std::fs::write(
+        home.dir.path().join("browser-internet-token.json"),
+        json!(ahead.to_base64().unwrap()).to_string(),
+    )
+    .unwrap();
+    let opened = home.open().await;
+    let entry = home.inbox_entry().await;
+    assert_eq!(
+        entry["body"], "Browser can open websites. Allowed with your passkey.",
+        "opening a page answered {opened}"
+    );
+    assert_eq!(
+        entry["created_at"], 1_700_000_000,
+        "the answer keeps its date"
+    );
+    assert!(crate::carrier::BrowserExitPermit::admit(home.dir.path()).is_ok());
+    assert!(home.allowed().await);
+    let saved = home.files();
+    assert!(home.allowed().await);
+    assert_eq!(home.files(), saved, "saved once");
+    // Turned off, it stays off, and the first token has ended.
+    internet_stop(&home.app, home.dir.path(), &home.inbox).await;
+    assert!(!home.allowed().await);
+    let manager = home.state.browser_internet.capability_manager().unwrap();
+    assert!(!manager.can_still_validate(&ahead).await);
 }
 
 #[tokio::test]

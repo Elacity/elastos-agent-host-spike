@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   bindBrowserInputSurface,
+  focusKeyboardField,
   plainTextFromClipboardEvent,
 } from "./browser-input-surface.js";
 import { selkiesMessagesForInput } from "./browser-input.js";
@@ -79,7 +80,7 @@ function fakeTarget(extra = {}) {
   };
 }
 
-function surface({ datachannel = true } = {}) {
+function surface({ datachannel = true, keyboardCapture = null, optionWritesText = false } = {}) {
   globalThis.document = fakeTarget({ visibilityState: "visible" });
   globalThis.window = fakeTarget({ setTimeout, clearTimeout });
   const inputs = [];
@@ -111,7 +112,8 @@ function surface({ datachannel = true } = {}) {
     getInputOwner: () => pages.current,
     sameInputOwner: (left, right) => left === right,
     getCurrentView: () => ({ width: 1280, height: 720 }),
-    keyboardCapture: null,
+    keyboardCapture,
+    optionWritesText,
     inputBlocked: () => fence.blocked,
     pasteHostClipboardIntoRemote: async () => {},
     readHostClipboardText: async () => "",
@@ -347,4 +349,78 @@ test("Cmd+A and Ctrl+A send the guest Ctrl+A select-all", () => {
     { type: "key_combo", keysyms: [65507, 97] },
     { type: "key_combo", keysyms: [65507, 97] },
   ]);
+});
+
+const writes = (text) => ({ type: "paste_text", text });
+const withAltGraph = { getModifierState: (name) => name === "AltGraph" };
+
+test("a character written with Option or AltGr reaches the page", () => {
+  const mac = surface({ optionWritesText: true });
+  for (const key of ["@", "ą", "€"]) {
+    assert.ok(mac.renderPanel.fire("keydown", { key, altKey: true }).defaultPrevented);
+  }
+  assert.deepEqual(mac.inputs, [writes("@"), writes("ą"), writes("€")]);
+
+  const windows = surface();
+  windows.renderPanel.fire("keydown", { key: "@", ctrlKey: true, altKey: true });
+  windows.renderPanel.fire("keydown", { key: "@", ctrlKey: true, altKey: true, ...withAltGraph });
+  windows.renderPanel.fire("keydown", { key: "{", ...withAltGraph });
+  assert.deepEqual(windows.inputs, [writes("@"), writes("@"), writes("{")]);
+});
+
+test("a shortcut with Alt, Control or Command writes nothing", () => {
+  const mac = surface({ optionWritesText: true });
+  mac.renderPanel.fire("keydown", { key: "ˆ", altKey: true, metaKey: true });
+  mac.renderPanel.fire("keydown", { key: "s", ctrlKey: true, altKey: true });
+  mac.renderPanel.fire("keydown", { key: "l", metaKey: true });
+  assert.deepEqual(mac.inputs, []);
+  const other = surface();
+  other.renderPanel.fire("keydown", { key: "f", altKey: true });
+  other.renderPanel.fire("keydown", { key: "e", ctrlKey: true, altKey: true });
+  other.renderPanel.fire("keydown", { key: "l", ctrlKey: true });
+  assert.deepEqual(other.inputs, []);
+});
+
+function captureField() {
+  return fakeTarget({ value: "", focus() {}, setSelectionRange() {} });
+}
+
+test("a composed word is sent once, when it is finished", () => {
+  const field = captureField();
+  const { inputs, renderPanel } = surface({ keyboardCapture: field });
+  field.fire("compositionstart");
+  for (const [key, text] of [["n", "ｎ"], ["i", "に"]]) {
+    const press = renderPanel.fire("keydown", { key, isComposing: true, keyCode: 229 });
+    assert.equal(press.defaultPrevented, false, "the word is composed in the field");
+    field.value = text;
+    field.fire("input", { isComposing: true, inputType: "insertCompositionText" });
+    // An earlier input that returns now gives the field the focus again.
+    focusKeyboardField(field);
+    assert.equal(field.value, text, "the word that is being composed stays");
+  }
+  renderPanel.fire("keydown", { key: "Enter", isComposing: true, keyCode: 229 });
+  field.value = "日";
+  field.fire("compositionend", { data: "日" });
+  // Firefox reports the finished word once more; Safari its Enter.
+  field.value = "日";
+  field.fire("input", { inputType: "insertCompositionText" });
+  renderPanel.fire("keydown", { key: "Enter", keyCode: 229 });
+  assert.deepEqual(inputs, [writes("日")]);
+  assert.equal(field.value, "");
+
+  field.fire("compositionstart");
+  field.fire("compositionend", { data: "" });
+  assert.deepEqual(inputs, [writes("日")], "a word that was given up is not sent");
+});
+
+test("an accent key and its letter are sent as one character", () => {
+  const field = captureField();
+  const { inputs, renderPanel } = surface({ keyboardCapture: field });
+  assert.equal(renderPanel.fire("keydown", { key: "Dead" }).defaultPrevented, false);
+  assert.equal(renderPanel.fire("keydown", { key: "e" }).defaultPrevented, false, "the field joins them");
+  field.value = "é";
+  field.fire("input", { inputType: "insertText" });
+  assert.deepEqual(inputs, [writes("é")]);
+  assert.ok(renderPanel.fire("keydown", { key: "e" }).defaultPrevented);
+  assert.deepEqual(inputs, [writes("é"), writes("e")]);
 });

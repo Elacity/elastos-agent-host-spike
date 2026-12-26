@@ -1,11 +1,11 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
-import { createWalletActivity } from "./wallet-activity.js?v=wallet-20261224d";
+import { createWalletActivity, unconfirmedPayment } from "./wallet-activity.js?v=wallet-20261224e";
 import {
   createWalletApi,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
-} from "./wallet-api.js?v=wallet-20261224d";
+} from "./wallet-api.js?v=wallet-20261224e";
 import { createWalletAccountActions } from "./wallet-account-actions.js?v=yes-no-sheet-3";
 import {
   BALANCE_NETWORKS,
@@ -19,6 +19,7 @@ import {
   cardAddressDisplay,
   cardNetworkLabel,
   chainLabel,
+  coinAmounts,
   delta24h,
   formatAmount,
   formatMoney,
@@ -30,12 +31,12 @@ import {
   servesAllEvmChains,
   shortAddress,
   validateAddress,
-} from "./wallet-format.js?v=wallet-20261224d";
+} from "./wallet-format.js?v=wallet-20261225a";
 import { createWalletFlows } from "./wallet-flows.js?v=yes-no-sheet-1";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=yes-no-sheet-1";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=home-sixth-1";
-import { createWalletRequests } from "./wallet-requests.js?v=home-sixth-1";
-import { createWalletSendFlow } from "./wallet-send-flow.js?v=home-sixth-1";
+import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261224e";
+import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261224e";
+import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261224e";
+import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261224e";
 import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261224d";
 import { bindWebAccess } from "./wallet-web-access.js?v=wallet-20261222a";
 import { createWalletPreferences } from "./wallet-preferences.js?v=home-sixth-1";
@@ -49,7 +50,7 @@ import {
   showChildren,
   textNode,
   updateInPlace,
-} from "./wallet-render.js?v=wallet-20261224a";
+} from "./wallet-render.js?v=wallet-20261225a";
 import {
   createHomeClipboardClient,
 } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
@@ -59,7 +60,6 @@ const homeParentOrigin = readHomeOrigin();
 const accountsNode = document.querySelector("#wallet-accounts");
 const requestsNode = document.querySelector("#wallet-hero-pending");
 const stateNode = document.querySelector("#wallet-account-state");
-const accountActionsNode = document.querySelector(".wallet-section-actions");
 const balanceStateNode = document.querySelector("#wallet-balance-state");
 const totalBalanceNode = document.querySelector("#wallet-total-balance");
 const deltaNode = document.querySelector("#wallet-delta");
@@ -91,6 +91,9 @@ const homeClipboard = createHomeClipboardClient({
 });
 homeClipboard.start();
 let currentAccounts = [];
+// Home could not read the addresses, so the last list stays on the page.
+let addressesUnread = false;
+const ADDRESSES_UNREAD = "Wallet is not running. Your addresses are not lost.";
 // The cards on the page, by address group. A refresh updates them in place.
 let accountCards = new Map();
 let currentInventory = { principal_id: "", entries: [], apps_available: false, unavailable: false };
@@ -100,7 +103,7 @@ let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
 let currentApprovalMethods = {};
-// Home preloads the Wallet rail out of sight. Ask for market prices only
+// Home preloads the Wallet rail out of sight. Check balances and prices only
 // after the person opens it, as in the window presentation.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
@@ -128,6 +131,7 @@ const webAccess = bindWebAccess({
 const {
   closeModal,
   currentSheet,
+  flowHost,
   flowRow,
   flowStaticRow,
   modalButton,
@@ -213,9 +217,9 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
   buildViewAccounts,
   closeModal,
   fetchJson,
+  flowHost,
   flowRow,
   modalButton,
-  modalNode,
   nextAccountName,
   notifyHomeSummaryChanged,
   openFlowModal,
@@ -239,6 +243,7 @@ const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   getCurrentPrices: () => currentPrices,
   getCurrentRequests: () => requestsWithDecisions(currentRequests),
   getDisplayCurrency,
+  getFreshPrices: () => (pricesStale ? {} : currentPrices),
   isPasskeyManagedAccount,
   modalButton,
   notifyHomeSummaryChanged,
@@ -290,6 +295,12 @@ function boot() {
   applyCurrencySelection();
   applyPrivacyState();
   accountsNode?.addEventListener("click", onAccountClick);
+  // A card with the focus answers Enter and Space as it answers a click.
+  accountsNode?.addEventListener("keydown", (event) => {
+    if (!["Enter", " "].includes(event.key) || !event.target.matches("[data-wallet-account-detail]")) return;
+    event.preventDefault();
+    onAccountClick(event);
+  });
   requestsNode?.addEventListener("click", onRequestClick);
   document.addEventListener("click", onWalletActionClick);
   sendButton?.addEventListener("click", openSendFlow);
@@ -325,6 +336,8 @@ function boot() {
   window.addEventListener("message", onShellMenuCommand);
   window.addEventListener("message", onWalletChromeCommand);
   window.addEventListener("message", onHomeConnectCommand);
+  // From here on somebody hears a press. Send and Receive wait for the first list.
+  for (const button of document.querySelectorAll("[data-wallet-starts]")) button.disabled = false;
   window.addEventListener("pagehide", () => {
     if (activeHomeToken && homeParentOrigin && window.top !== window) {
       window.top.postMessage({type:"home:app-retired", homeToken:activeHomeToken}, homeParentOrigin);
@@ -421,6 +434,15 @@ function openActivityChrome() {
     return;
   }
   openDrawer("activity");
+  askAboutPayments().catch(() => {});
+}
+
+// Home asks the chain once more about the payments it could not confirm. Until
+// it knows better, Activity keeps saying that they are not confirmed.
+async function askAboutPayments() {
+  if (!currentRequests.some(unconfirmedPayment)) return;
+  await fetchJson("/api/apps/wallet/wallet/activity/check", { method: "POST", headers: shellHeaders() });
+  await refreshWalletState();
 }
 
 function onShellMenuCommand(event) {
@@ -576,6 +598,7 @@ async function loadWalletState() {
     walletAccountLoadGeneration += 1;
     walletStateRevision += 1;
     currentAccounts = [];
+    addressesUnread = false;
     currentInventory = emptyInventory();
     currentDefaults = [];
     currentBalanceRows = [];
@@ -601,17 +624,26 @@ async function loadWalletState() {
   currentApprovalMethods = summary && summary.approval_methods
     ? summary.approval_methods
     : {};
-  currentAccounts = Array.isArray(walletAccounts && walletAccounts.accounts)
-    ? walletAccounts.accounts
-    : [];
-  currentDefaults = Array.isArray(walletAccounts && walletAccounts.default_accounts)
-    ? walletAccounts.default_accounts
-    : [];
+  addressesUnread = walletAccounts?.available === false;
+  if (!addressesUnread) {
+    currentAccounts = Array.isArray(walletAccounts && walletAccounts.accounts)
+      ? walletAccounts.accounts
+      : [];
+    currentDefaults = Array.isArray(walletAccounts && walletAccounts.default_accounts)
+      ? walletAccounts.default_accounts
+      : [];
+  }
   if (inventoryResult.ok) {
     const inventory = inventoryResult.inventory;
     if (currentInventory.principal_id && inventory.principal_id
       && inventory.principal_id !== currentInventory.principal_id) {
       selectedAccountId = "";
+      // A list that was kept is another person's.
+      if (addressesUnread) {
+        currentAccounts = [];
+        currentDefaults = [];
+        currentBalanceRows = [];
+      }
     }
     currentInventory = {
       principal_id: inventory.principal_id,
@@ -642,7 +674,7 @@ async function loadWalletState() {
 }
 
 async function refreshWalletMarketState() {
-  if (!activeHomeToken) return;
+  if (!activeHomeToken || !walletShownToUser) return;
   if (refreshWalletMarketInFlight) {
     walletMarketRefreshQueued = true;
     return refreshWalletMarketInFlight;
@@ -653,7 +685,7 @@ async function refreshWalletMarketState() {
         walletMarketRefreshQueued = false;
         const revision = walletStateRevision;
         const [prices, balances] = await Promise.all([
-          loadPrices({ requestAccess: walletShownToUser }),
+          loadPrices(),
           loadBalanceRows(currentAccounts),
         ]);
         // A newer account read owns the view. Coalesce its market refresh too.
@@ -663,7 +695,10 @@ async function refreshWalletMarketState() {
         pricesUnavailable = Boolean(prices.unavailable);
         currentBalanceRows = balances;
         renderAll();
-        await webAccess.update(balances, { stale: pricesStale, unavailable: pricesUnavailable });
+        // Without an address there is nothing to look up. Then the first
+        // address brings one question, for its balance and the prices.
+        const looksUp = currentAccounts.length > 0;
+        await webAccess.update(balances, { stale: looksUp && pricesStale, unavailable: looksUp && pricesUnavailable });
       } while (walletMarketRefreshQueued);
     } finally {
       refreshWalletMarketInFlight = null;
@@ -698,7 +733,7 @@ function showMayHaveLeft(title, message, hash = "") {
     modalButton("Open Activity", () => {
       closeModal();
       openDrawer("activity");
-      refreshWalletState().catch(() =>
+      refreshWalletState().then(() => { askAboutPayments().catch(() => {}); }, () =>
         showStatus("Wallet could not load Activity. Try again before you send or approve anything.", "error"));
     }),
   ], { surface: "modal" });
@@ -757,11 +792,11 @@ function viewAccountForGroup(group) {
     .map((namespace) => assetForNamespace(group.records, namespace))
     .filter(Boolean);
   const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
-  const amount = assets.reduce((sum, asset) => sum + asset.amount, 0);
+  const held = assets.filter((asset) => asset.rawValue > 0n);
   const symbol = assets[0]?.symbol || BALANCE_NETWORKS[primary.chain_namespace]?.symbol || "";
   // A balance that could not be checked is unknown, never zero.
   const balanceIncomplete = assets.some((asset) => !asset.available);
-  const balanceAvailable = assets.some((asset) => asset.available) && (amount > 0 || !balanceIncomplete);
+  const balanceAvailable = assets.some((asset) => asset.available) && (held.length > 0 || !balanceIncomplete);
   const priceAvailable = assets.some((asset) => asset.priceAvailable);
   return {
     ...primary,
@@ -778,9 +813,8 @@ function viewAccountForGroup(group) {
     balanceIncomplete,
     priceAvailable,
     symbol,
-    amount,
     usd,
-    assets: assets.filter((asset) => asset.rawValue > 0n),
+    assets: held,
   };
 }
 
@@ -844,6 +878,7 @@ function renderHero(accounts) {
     totalBalanceNode.textContent = "—";
     totalBalanceNode.classList.remove("is-loading");
     balanceStateNode.textContent = "This Home account has no wallet yet.";
+    if (addressesUnread) balanceStateNode.textContent = ADDRESSES_UNREAD;
     balanceStateNode.hidden = false;
     deltaNode.hidden = true;
     return;
@@ -861,19 +896,8 @@ function renderHero(accounts) {
     totalBalanceNode.textContent = "$—,———";
     totalBalanceNode.classList.toggle("is-loading", currentBalanceRows.length === 0);
   } else if (totalUsd === 0) {
-    const funded = accounts.filter((account) => account.balanceAvailable && account.amount > 0);
-    const elaAmount = funded
-      .filter((account) => account.symbol === "ELA")
-      .reduce((sum, account) => sum + account.amount, 0);
-    if (elaAmount > 0) {
-      totalBalanceNode.textContent = `${formatAmount(elaAmount)} ELA`;
-    } else if (funded[0]) {
-      totalBalanceNode.textContent = funded[0].symbol
-        ? `${formatAmount(funded[0].amount)} ${funded[0].symbol}`
-        : formatAmount(funded[0].amount);
-    } else {
-      totalBalanceNode.textContent = formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
-    }
+    totalBalanceNode.textContent = coinAmounts(accounts.flatMap((account) => account.assets))
+      || formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
     totalBalanceNode.classList.remove("is-loading");
   } else {
     totalBalanceNode.textContent = formatMoney(totalUsd, getDisplayCurrency(), currentPrices);
@@ -885,16 +909,26 @@ function renderHero(accounts) {
   if (deltaValueNode) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
-  const missingPrices = accounts.filter((account) => account.balanceAvailable && account.amount > 0 && !account.priceAvailable).length;
+  const missingPrices = accounts.filter((account) => account.balanceAvailable && account.assets.length > 0 && !account.priceAvailable).length;
   const unchecked = currentBalanceRows.length > 0 && accounts.some((account) => account.balanceIncomplete);
-  if (unchecked) {
+  const noPrices = pricesUnavailable && Object.keys(currentPrices).length === 0;
+  // Only a missing yes is in the way. While Wallet's question stands below, it
+  // says so, and this line steps aside (style.css).
+  balanceStateNode.dataset.asked = String(currentBalanceRows.some((row) => row.refused)
+    ? currentBalanceRows.every((row) => row.refused) : !unchecked && missingPrices === 0);
+  if (addressesUnread) {
+    balanceStateNode.textContent = ADDRESSES_UNREAD;
+  } else if (unchecked) {
     balanceStateNode.textContent = currentBalanceRows.some((row) => row.available)
       ? "Some balances could not be checked. The total is incomplete."
       : "Balances could not be checked.";
+    if (currentBalanceRows.some((row) => row.hidden)) {
+      balanceStateNode.textContent += " A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
+    }
   } else if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
-  } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {
-    balanceStateNode.textContent = "No approved price source configured.";
+  } else if (noPrices) {
+    balanceStateNode.textContent = "Home could not get prices.";
   } else if (pricesStale && Object.keys(currentPrices).length > 0) {
     balanceStateNode.textContent = "These prices are old. Home could not get new ones.";
   } else {
@@ -997,13 +1031,14 @@ function accountMatchesDefault(account, defaultAccount) {
 }
 
 function renderAccounts(accounts) {
-  stateNode.textContent = `${accounts.length} address${accounts.length === 1 ? "" : "es"}`;
-  if (accountActionsNode) {
-    accountActionsNode.hidden = false;
+  stateNode.textContent = addressesUnread ? "" : `${accounts.length} address${accounts.length === 1 ? "" : "es"}`;
+  // A new address could not be saved now, and none is missing.
+  for (const button of document.querySelectorAll("[data-wallet-create-account], [data-wallet-import-recovery-key]")) {
+    button.hidden = addressesUnread;
   }
   if (accounts.length === 0) {
     accountCards = new Map();
-    accountsNode.replaceChildren(emptyHero());
+    accountsNode.replaceChildren(addressesUnread ? textNode("p", ADDRESSES_UNREAD, "wallet-state") : emptyHero());
     return;
   }
   const displayedAccountId = selectedOrDefaultAccount(accounts)?.account_id || "";
@@ -1048,7 +1083,7 @@ function renderSettingsWallets(accounts) {
 function updateFlowButtons(accounts) {
   const empty = accounts.length === 0;
   const canSend = accounts.some((account) => canSendFromAccount(account));
-  sendButton.disabled = empty;
+  sendButton.disabled = empty || addressesUnread;
   receiveButton.disabled = empty;
   if (sendButton) {
     sendButton.hidden = empty;
@@ -1061,7 +1096,7 @@ function updateFlowButtons(accounts) {
     receiveButton.hidden = empty;
   }
   if (getStartedNode) {
-    getStartedNode.hidden = !empty;
+    getStartedNode.hidden = !empty || addressesUnread;
   }
 }
 

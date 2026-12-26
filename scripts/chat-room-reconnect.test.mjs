@@ -129,13 +129,15 @@ test("Home GUI accepts only the open Chat entry and keeps its iframe document", 
   const entry = { targetId: "chat-room", node: { querySelector: () => frame }, homeNavigation: { old: true } };
   const probes = [], receipts = [];
   const context = vm.createContext({ URL, URLSearchParams, Date, homeOrigin,
+    // Neither Assistant's room nor the Inbox behind the bell is loaded.
+    document: { querySelector: () => null },
     window: { location: { href: `${homeOrigin}/apps/home-gui/` } }, shellState: { windows: new Map([["chat", entry]]) },
     probeHomeNavigation: (value, force) => probes.push([value, force]),
     postToHome: value => receipts.push(value),
     hasExactKeys: (value, keys) => Object.keys(value).sort().join(",") === keys.sort().join(","),
   });
   const gui = read("capsules/home-gui/browser/home-gui.js");
-  for (const name of ["homeLaunchTokenFromRoute", "homeGuiWindowEntryForToken", "renewHomeGuiFrameAuthority"])
+  for (const name of ["homeLaunchTokenFromRoute", "homeGuiWindowEntryForToken", "shellFrameForToken", "renewHomeGuiFrameAuthority"])
     vm.runInContext(sourceFunction(gui, name), context);
   vm.runInContext(sourceFunction(read("capsules/home-gui/browser/home-gui-shell.js"), "handleGuiCommand"), context);
   const command = { type: "home:gui-command", command: "renew-frame-authority", requestId: "renew-chat",

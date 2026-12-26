@@ -44,7 +44,7 @@ async fn ask(question: &Question) -> Result<Value, String> {
 }
 
 async fn ask_once(question: &Question) -> Result<Value, BusError> {
-    let resource = format!("elastos://object/{}", question.operation);
+    let resource = format!("localhost://object/{}", question.operation);
     let grant = capabilities::request(
         resource.clone(),
         vec![question.action.to_string()],

@@ -1,7 +1,6 @@
-import { chainLabel, readText } from "./wallet-format.js?v=wallet-20260523a";
-import { textNode } from "./wallet-render.js?v=wallet-20260523a";
-
-const COINS = Object.freeze({ "eip155:20": "ELA", "eip155:8453": "ETH" });
+import { chainLabel, readText } from "./wallet-format.js?v=wallet-20261225a";
+import { textNode } from "./wallet-render.js?v=wallet-20261225a";
+import { coinAmount, coinOf, exactAmount, feeName } from "./transaction-text.js?v=transaction-text-1";
 
 // Characters that show nothing, look like a plain space, or turn the reading
 // direction: controls, format and unassigned characters, and the few letters
@@ -25,15 +24,9 @@ export function visibleText(value) {
 /** A name on one line. */
 const visibleName = value => visibleText(value).replace(/\n/g, "⟦new line⟧");
 
-function exactAmount(units, coin) {
-  if (!coin) return `${units} of the smallest unit`;
-  const digits = units.toString().padStart(19, "0");
-  const part = digits.slice(-18).replace(/0+$/, "");
-  return `${digits.slice(0, -18)}${part ? `.${part}` : ""} ${coin}`;
-}
-
-function rows(entries) {
+function rows(entries, className = "") {
   const list = document.createElement("dl");
+  if (className) list.className = className;
   for (const [label, value] of entries) {
     list.append(textNode("dt", label), textNode("dd", value));
   }
@@ -43,11 +36,53 @@ function rows(entries) {
 // Never cut and never in a box that scrolls: Approve stands below its end.
 const fullText = text => textNode("div", text, "wallet-signing-text");
 
-function payment(review, request) {
+const NO_TOKEN = "0x0000000000000000000000000000000000000000";
+
+/**
+ * What Marketplace asks to pay for. Home made this instruction itself and
+ * compared it with what stands here, so Wallet can say what it does.
+ */
+function purchase(bought, transaction, chain, fee, request) {
+  const { symbol, decimals } = bought.currency || {};
+  const known = typeof symbol === "string" && Number.isInteger(decimals);
+  const price = bought.pay_token === NO_TOKEN ? coinAmount(BigInt(bought.price), chain)
+    : known ? exactAmount(BigInt(bought.price), visibleName(symbol), decimals)
+      : `${BigInt(bought.price)} of the smallest unit of ${bought.pay_token}`;
+  const what = bought.app ? `One pass for ${visibleName(bought.app)}` : "Access to one item";
+  const buys = bought.step === "buy";
+  return [
+    textNode("h3", buys ? "Purchase" : "Allow a payment"),
+    ...(buys ? [] : [textNode("p", "This only allows the payment. Wallet asks you once more before you pay.")]),
+    rows([
+      [buys ? "You pay" : "You allow", price],
+      ["Receiver", bought.seller],
+      ["You get", what],
+      ["Chain", chainLabel(chain)],
+      [feeName(chain), `${coinAmount(fee, chain)} (${BigInt(transaction.gas_limit)} units at ${BigInt(transaction.gas_price)} wei)`],
+      ["From", readText(request.address)],
+      [buys ? "Through the contract" : "At the contract", transaction.to],
+      ["Transaction number", `${BigInt(transaction.nonce)} (counted by Home for this address)`],
+    ]),
+    textNode("h4", "The instruction"), fullText(transaction.data),
+  ];
+}
+
+const chainOf = transaction => `eip155:${transaction.chain_id}`;
+
+/** The exact amount that leaves with a payment, with its coin. */
+export const paymentAmount = ({ transaction }) => coinAmount(BigInt(transaction.value), chainOf(transaction));
+
+// Base charges a part on top, so only another chain's fee is never more.
+const mostFee = chain => feeName(chain) === "Highest fee" ? "Fee, never more than" : feeName(chain);
+
+// What a person has to know stands first: who, how much, and the highest fee.
+// Everything else follows on the same page and nothing is folded.
+function payment(review, request, worth) {
   const transaction = review.transaction;
-  const chain = `eip155:${transaction.chain_id}`;
-  const coin = COINS[chain];
+  const chain = chainOf(transaction);
   const fee = BigInt(transaction.gas_limit) * BigInt(transaction.gas_price);
+  if (review.purchase) return purchase(review.purchase, transaction, chain, fee, request);
+  const about = units => worth && coinOf(chain) ? worth(coinOf(chain), Number(units) / 1e18) : "";
   // What an instruction does to tokens is not in the amount below it.
   const instruction = transaction.data !== "0x";
   const nodes = instruction ? [
@@ -55,14 +90,19 @@ function payment(review, request) {
     textNode("p", "This tells a contract to do something. It can move your tokens. Wallet cannot explain what it does. Approve only if you trust the site.",
       "wallet-signing-warning"),
   ] : [textNode("h3", "Payment")];
+  const amountAbout = about(BigInt(transaction.value));
+  const feeAbout = about(fee);
   nodes.push(rows([
     ["To", transaction.to],
-    [instruction ? "Sent with it" : "Amount", exactAmount(BigInt(transaction.value), coin)],
+    [instruction ? "Sent with it" : "Amount", paymentAmount(review)],
+    ...(amountAbout ? [["Worth", amountAbout]] : []),
+    [mostFee(chain), `${coinAmount(fee, chain)}${feeAbout ? `, ${feeAbout}` : ""}`],
+  ], "wallet-review-first"), textNode("h4", "All details"), rows([
     ["Chain", chainLabel(chain)],
-    ["Highest fee", `${exactAmount(fee, coin)} (${BigInt(transaction.gas_limit)} units at ${BigInt(transaction.gas_price)} wei)`],
+    [feeName(chain), `${coinAmount(fee, chain)} (${BigInt(transaction.gas_limit)} units at ${BigInt(transaction.gas_price)} wei)`],
     ["From", readText(request.address)],
     [instruction ? "Transaction number" : "Payment number", `${BigInt(transaction.nonce)} (counted by Home for this address)`],
-  ]));
+  ], "wallet-review-rest"));
   if (instruction) nodes.push(textNode("h4", "The instruction"), fullText(transaction.data));
   return nodes;
 }
@@ -98,14 +138,26 @@ function typedData(review) {
   return nodes;
 }
 
+/**
+ * Whether what would be signed could take something away and Wallet cannot say
+ * what it does: an instruction to a contract, data for one, or a text that
+ * cannot be read. A purchase that Home made itself is explained.
+ */
+export function couldTakeMoney({ review }) {
+  if (review?.kind === "payment") return review.transaction?.data !== "0x" && !review.purchase;
+  if (review?.kind === "message") return typeof review.text !== "string" && !/^0x$/i.test(review.hex);
+  return review?.kind === "typed_data";
+}
+
 /** Home refuses an approval without the hash that came with the review. */
 export const hasReviewHash = request => /^0x[0-9a-f]{64}$/.test(readText(request.review_hash));
 
 /**
  * What a built-in account would sign, or null when Wallet cannot show all of
- * it. The caller then offers no approval.
+ * it. The caller then offers no approval. `worth(coin, amount)` may say what an
+ * amount is worth; the exact amounts stand there in any case.
  */
-export function signingReview(request) {
+export function signingReview(request, { worth } = {}) {
   const review = request.review;
   if (!review || !hasReviewHash(request)) return null;
   const show = { payment, message, typed_data: typedData }[review.kind];
@@ -113,7 +165,8 @@ export function signingReview(request) {
   try {
     const section = document.createElement("section");
     section.className = "wallet-request-review";
-    section.append(...show(review, request));
+    section.tabIndex = -1;
+    section.append(...show(review, request, worth));
     return section;
   } catch (_) {
     return null;

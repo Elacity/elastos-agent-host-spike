@@ -343,10 +343,9 @@ function main() {
   });
   assert.equal(env.roomAccessToggle.clickCount, 1, "Disabled Access Settings must not create a second action path");
 
-  assert.equal(env.body.dataset.roomCompactRail, "visible", "Two conversations must keep the compact rail available");
-  env.conversationSelector.children = [{ dataset: { conversationChoice: "shared" } }];
-  env.notify(env.conversationSelector);
-  assert.equal(env.body.dataset.roomCompactRail, "hidden", "One conversation may hide the compact rail");
+  // The list never shrinks to a strip of letters: a narrow window shows the whole list or one conversation
+  // (chat-view.js; measured in chat-room-configured-layout-smoke.mjs and home-questions.test.mjs).
+  assert.equal(env.body.dataset.roomCompactRail, undefined, "Chat must keep every name in its list");
 
   env.messageInput.value = "line one\nline two\nline three";
   env.messageInput.dispatchEvent({ type: "input" });
@@ -368,8 +367,11 @@ function main() {
   const inviteIndex = source.indexOf('id="conversation-invite-create"');
   const accessSectionClose = source.indexOf("</section>", accessSectionIndex);
   assert(accessSectionIndex >= 0 && inviteIndex > accessSectionIndex && inviteIndex < accessSectionClose, "Invite creation must stay inside the current access section");
+  // Chat makes a link only inside Home, and this section shows only outside it.
+  const inviteCard = source.slice(source.lastIndexOf("<section", inviteIndex), inviteIndex);
+  assert.match(inviteCard, /^<section class="join-link-card" hidden>/, "Chat must not offer a join link that it cannot make");
 
-  console.log("PASS Chat Home recovery, signed startup, Home menu, compact rail, and multiline composer behavior");
+  console.log("PASS Chat Home recovery, signed startup, Home menu, whole list, and multiline composer behavior");
 }
 
 main();

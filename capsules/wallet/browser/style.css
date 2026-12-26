@@ -936,6 +936,17 @@ html:not([data-wallet-presentation="rail"]) .wallet-account-card {
   color: var(--ink);
 }
 
+/* The step that a page is for. */
+.wallet-modal-actions .wallet-button-yes,
+.wallet-modal-actions .wallet-button-yes:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--el-accent);
+  color: var(--el-accent-ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: normal;
+}
+
 .wallet-modal-actions .wallet-button-danger {
   background: var(--neg, #c23b22);
   border-color: transparent;
@@ -1463,6 +1474,18 @@ h3 {
   gap: 10px;
 }
 
+.wallet-activity-row > div {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wallet-activity-payment {
+  margin: 0;
+}
+
 .wallet-request {
   display: grid;
   gap: 12px;
@@ -1504,8 +1527,181 @@ h3 {
   user-select: text;
 }
 
+/* First who, how much and the highest fee, large enough to be read. */
+.wallet-request-review dl {
+  max-width: 600px;
+  display: grid;
+  grid-template-columns: minmax(96px, max-content) minmax(0, 1fr);
+  margin: 0;
+}
+
+.wallet-request-review dt,
+.wallet-request-review dd {
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 9px 0;
+}
+
+.wallet-request-review dt {
+  padding-right: 16px;
+  color: var(--ink-mute);
+}
+
+.wallet-request-review dd {
+  text-align: right;
+}
+
+.wallet-review-first dd {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.wallet-review-first dd:nth-of-type(2) {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+/* The page before a payment is one column, also in a wide window. */
+.wallet-modal-body:has(> .wallet-request-review),
+.wallet-modal-body:has(> .wallet-request-review) + .wallet-modal-actions {
+  width: 100%;
+  max-width: 600px;
+}
+
+.wallet-request-review h3,
+.wallet-request-review h4 {
+  margin: 0;
+}
+
+.wallet-request-review h4 {
+  margin-top: 16px;
+  color: var(--ink-mute);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.wallet-review-rest {
+  font-size: 12.5px;
+}
+
+/* The fields of a site have long names: each stands above its value. */
+.wallet-signing-text dl {
+  display: block;
+}
+
+.wallet-signing-text dt {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.wallet-signing-text dd {
+  padding-top: 2px;
+  text-align: left;
+}
+
 .wallet-signing-warning {
-  color: var(--danger, var(--ink));
+  color: var(--el-danger);
+  font-weight: 600;
+}
+
+/* The one loud place of Home: a signature that could take something away. */
+.wallet-request-danger,
+.wallet-request-danger.wallet-request-focused {
+  width: min(100%, 640px);
+  margin-inline: auto;
+  border-color: var(--el-danger);
+  box-shadow: 0 0 0 1px var(--el-danger);
+}
+
+.wallet-danger {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  max-width: 460px;
+  margin: 0 auto;
+  padding: 12px 4px 16px;
+  text-align: center;
+}
+
+.wallet-danger h2,
+.wallet-danger p {
+  margin: 0;
+}
+
+.wallet-danger h2 {
+  color: var(--el-danger);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.wallet-danger p {
+  color: var(--ink);
+  font-size: 14.5px;
+  line-height: 1.45;
+}
+
+.wallet-danger .wallet-danger-asker {
+  width: 100%;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  padding: 11px 12px;
+  overflow-wrap: anywhere;
+}
+
+.wallet-danger-sign {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--el-danger) 20%, transparent);
+  color: var(--el-danger);
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.wallet-request-danger .wallet-button:not(.wallet-button-secondary),
+.wallet-request-danger .wallet-button:not(.wallet-button-secondary):hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--el-accent);
+  color: var(--el-accent-ink);
+  font-weight: 600;
+}
+
+.wallet-danger .wallet-button {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 999px;
+  font-size: 16px;
+}
+
+.wallet-danger-read {
+  min-height: 36px;
+  border: 0;
+  background: transparent;
+  color: var(--el-accent);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+:root[data-el-form-factor="phone"] .wallet-danger-read {
+  min-height: var(--el-touch-target);
+}
+
+.wallet-danger-read:focus-visible,
+.wallet-request-review:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 2px;
+}
+
+/* At the end of the full text yes comes first in the line and no is the one
+   that stands out. */
+.wallet-request-danger .wallet-request-actions {
+  justify-content: space-between;
 }
 
 .wallet-request-actions,
@@ -1740,6 +1936,7 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 
 .wallet-activity-icon {
   display: grid;
+  flex: 0 0 auto;
   place-items: center;
   width: 30px;
   height: 30px;
@@ -2191,18 +2388,55 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 14px;
-  margin-top: 10px;
+  gap: 12px 14px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.wallet-state[data-asked="true"]:has(+ .wallet-web-access:not([hidden])) {
+  display: none;
+}
+
+.wallet-web-access > svg {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wallet-web-access > div {
+  flex: 1 1 200px;
+  min-width: 0;
 }
 
 .wallet-web-access[hidden] {
   display: none;
 }
 
-.wallet-web-access p {
-  flex: 1 1 220px;
-  min-width: 0;
+.wallet-web-access strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.wallet-web-access :is(p, small) {
+  display: block;
   margin: 0;
+  font-size: 13px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.wallet-web-access small {
+  color: var(--ink-soft);
+  font-size: 11.5px;
+}
+
+.wallet-web-access small:empty {
+  display: none;
 }

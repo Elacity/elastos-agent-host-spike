@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -66,6 +67,35 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
   });
 }
 
+test('Wallet offers nothing before it can answer, and says no number before it knows one', windowTestOptions('chromium',30000), async()=>{
+  const fixture=await signinFixture(); let browser;
+  try {
+    fixture.state.connected=[{account_id:'home-address',address:homeAddress,chain_namespace:'eip155:20',proof_type:'managed_evm',label:'Home address'}];
+    browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
+    const page=await browser.newPage(); page.setDefaultTimeout(5000);
+    let run,list; const program=new Promise(done=>{run=done;}), firstList=new Promise(done=>{list=done;});
+    await page.route(/\/apps\/wallet\/wallet\.js/,async route=>{await program;await route.fallback();});
+    await page.route('**/api/apps/wallet/wallet/summary',async route=>{await firstList;await route.fallback();});
+    await page.goto(fixture.origin+'/home/'); await page.waitForFunction(()=>window.fixtureReady);
+    await page.evaluate(()=>{window.showFixtureApps();document.querySelector('#show-wallet').click();});
+    const wallet=page.frameLocator('iframe[title=wallet]');
+    await wallet.locator('#wallet-receive').waitFor();
+    const open=()=>wallet.locator('body').evaluate(()=>[...document.querySelectorAll('button')].filter(button=>button.checkVisibility()&&!button.disabled).map(button=>button.id||button.textContent.trim()));
+    assert.deepEqual(await open(),[],'nobody listens yet');
+    assert.doesNotMatch(await wallet.locator('body').innerText(),/\d address/);
+    run();
+    await wallet.locator('#wallet-privacy:enabled').waitFor();
+    const early=await open();
+    assert(!early.includes('wallet-receive')&&!early.includes('wallet-send'),'without the list there is no address to send from or to');
+    assert.doesNotMatch(await wallet.locator('body').innerText(),/\d address/);
+    list();
+    await wallet.locator('#wallet-receive').click();
+    await wallet.getByRole('heading',{name:'Receive',exact:true}).waitFor();
+    assert.equal(await wallet.locator('#wallet-account-state').textContent(),'1 address');
+    assert.equal(await wallet.locator('#wallet-send').isEnabled(),true);
+  } finally {await browser?.close(); await fixture.close();}
+});
+
 for (const engine of ['chromium','webkit']) {
   test(`restored Wallet keeps ESC and Base balances separate in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390);
@@ -88,7 +118,7 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
-  test(`restored Wallet requests market prices only when shown in ${engine}`, windowTestOptions(engine,30000), async()=>{
+  test(`restored Wallet reads market prices and leaves Inbox alone in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390,{empty:true});
     try {
       const reads=f.requests;
@@ -97,7 +127,8 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-connect-cta').click();
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body).length,0);
-      assert(reads.some(url=>url.pathname==='/api/wallet/prices' && url.searchParams.get('request_access')==='true'),'visible Wallet requests market-price approval as in rc.1');
+      assert(reads.some(url=>url.pathname==='/api/wallet/prices'),'visible Wallet reads market prices');
+      assert(!reads.some(url=>url.searchParams.has('request_access')),'Wallet asks for prices on its own page, never through Inbox');
       f.fixture.state.internetStatus='required'; f.fixture.state.wcConnected=false;
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').click();
       const connector=f.page.frameLocator('iframe[data-target=wallet-walletconnect]');
@@ -110,17 +141,41 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
-  test(`preloaded Wallet waits for its visible rail before requesting prices in ${engine}`, windowTestOptions(engine,30000), async()=>{
+  test(`an empty Wallet asks its owner for nothing, hidden or shown, in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390,{empty:true,preload:true});
     try {
-      const hiddenRefresh=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices' && !new URL(response.url()).searchParams.has('request_access'));
+      const quiet=async when=>{
+        await f.wallet.locator('#wallet-web-access').waitFor({state:'hidden'});
+        assert.equal(f.requests.filter(url=>url.pathname==='/api/apps/wallet/web-access').length,0,when+' Wallet without an address has no question');
+      };
       await f.refresh();
-      await hiddenRefresh;
-      assert.equal(f.requests.filter(url=>url.searchParams.get('request_access')==='true').length,0,'preload and hidden refresh keep price approval quiet');
-      const shownRead=f.page.waitForResponse(response=>new URL(response.url()).searchParams.get('request_access')==='true');
+      await quiet('a hidden');
+      const shown=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices');
+      await f.wallet.locator('body').evaluate(()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'null',data:{type:'elastos:wallet-refresh'}})));
+      await shown;
+      await quiet('a shown');
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`preloaded Wallet checks no balance and no price before its rail is visible in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390,{preload:true});
+    try {
+      const checks=()=>f.requests.filter(url=>['/api/provider/chain/balance','/api/wallet/prices','/api/apps/wallet/web-access'].includes(url.pathname));
+      // The unseen Wallet reads its accounts again. In that read's own turn it
+      // would start the checks, so the next read comes after them.
+      for (const name of ['One more','And another']) {
+        f.fixture.state.connected.push({...f.fixture.state.connected[1],account_id:name,address:'0x'+String(f.fixture.state.connected.length).repeat(40)});
+        await f.refresh();
+        await f.wallet.locator('#wallet-account-state').filter({hasText:`${f.fixture.state.connected.length} addresses`}).waitFor({state:'attached'});
+      }
+      assert.deepEqual(checks().map(url=>url.pathname),[],'nothing about the addresses leaves before the person opens Wallet');
+      const shownPrices=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices');
+      const shownBalance=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/provider/chain/balance');
       // The real Home GUI is sandboxed. Its refresh arrives from a null origin.
       await f.wallet.locator('body').evaluate(()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'null',data:{type:'elastos:wallet-refresh'}})));
-      await shownRead;
+      await Promise.all([shownPrices,shownBalance]);
+      await f.wallet.locator('.wallet-chip').filter({hasText:/125 ELA$/}).first().waitFor({state:'attached'});
+      assert(checks().some(url=>url.pathname==='/api/wallet/prices'),'a Wallet that is seen reads prices');
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
@@ -151,7 +206,7 @@ for (const engine of ['chromium','webkit']) {
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
       await f.system.getByRole('button',{name:'Add wallet',exact:true}).click();
       const dialog=f.page.locator('.signin-dialog');
-      await dialog.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+      await pressSeen(dialog.locator('.connection-option').filter({hasText:'MetaMask'}));
       await dialog.getByRole('button',{name:'Sign message',exact:true}).click();
       await dialog.getByRole('button',{name:'Approve with passkey',exact:true}).click();
       await f.system.getByText('MetaMask added for sign-in.',{exact:true}).waitFor();

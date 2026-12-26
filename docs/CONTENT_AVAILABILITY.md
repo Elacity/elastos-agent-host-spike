@@ -256,8 +256,8 @@ file/byte counts and replica-byte estimates when the provider operation exposes
 that data. Signed receipts also include `elastos.content.abuse-controls/v1`
 metadata; the built-in Carrier path records candidate limits, attempted remote
 provider invocations, failure counts, and whether the local attempt cap
-throttled candidates. Configured federated quota-ledger and abuse-control
-exchanges can now gate remote admission preflight, but production storage quota
+throttled candidates. Home asks no outside quota ledger and no outside
+abuse-control service before it admits remote content. Production storage quota
 networks, billing, network-wide banlists/rate policy, abuse markets, and signed
 cross-runtime peer reputation/attestation policy remain separate production
 work.
@@ -407,10 +407,8 @@ Provider status, per-CID status, and repair-worker runs also expose
 `elastos.content.network-abuse-policy/v1`. That surface ties the existing signed
 abuse-control receipts to one operator-visible policy: Runtime provider
 invocation is required, Carrier provider-invocation candidate caps and remote
-admission preflight are local guardrails, repair-worker attempt/failure budgets
-are visible, and a configured
-`ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_*` endpoint or bounded
-endpoint quorum can enforce signed external abuse-control admission exchange.
+admission preflight are local guardrails, and repair-worker attempt/failure
+budgets are visible. No outside abuse-control service can be set.
 Production network-wide throttles, banlists, and abuse ledgers remain outside
 the current provider-local policy plane.
 Provider-wide status also includes `elastos.content.operator-dashboard/v1`, a
@@ -450,80 +448,36 @@ Storage-market receipts and provider-wide status also expose
 the local principal quota ledger and bounded remote `content/admission`
 preflight as proof-path admission. The remote preflight now carries a signed
 `elastos.content.admission/v1` receipt, and Carrier rejects unsigned or
-payload-mismatched admission before bytes or DAG repair data move. When
-`ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_*` is configured, `content/admission`
-also calls either one external storage-market admission endpoint or a bounded
-configured endpoint set with an explicit quorum before remote bytes or DAG
-repair data move. The accepted quorum decision is normalized into
-`elastos.content.storage-market-admission.decision/v1`, credential details are
-redacted from status, and rejection, malformed response, endpoint failure, or
-quorum failure fails closed into the signed admission receipt. Price discovery,
-SLA admission, settlement/escrow, and economic abuse controls remain explicitly
-not configured.
+payload-mismatched admission before bytes or DAG repair data move. No outside
+storage market can be set. Price discovery, SLA admission, settlement/escrow, and
+economic abuse controls remain explicitly not configured.
 Quota receipts and provider-wide status also expose
 `elastos.content.federated-quota-ledger-policy/v1`. The current policy records
 the durable local per-principal storage-accounting ledger and remote
-`content/admission` preflight with signed admission receipts as available. When
-`ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_*` is configured,
-`content/admission` posts a signed
-`elastos.content.federated-quota-ledger.exchange-request/v1` to either one
-operator-owned quota-ledger endpoint or a bounded configured endpoint set with
-an explicit quorum before remote bytes or DAG repair data move. Accepted
-endpoint responses must include a signed
-`elastos.content.federated-quota-ledger.exchange-receipt/v1`; the provider
-verifies receipt signature/domain/schema, records endpoint receipts and quorum
-counters in the signed admission receipt and quota-ledger policy, and rejects
-admission fail-closed on configured quorum failure, malformed signed receipt,
-timeout, or transport failure. Production independent provider-network
+`content/admission` preflight with signed admission receipts as available. No
+outside quota ledger can be set. Production independent provider-network
 quota-ledger federation and production storage-admission networks remain
 explicitly not configured.
-Network-abuse policy status also records configured federated abuse-control
-exchange posture. When
-`ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_*` is configured,
-`content/admission` posts a signed
-`elastos.content.federated-abuse-control.exchange-request/v1` to either one
-operator-owned abuse-control endpoint or a bounded configured endpoint set with
-an explicit quorum after local principal quota accepts and before quota-ledger,
-storage-market, remote byte, or DAG repair movement. Accepted endpoint
-responses must include a signed
-`elastos.content.federated-abuse-control.exchange-receipt/v1`; the provider
-verifies receipt signature/domain/schema, records endpoint receipts and quorum
-counters in the signed admission receipt, and rejects admission fail-closed on
-configured quorum failure, malformed signed receipt, timeout, transport
-failure, or receipt verification failure. Production network-wide banlists,
-cross-provider rate limits, and abuse ledger federation remain explicitly not
-configured.
+Network-abuse policy status also records the federated abuse-control exchange as
+not configured. Production network-wide banlists, cross-provider rate limits, and
+abuse ledger federation remain explicitly not configured.
 Provider-wide status, repair-worker runs, and the operator dashboard also expose
 `elastos.content.external-repair-fleet-policy/v1`. The current policy records the
-provider-owned local repair worker/scheduler as available. When
-`ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_*` is configured, the Runtime-gated
-`repair_worker` can dispatch due tasks to either one operator-owned external
-repair fleet endpoint or a bounded configured endpoint set with an explicit
-quorum using `elastos.content.external-repair-fleet.dispatch-request/v1`;
-responses are normalized into
-`elastos.content.external-repair-fleet.dispatch-receipt/v1` with endpoint
-receipts and quorum counters.
+provider-owned local repair worker/scheduler as available. No outside repair
+fleet can be set, so the `repair_worker` repairs from this Runtime alone.
 Worker attestation receipts, fleet settlement, and repair SLAs remain explicitly
 not configured.
 Provider-wide status and the nested operator dashboard also expose
 `elastos.content.federated-operator-alerting-policy/v1`. The current policy
 records provider-local status JSON, storage-pressure signals, repair-task
-pressure, live-proof counters, remote-receipt counters, and optional
-provider-local operator alert sink plus configured federated alert-exchange
-posture as available through Runtime provider invocation. Operators may request
+pressure, live-proof counters, and remote-receipt counters as available through
+Runtime provider invocation. Operators may request
 an `elastos.content.operator-alert/v1`
 payload by calling provider-wide `content/status` with
 `emit_operator_alert: true`. The provider always records a durable
-`elastos.content.operator-alert.receipt/v1` outbox entry; when an operator sink
-is configured, it also posts the alert to one HTTPS or loopback HTTP endpoint
-without exposing sink credentials to apps or status JSON. When
-`ELASTOS_CONTENT_FEDERATED_OPERATOR_ALERT_EXCHANGE_*` is configured, the same
-Runtime-gated alert emission also posts an
-`elastos.content.federated-operator-alert.exchange-request/v1` payload to one
-operator-owned federated alert-exchange endpoint, requires an explicit
-`accepted` decision, and records the normalized
-`elastos.content.federated-operator-alert.exchange-receipt/v1` inside the same
-durable operator-alert receipt. Cross-provider dashboards, peer-health
+`elastos.content.operator-alert.receipt/v1` outbox entry. Home sends the alert
+nowhere: no address for alerts can be set, so read the entry on this computer.
+Cross-provider dashboards, peer-health
 subscriptions, fleet-wide SLA policy, and operator UI remain explicitly not
 configured.
 
@@ -563,9 +517,8 @@ proof summaries and recent remote replica rows. Federated operator alerting
 policy posture is included at the provider-wide level and inside the operator
 dashboard so alert readiness is machine-readable instead of buried in release
 notes. The same status operation
-can emit a provider-local operator alert receipt and optional configured webhook
-delivery plus optional configured federated alert-exchange delivery when
-explicitly requested. Peer-attestation exchange policy posture is included in
+can emit a provider-local operator alert receipt when explicitly requested.
+Peer-attestation exchange policy posture is included in
 Carrier peer selection, provider proof summaries, and the operator dashboard so
 live peer proof is not confused with a production cross-runtime trust network.
 Generic Carrier availability emits `elastos.content.repair-graph/v1` metadata.
@@ -605,22 +558,19 @@ provider-mediated autonomous cross-peer repair for registered Carrier peers; it
 is not yet a complete global storage market.
 External availability providers still own production peer admission across
 independent provider networks, production independent provider-network
-quota-ledger federation beyond the configured bounded endpoint quorum,
-pricing/escrow/settlement, actual
-federated network abuse throttles/banlists/abuse ledgers beyond the configured
-bounded abuse-control endpoint quorum, production repair execution across
+quota-ledger federation, pricing/escrow/settlement, actual
+federated network abuse throttles/banlists/abuse ledgers, production repair
+execution across
 Carrier/supernode/volunteer fleets beyond the current external-fleet
 policy-status receipts, production peer reputation trust policy, third-party
 attestations, revocation, and fleet-wide reputation exchange beyond the
 configured Carrier peer-attestation endpoint quorum,
 production storage-market admission/execution beyond the current signed
-admission proof path, configured storage-market endpoint-quorum admission gate,
-and storage-market-admission policy-status receipt, live
+admission proof path and storage-market-admission policy-status receipt, live
 settlement/escrow execution
 beyond the current storage-settlement policy-status receipt, and
 production federated storage dashboards/UI, peer-health subscriptions, and
-fleet-wide alert policy beyond the current provider-local alert sink plus
-configured alert-exchange endpoint.
+fleet-wide alert policy beyond the current provider-local alert receipts.
 
 Fetch uses the same seam in reverse. `content-provider` tries the local CID
 backend first; if the local cache misses, it asks the internal availability
@@ -670,10 +620,20 @@ cleanup can remain. Home has no separate control or command to remove those
 copies.
 Library Publish and its Repair pin on this Home only (`local_pin`), with no
 availability wait; Publish pins first and records second, so an interrupted
-publish leaves a pinned CID that is not served. The answer goes out in one
-message after a second check, so a read under way when the publication is
-withdrawn is refused on the same terms; bytes already sent can't be
-recalled. A seed serves as before. A whole read past the
+publish leaves a pinned CID that is not served. A note names that copy until
+the record does, and the next start releases it. The same holds for a rename
+or move that stops between the file's old record and its new one: the file is
+no longer shared, and the next start releases its copy. No peer is served from
+before the file moves until its new record is there. Home serves a Library
+publication only while its file is in its place, and looks each time a peer
+asks: while the file is gone, or Home cannot look into its folder, the peer is
+refused, and once the file is back it is served again. When the file is gone at
+a start, whatever took it away, the start removes the record, and a copy that no
+note names stays. When Home cannot look into the folder, the record stays for a
+later start. A protected publication does not depend on its file. The answer
+goes out in one message after a second check, so a read under way when the
+publication is withdrawn is refused on the same terms; bytes already sent can't
+be recalled. A seed serves as before. A whole read past the
 requested `whole_max_bytes` answers the fixed token `content_too_large`, and
 the requester bounds the answer line to that size. Over HTTP, an ordinary
 Home's `/content/<cid>`, `/ipfs/<cid>` and `/s/<cid>` routes answer only its
@@ -721,7 +681,7 @@ Remaining work beyond this first proof path is arbitrary block-level/IPLD DAG
 repair for non-manifest graphs, production scheduling policy beyond the current
 opt-in bounded loop, richer remote/multi-peer dashboard/UI and federated
 alerting surfaces beyond the provider status summary counters plus the
-provider-local alert sink plus configured alert-exchange endpoint, external
+provider-local alert receipts, external
 storage quota enforcement/accounting markets beyond local receipt accounting,
 network abuse policy beyond local provider-invocation guardrails,
 historical/federated peer reputation beyond durable local scoring, and durable
@@ -970,7 +930,7 @@ The remaining work includes:
 
 - Move remaining release artifact uploads off explicit operator IPFS tooling when the release pipeline can use the same content-provider contract without losing install compatibility or build/release proof.
 - MicroVM materialization paths should consult availability state and repair/fetch through explicit operator/provider-plane tooling.
-- Promote the first Carrier remote proof path into production-grade storage policy: production independent provider-network quota-ledger federation beyond the configured bounded endpoint quorum, repair-fleet worker attestations/SLA/settlement beyond the configured external dispatch endpoint quorum, live market pricing/escrow/settlement beyond the configured storage-market endpoint-quorum admission gate and current storage-settlement policy-status receipt, actual federated network abuse throttles/banlists/abuse ledgers beyond the configured bounded abuse-control endpoint quorum, richer remote storage receipt policy, production peer reputation trust policy/third-party attestations/revocation beyond the configured Carrier peer-attestation endpoint quorum, and live federated dashboard/UI/peer-health subscriptions beyond the current provider-local dashboard plus configured alert-exchange endpoint.
+- Promote the first Carrier remote proof path into production-grade storage policy: production independent provider-network quota-ledger federation, repair fleets with worker attestations/SLA/settlement, live market pricing/escrow/settlement beyond the current storage-settlement policy-status receipt, actual federated network abuse throttles/banlists/abuse ledgers, richer remote storage receipt policy, production peer reputation trust policy/third-party attestations/revocation beyond the configured Carrier peer-attestation endpoint quorum, and live federated dashboard/UI/peer-health subscriptions beyond the current provider-local dashboard and alert receipts.
 - Raw gateway, Kubo RPC, IPFS Cluster, and Elacity SDK authority should stay unavailable to normal capsules.
 
 Configured provider shape:
@@ -986,49 +946,6 @@ or:
 ```bash
 ELASTOS_AVAILABILITY_PROVIDER_CONFIG='{"targets":[{"id":"elacity-supernode","ensure_url":"https://your-supernode.example/availability/ensure"}]}'
 ```
-
-Optional provider-local operator alert sink:
-
-```bash
-ELASTOS_CONTENT_OPERATOR_ALERT_URL=https://ops.example/content-alerts
-ELASTOS_CONTENT_OPERATOR_ALERT_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_OPERATOR_ALERT_TIMEOUT_SECS=5
-```
-
-or:
-
-```bash
-ELASTOS_CONTENT_OPERATOR_ALERT_CONFIG='{"url":"https://ops.example/content-alerts","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-The sink is operator-owned and provider-local. `https://` is required unless the
-target is loopback `http://127.0.0.1`, `http://localhost`, or `http://[::1]`.
-Credentials are accepted only through provider configuration and are redacted
-from status. Alerts are sent only when the operator explicitly asks for
-provider-wide status with `emit_operator_alert: true`; every request writes a
-receipt to the provider-owned alert outbox even when no sink is configured.
-
-Optional federated operator alert exchange:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_OPERATOR_ALERT_EXCHANGE_URL=https://ops.example/alerts/exchange
-ELASTOS_CONTENT_FEDERATED_OPERATOR_ALERT_EXCHANGE_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_FEDERATED_OPERATOR_ALERT_EXCHANGE_TIMEOUT_SECS=5
-```
-
-or:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_OPERATOR_ALERT_EXCHANGE_CONFIG='{"url":"https://ops.example/alerts/exchange","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-The exchange endpoint is operator-configured, provider-owned, and invoked only
-from explicit provider-wide status alert emission. `https://` is required unless
-the target is loopback `http://127.0.0.1`, `http://localhost`, or
-`http://[::1]`. The response must include an `accepted` boolean and may include
-`exchange_id`, `receipt_id`, and `reason`. Malformed responses, timeouts, and
-transport failures produce failed federated exchange receipts without exposing
-endpoint credentials.
 
 Optional Carrier peer-attestation exchange:
 
@@ -1059,124 +976,3 @@ exchange receipt; configured quorum failure, malformed responses, failed receipt
 verification, timeouts, or transport failures produce failed
 attestation-exchange policy receipts without exposing connect tickets or
 endpoint credentials.
-
-Optional federated quota-ledger exchange:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_URL=https://quota.example/exchange
-ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_TIMEOUT_SECS=5
-```
-
-or:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_CONFIG='{"url":"https://quota.example/exchange","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-or a bounded endpoint quorum:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_CONFIG='{"quorum":2,"endpoints":[{"id":"ledger-a","url":"https://quota-a.example/exchange","authorization":"Bearer ...","timeout_secs":5},{"id":"ledger-b","url":"https://quota-b.example/exchange","authorization":"Bearer ...","timeout_secs":5}]}'
-```
-
-The endpoint set is operator-configured, provider-owned, capped at five
-endpoints, and invoked only from `content/admission` after the local principal
-quota preflight accepts and before Carrier transfers remote bytes or DAG repair
-data. `https://` is required unless the target is loopback
-`http://127.0.0.1`, `http://localhost`, or `http://[::1]`. The provider signs
-`elastos.content.federated-quota-ledger.exchange-request/v1`; accepted
-responses must include a signed
-`elastos.content.federated-quota-ledger.exchange-receipt/v1`. Rejection,
-configured quorum failure, malformed signed receipt, timeout, transport
-failure, or receipt verification failure rejects admission fail-closed without
-exposing endpoint credentials.
-
-Optional federated abuse-control exchange:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_URL=https://abuse.example/exchange
-ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_TIMEOUT_SECS=5
-```
-
-or:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_CONFIG='{"url":"https://abuse.example/exchange","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-or a bounded endpoint quorum:
-
-```bash
-ELASTOS_CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_CONFIG='{"quorum":2,"endpoints":[{"id":"abuse-a","url":"https://abuse-a.example/exchange","authorization":"Bearer ...","timeout_secs":5},{"id":"abuse-b","url":"https://abuse-b.example/exchange","authorization":"Bearer ...","timeout_secs":5}]}'
-```
-
-The endpoint set is operator-configured, provider-owned, capped at five
-endpoints, and invoked only from `content/admission` after local principal quota
-accepts and before any later quota-ledger, storage-market, byte-transfer, or
-repair-graph movement. `https://` is required unless the target is loopback
-`http://127.0.0.1`, `http://localhost`, or `http://[::1]`. The provider signs
-`elastos.content.federated-abuse-control.exchange-request/v1`; accepted
-responses must include a signed
-`elastos.content.federated-abuse-control.exchange-receipt/v1`. Rejection,
-configured quorum failure, malformed signed receipt, timeout, transport
-failure, or receipt verification failure rejects admission fail-closed without
-exposing endpoint credentials.
-
-Optional storage-market endpoint-quorum admission gate:
-
-```bash
-ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_URL=https://market.example/admission
-ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_TIMEOUT_SECS=5
-```
-
-or one explicit client config:
-
-```bash
-ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_CONFIG='{"url":"https://market.example/admission","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-or a bounded endpoint quorum:
-
-```bash
-ELASTOS_CONTENT_STORAGE_MARKET_ADMISSION_CONFIG='{"quorum":2,"endpoints":[{"id":"market-a","url":"https://market-a.example/admission","authorization":"Bearer ...","timeout_secs":5},{"id":"market-b","url":"https://market-b.example/admission","authorization":"Bearer ...","timeout_secs":5}]}'
-```
-
-The endpoint set is operator-configured, provider-owned, capped at five
-endpoints, and invoked only from `content/admission`. `https://` is required
-unless the target is loopback `http://127.0.0.1`, `http://localhost`, or
-`http://[::1]`. Each response must include an `accepted` boolean and may include
-`status`, `reason`, `market_id`, `offer_id`, and `receipt`. Rejection,
-malformed response, configured quorum failure, timeout, or transport failure
-rejects the admission before Carrier transfers bytes or DAG repair data.
-
-Optional external repair-fleet dispatch:
-
-```bash
-ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_URL=https://repair.example/dispatch
-ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_AUTHORIZATION='Bearer ...'
-ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_TIMEOUT_SECS=5
-```
-
-or:
-
-```bash
-ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_CONFIG='{"url":"https://repair.example/dispatch","authorization":"Bearer ...","timeout_secs":5}'
-```
-
-or a bounded endpoint quorum:
-
-```bash
-ELASTOS_CONTENT_EXTERNAL_REPAIR_FLEET_CONFIG='{"quorum":2,"endpoints":[{"id":"repair-a","url":"https://repair-a.example/dispatch","authorization":"Bearer ...","timeout_secs":5},{"id":"repair-b","url":"https://repair-b.example/dispatch","authorization":"Bearer ...","timeout_secs":5}]}'
-```
-
-The endpoint set is operator-configured, provider-owned, capped at five
-endpoints, and invoked only by the Runtime-gated `content repair-worker` path
-after local guardrails select a due repair task. `https://` is required unless
-the target is loopback `http://127.0.0.1`, `http://localhost`, or
-`http://[::1]`. Each response must include an `accepted` boolean and may include
-`status`, `reason`, `fleet_id`, `job_id`, and `receipt`. Dispatch acceptance is
-recorded only when configured quorum accepts as an external fleet
-receipt, but local provider verification still decides final availability.

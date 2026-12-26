@@ -404,6 +404,56 @@ mod loopback {
         }
     }
 
+    /// A new passphrase is typed twice in a terminal. Two that differ send
+    /// nothing, so Home keeps its keys as they are.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_new_passphrase_is_asked_twice_in_a_terminal() {
+        use std::os::fd::FromRawFd;
+        use tokio::time::{timeout, Duration};
+        let gateway = Gateway::start().await;
+        for (again, wrapped, said) in [
+            (
+                "fixture phrase onyl",
+                false,
+                Some("The two passphrases differ"),
+            ),
+            ("short", false, Some("The two passphrases differ")),
+            (PHRASE, true, None),
+        ] {
+            let (mut master, mut slave) = (-1, -1);
+            let null = std::ptr::null_mut();
+            // SAFETY: openpty writes two fresh descriptors, and each File owns one.
+            let (mut master, tty) = unsafe {
+                assert_eq!(
+                    libc::openpty(&mut master, &mut slave, null, null as _, null as _),
+                    0
+                );
+                (
+                    std::fs::File::from_raw_fd(master),
+                    std::fs::File::from_raw_fd(slave),
+                )
+            };
+            // The terminal keeps both lines until the command asks for them.
+            std::io::Write::write_all(&mut master, format!("{PHRASE}\n{again}\n").as_bytes())
+                .unwrap();
+            let child = gateway.command("wrap-keys").stdin(tty).spawn().unwrap();
+            let output = timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            let shown = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.success(), wrapped, "{shown}");
+            assert!(shown.contains("Home passphrase: "), "{shown}");
+            assert!(shown.contains("Type it again: "), "{shown}");
+            assert!(said.is_none_or(|said| shown.contains(said)), "{shown}");
+            assert!(!shown.contains(PHRASE), "{shown}");
+            let state = gateway.command("status").output().await.unwrap();
+            let state = serde_json::from_slice::<Value>(&state.stdout).unwrap();
+            assert_eq!(state, status((wrapped, true)).0);
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn interrupt_restores_terminal_echo() {
@@ -457,5 +507,117 @@ mod loopback {
         .await
         .unwrap();
         assert!(echo());
+    }
+}
+
+/// A small script that runs the program in a terminal window of its own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod in_a_script {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct Window {
+        keys: std::fs::File,
+        screen: mpsc::Receiver<Vec<u8>>,
+        shown: String,
+        script: Child,
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = self.script.kill();
+            let _ = self.script.wait();
+        }
+    }
+
+    impl Window {
+        fn open(home: &std::path::Path, script: &str) -> Self {
+            let (mut master, mut slave) = (-1, -1);
+            let null = std::ptr::null_mut();
+            // SAFETY: openpty writes two fresh descriptors, and each File owns one.
+            let (keys, tty) = unsafe {
+                assert_eq!(
+                    libc::openpty(&mut master, &mut slave, null, null as _, null as _),
+                    0
+                );
+                (
+                    std::fs::File::from_raw_fd(master),
+                    std::fs::File::from_raw_fd(slave),
+                )
+            };
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .env("ELASTOS", env!("CARGO_BIN_EXE_elastos"))
+                .env("HOME", home)
+                .env("XDG_DATA_HOME", home)
+                .stdin(Stdio::from(tty.try_clone().unwrap()))
+                .stdout(Stdio::from(tty.try_clone().unwrap()))
+                .stderr(Stdio::from(tty));
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(master);
+                    Ok(())
+                })
+            };
+            let script = command.spawn().unwrap();
+            let (tell, screen) = mpsc::channel();
+            let mut seen = keys.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut some = [0; 1024];
+                while let Ok(read @ 1..) = seen.read(&mut some) {
+                    if tell.send(some[..read].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                keys,
+                screen,
+                shown: String::new(),
+                script,
+            }
+        }
+
+        fn shows(&mut self, text: &str) {
+            let limit = Instant::now() + Duration::from_secs(20);
+            while !self.shown.contains(text) {
+                let left = limit.saturating_duration_since(Instant::now());
+                match self.screen.recv_timeout(left) {
+                    Ok(some) => self.shown.push_str(&String::from_utf8_lossy(&some)),
+                    Err(_) => panic!("no {text:?} in: {}", self.shown),
+                }
+            }
+        }
+
+        fn types(&mut self, keys: &[u8]) {
+            self.keys.write_all(keys).unwrap();
+        }
+    }
+
+    /// The program reads the answer to its question, and Ctrl+C ends it, also
+    /// when a script runs it and not the person's own shell.
+    #[test]
+    fn a_question_takes_its_answer_and_ctrl_c() {
+        let home = tempfile::tempdir().unwrap();
+        let asks = r#"trap 'echo heard' INT; "$ELASTOS" identity nickname set; echo "ended $?.""#;
+        let mut window = Window::open(home.path(), asks);
+        window.shows("Nickname: ");
+        window.types(b"alice\n");
+        window.shows("Nickname set to 'alice'.");
+        window.shows("ended 0.");
+
+        let mut window = Window::open(home.path(), asks);
+        window.shows("Nickname [alice]: ");
+        window.types(b"\x03");
+        window.shows("ended 130.");
     }
 }

@@ -1,4 +1,5 @@
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,readFile} from 'node:fs/promises';
@@ -28,7 +29,7 @@ for(const engine of ['chromium','webkit'])test(`${baseline?'baseline':'one-grant
  const system=page.frameLocator('iframe[title=system]');await system.getByRole('button',{name:'Add wallet',exact:true}).click();
  const dialog=page.locator('.signin-dialog');await dialog.locator('.connection-option').filter({hasText:'WalletConnect'}).waitFor();
  await shot('system-not-allowed');
- await dialog.locator('.connection-option').filter({hasText:'WalletConnect'}).click();
+ await pressSeen(dialog.locator('.connection-option').filter({hasText:'WalletConnect'}));
  if(baseline){await page.locator('.signin-dialog[data-state=pairing]').waitFor();assert.equal(f.state.internetStatus,'off');await shot('system-off-opened-qr');}
  else {
   await page.locator('.signin-dialog[data-state=internet-pending]').waitFor();

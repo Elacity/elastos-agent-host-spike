@@ -1,7 +1,8 @@
-import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { homeAnswered, homeSaid } from "./wallet-api.js?v=wallet-20261224d";
-import { publicWalletText } from "./wallet-render.js?v=wallet-20261224a";
-import { signingReview } from "./wallet-signing-review.js?v=wallet-20261224c";
+import { homeAnswered } from "./wallet-api.js?v=wallet-20261224e";
+import { publicWalletText } from "./wallet-render.js?v=wallet-20261225a";
+import { exactAmount } from "./transaction-text.js?v=transaction-text-1";
+import { amountHint, formatMoney, typedAmount } from "./wallet-format.js?v=wallet-20261225a";
+import { paymentAmount, signingReview } from "./wallet-signing-review.js?v=wallet-20261224e";
 
 export function createWalletSendFlow({
   METHOD_LABELS,
@@ -16,6 +17,7 @@ export function createWalletSendFlow({
   getCurrentPrices,
   getCurrentRequests,
   getDisplayCurrency,
+  getFreshPrices = () => ({}),
   isPasskeyManagedAccount,
   modalButton,
   notifyHomeSummaryChanged,
@@ -34,7 +36,30 @@ export function createWalletSendFlow({
   textNode,
   validateAddress,
 }) {
+  // An address that Home could not read may hold coins.
+  const NOT_CHECKED = "Home could not check this balance.";
+
+  // The payment that Home is sending now. Until Home answers, this page has no
+  // way back to the form, and Send opens it again instead of a second form.
+  let sending = null;
+
+  function showSending(name) {
+    openFlowModal("Send", name, [textNode("p", "Sending. Do not send again.", "wallet-flow-hint")], []);
+    sending = { name, sheet: currentSheet() };
+  }
+
+  /** Whether that page is still open, now that Home answered. */
+  function endSending() {
+    const open = Boolean(sending?.sheet.live());
+    sending = null;
+    return open;
+  }
+
   function openSendFlow() {
+    if (sending) {
+      showSending(sending.name);
+      return;
+    }
     const accounts = buildViewAccounts();
     const selected = selectedOrDefaultAccount(accounts);
     const sendableAccounts = accounts.filter(canSendFromAccount);
@@ -96,7 +121,7 @@ export function createWalletSendFlow({
           account.name,
           account.assets.length > 0
             ? accountDisplayBalance(account, getCurrentPrices(), getDisplayCurrency())
-            : "Unfunded",
+            : account.balanceIncomplete ? NOT_CHECKED : "No ELA or ETH",
           () => renderSendAssetStep(account),
         ),
       ),
@@ -112,7 +137,8 @@ export function createWalletSendFlow({
         [
           textNode(
             "p",
-            "This address is unfunded. Receive assets before sending.",
+            account.balanceIncomplete ? NOT_CHECKED
+              : "Wallet sees no ELA or ETH at this address. If you sent another coin here, it is still at this address, but Wallet cannot show or send it.",
             "wallet-flow-hint",
           ),
         ],
@@ -144,8 +170,13 @@ export function createWalletSendFlow({
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const data = new FormData(form);
-      const amount = readText(data.get("amount"));
+      const typed = readText(data.get("amount"));
+      const amount = typedAmount(typed);
       const to = readText(data.get("to"));
+      if (typed && !amount) {
+        showStatus(amountHint(), "error");
+        return;
+      }
       if (!amount || !to || !validateAddress(to, sendAccount.chain_namespace)) {
         showStatus("Enter a valid amount and address.", "error");
         return;
@@ -191,20 +222,45 @@ export function createWalletSendFlow({
       });
       // A closed sheet stays closed, also while it still slides away.
       if (!sheet.live() || !waiting.isConnected) return;
-      const review = signingReview(shown);
+      if (shown.short) {
+        openFlowModal("Review send", account.name, [textNode("p", missingFunds(shown.short, asset.symbol), "wallet-flow-hint")], [back]);
+        return;
+      }
+      const review = signingReview(shown, { worth });
       if (!review) throw new Error("Wallet cannot show this payment, so it cannot be sent.");
       const signer = flowStaticRow("Signer", METHOD_LABELS[account.method] || "Unknown");
-      openFlowModal("Review send", account.name, [review, signer], [
-        back,
-        modalButton("Sign", (button) =>
-          sendTransactionFromReview(account, { ...intent, review_hash: shown.review_hash }, button)),
-      ]);
+      const last = textNode("p", "Money you send cannot be called back.", "wallet-flow-hint");
+      const send = modalButton(`Send ${paymentAmount(shown.review)}`, (button) =>
+        sendTransactionFromReview(account, { ...intent, review_hash: shown.review_hash }, button, back));
+      send.className += " wallet-button-yes";
+      openFlowModal("Review send", account.name, [review, signer, last], [back, send]);
+      // It is read from its first line, wherever the form before it was scrolled to.
+      review.closest?.(".wallet-hero-face-back, .wallet-modal")?.scrollIntoView({ block: "start" });
     } catch (error) {
       if (!waiting.isConnected) return;
-      // The chain's words come here too, for example that the funds do not reach.
-      const said = elastosSheet.clean(homeSaid(error)) || error.message;
-      waiting.textContent = publicWalletText(said, "Wallet could not prepare this payment. Try again.");
+      // The chain can say that the funds do not reach, also after Home's own look at the balance.
+      waiting.textContent = /\binsufficient funds\b/i.test(error.detail || "")
+        ? "This address cannot pay this amount and its fee."
+        : publicWalletText(error.message || error, "Home could not prepare this payment. Try again.");
     }
+  }
+
+  // Home prepared no payment, because the address cannot pay it with its fee.
+  function missingFunds(short, coin) {
+    const amount = (units) => exactAmount(BigInt(units), coin);
+    const has = `This address has ${amount(short.balance)}.`;
+    return BigInt(short.most) > 0n
+      ? `${has} The fee can be up to ${amount(short.highest_fee)}, so the most you can send is ${amount(short.most)}.`
+      : `${has} That does not cover the fee, which can be up to ${amount(short.highest_fee)}.`;
+  }
+
+  // What an amount is worth, when Wallet has a price for the coin already. An
+  // old price says nothing here: the exact amounts stand alone then.
+  function worth(coin, amount) {
+    const prices = getFreshPrices();
+    const usd = amount * prices[coin]?.usd;
+    if (!Number.isFinite(usd) || usd <= 0) return "";
+    return usd < 0.01 ? "less than $0.01" : `about ${formatMoney(usd, "usd", prices)}`;
   }
 
   function sendUnavailableReason(account) {
@@ -224,10 +280,10 @@ export function createWalletSendFlow({
       return "This built-in address is missing its local signing key. Import this address's Wallet recovery key or create a new address.";
     }
     if (account.signing_status === "managed_key_unavailable") {
-      return "This address cannot be unlocked on this device. Import its Wallet recovery key or create a new address.";
+      return "This address cannot be unlocked on this Home. Import its Wallet recovery key or create a new address.";
     }
     if (!managedAccountCanSign(account)) {
-      return "This built-in address cannot sign on this device yet.";
+      return "This built-in address cannot sign on this Home yet.";
     }
     return "";
   }
@@ -249,12 +305,12 @@ export function createWalletSendFlow({
   }
 
   function sendAccountStatusMessage(account) {
-    return sendUnavailableReason(account) || "Ready to sign on this device.";
+    return sendUnavailableReason(account) || "Ready to sign on this Home.";
   }
 
-  async function sendTransactionFromReview(account, intent, button) {
+  async function sendTransactionFromReview(account, intent, button, back) {
     setBusy(button, true);
-    showStatus("Confirm with your passkey to sign.", "muted");
+    showStatus("Confirm with your passkey to send.", "muted");
     const sheet = currentSheet();
     // From here on the payment may leave, and only an answer from Home says no.
     let asked = false;
@@ -265,6 +321,8 @@ export function createWalletSendFlow({
         return;
       }
       asked = true;
+      showSending(account.name);
+      showStatus("");
       const payload = await fetchJson("/api/apps/wallet/wallet/send", {
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
@@ -273,6 +331,7 @@ export function createWalletSendFlow({
           step_up_token: stepUpToken,
         }),
       });
+      const open = endSending();
       const hash = readText(payload.transaction_hash);
       const confirmed = payload.completion_status !== "unknown";
       notifyHomeSummaryChanged();
@@ -282,7 +341,7 @@ export function createWalletSendFlow({
         showMayHaveBeenSent(hash);
         return;
       }
-      if (sheet.live()) closeModal();
+      if (open) closeModal();
       const sent = hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent";
       showStatus(hash ? sent : `${sent}.`, "success");
       try {
@@ -291,9 +350,14 @@ export function createWalletSendFlow({
         showStatus(`${sent}. ${NOT_REFRESHED}`, "error");
       }
     } catch (error) {
+      const open = endSending();
       if (asked && !homeAnswered(error)) {
         showMayHaveBeenSent();
         return;
+      }
+      // Home refused, so nothing was sent and the form is free again.
+      if (open) {
+        openFlowModal("Send", account.name, [textNode("p", publicWalletText(error.message || error), "wallet-flow-hint")], [back]);
       }
       showStatus(String(error.message || error), "error");
     } finally {

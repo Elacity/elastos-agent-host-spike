@@ -422,8 +422,9 @@ async fn hosted_model_runs_are_for_admins_and_local_runs_stay_open_to_guests() {
             .await
             .unwrap();
         assert_eq!(
-            std::str::from_utf8(&bytes).unwrap(),
-            "Hosted AI on this Home is for admins. Local models are still available."
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"status":"error", "code":"hosted_run_admin_only",
+                "message":"Hosted AI on this Home is for admins. Local models are still available."})
         );
     }
     assert!(
@@ -1682,7 +1683,7 @@ fn inbox_summary_request(token: String) -> Request<Body> {
         .unwrap()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn owner_inbox_action_controls_hosted_route_and_system_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -2315,7 +2316,7 @@ async fn owner_end_failed_save_preserves_admission_and_saved_connection() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send() {
     use crate::api::model_provider_egress::{fetch_validation, ValidationEndpoint};
@@ -2331,7 +2332,11 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
         }
     }
 
+    // Only macOS lets the owner of a file make its next write fail.
     for fail_write in [false, true] {
+        if fail_write && !cfg!(target_os = "macos") {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         crate::api::seed_model_provider_operator_offers_for_test(dir.path(), vec![]).unwrap();
         let authority = passkey_authority_with_name(dir.path(), Some("admin"));

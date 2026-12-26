@@ -182,6 +182,13 @@ pub struct SignedCollaborationProfileDocument {
     signer_did: String,
 }
 
+impl SignedCollaborationProfileDocument {
+    /// What the signature covers. Reading it checks nothing.
+    pub(crate) fn payload(&self) -> &CollaborationProfileDocument {
+        &self.payload
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CollaborationProfileAuthorityBundle {
@@ -787,8 +794,7 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
         .lock()
         .map_err(|_| anyhow!("profile authority mutation lock poisoned"))?;
     if let Ok(Some(here)) = load_profile_authority(data_dir, principal_id, localhost_root) {
-        let (ours, theirs) = (here.document(), verified.document());
-        if ours.profile_did == theirs.profile_did && ours.revision >= theirs.revision {
+        if is_not_older_than(&here, &verified) {
             return Ok((here, true));
         }
     }
@@ -802,6 +808,15 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
         &bytes,
     )?;
     Ok((verified, false))
+}
+
+/// Whether `here` is the Profile of `kit`, in the same or a later revision.
+pub(crate) fn is_not_older_than(
+    here: &VerifiedCollaborationProfileDocument,
+    kit: &VerifiedCollaborationProfileDocument,
+) -> bool {
+    let (ours, theirs) = (here.document(), kit.document());
+    ours.profile_did == theirs.profile_did && ours.revision >= theirs.revision
 }
 
 fn prepare_profile_authority_parent_for_write(data_dir: &Path, path: &Path) -> anyhow::Result<()> {

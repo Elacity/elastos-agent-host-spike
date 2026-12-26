@@ -150,16 +150,6 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
-    fn helper_authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
-    }
-
     fn pinned(path: &Path, data_dir: &Path) -> elastos_runtime::provider::CheckedExecutable {
         let digest = hex::encode(Sha256::digest(std::fs::read(path).unwrap()));
         elastos_runtime::provider::CheckedExecutable::pinned(path, &format!("sha256:{digest}"))
@@ -1292,13 +1282,7 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
     use std::os::unix::fs::PermissionsExt;
 
     fn authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
+        helper_authority()
     }
 
     let temp = std::sync::Arc::new(tempfile::tempdir().unwrap());
@@ -1522,13 +1506,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     }
 
     fn authority() -> elastos_common::ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .unwrap()
+        helper_authority()
     }
 
     let localhost_bin = binary("ELASTOS_MUSL_LOCALHOST");
@@ -2029,13 +2007,12 @@ async fn musl_release_helpers_start_under_the_fence() {
     )
 ))]
 fn helper_authority() -> elastos_common::ProviderAuthority {
-    serde_json::from_value(serde_json::json!({
-        "reason": "runtime grant",
-        "capabilities": [],
-        "audit_events": [],
-        "rights": []
-    }))
-    .expect("full grant authority")
+    // The three helpers declare the same rights.
+    let shipped: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+        "../../../capsules/localhost-provider/capsule.json"
+    ))
+    .expect("localhost manifest");
+    shipped.authority.expect("localhost authority")
 }
 
 #[cfg(any(
@@ -2447,6 +2424,10 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
                 "{name} left a record at {uri}"
             );
         }
+        assert!(
+            crate::library::cid_is_published_here(&data, &cid),
+            "{name} is not served from {dest}"
+        );
         let withdrawn = runtime(&data, &registry, principal, "unpublish", &dest).await;
         assert_eq!(withdrawn["status"], "ok", "{name}: {withdrawn}");
         let after = stat(bridge, principal, &dest).await;

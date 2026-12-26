@@ -224,6 +224,14 @@ const comicBytes = buildStoredZip({
   "pages/page2.png": pngBytes(3, 4, [40, 200, 40]),
 });
 
+// The second page does not have the content that the archive says it has.
+const damagedComicBytes = Buffer.from(buildStoredZip({
+  "1.png": pngBytes(3, 4, [40, 200, 40]),
+  "2.png": pngBytes(5, 4, [40, 40, 200]),
+  "3.png": pngBytes(7, 4, [200, 40, 40]),
+}));
+damagedComicBytes[damagedComicBytes.indexOf("2.png") + 40] ^= 0xff;
+
 // Just over one part long, and over the number of characters the reader will
 // put on screen at once, so both the second part and the cap are exercised.
 const wordsFixture = Buffer.from(
@@ -270,6 +278,10 @@ const FIXTURES = new Map([
   [
     "44".repeat(32),
     { label: "comic", contentType: "application/vnd.comicbook+zip", bytes: comicBytes },
+  ],
+  [
+    "4a".repeat(32),
+    { label: "damaged comic", contentType: "application/vnd.comicbook+zip", bytes: damagedComicBytes },
   ],
   [
     "55".repeat(32),
@@ -682,6 +694,41 @@ async function run() {
       width: document.querySelector(".page-sheet").naturalWidth,
     }));
     assert(state.position === "Page 2 of 2" && state.width === 7, "the pager must reach page 10", state);
+
+    // --- a comic with a damaged page: only that page is missing -----------
+    frame = await openCase(page, "4a".repeat(32), port);
+    await frame.click("#reader-next");
+    await frame.waitForFunction(
+      () => document.getElementById("reader-position").textContent === "Page 2 of 3",
+    );
+    state = await frame.evaluate(() => ({
+      said: document.querySelector(".view-empty")?.textContent || "",
+      sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
+      nextDisabled: document.getElementById("reader-next").disabled,
+    }));
+    assert(/damaged/.test(state.said), "a damaged page must say so in its place", state);
+    assert(!state.sheetShown && !state.nextDisabled, "the page before it is gone and Next stays", state);
+    await frame.fill("#reader-page", "3");
+    await frame.press("#reader-page", "Enter");
+    await frame.waitForFunction(
+      () => document.querySelector(".page-sheet")?.naturalWidth === 7,
+      undefined,
+      { timeout: 15000 },
+    );
+    state = await frame.evaluate(() => ({
+      position: document.getElementById("reader-position").textContent,
+      sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
+      said: document.querySelectorAll(".view-empty").length,
+    }));
+    assert(state.position === "Page 3 of 3" && state.sheetShown && state.said === 0, "the page after it is shown", state);
+    const desktop = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 740 });
+    state = await frame.evaluate(() => ["reader-previous", "reader-page", "reader-next"].map((id) => {
+      const { left, right } = document.getElementById(id).getBoundingClientRect();
+      return left >= 0 && right <= innerWidth;
+    }));
+    assert(state.every(Boolean), "the page bar fits a phone", state);
+    await page.setViewportSize(desktop);
 
     // --- a book, chapter by chapter ---------------------------------------
     const chapterConsoleStart = consoleErrors.length;

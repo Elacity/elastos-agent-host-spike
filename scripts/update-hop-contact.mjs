@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // The other person of the update journey (update-hop-compare.py), with a Home of their own on the published release.
-// They make an account in a real browser, accept whoever asks to be a contact, and answer every question. This ends
-// when the runner writes the file `stop`.
+// They make an account in a real browser, accept whoever asks to be a contact, answer every question, and get every
+// document whose link they are sent. This ends when the runner writes the file `stop`.
 //   update-hop-contact.mjs <address of that Home> <folder for person.json and stop>
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -60,6 +60,20 @@ try {
   const requests = (value) => !value || typeof value !== "object" ? []
     : typeof value.action_id === "string" && value.action_id.startsWith("contact-accept-request:") ? [value.action_id]
     : Object.values(value).flatMap(requests);
+  // The link of a contact's document, as Home's page opens it from Chat: ask what it is, get it, and read it here.
+  const received = (source, uri) => page.evaluate(async ({ source, uri, chat, home }) => {
+    const send = async (path, body) => {
+      const response = await fetch(path, { method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+        headers: { "content-type": "application/json", "x-elastos-home-token": home } });
+      if (!response.ok) throw new Error(`the contact's Home answered ${response.status} to ${path.split("/").slice(0, 5).join("/")}`);
+      return response;
+    };
+    const shared = "/api/apps/home/shared-content/";
+    const { state, check_id, cid } = await (await send(shared + "check",
+      { schema: "elastos.home.shared-content.check/v1", app_token: chat, uri, source })).json();
+    if (state !== "local") await send(shared + "get", { check_id });
+    return Array.from(new Uint8Array(await (await send(`/content/${cid}`)).arrayBuffer()));
+  }, { source, uri, chat, home });
   const accepted = new Set(), answered = new Set();
   while (!existsSync(join(folder, "stop"))) {
     for (const action_id of requests(await ask("inbox/summary", inbox))) {
@@ -70,9 +84,13 @@ try {
     for (const { conversation_id } of (await ask("chat-room/direct/conversations", chat)).conversations) {
       const { messages } = await ask(`chat-room/direct/conversations/${encodeURIComponent(conversation_id)}/messages`, chat);
       for (const { message_id, direction, text } of messages) {
-        if (direction !== "incoming" || !text.startsWith("Question ") || answered.has(message_id)) continue;
-        await ask("chat-room/direct/messages/send", chat,
-          { request_id: "contact:" + randomUUID(), conversation_id, text: text.replace("Question ", "Answer ") });
+        const [what, id, link] = text.split(" ");
+        if (direction !== "incoming" || !["Question", "Document"].includes(what) || answered.has(message_id)) continue;
+        // What did not arrive is asked for again at the next look. The person who sent it waits only so long.
+        const file = what === "Document" && await received({ conversation_id, message_id }, link).catch((error) => console.error(error.message));
+        if (what === "Document" && !file) continue;
+        const reply = file ? `Received ${id} ${createHash("sha256").update(Buffer.from(file)).digest("hex")}` : text.replace("Question ", "Answer ");
+        await ask("chat-room/direct/messages/send", chat, { request_id: "contact:" + randomUUID(), conversation_id, text: reply });
         answered.add(message_id);
       }
     }

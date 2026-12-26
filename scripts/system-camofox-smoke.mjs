@@ -137,7 +137,7 @@ async function assertSystemWindowLayout(tabId) {
   assert(state.panelLabels.includes("Appearance"), "System window is missing Appearance", state);
   assert(state.panelLabels.includes("Recovery"), "System window is missing Recovery", state);
   assert(!state.panelLabels.includes("Apps & Services"), "System window still has Apps & Services", state);
-  assert(state.panelLabels.includes("This Device"), "System window is missing About device details", state);
+  assert(state.panelLabels.includes("This Home"), "System window is missing About device details", state);
   assert(!state.panelLabels.includes("Profile"), "System window still duplicates People profile settings", state);
   assert(!state.panelLabels.includes("Local state"), "System window still has the old Local state card", state);
   assert(!state.panelLabels.includes("Networks"), "System window still has the old Networks card", state);
@@ -299,7 +299,7 @@ async function main() {
     assert(state.panelLabels.includes("Recovery"), "System page is missing the Recovery panel", state);
     assert(state.panelLabels.includes("Access"), "System page is missing Access", state);
     assert(!state.panelLabels.includes("Elastos Webspace"), "System must not present app inventory as a WebSpace", state);
-    assert(state.panelLabels.includes("This Device"), "System page is missing This Device", state);
+    assert(state.panelLabels.includes("This Home"), "System page is missing This Home", state);
     assert(state.fieldLabels.includes("Device identity"), "System page is missing the Device identity field", state);
     assert(!state.fieldLabels.includes("Display name"), "System must keep People profile settings out of System", state);
     assert(state.fieldLabels.includes("Version"), "System page is missing the Version field", state);
@@ -309,7 +309,7 @@ async function main() {
     assert(state.fieldLabels.includes("Guest access"), "System page is missing the Guest access field", state);
     assert(!state.fieldLabels.includes("Wallet"), "System page should not duplicate Wallet controls", state);
     assert(state.walletControlsRemoved, "System page should not include wallet account or approval controls", state);
-    assert(state.fieldLabels.includes("Network status"), "System page is missing the Network status field", state);
+    assert(state.fieldLabels.includes("Chains"), "System page is missing the Chains field", state);
     assert(!state.fieldLabels.includes("Runtime mirror"), "System page still exposes the old Runtime mirror field", state);
     assert(state.errorText.length === 0, "System should not render an access error after Home launch", state);
     assert(state.runtimeStatus.length > 0, "System runtime version should be present", state);

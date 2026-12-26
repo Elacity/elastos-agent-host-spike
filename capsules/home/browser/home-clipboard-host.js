@@ -1,3 +1,4 @@
+import { rememberFocus } from "./home-focus.js";
 import {
   HOME_CLIPBOARD_CANCEL_SCHEMA,
   HOME_CLIPBOARD_CANCEL_TYPE,
@@ -45,6 +46,17 @@ export {
 export const HOME_CLIPBOARD_TIMEOUT_MS = 15_000;
 export const HOME_CLIPBOARD_REPLAY_TTL_MS = 5 * 60_000;
 export const MAX_HOME_CLIPBOARD_REPLAY_IDS = 64;
+
+// What is secret asks each time, whatever was pressed.
+const ALWAYS_ASKED = new Set(["wallet:wallet.recovery-key"]);
+
+/* Whether the person has just pressed in exactly the window that asks. The
+   browser itself notes that on the message; an app cannot write it, and a press
+   in another window does not count. A browser that does not note it (Safari,
+   Firefox) leaves this unsaid, and then Home asks. */
+function pressedInAskingWindow(event) {
+  return event?.userActivation?.isActive === true;
+}
 
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const OPAQUE_FRAME_TARGET = "*";
@@ -176,6 +188,7 @@ export function createHomeClipboardPrompt({
     throw new TypeError("Home Clipboard prompt nodes are required");
   }
   let active = null;
+  let returnFocus = null;
 
   function hide() {
     root.hidden = true;
@@ -183,6 +196,8 @@ export function createHomeClipboardPrompt({
     title.textContent = "Clipboard request";
     copy.textContent = "";
     allowButton.textContent = "Continue";
+    returnFocus?.();
+    returnFocus = null;
   }
 
   function settle(allowed) {
@@ -271,8 +286,8 @@ export function createHomeClipboardPrompt({
       "Copy",
     ],
     "system:identity.did:write": [
-      "Copy this device's ID?",
-      "Continue to copy this device's ID to this device clipboard.",
+      "Copy the ID of the computer that runs Home?",
+      "Continue to copy the ID of the computer that runs Home to this device clipboard.",
       "Copy",
     ],
     "people:profile.id:write": [
@@ -308,6 +323,8 @@ export function createHomeClipboardPrompt({
   };
 
   return {
+    // True while Home itself has something on the screen to answer.
+    busy: () => Boolean(active || otherSheetShown()),
     request({ requestId, targetId, operation, purpose }) {
       if (active || otherSheetShown()) {
         const error = new Error("Home already has an active prompt");
@@ -323,6 +340,7 @@ export function createHomeClipboardPrompt({
         error.code = "denied";
         return Promise.reject(error);
       }
+      returnFocus = rememberFocus();
       root.hidden = false;
       root.setAttribute("aria-hidden", "false");
       [title.textContent, copy.textContent, allowButton.textContent] = presentation;
@@ -490,9 +508,30 @@ export function createHomeClipboardHost({
       : "unavailable";
   }
 
-  async function perform(record, data) {
+  // The press on Copy is the yes. When the browser wants the press on Home
+  // itself, nothing was copied and Home asks as it does without a press.
+  async function copiedOnPress(record, text) {
+    if (typeof clipboard?.writeText !== "function" || prompt.busy?.() !== false) {
+      return false;
+    }
+    try {
+      await clipboard.writeText(text);
+    } catch (_error) {
+      return false;
+    }
+    clearRecord(record, { ok: true });
+    return true;
+  }
+
+  async function perform(record, data, pressed) {
     let clipboardText = data.operation === "write" ? data.text : "";
     try {
+      if (pressed && await copiedOnPress(record, clipboardText)) {
+        return;
+      }
+      if (record.settled) {
+        return;
+      }
       const allowed = await prompt.request({
         requestId: record.requestId,
         targetId: record.targetId,
@@ -610,7 +649,8 @@ export function createHomeClipboardHost({
     record.timeoutId = setTimeoutFn(() => {
       clearRecord(record, { ok: false, error: "timeout" });
     }, timeoutMs);
-    void perform(record, data);
+    void perform(record, data, record.operation === "write" && pressedInAskingWindow(event)
+      && !ALWAYS_ASKED.has(`${record.targetId}:${record.purpose}`));
     return true;
   }
 

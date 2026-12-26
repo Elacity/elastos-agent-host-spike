@@ -1,8 +1,9 @@
-"""Path 10: signed updates and rollback (UPG-1).
+"""Path 10: signed updates and rollback (UPG-1), and the update as the person sees it (E2E-5).
 
 A person has the published release with a passkey, a wallet, a document, a preference, a recovery kit, the permission
-for guests and messages of their own; a contact, who has a Home of the published release beside this one; and answers
-to the apps, yes to some of what they asked and no to the rest. A signed release brings the program under test, and
+for guests and messages of their own; a talk with Assistant, a document that they published, a file over 16 MiB, a
+photo, and a wallet of another program that opens their account; a contact, who has a Home of the published release
+beside this one; and answers to the apps, yes to some of what they asked and no to the rest. A signed release brings the program under test, and
 System installs it. The release after it never lets Home become ready: Home comes back by itself, with everything as
 it was. That is done twice, once by the published release's own updater and once by this program's, with a passphrase
 set and after a fresh start. Then come a good release after this one, a crash, refused offers and Undo.
@@ -11,11 +12,19 @@ scripts/update-hop-compare.py does all of it, in a real browser, for CI too. Thi
 run: the one under test and the two that the build step made from the same source (V3_LATER). Outside CI its own
 result is a local rehearsal, which CI never takes for its own; here only this file's row counts.
 scripts/lib/update-hop-kept.mjs asks after the contact and the answers at every step. 3.0 asks one thing anew on
-purpose: which web addresses this Home may ask. The test demands that question once, after the first update."""
+purpose: which web addresses this Home may ask. The test demands that question once, after the first update.
+scripts/lib/update-hop-made.mjs asks after what the person made, at every step too. At the end the contact, whose Home
+still has the published release, gets the document that was published before the updates.
+
+The person reads the update card, looks at the photo and opens Assistant, People and Wallet, at a desk and with a phone;
+the first update is approved at the desk and the next one with the phone (scripts/lib/update-hop-seen.mjs). The words of
+the first card are the published release's own. E2E-5 has a row for that, so that a look that fails, or that nobody took,
+does not hide behind UPG-1."""
 import contextlib
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +34,7 @@ import time
 from pathlib import Path
 
 import people_app
-from v3home import (PERSON, PERSON_PORT, ROOT, Case, NoResult, Outside, listeners, one_line, port_is_free,
+from v3home import (PERSON, PERSON_PORT, ROOT, Case, NoResult, Outside, listeners, no_root, one_line, port_is_free,
                     said, script, sha, table_of_processes)
 
 SAFE, WORK = Path(os.environ["V3_SAFE"]), Path(os.environ["V3_WORK"])
@@ -97,7 +106,7 @@ def without_machines():
         return []
     words = ["sudo", "-n", "-E", "env", "PATH={PATH}", "HOME={HOME}", "setpriv", f"--reuid={os.getuid()}",
              f"--regid={os.getgid()}", "--clear-groups"]
-    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode or not shutil.which("setpriv"):
+    if no_root() or not all(map(shutil.which, ("sudo", "setpriv"))):
         raise Outside("tool", "this user may start virtual machines, and nothing here can take that right away for a test")
     return words
 
@@ -113,12 +122,13 @@ def support(case, env):
             [sys.executable, ROOT / "scripts/ci-kubo-cache.py", "fetch", platform, cache], env)
     outside("tool", "kubo's files are not the pinned ones", [ROOT / "scripts/seed-kubo-cache.sh", cache, home.data, platform], env)
     manifest["external"]["kubo"] = json.loads((ROOT / "components.json").read_text())["external"]["kubo"]
-    # People is an app of its own in this source. The stamp below compares its program with the one beside its source.
+    # These are apps of their own in this source. The stamp below compares their programs with those beside their source.
     (home.data / "components.json").write_text(json.dumps(manifest))
-    people_app.lay_out(home)
+    for name in HOP.CLI_SEALED_CAPSULES:
+        people_app.lay_out(home, name)
+        program = f"capsules/{name}/{name}.component.wasm"
+        shutil.copy2(home.data / program, ROOT / program)
     manifest = json.loads((home.data / "components.json").read_text())
-    program = "capsules/people/people.component.wasm"
-    shutil.copy2(home.data / program, ROOT / program)
     for name in HOP.CLI_WEB_CAPSULES:
         if not (home.data / "capsules" / name).exists():
             shutil.copytree(ROOT / "capsules" / name, home.data / "capsules" / name,
@@ -175,6 +185,49 @@ def page_test_said(results):
     return "".join(f"; {sentence}" for sentence in told)
 
 
+RESULTS = WORK / "hop/package/results"
+# The looks of update-hop-seen.mjs, by the steps of run.JOURNEYS.
+LOOKS = {"offer": "System offers the update in plain words and says what is new",
+         "done": "one yes with the passkey brings it, and Home says that it is done",
+         "photo": "a photo in Library is still there and opens",
+         "screens": "the talk with Assistant, the contact and the linked wallet are on their screens"}
+
+
+def used(case, made):
+    """Record the programs of the journey, which must be the ones that were built. Its result."""
+    result = json.loads((RESULTS / "result.json").read_text())
+    for name, path in made.items():
+        if result.get("build", {}).get(name, {}).get("sha256") != sha(path):
+            raise NoResult(f"the {name} program of the journey is not the one that was built")
+        case.used(sha(path), f"update journey, {name}")
+    return result
+
+
+def seen(case, made):
+    """What the person saw, step by step, at a desk and with a phone. The pictures go to the runner's private folder."""
+    from journey import Journey  # only now: it changes which pages a Home of these tests gets
+    # What lay outside Home for UPG-1 did so for the looks of the same journey.
+    outside = re.match(r"\[(\w+)\] (.*)", case.rows["UPG-1"][1]) if case.rows["UPG-1"][0] == "NO RESULT" else None
+    if made is None or not (RESULTS / "result.json").is_file():
+        raise Outside(*outside.groups()) if outside else NoResult("there was no update to look at")
+    used(case, made)
+    way, folder = Journey(case, "E2E-5", sizes=("desk", "phone")), RESULTS / "home-system"
+    for picture in folder.glob("seen-*.png"):
+        shutil.copy2(picture, way.screens)
+    looks = json.loads((folder / "looks.json").read_text()) if (folder / "looks.json").is_file() else {}
+    wrong = [f"{look} on a {size}: {how}" for look, sizes in looks.items() for size, how in sizes.items() if how is not True]
+    late = [f"{look} on a {size}" for look in LOOKS for size in way.sizes if size not in looks.get(look, {})]
+    if outside and (wrong or late):
+        raise Outside(*outside.groups())
+    for look, step in LOOKS.items():
+        for size, how in looks.get(look, {}).items():
+            way.tell(step, "PASS" if how is True else "FAIL", "as it should" if how is True else how, size)
+    assert not wrong, f"the person did not see what they should: {'; '.join(wrong)}"
+    if late:
+        raise NoResult(f"the update journey ended before these looks: {', '.join(late)}")
+    return way
+
+
 def journey(case, version, made, env):
     """The harness's own steps, as CI runs them. The result it checked, and where it lies."""
     root = WORK / "hop"
@@ -202,8 +255,10 @@ def journey(case, version, made, env):
          *(["--shipped"] if os.environ.get("V3_BUILD") == "shipped" else []))
     fixture = step("generate-ci-hop", root / "package", "--runtime", inputs / "elastos-old", "--next-runtime", inputs / "elastos-new",
                    "--system-runtime", inputs / "elastos-system", "--never-ready-runtime", inputs / "elastos-never-ready",
-                   "--build-receipt", inputs / "build.json", "--support-home", beside, "--previous", previous, *local)
-    results = root / "package/results"
+                   "--build-receipt", inputs / "build.json", "--support-home", beside, "--previous", previous,
+                   # Built with the programs: a machine that was handed them has no crates to build it from.
+                   "--bundle-cid", Path(os.environ["V3_BIN"]) / "bundle-cid", *local)
+    results = RESULTS
     env.update(ELASTOS_CI_FIXTURE_MANIFEST_SHA256=fixture["manifest_sha256"], ELASTOS_CI_REQUIRE_REAL_RUNTIME="1",
                ELASTOS_CI_FIXTURE_SCOPE="ci-rehearsal" if IN_CI else "local-rehearsal")
     before = [word.format(**env) for word in without_machines()]
@@ -213,6 +268,7 @@ def journey(case, version, made, env):
         with (WORK / "starts").open("a") as starts:
             starts.write(f"UPG-1\t{'home' if PERSON else 'gateway'}\thop\tevery Home of this path is started as a person does, but the contact's\n")
             starts.write("UPG-1\tsecond\tcontact\tthe contact's Home, beside the person's: that start has one port\n")
+            starts.write(f"E2E-5\t{'home' if PERSON else 'gateway'}\thop\tthe same Homes as UPG-1's\nE2E-5\tsecond\tcontact\tthe same\n")
         with (WORK / "hop.log").open("wb") as log:
             run = subprocess.Popen([*before, *map(str, tool), "run", str(root / "package/fixture.json"), str(results), *local],
                                    cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -238,11 +294,7 @@ def journey(case, version, made, env):
     print(said_last, file=sys.stderr)
     if not (results / "result.json").is_file():
         raise NoResult(f"the update journey did not start: {said_last}")
-    result = json.loads((results / "result.json").read_text())
-    for name, path in made.items():
-        if result.get("build", {}).get(name, {}).get("sha256") != sha(path):
-            raise NoResult(f"the {name} program of the journey is not the one that was built")
-        case.used(sha(path), f"update journey, {name}")
+    result = used(case, made)
     if run.returncode and strangers.seen:
         raise Outside("port", f"other programs used port {PERSON_PORT} during the journey: {sorted(strangers.seen)}. {said_last}")
     assert run.returncode == 0, f"the update journey: {said_last}"
@@ -252,7 +304,8 @@ def journey(case, version, made, env):
     return result
 
 
-with Case("UPG-1") as case:
+with Case("UPG-1", "E2E-5") as case:
+    made = None
     with case.check("UPG-1") as proven:
         version, made = programs()
         result = journey(case, version, made, environment())
@@ -260,7 +313,12 @@ with Case("UPG-1") as case:
         kept = home["user_data_zero_loss"]
         assert {"rollback", "cutover", "next", "undo"} <= set(kept), f"the data was compared only at {sorted(kept)}"
         assert home["never_ready_first"] and home["never_ready"], "Home did not come back by itself from both broken releases"
-        assert home["contact_message"] == {"delivered": True, "answered": True}, "no message went to the contact and back"
+        assert home["contact_message"] == {"delivered": True, "answered": True, "document_received": True}, \
+            "no message went to the contact and back, or the published document did not arrive"
         proven(f"{result['old']['version']} to {version} to {result['build']['next']['version']} and Undo "
-               "with the person's data, contact and answers to apps equal, and a message to the contact and back; "
+               "with the person's data, talk with Assistant, published document, file over 16 MiB, linked wallet, contact and "
+               "answers to apps equal; a message to the contact and back, and the published document reached them; "
                "Home came back by itself from a release that never became ready, twice")
+    with case.check("E2E-5") as proven:
+        seen(case, made).end(proven, "the person read the offers, updated once at a desk and once with a phone, and found "
+                                     "their photo, talk, contact and linked wallet on the screens at both sizes")

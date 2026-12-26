@@ -431,18 +431,11 @@ impl LocalProvider {
                 read_whole_sealed_file(key, file, path)?
             };
 
-            let off = offset.unwrap_or(0) as usize;
-            if off >= plaintext.len() {
-                return Ok(Vec::new());
-            }
-            let end = match length {
-                Some(len) => (off + len as usize).min(plaintext.len()),
-                None => plaintext.len(),
-            };
-            if off == 0 && end == plaintext.len() {
-                return Ok(plaintext);
-            }
-            return Ok(plaintext[off..end].to_vec());
+            return Ok(window_of(
+                plaintext,
+                offset.unwrap_or(0),
+                length.unwrap_or(u64::MAX),
+            ));
         }
 
         // No encryption: stream directly
@@ -1403,6 +1396,37 @@ mod tests {
         }))
         .unwrap();
         LocalProvider::new(config).unwrap()
+    }
+
+    #[test]
+    fn a_read_ends_at_the_end_of_the_file_whatever_length_is_asked() {
+        let dir = setup_test_dir();
+        let key = test_key();
+        for file_key in [false, true] {
+            let provider = provider_from_config(&dir, &key, file_key);
+            for path in ["Local/note.txt", "Public/note.txt"] {
+                provider
+                    .write_file(path, "token", b"0123456789", false)
+                    .unwrap();
+                for (offset, length, wanted) in [
+                    (None, Some(u64::MAX), "0123456789"),
+                    (Some(1), Some(u64::MAX), "123456789"),
+                    (Some(9), Some(u64::MAX - 1), "9"),
+                    (Some(2), Some(3), "234"),
+                    (Some(10), Some(u64::MAX), ""),
+                    (Some(1 << 40), Some(u64::MAX), ""),
+                    (Some(4), None, "456789"),
+                    (Some(4), Some(0), ""),
+                ] {
+                    let read = provider.read_file(path, "token", offset, length).unwrap();
+                    assert_eq!(
+                        read,
+                        wanted.as_bytes(),
+                        "{path} {offset:?} {length:?} file key {file_key}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -85,7 +85,7 @@ fn project_response(operation: &str, request: &Value, response: Value) -> Result
             serde_json::from_value(data["readiness"].clone())?;
         return Ok(
             json!({"status":"ok","data":{"schema":"elastos.browser.engine-readiness/v1",
-            "adapter_id":request["adapter_id"],"readiness":readiness}}),
+            "adapter_id":request["adapter_id"],"readiness":readiness,"viewer_supported":true}}),
         );
     }
     anyhow::ensure!(

@@ -3,7 +3,7 @@
 // Assistant capsule runs opaque-sandboxed inside an opaque Home GUI frame,
 // as installed. Numbered lists of ten or more items keep every marker whole
 // ("10.", "20."), in a saved reply and in one that streamed in, and while a
-// turn runs its status line ("Working out the best approach…") and then the
+// turn runs its status line ("Thinking…") and then the
 // newest reply sit fully above the composer, not behind it. A reader at the
 // end who sends a message follows its long reply to the end, while it
 // streams and once it settles, without being offered Jump to latest.
@@ -285,7 +285,7 @@ try {
   const seen = {};
 
   stage = "status line of a running turn";
-  await room.locator(".agent-progress:not([hidden])").filter({ hasText: "Working out the best approach" })
+  await room.locator(".agent-progress:not([hidden])").filter({ hasText: "Thinking…" })
     .waitFor({ timeout: 10000 });
   seen.status = await expectNewestAboveComposer(".agent-progress", "the status line");
   await typeLongFollowUp();
@@ -373,7 +373,7 @@ try {
   });
   await input.fill("How do I plan a garden?");
   await input.press("Enter");
-  await room.locator(".agent-progress:not([hidden])").last().filter({ hasText: "Working out the best approach" })
+  await room.locator(".agent-progress:not([hidden])").last().filter({ hasText: "Thinking…" })
     .waitFor({ timeout: 10000 });
   // The model takes a few seconds to its first words (the status line has
   // settled). Its first chunk lands with the reply row's own scroll to the

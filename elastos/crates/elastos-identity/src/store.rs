@@ -537,7 +537,7 @@ pub fn device_key_path(data_dir: &Path) -> PathBuf {
 pub fn load_or_create_device_key(data_dir: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let files = IdentityFiles::open(data_dir)?;
     if let Some(key) = read_device_key(&files)? {
-        files.sync()?;
+        files.sync_changes()?;
         Ok(key)
     } else {
         let mut key = Zeroizing::new([0u8; 32]);

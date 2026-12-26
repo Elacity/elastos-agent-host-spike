@@ -42,13 +42,15 @@ export function webAccessRequest(answer) {
     ...(purchases.length ? [`check prices and purchases at ${joinNames(purchases)}`] : []),
     ...(apps.length ? [`get apps from ${joinNames(apps)}`] : []),
   ];
+  // Titles and covers come from Homes that hold them, not from these addresses.
+  const seen = items.length ? " Homes that offer these items, and the ElastOS publisher's server, can see which ones you look at." : "";
   return {
     hosts,
     canAllow,
     // Whether the items and the channel list wait for this permission. If not, a failed read can be tried again.
     items: items.length > 0,
     text: canAllow
-      ? `Marketplace needs your permission to ${wants.join(", and to ")}.`
+      ? `Marketplace needs your permission to ${wants.join(", and to ")}.${seen}`
       : "Marketplace cannot check items and purchases yet. An owner of this Home can allow it in Marketplace.",
   };
 }

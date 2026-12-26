@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Opens the Home version list on a local fixture port and checks the screen.
+// Opens the version list page on a local fixture port and checks the screen, and
+// checks that Home itself offers none of the three spike demos.
 // The installed Home on port 61180 is not touched.
 
 import { createServer } from "node:http";
@@ -59,7 +60,6 @@ assert.equal(
 );
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const browserRoot = join(repoRoot, "capsules/home-gui/browser");
 
 function contentType(path) {
   return (
@@ -73,11 +73,13 @@ function contentType(path) {
 }
 
 function staticPath(pathname) {
-  const prefix = "/apps/home-gui/";
-  if (!pathname.startsWith(prefix)) {
+  // The desktop loads parts of Home beside its own.
+  const [, app, rest] = /^\/apps\/(home|home-gui)\/(.*)$/.exec(pathname) || [];
+  if (!app) {
     return null;
   }
-  const suffix = decodeURIComponent(pathname.slice(prefix.length)) || "index.html";
+  const browserRoot = join(repoRoot, "capsules", app, "browser");
+  const suffix = decodeURIComponent(rest) || "index.html";
   const candidate = resolve(browserRoot, suffix);
   const escaped = relative(browserRoot, candidate);
   if (escaped.startsWith(`..${sep}`) || escaped === ".." || isAbsolute(escaped)) {
@@ -217,38 +219,25 @@ try {
   await page.goto(`${origin}/fixture/home?load=demo#${demoHash}`, { waitUntil: "domcontentloaded" });
   const demoFrame = page.frameLocator("#home");
   await demoFrame.locator('body[data-home-status="ready"]').waitFor({ timeout: 20_000 });
-  await demoFrame.locator("[data-target='demo']").waitFor({ state: "attached" });
-  await demoFrame.locator("[data-target='demo']").evaluate((element) => element.click());
-  await demoFrame.locator("#demo-app-window h1").waitFor();
-  assert.equal(await demoFrame.locator("#demo-app-window h1").innerText(), "demo");
+  await demoFrame.locator(".launcher-group-grid").waitFor({ state: "attached" });
   await demoFrame.locator("#toolbar-home").evaluate((element) => element.click());
-  await demoFrame.locator("#identity-menu-approval").evaluate((element) => element.click());
-  await demoFrame.locator("#approval-sheet:not([hidden])").waitFor();
-  const toolAnswers = await demoFrame.locator("[data-ask='tool'] button").allTextContents();
-  const hostedAnswers = await demoFrame.locator("[data-ask='hosted'] button").allTextContents();
-  assert.deepEqual(toolAnswers, ["Once", "This session", "Until I stop it"]);
-  assert.deepEqual(hostedAnswers, toolAnswers);
-  await demoFrame.locator("[data-ask='tool'] button").nth(0).click();
-  await demoFrame.locator('[data-status="allow-once"]').waitFor();
-  assert.equal(await demoFrame.locator("[data-status]").getAttribute("data-grant"), "absent");
-  await demoFrame.locator("[data-ask='hosted'] button").nth(2).click();
-  assert.equal(await demoFrame.locator("[data-ask='hosted']").getAttribute("data-grant"), "absent");
-  assert.equal(await demoFrame.locator("[data-status]").innerText(), "Hosted model: Until I stop it. Not allowed.");
+  await demoFrame.locator("#identity-menu-shortcuts").waitFor();
+  const menuRows = await demoFrame.locator("#toolbar-identity-menu [role='menuitem']").allInnerTexts();
+  assert.deepEqual(menuRows.filter((row) => /Versions|Approval|Demo/.test(row)), []);
+  assert.equal(await demoFrame.locator("[data-target='demo'], #approval-sheet, #version-list-sheet").count(), 0);
 
-  async function openVersionsFromMenu(summary) {
-    const hash = encodeURIComponent(JSON.stringify(summary));
-    const load = encodeURIComponent(summary.file_versions?.resource || "none");
-    await page.goto(`${origin}/fixture/home?load=${load}#${hash}`, { waitUntil: "domcontentloaded" });
-    const frame = page.frameLocator("#home");
-    await frame.locator('body[data-home-status="ready"]').waitFor({ timeout: 20_000 });
-    await frame.locator("#toolbar-home").evaluate((element) => element.click());
-    await frame.locator("#identity-menu-versions").waitFor();
-    await frame.locator("#identity-menu-versions").evaluate((element) => element.click());
-    await frame.locator("#version-list-sheet:not([hidden])").waitFor();
-    return frame;
+  async function openVersions(summary) {
+    await page.goto(`${origin}/apps/home-gui/version-list.html?resource=none`, { waitUntil: "domcontentloaded" });
+    await page.locator("[data-current-page]").waitFor({ state: "attached" });
+    await page.evaluate(async (given) => {
+      const list = await import("/apps/home-gui/shell-version-list.js");
+      const model = await list.loadSavedVersions(list.fileVersionsFromSummary(given));
+      list.mountVersionList(document.querySelector("#version-list"), model);
+    }, summary);
+    return page;
   }
 
-  const menuFrame = await openVersionsFromMenu({
+  const menuFrame = await openVersions({
     authority: { signed_in: false },
     targets: [],
     file_versions: {
@@ -274,10 +263,9 @@ try {
   await menuFrame.getByRole("button", { name: "Send" }).click();
   await menuFrame.locator('[data-status="denied"]').waitFor();
   assert.equal(await menuFrame.locator("[data-current-page]").innerText(), "<h1>demo</h1>");
-  await menuFrame.locator("#toolbar-identity-menu").waitFor({ state: "hidden" });
   await page.screenshot({ path: "/tmp/home-version-list-menu.png" });
 
-  const savedFrame = await openVersionsFromMenu({
+  const savedFrame = await openVersions({
     authority: { signed_in: false },
     targets: [],
   });
@@ -289,7 +277,7 @@ try {
     ["1", "2"],
   );
 
-  const emptyFrame = await openVersionsFromMenu({
+  const emptyFrame = await openVersions({
     authority: { signed_in: false },
     targets: [],
     file_versions: { resource: "/tmp/page.html", observations: DEMO_OBSERVATIONS },

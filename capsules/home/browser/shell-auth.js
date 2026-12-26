@@ -1,5 +1,5 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { openHomeKeysForRecovery } from "./home-keys.js";
+import { homeLockStatus, openHomeKeysForRecovery } from "./home-keys.js";
 import { isTopQuestion } from "./home-top-question.js";
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-4";
 import {
@@ -28,8 +28,29 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
     publisherTrustStepUpHomeToken = homeToken;
     return requestPasskeyStepUp(homeToken, operation, request, options);
   },
-  schedule: (callback, delay) => window.setInterval(callback, delay),
+  schedule: (callback, delay) => window.setInterval(promptLook(callback, "#home-publisher-trust-prompt"), delay),
   unschedule: (timer) => window.clearInterval(timer),
+});
+// While its events are live, Home says when a terminal or a publisher asks something. Asking Home every two seconds is
+// then only for a question that is on the screen, which ends by itself. Nobody can answer on a page that is not shown.
+const PROMPT_LOOK_ANYWAY_MS = 30_000;
+function promptLook(look, panel) {
+  let looked = 0;
+  return () => {
+    if (document.hidden) {
+      looked = 0;
+      return;
+    }
+    const told = document.body?.dataset?.homeEvents === "live" && document.querySelector(panel)?.hidden !== false;
+    if (told && Date.now() - looked < PROMPT_LOOK_ANYWAY_MS) return;
+    looked = Date.now();
+    look();
+  };
+}
+window.addEventListener("home:prompts-changed", () => {
+  if (!cliMintTimer) return;
+  refreshHomeCliMintPrompt().catch(() => {});
+  publisherTrustPrompt.refresh();
 });
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 
@@ -42,6 +63,9 @@ const unlockTitle = document.querySelector("#home-unlock-title");
 const unlockCopy = document.querySelector("#home-unlock-copy");
 const unlockPerson = document.querySelector("#home-unlock-person");
 const unlockPersonName = document.querySelector("#home-unlock-person-name");
+const unlockGreeting = document.querySelector("#home-unlock-greeting");
+const unlockDaytime = document.querySelector("#home-unlock-daytime");
+const unlockNotMe = document.querySelector("#home-unlock-not-me");
 const unlockMonogram = document.querySelector("#home-unlock-monogram");
 const unlockPrimary = document.querySelector("#home-unlock-primary");
 const unlockSecondary = document.querySelector("#home-unlock-secondary");
@@ -58,9 +82,8 @@ const cliMintTitle = document.querySelector("#home-cli-mint-title");
 const unlockName = document.querySelector("#home-unlock-name");
 const ownerToken = document.querySelector("#home-owner-token");
 const ownerTokenLabel = document.querySelector("#home-owner-token-label");
-const enrollmentChoice = document.querySelector("#home-enrollment-choice");
-const enrollmentCreate = document.querySelector("#home-enrollment-create");
-const enrollmentRecover = document.querySelector("#home-enrollment-recover");
+const unlockNext = document.querySelector("#home-unlock-next");
+const enrollmentSwitch = document.querySelector("#home-enrollment-switch");
 const enrollmentDismiss = document.querySelector("#home-enrollment-dismiss");
 const recoveryKitPanel = document.querySelector("#home-recovery-kit");
 const recoveryLockedNote = document.querySelector("#home-recovery-locked");
@@ -70,9 +93,12 @@ const recoveryPasswordLabel = document.querySelector("#home-recovery-password-la
 const recoverOwner = document.querySelector("#home-recover-owner");
 const ownerRecoveryCode = document.querySelector("#home-owner-recovery-code");
 const ownerRecoveryCodeLabel = document.querySelector("#home-owner-recovery-code-label");
-const MAX_RECOVERY_KIT_BYTES = 1024 * 1024;
+// The most that Home saves in one kit and takes back.
+// What a person does to get a new Home beside the files of this one.
+const A_NEW_HOME = "give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again";
 const RECOVERY_SELECTION_MS = 10 * 60 * 1000;
 let recoveryKit = null;
+let recovery = null;
 let recoverySelectionVersion = 0;
 let recoverySelectionTimer = 0;
 let recoverySession = null;
@@ -93,6 +119,7 @@ let busy = false;
 let sessionRefreshInFlight = null;
 let sessionRefreshSeq = 0;
 let sessionRefreshAbort = null;
+let signInEndsAt = 0;
 let homeLockAbort = new AbortController();
 
 export function homeLockSignal() {
@@ -135,6 +162,37 @@ export function abortHomeSessionRefresh() {
 let unlockClockTimer = 0;
 let unlockLeaveTimer = 0;
 let unlockPersonLabel = "";
+let unlockFaceShown = null;
+
+// The name this browser greets with, and whether somebody locked Home from
+// here. Home tells nobody a name before sign-in, so this is only what this
+// browser saw while the person was signed in. "Not me" takes it away.
+const PERSON_KEY = "elastos.home.person/v1", LOCKED_HERE_KEY = "elastos.home.locked-here/v1";
+
+function remember(key, value) {
+  try { value ? window.localStorage.setItem(key, value) : window.localStorage.removeItem(key); } catch (_) {}
+}
+
+function recall(key) {
+  try { return window.localStorage.getItem(key) || ""; } catch (_) { return ""; }
+}
+
+export function rememberPerson(name) {
+  const person = readUnlockPersonLabel(name);
+  if (person && person !== recall(PERSON_KEY)) remember(PERSON_KEY, person);
+}
+
+export function rememberLockedHere(locked) { remember(LOCKED_HERE_KEY, locked ? "1" : ""); }
+
+export function lockedHere() { return recall(LOCKED_HERE_KEY) === "1"; }
+
+export function unlockFaceVisible() {
+  return Boolean(unlockPanel && !unlockPanel.hidden && unlockFace && !unlockFace.hidden);
+}
+
+function daytime(hour) {
+  return hour >= 5 && hour < 12 ? "Good morning" : hour >= 12 && hour < 18 ? "Good afternoon" : "Good evening";
+}
 
 let signinAvailability = {passkey:true,walletconnect:false,connectors:[]};
 let openSigninRequest=()=>{};
@@ -162,11 +220,14 @@ export function isHomeAuthError(error) {
 export async function showHomeUnlock(onUnlocked, options = {}) {
   unlockCallback = typeof onUnlocked === "function" ? onUnlocked : null;
   unlockPresentation = options && options.presentation === "prompt" ? "prompt" : "modal";
-  unlockPersonLabel = readUnlockPersonLabel(options && options.personName);
+  unlockPersonLabel = readUnlockPersonLabel(options && options.personName) || readUnlockPersonLabel(recall(PERSON_KEY));
+  unlockFaceShown = options && typeof options.onFace === "function" ? options.onFace : null;
   if (!unlockPanel) {
     throw new Error("Home unlock surface is missing");
   }
   cancelUnlockLeave();
+  unlockHeld = unlockHideWanted = false;
+  enrolledName = "";
   document.body.dataset.homeStatus = unlockPresentation === "prompt" ? "ready" : "locked";
   unlockPanel.dataset.mode = unlockPresentation;
   unlockPanel.dataset.surface = "neutral";
@@ -190,12 +251,29 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
     const registered = status.registered === true;
     const guestRegistrationEnabled = status.guest_registration_enabled === true;
     guestRegistrationAvailable = guestRegistrationEnabled;
+    if (!registered && status.setup_completed === true) {
+      // This Home has an owner, and Home would refuse a new first passkey.
+      unlockMode = "unsupported";
+      renderUnlockMode({ registered: true, guestRegistrationEnabled: false });
+      setUnlockStatus("This Home is set up, but its list of passkeys, the file identity/credentials.json, is missing. "
+        + "Stop Home, put that file back from a backup of this Home's data folder, then start Home again. "
+        + "Without a backup, " + A_NEW_HOME + " and choose “I already have a Home” with your Recovery Kit.", "error");
+      return;
+    }
     unlockMode = status.owner_setup_pending === true ? "resume_owner" : registered
       ? (guestRegistrationEnabled ? "signin_guest_enabled" : "signin")
       : "create";
+    let notice = readText(options.notice);
     try {
       pendingRegistration = readPendingRegistration();
-      if (pendingRegistration) {
+      if (registered && status.owner_setup_pending !== true && endsWithSetup(pendingRegistration)
+        && !(pendingRegistration.owner && pendingRegistration.response)) {
+        const { owner } = pendingRegistration;
+        pendingRegistration = null;
+        enrollmentPurpose = "create";
+        if (!owner && guestRegistrationEnabled) unlockMode = "create_guest";
+        notice = [notice, owner ? OWNER_WAY : guestRecoveryWay(guestRegistrationEnabled)].filter(Boolean).join(" ");
+      } else if (pendingRegistration) {
         enrollmentPurpose = pendingRegistration.intent.purpose;
         if (unlockName) unlockName.value = pendingRegistration.intent.public_name || "";
         if (pendingRegistration.response) unlockMode = "resume_registration";
@@ -208,7 +286,10 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
       return;
     }
     renderUnlockMode({ registered, guestRegistrationEnabled });
-    setUnlockStatus(unlockStatusCopy(registered, guestRegistrationEnabled), "muted");
+    setUnlockStatus(notice, "muted");
+    // Enter goes on: from the name, or with the device's own check.
+    (unlockName?.hidden === false && !unlockName.disabled ? unlockName
+      : unlockFace?.hidden === false ? unlockPerson : unlockPrimary)?.focus?.();
   } catch (error) {
     unlockMode = "signin";
     renderUnlockMode({ registered: true, guestRegistrationEnabled: false });
@@ -216,8 +297,34 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
   }
 }
 
+// After the first passkey the landscape stays until the passphrase question lies
+// over it, so a new owner sees no app before their Home has a passphrase.
+let enrolledName = "";
+let unlockHeld = false;
+let unlockHideWanted = false;
+
+// The name somebody just gave on the first page. Home has it only after the passphrase.
+export function newOwnerName() { return enrolledName; }
+
+export function releaseHomeUnlock() {
+  const hide = unlockHeld && unlockHideWanted;
+  unlockHeld = unlockHideWanted = false;
+  if (hide) hideHomeUnlock();
+}
+
+// The sign-in picture stands there and nobody is answering anything: no passkey
+// prompt, no sheet, no form. The passphrase field of a locked Home is part of it.
+export function homeSignInIsIdle() {
+  return !busy && unlockPanel?.hidden === false && unlockPanel.dataset.surface === "lock-face"
+    && !document.querySelector("dialog[open]:not(.keys-face), .home-prompt:not([hidden])");
+}
+
 export function hideHomeUnlock() {
   if (!unlockPanel) {
+    return;
+  }
+  if (unlockHeld) {
+    unlockHideWanted = true;
     return;
   }
   if (!unlockPanel.hidden && !walletSignin.managing) {
@@ -227,6 +334,7 @@ export function hideHomeUnlock() {
   recoverySession = null;
   recoveryTerminalToken = "";
   const finish = () => {
+    closeFaceKeys();
     unlockPanel.hidden = true;
     unlockPanel.setAttribute("aria-hidden", "true");
     unlockPanel.classList.remove("home-unlock-leaving");
@@ -259,15 +367,15 @@ export function bindHomeUnlock({openTarget}={}) {
     recoverySession = null;
     recoveryTerminalToken = "";
   });
-  for (const [control, purpose] of [[enrollmentCreate, "create"], [enrollmentRecover, "recover"]]) {
-    control?.addEventListener("change", () => {
-      if (busy || pendingRegistration || recoverySession || !control.checked) return;
-      enrollmentPurpose = purpose;
-      clearRecoverySelection();
-      renderEnrollmentChoice();
-      if (purpose === "recover") recoveryFile?.click();
-    });
-  }
+  enrollmentSwitch?.addEventListener("click", () => {
+    if (busy || pendingRegistration || recoverySession) return;
+    enrollmentPurpose = enrollmentPurpose === "create" ? "recover" : "create";
+    clearRecoverySelection();
+    setUnlockStatus("", "muted");
+    renderEnrollmentChoice();
+    if (enrollmentPurpose === "recover") recoveryFile?.click();
+    else unlockName?.focus();
+  });
   enrollmentDismiss?.addEventListener("click", () => {
     if (busy || !pendingRegistrationInvalid) return;
     try {
@@ -280,7 +388,7 @@ export function bindHomeUnlock({openTarget}={}) {
     }
   });
   recoverOwner?.addEventListener("click", () => {
-    if (busy || pendingRegistration || recoverySession) return;
+    if (busy || recoverySession) return;
     unlockMode = "recover_owner";
     enrollmentPurpose = "recover";
     clearRecoverySelection();
@@ -288,6 +396,13 @@ export function bindHomeUnlock({openTarget}={}) {
     setUnlockStatus("", "muted");
     ownerRecoveryCode?.focus();
   });
+  unlockNotMe?.addEventListener("click", () => {
+    remember(PERSON_KEY, "");
+    unlockPersonLabel = "";
+    renderUnlockPerson();
+    unlockPerson?.focus();
+  });
+  startFaceSignIn = () => startUnlock();
   const startUnlock = () => {
     if (unlockMode === "recover_owner") {
       runOwnerRecovery().catch(reportUnlockError);
@@ -301,14 +416,22 @@ export function bindHomeUnlock({openTarget}={}) {
     else runPasskeySignIn().catch(reportUnlockError);
   };
   unlockPrimary?.addEventListener("click", startUnlock);
+  unlockCard?.addEventListener("keydown", (event) => {
+    // An open suggestion or composed letter takes its own Enter first.
+    if (event.key !== "Enter" || event.isComposing || event.target?.tagName !== "INPUT" || event.target.type === "file") return;
+    event.preventDefault();
+    if (!unlockPrimary?.disabled) startUnlock();
+  });
   unlockPerson?.addEventListener("click", startUnlock);
   // First-visit entry on the lock face: the same guest enrollment the card's
   // secondary action opens, reachable without first failing a passkey prompt.
   unlockCreate?.addEventListener("click", () => {
     if (busy || !guestRegistrationAvailable) return;
+    if (endsWithSetup(pendingRegistration)) pendingRegistration = null;
     clearRecoverySelection();
     recoverySession = null;
     recoveryTerminalToken = "";
+    enrollmentPurpose = "create";
     unlockMode = "create_guest";
     renderUnlockMode({ registered: true, guestRegistrationEnabled: true });
   });
@@ -323,6 +446,7 @@ export function bindHomeUnlock({openTarget}={}) {
       return;
     }
     if (unlockMode === "signin_guest_enabled") {
+      enrollmentPurpose = "create";
       unlockMode = "create_guest";
       renderUnlockMode({ registered: true, guestRegistrationEnabled: true });
       return;
@@ -334,6 +458,25 @@ export function bindHomeUnlock({openTarget}={}) {
     }
     runPasskeySignIn().catch(reportUnlockError);
   });
+}
+
+// The passphrase field stands on the sign-in picture (home-keys.js). Its arrow
+// asks for the passkey first, in the way this Home signs people in.
+let startFaceSignIn = () => {};
+
+export function signInOnFace() { startFaceSignIn(); }
+
+export function clearUnlockStatus(sentence) {
+  if (!sentence || unlockFaceStatus?.textContent === sentence) setUnlockStatus("", "muted");
+}
+
+function closeFaceKeys() {
+  document.querySelector("#home-unlock-keys > dialog")?.close?.();
+}
+
+// The sign-in of this page is over because nobody renewed it in time.
+export function homeSignInRanOut() {
+  return signInEndsAt > 0 && Date.now() >= signInEndsAt;
 }
 
 export function refreshHomeSession({ signal, fresh } = {}) {
@@ -363,6 +506,7 @@ export function refreshHomeSession({ signal, fresh } = {}) {
         throw error;
       }
       setHomeAuthorityToken(response?.home_token, response);
+      signInEndsAt = Number(response?.expires_at) * 1000 || 0;
       return response;
     })
     .catch((error) => {
@@ -381,6 +525,8 @@ export function refreshHomeSession({ signal, fresh } = {}) {
   return sessionRefreshInFlight;
 }
 
+// Resolves once the sign-in has ended, with Home's sentence when it is locked
+// and still stops an app.
 export async function signOutHome() {
   elastosSheet.retireAll();
   try {
@@ -388,8 +534,15 @@ export async function signOutHome() {
       method: "POST",
       headers: { "content-type": "application/json" },
     });
-    if (response.ok || response.status === 401 || response.status === 403) {
-      return null;
+    if (response.ok) {
+      rememberLockedHere(true);
+      return readText((await response.json().catch(() => null))?.lock_unfinished);
+    }
+    // Home can end the sign-in and fail in a later step. The summary answers
+    // only a browser that is signed in.
+    if (isHomeAuthError(response) || isHomeAuthError(await fetch("/api/apps/home/summary", { cache: "no-store" }))) {
+      rememberLockedHere(true);
+      return "";
     }
     const detail = await response.text().catch(() => "");
     throw new Error(`request failed: ${response.status} ${response.statusText}${detail ? ` ${detail}` : ""}`);
@@ -397,6 +550,8 @@ export async function signOutHome() {
     clearHomeAuthorityToken();
   }
 }
+
+const PASSKEY_NOT_CONFIRMED = "You did not confirm with your passkey, so Home did not go on.";
 
 // A caller that owns no sheet still loses its passkey at a lock and a person switch.
 export async function requestPasskeyStepUp(appToken, operation, request, { signal } = {}) {
@@ -432,7 +587,7 @@ export async function requestPasskeyStepUp(appToken, operation, request, { signa
     });
     throwIfLockAborted(lockSignal);
     if (!credential) {
-      throw new Error("Passkey verification was cancelled.");
+      throw Object.assign(new Error("Passkey verification was cancelled."), { name: "NotAllowedError" });
     }
     const response = await fetchJson("/api/auth/passkey-step-up/complete", {
       method: "POST",
@@ -463,6 +618,10 @@ export async function requestPasskeyStepUp(appToken, operation, request, { signa
         }),
       }).catch(() => {});
     }
+    // The browser's own words for a passkey that was not used are not for people.
+    if (["NotAllowedError", "AbortError"].includes(error?.name)) {
+      throw Object.assign(new Error(PASSKEY_NOT_CONFIRMED), { name: error.name });
+    }
     throw error;
   }
 }
@@ -481,6 +640,8 @@ const CLI_MINT_CANCEL_SCHEMA = "elastos.home.cli-mint.cancel/v1";
 let cliMintTimer = 0;
 let cliMintBound = false;
 let cliMintGeneration = 0;
+// An owner who signed in with a wallet closed the note about a waiting terminal.
+let cliMintNoteClosed = false;
 // Ends on Escape, Cancel, a person switch and a lock.
 const cliMintWork = elastosSheet.run(() => stopHomeCliMintWatch());
 
@@ -500,6 +661,7 @@ function bindHomeCliMintPrompt() {
     approveHomeCliMintRequest().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
   });
   cliMintCancel.addEventListener("click", () => {
+    if (closeCliMintNote()) return;
     if (cliMintPrompt?.dataset.mode === "pick") {
       cancelShownHomeCliMintPicker().catch((error) => setCliMintStatus(cliMintFailure(error), "error"));
       return;
@@ -512,6 +674,7 @@ function bindHomeCliMintPrompt() {
     }
     event.preventDefault?.();
     event.stopImmediatePropagation?.();
+    if (closeCliMintNote()) return;
     if (cliMintPrompt.dataset.mode === "pick") {
       cancelShownHomeCliMintPicker().catch((error) => {
         setCliMintStatus(cliMintFailure(error), "error");
@@ -551,8 +714,31 @@ function hideHomeCliMintPrompt() {
   delete cliMintPrompt.dataset.choiceKey;
   clearCliMintChoices();
   setCliMintActionsVisible(true);
+  if (cliMintCancel) cliMintCancel.textContent = "Cancel";
   if (cliMintTitle) cliMintTitle.textContent = "Allow this terminal";
   setCliMintStatus("", "muted");
+}
+
+// Only a passkey session answers a terminal. An owner who signed in with a
+// wallet reads that one waits and what to do; closing it answers nothing.
+function showCliMintNote(signIn) {
+  if (cliMintNoteClosed || cliMintPrompt.dataset.mode === "note") return;
+  hideHomeCliMintPrompt();
+  bindHomeCliMintPrompt();
+  cliMintPrompt.dataset.mode = "note";
+  if (cliMintCopy) cliMintCopy.textContent = `A terminal is waiting for your answer. ${signIn}`;
+  if (cliMintApprove) cliMintApprove.hidden = true;
+  if (cliMintCancel) cliMintCancel.textContent = "Close";
+  cliMintPrompt.hidden = false;
+  cliMintPrompt.setAttribute("aria-hidden", "false");
+  cliMintCancel?.focus();
+}
+
+function closeCliMintNote() {
+  if (cliMintPrompt?.dataset.mode !== "note") return false;
+  cliMintNoteClosed = true;
+  hideHomeCliMintPrompt();
+  return true;
 }
 
 function showHomeCliMintPrompt(request) {
@@ -659,6 +845,7 @@ export function stopHomeCliMintWatch() {
   cliMintTimer = 0;
   // Nothing is sent here: the next person must not answer for this one.
   cliMintGeneration += 1;
+  cliMintNoteClosed = false;
   cliMintWork.end();
   hideHomeCliMintPrompt();
 }
@@ -667,9 +854,9 @@ export function startHomeCliMintWatch() {
   publisherTrustPrompt.start();
   if (cliMintTimer) return;
   refreshHomeCliMintPrompt().catch(() => {});
-  cliMintTimer = window.setInterval(() => {
+  cliMintTimer = window.setInterval(promptLook(() => {
     refreshHomeCliMintPrompt().catch(() => {});
-  }, 2000);
+  }, "#home-cli-mint-prompt"), 2000);
 }
 
 export async function refreshHomeCliMintPrompt() {
@@ -689,6 +876,12 @@ export async function refreshHomeCliMintPrompt() {
   }
   if (generation !== cliMintGeneration || cliMintWork.busy) return;
   if (waiting?.schema !== CLI_MINT_WAITING_RESULT || !Array.isArray(waiting.requests)) return;
+  const signIn = readText(waiting.sign_in);
+  if (signIn) {
+    showCliMintNote(signIn);
+    return;
+  }
+  cliMintNoteClosed = false;
   const pending = waiting.requests.filter((item) => item
     && item.status === "pending"
     && terminalRequestCode(readText(item.request_id)));
@@ -721,7 +914,7 @@ function cliMintFailure(error) {
     if (error.cliMintBegun) {
       return "Home is not responding. Run the command again to request a new grant.";
     }
-    return "Home is not responding. Check that ElastOS is running, then try again.";
+    return HOME_SILENT;
   }
   if (/already waiting for approval/.test(message)) {
     return "This request has already started. Select Cancel, then run the command again.";
@@ -771,7 +964,7 @@ async function cancelShownHomeCliMintPicker() {
         "error",
       );
     } else if (!Number(error && error.status) && error instanceof TypeError) {
-      setCliMintStatus("Home is not responding. Check that ElastOS is running, then try again.", "error");
+      setCliMintStatus(HOME_SILENT, "error");
     } else {
       setCliMintStatus("Home could not cancel this terminal request.", "error");
     }
@@ -798,7 +991,7 @@ export async function cancelShownHomeCliMint() {
         "error",
       );
     } else if (!Number(error && error.status) && error instanceof TypeError) {
-      setCliMintStatus("Home is not responding. Check that ElastOS is running, then try again.", "error");
+      setCliMintStatus(HOME_SILENT, "error");
     } else {
       setCliMintStatus("Home could not cancel this terminal request.", "error");
     }
@@ -958,7 +1151,7 @@ function passkeyAddFailure(stage, error) {
     return "This browser could not create a passkey. Try another browser or security key.";
   }
   if (!status && error instanceof TypeError) {
-    return "Home is not responding. Check that ElastOS is running, then try again.";
+    return HOME_SILENT;
   }
   return "Home did not add the passkey. Select Add passkey to try again.";
 }
@@ -998,10 +1191,9 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
   const recoveringOwner = unlockMode === "recover_owner";
   const creatingGuest = unlockMode === "create_guest";
   const creatingAdmin = unlockMode === "create" || resumingOwner;
-  const canCreate = (creatingAdmin || creatingGuest) && !resumingOwner;
   const showFace = registered && !creatingGuest && !resumingOwner && !resumingRegistration && !recoveringOwner && unlockMode !== "unsupported";
   if (unlockTitle) {
-    unlockTitle.textContent = recoveringOwner ? "Recover this Home" : resumingOwner || resumingRegistration ? "Resume setup" : creatingGuest ? "Create guest account" : (registered ? "Sign in" : "Set up Home");
+    unlockTitle.textContent = recoveringOwner ? "Recover this Home" : resumingOwner || resumingRegistration ? "Resume setup" : creatingGuest ? "Create guest account" : (registered ? "Sign in" : "Welcome to your Home");
   }
   if (unlockCopy) {
     if (recoveringOwner) {
@@ -1013,13 +1205,11 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
     } else {
       unlockCopy.textContent = registered
         ? "Sign in to your apps and desktop."
-        : "Create the admin passkey for this Home.";
+        : WELCOME;
     }
   }
   if (unlockPrimary) {
-    unlockPrimary.textContent = resumingOwner ? "Resume Home setup" : creatingGuest
-      ? "Create guest passkey"
-      : (registered ? "Sign in" : "Create admin passkey");
+    unlockPrimary.textContent = resumingOwner ? "Resume Home setup" : registered && !creatingGuest ? "Sign in" : "Continue";
     unlockPrimary.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   }
   if (unlockSecondary) {
@@ -1046,28 +1236,17 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
   if (unlockCard) {
     unlockCard.hidden = showFace;
   }
-  if (unlockPersonName) {
-    unlockPersonName.textContent = unlockPersonLabel;
-    unlockPersonName.hidden = !unlockPersonLabel;
-  }
-  if (unlockMonogram) {
-    // The account's initial; the ElastOS "e" only when no name is known.
-    unlockMonogram.textContent = [...unlockPersonLabel.trim()][0]?.toUpperCase() || "e";
-  }
-  if (unlockPerson) {
-    unlockPerson.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
-    const personLabel = unlockPersonLabel
-      ? `Sign in as ${unlockPersonLabel}`
-      : "Sign in";
-    unlockPerson.setAttribute("aria-label", personLabel);
-    unlockPerson.title = personLabel;
-  }
+  renderUnlockPerson();
+  if (unlockPerson) unlockPerson.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   if (showFace) {
     startUnlockClock();
+    unlockFaceShown?.().catch((error) => console.warn("home could not ask for its passphrase", error));
   } else {
+    closeFaceKeys();
     stopUnlockClock();
   }
-  if (enrollmentChoice) enrollmentChoice.hidden = !(canCreate || resumingOwner || resumingRegistration);
+  // A guest cannot bring an account from another Home here, so only setup offers it.
+  if (enrollmentSwitch) enrollmentSwitch.hidden = !creatingAdmin;
   renderEnrollmentChoice();
   const publicOwnerSetup = creatingAdmin && window.location.protocol === "https:";
   if (ownerToken) {
@@ -1082,14 +1261,25 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
   if (ownerRecoveryCodeLabel) ownerRecoveryCodeLabel.hidden = !recoveringOwner;
 }
 
-function unlockStatusCopy(registered, guestRegistrationEnabled) {
-  if (!registered) {
-    return "First passkey becomes admin.";
+function renderUnlockPerson() {
+  if (unlockPersonName) {
+    unlockPersonName.textContent = unlockPersonLabel;
+    unlockPersonName.hidden = !unlockPersonLabel;
   }
-  if (unlockPresentation === "prompt") {
-    return "";
+  if (unlockGreeting) unlockGreeting.hidden = !unlockPersonLabel;
+  if (unlockDaytime) unlockDaytime.textContent = daytime(new Date().getHours());
+  if (unlockNotMe) unlockNotMe.hidden = !unlockPersonLabel;
+  if (unlockMonogram) {
+    // The account's initial; the ElastOS "e" only when no name is known.
+    unlockMonogram.textContent = [...unlockPersonLabel.trim()][0]?.toUpperCase() || "e";
   }
-  return "";
+  if (unlockPerson) {
+    const personLabel = unlockPersonLabel
+      ? `Sign in as ${unlockPersonLabel}`
+      : "Sign in";
+    unlockPerson.setAttribute("aria-label", personLabel);
+    unlockPerson.title = personLabel;
+  }
 }
 
 function boundedString(value, max) {
@@ -1118,16 +1308,24 @@ function validatePendingRegistration(pending) {
     && (response.response.transports === undefined || Array.isArray(response.response.transports)
       && response.response.transports.length <= 8 && response.response.transports.every(value => boundedString(value, 64)))
     && boundedString(response.response.clientDataJson, 4096) && boundedString(response.response.attestationObject, 32768);
-  if (!exactKeys(pending, ["schema", "created_at", "expires_at", "intent", "ceremony_id", "response"])
+  if (!exactKeys(pending, ["schema", "created_at", "expires_at", "intent", "ceremony_id", "response", ...(Object.hasOwn(pending || {}, "owner") ? ["owner"] : [])])
     || pending.schema !== PENDING_REGISTRATION_KEY || !validIntent || !validResponse
+    || !(pending.owner === undefined || pending.owner === true)
     || !(pending.ceremony_id === null || boundedString(pending.ceremony_id, 128))
     || response !== null && pending.ceremony_id === null
-    || !Number.isSafeInteger(pending.created_at) || pending.created_at < 0 || pending.created_at > Date.now()
+    || !Number.isSafeInteger(pending.created_at) || pending.created_at < 0
     || !Number.isSafeInteger(pending.expires_at) || pending.expires_at - pending.created_at !== PENDING_REGISTRATION_MS) {
     pendingRegistrationInvalid = true;
     throw new Error("Saved Home setup is invalid. Dismiss it, then use your existing passkey or start setup.");
   }
-  if (pending.expires_at <= Date.now()) {
+  // This page wrote the attempt earlier, so a later time in it means that the computer's clock was put back
+  // meanwhile. The attempt stays, and its time counts from now: it never lasts longer than before.
+  const now = Date.now();
+  if (pending.created_at > now) {
+    pending.created_at = now;
+    pending.expires_at = now + PENDING_REGISTRATION_MS;
+  }
+  if (pending.expires_at <= now) {
     pendingRegistrationInvalid = true;
     throw new Error("Saved Home setup expired. Dismiss it, then use your existing passkey or start setup.");
   }
@@ -1160,17 +1358,22 @@ function savePendingRegistration(pending) {
   catch (_) { throw new Error("Home cannot save setup retry data. Check browser storage and retry this attempt."); }
 }
 
+const WELCOME = "What should your friends call you?";
+
 function renderEnrollmentChoice() {
   const enrolling = ["create", "create_guest", "resume_owner", "resume_registration"].includes(unlockMode);
   const purpose = pendingRegistration?.intent.purpose || enrollmentPurpose;
-  if (enrollmentCreate) { enrollmentCreate.checked = purpose === "create"; enrollmentCreate.disabled = busy || !!pendingRegistration || !!recoverySession; }
-  if (enrollmentRecover) { enrollmentRecover.checked = purpose === "recover"; enrollmentRecover.disabled = busy || !!pendingRegistration || !!recoverySession; }
+  if (enrollmentSwitch) {
+    enrollmentSwitch.textContent = purpose === "create" ? "I already have a Home" : "Back";
+    enrollmentSwitch.disabled = busy || !!pendingRegistration || !!recoverySession;
+  }
+  if (unlockNext) unlockNext.hidden = !enrolling || purpose !== "create" || !!pendingRegistration || unlockMode === "resume_owner";
   if (enrollmentDismiss) enrollmentDismiss.hidden = !pendingRegistrationInvalid;
   setUnlockNameVisible(enrolling && purpose === "create");
   if (unlockName && pendingRegistration) unlockName.disabled = true;
   if (enrolling && unlockCopy) unlockCopy.textContent = purpose === "recover"
     ? "Choose your Recovery Kit first. Home will then use a passkey to restore your signed Profile and its name."
-    : "Create a passkey and Profile with the name people will see. The passkey can be saved on this computer, a phone or a security key.";
+    : WELCOME;
   const recoveringOwner = unlockMode === "recover_owner";
   const recovering = enrolling && purpose === "recover" || recoveringOwner;
   if (recovering && recoveryKitPanel?.hidden) void noteLockedRecovery();
@@ -1181,7 +1384,7 @@ function renderEnrollmentChoice() {
   if (enrolling && purpose === "recover" && unlockPrimary) unlockPrimary.textContent = recoveryKit
     ? (recoverySession ? "Recover account" : "Continue with passkey") : "Choose Recovery Kit";
   if (enrolling && purpose === "create" && !pendingRegistration && unlockPrimary) unlockPrimary.textContent = unlockMode === "resume_owner"
-    ? "Resume Home setup" : unlockMode === "create_guest" ? "Create guest passkey" : "Create admin passkey";
+    ? "Resume Home setup" : "Continue";
   if (enrolling && purpose === "create" && pendingRegistration && unlockPrimary) unlockPrimary.textContent = "Resume setup";
   if (enrolling && pendingRegistration && unlockCopy) unlockCopy.textContent = purpose === "recover"
     ? "Choose your Recovery Kit again, then resume recovery with your passkey."
@@ -1191,16 +1394,19 @@ function renderEnrollmentChoice() {
 // Recovery ends with the Home passphrase on a locked Home, after the new passkey
 // has replaced the old ones. The person reads that before they start, and only
 // an answer that Home is open takes the note away.
+let lockedNotes = 0;
 async function noteLockedRecovery() {
+  const mine = ++lockedNotes;
   const note = locked => {
-    if (!recoveryLockedNote) return;
+    // An answer to the look before this one can be about somebody else.
+    if (!recoveryLockedNote || mine !== lockedNotes) return;
     recoveryLockedNote.hidden = locked === false;
     recoveryLockedNote.textContent = (locked === true ? "This Home is locked. Recovery needs its Home passphrase too."
       : "Home has not confirmed whether it is locked. If it is, recovery needs its Home passphrase too.")
-      + " If the passphrase is lost, stop here: move this Home's data folder aside, start a new Home and choose Recover account.";
+      + " If the passphrase is lost, do not recover here. Stop Home and " + A_NEW_HOME + " and choose “I already have a Home”.";
   };
   note();
-  note((await fetchJson("/api/auth/home/lock-status", { cache: "no-store" }).catch(() => null))?.locked);
+  note((await homeLockStatus().catch(() => null))?.locked);
 }
 
 function clearRecoverySelection() {
@@ -1218,15 +1424,17 @@ async function selectRecoveryKit() {
   clearRecoverySelection();
   if (!file || busy) { renderEnrollmentChoice(); return; }
   const version = recoverySelectionVersion;
+  // What only a recovery needs comes with the kit, before anything is used up.
+  try { recovery ||= await import("./home-recovery-kit.js"); }
+  catch (_) {
+    if (version === recoverySelectionVersion) setUnlockStatus("Home did not respond. Reload this page, then choose your kit again.", "error");
+    return;
+  }
   try {
-    if (file.size > MAX_RECOVERY_KIT_BYTES) throw new Error("Recovery Kit exceeds the 1 MB limit.");
-    const imported = JSON.parse(await file.text());
+    const { kit: imported, encrypted } = await recovery.readRecoveryKit(file);
     if (version !== recoverySelectionVersion || enrollmentPurpose !== "recover" || busy) return;
-    const encrypted = imported?.schema === "elastos.full-recovery-bundle.package/v1";
-    if (!encrypted && imported?.schema !== "elastos.full-recovery-bundle/v1") {
-      throw new Error("Choose a full Recovery Kit JSON file.");
-    }
-    if (!encrypted && !imported.people_identity?.profile_authority_bundle) {
+    // The owner's own Profile is still on this Home, so there an old kit is enough.
+    if (!encrypted && !imported.people_identity?.profile_authority_bundle && unlockMode !== "recover_owner") {
       setUnlockStatus("This kit has no signed Profile or name. Choose a newer kit that includes your Profile.", "error");
       renderEnrollmentChoice();
       return;
@@ -1239,72 +1447,62 @@ async function selectRecoveryKit() {
       renderEnrollmentChoice();
       setUnlockStatus("Recovery Kit selection expired. Choose the kit again.", "muted");
     }, RECOVERY_SELECTION_MS);
-    // The picker is cleared above, so the status names the accepted file.
-    const selected = file.name ? `Kit selected: ${file.name}.` : "Kit selected.";
-    setUnlockStatus(encrypted ? `${selected} Enter its password, then continue with your passkey.`
-      : `${selected} Continue with your passkey to recover this account.`, "muted");
+    setUnlockStatus(recovery.recoverySelectedMessage(file.name, encrypted), "muted");
     if (encrypted) recoveryPassword?.focus();
   } catch (_) {
     if (version !== recoverySelectionVersion) return;
     clearRecoverySelection();
-    setUnlockStatus("Choose a valid full Recovery Kit JSON file, up to 1 MB.", "error");
+    setUnlockStatus("Choose a valid full Recovery Kit JSON file, up to 8 MB.", "error");
   }
   renderEnrollmentChoice();
 }
 
-// What a full-import response still lacks, as one plain next step, or "" when
-// it completed. Only the Home's own recovery record missing is not a failed
-// recovery: the account, Profile and Wallet are back, and the same kit finishes
-// the record.
-export function recoveryImportIncompleteMessage(response) {
-  const people = response?.people_identity_restore?.status;
-  if (response?.schema === "elastos.full-recovery-bundle.import.response/v2"
-    && response.wallet_restore?.status === "complete"
-    && people === "restored") {
-    return response.runtime_audit?.status === "complete" ? ""
-      : "Your account, Profile and Wallet were recovered. Only this Home's recovery record did not save. Choose the same kit again to finish it.";
-  }
-  return people === "absent"
-    ? "The root was recovered. This kit has no signed Profile or name. Choose a newer kit that includes your Profile."
-    : "The root was recovered. Profile or Wallet recovery still needs completion. Choose the same kit again to retry safely.";
-}
+// Once a Home is set up, it takes no other owner, and the kit of another account only from an admin. An owner's
+// saved attempt and a saved recovery then make no account. Only an owner's passkey answer is still sent.
+const endsWithSetup = (pending) => pending?.owner === true || pending?.intent.purpose === "recover";
 
-// What this Home already had, so the kit did not replace it, or "".
-export function recoveryKeptMessage(response) {
-  const people = response?.people_identity_restore;
-  const kept = [people?.profile_kept && "Profile", people?.contact_store_kept && "contacts"].filter(Boolean);
-  return kept.length ? `Recovery finished. Home kept the ${kept.join(" and ")} already on it. Only what was missing came from the kit.` : "";
-}
+const OWNER_WAY = "This Home is set up. Sign in with your passkey for it. If you have none, choose Recover.";
+
+const guestRecoveryWay = (guestsAllowed) => "To bring your old account back, sign in if you have a passkey for this Home. If not, "
+  + (guestsAllowed ? "" : "ask an admin to allow new guest accounts, then ")
+  + "create a new guest account. Ask an admin to make that account an admin too. Then import your Recovery Kit in System.";
 
 async function completeEnrollmentRecovery() {
+  // The sign-in page itself locked Home. A lock that comes after this press
+  // still ends the question about the passkey.
+  renewHomeLockAbort();
   setUnlockStatus("Restoring your account and signed Profile.", "muted");
   const headers = { "x-elastos-home-token": recoverySession.home_token };
   const selectedKit = recoveryKit;
   const password = recoveryPassword?.value || "";
-  await openHomeKeysForRecovery();
+  await openHomeKeysForRecovery(recoverySession.role);
   const status = await fetchJson("/api/auth/recovery/status", { headers });
-  const request = {
-    schema: "elastos.full-recovery-bundle.import.request/v1",
-    principal_id: status.principal_id,
-    localhost_root: status.localhost_root,
-    reassign_to_current_principal: true,
-  };
-  if (selectedKit?.schema === "elastos.full-recovery-bundle.package/v1") {
-    request.package = selectedKit;
-    request.password = password;
-  } else {
-    request.bundle = selectedKit;
+  const importBody = recovery.recoveryImportBody(status, selectedKit, password);
+  setUnlockStatus("Confirm with your passkey to bring in this Recovery Kit.", "muted");
+  let stepUpToken;
+  try {
+    stepUpToken = await requestPasskeyStepUp(
+      recoverySession.home_token,
+      "auth.full-recovery-bundle.import",
+      await recovery.recoveryImportApproval(importBody),
+    );
+  } catch (error) {
+    // Nothing was sent. The chosen kit and its password stay for the next press,
+    // unless Home was locked or another person signs in.
+    throw error?.name === "AbortError" ? error : Object.assign(new Error(error.message), { keepsRecoveryKit: true });
   }
+  setUnlockStatus("Restoring your account and signed Profile.", "muted");
+  headers["content-type"] = "application/json";
+  headers["x-elastos-step-up-token"] = stepUpToken;
   if (recoveryTerminalToken) headers["x-elastos-recovery-terminal"] = recoveryTerminalToken;
   let response;
   try {
     response = await fetchJson("/api/auth/recovery/full-import", {
-      method: "POST", headers, body: JSON.stringify(request),
+      method: "POST", headers, body: importBody,
     });
-  } catch (_) {
-    throw new Error("Recovery could not finish. Choose your kit again, check its password, and retry.");
+  } catch (error) {
+    throw new Error(recovery.recoveryRefusedMessage(error, Boolean(password)));
   } finally {
-    delete request.password;
     clearRecoverySelection();
   }
   if (readText(response.home_token)) {
@@ -1312,7 +1510,10 @@ async function completeEnrollmentRecovery() {
     setHomeAuthorityToken(response.home_token, response);
   }
   recoveryTerminalToken = readText(response.runtime_audit?.retry_token);
-  const incomplete = recoveryImportIncompleteMessage(response);
+  // An old kit holds no Profile. The owner's own one is on this Home, and Home confirms it below.
+  const ownProfile = unlockMode === "recover_owner" && response.people_identity_restore?.status === "absent";
+  const incomplete = recovery.recoveryImportIncompleteMessage(ownProfile
+    ? { ...response, people_identity_restore: { status: "restored" } } : response);
   if (incomplete) throw new Error(incomplete);
   const refreshed = await refreshHomeSession();
   recoverySession = refreshed;
@@ -1321,14 +1522,14 @@ async function completeEnrollmentRecovery() {
   });
   const profile = summary?.identity?.profile;
   if (summary?.authority?.signed_in !== true
-    || !readText(response.people_identity_restore?.profile_did)
+    || !ownProfile && !readText(response.people_identity_restore?.profile_did)
     || summary?.identity?.profile_readiness?.status !== "ready"
     || !readText(profile?.display_name)) {
-    throw new Error("Recovery finished, but Home could not confirm your signed Profile and name. Choose the same kit again to retry.");
+    throw new Error(recovery.recoveryUnconfirmedMessage(ownProfile));
   }
   recoverySession = null;
   recoveryTerminalToken = "";
-  const kept = recoveryKeptMessage(response);
+  const kept = recovery.recoveryKeptMessage(response);
   if (kept && unlockPrimary) {
     // The person reads this before Home opens. While busy, the button starts nothing else.
     setUnlockStatus(kept, "success");
@@ -1339,6 +1540,48 @@ async function completeEnrollmentRecovery() {
     unlockPrimary.disabled = true;
   }
   await unlockComplete(refreshed, { enrollmentPurpose: "recover" });
+}
+
+// Home saves the first owner and ends setup in one step, so it refuses the same
+// completion a second time. When only the answer was lost, the passkey works.
+async function ownerSetupFinished(pending, error) {
+  if (error?.status !== 403 || pending.owner !== true) return false;
+  const status = await fetchJson("/api/auth/passkey/status").catch(() => null);
+  return status?.registered === true && status.setup_completed === true;
+}
+
+// Home answers a setup it does not take with one fixed sentence of its own.
+const setupRefused = (error) => error?.status === 403 && /owner enrollment unavailable/.test(error.message);
+
+// Only the browser that holds this setup can finish it. Without that browser
+// the way on is a new Home, and Home says so.
+const SETUP_ELSEWHERE = "Only the browser that began this setup can finish it, at the same address and with the same name. "
+  + "This Home has no owner and no personal files yet. If that browser is gone, stop Home and " + A_NEW_HOME + ".";
+
+function setupStartRefused() {
+  if (unlockMode === "resume_owner") return new Error(SETUP_ELSEWHERE);
+  return new Error(window.location.protocol === "https:"
+    ? "Home did not accept this setup. Check the operator enrollment token. If it is no longer valid, run elastos identity arm-owner again on the computer that runs Home."
+    : "Setup of this Home was already started, in another browser or with another name. Finish it there, or try again here in five minutes.");
+}
+
+// While nobody owns this Home, a refused passkey came too late, and every try
+// with it would end the same way. It is dropped, so that the next try makes a new one.
+async function setupFinishRefused() {
+  const status = await fetchJson("/api/auth/passkey/status").catch((error) => { throw signInFailure("start", error); });
+  if (status.owner_setup_pending === true) return new Error(SETUP_ELSEWHERE);
+  const late = status.registered === false;
+  if (late) {
+    try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
+    catch (_) { throw new Error("Home cannot clear setup retry data. Check browser storage and retry."); }
+    pendingRegistration = null;
+  }
+  await showHomeUnlock(unlockCallback, { presentation: unlockPresentation, personName: unlockPersonLabel });
+  // An owner or a guest, and Home may know this passkey or not. A new tab holds no saved setup.
+  return new Error(late ? "This took too long. Create the passkey again."
+    : "Home does not take this setup any more. Choose Back to sign in and try your passkey. If that does not work, "
+      + (guestRegistrationAvailable ? "open this Home in a new tab and begin again there."
+        : "ask the owner of this Home to allow new guest accounts."));
 }
 
 async function runPasskeyCreate() {
@@ -1364,15 +1607,17 @@ async function runPasskeyCreate() {
       return;
     }
     if (!pendingRegistration) pendingRegistration = readPendingRegistration();
+    // The new guest account takes the place of what cannot go on here.
+    if (unlockMode === "create_guest" && endsWithSetup(pendingRegistration)) pendingRegistration = null;
     const displayName = readUnlockName();
     if (!pendingRegistration && enrollmentPurpose === "create" && !displayName) {
       unlockName?.focus();
-      throw new Error("Enter the display name people will see.");
+      throw new Error("Type your name first.");
     }
     if (!pendingRegistration && enrollmentPurpose === "create" && (new TextEncoder().encode(displayName).length > 64
       || /[\x00-\x1f\x7f-\x9f/\\]/.test(displayName))) {
       unlockName?.focus();
-      throw new Error("Use a shorter display name without slashes or control characters.");
+      throw new Error("Use a shorter name, without slashes.");
     }
     if (!pendingRegistration) {
       const now = Date.now();
@@ -1382,6 +1627,9 @@ async function runPasskeyCreate() {
         ceremony_id: null, response: null };
     }
     const pending = pendingRegistration;
+    // Saved before Home answers, because the answer can get lost. A guest's attempt can be refused on a Home that is set up.
+    if (unlockMode === "create" || unlockMode === "resume_owner") pending.owner = true;
+    else if (!pending.response) delete pending.owner;
     savePendingRegistration(pending);
     renderEnrollmentChoice();
     if (!pending.response) {
@@ -1395,12 +1643,15 @@ async function runPasskeyCreate() {
       try {
         begin = await beginPromise;
       } catch (error) {
+        // Home names a folder that is in the way of the first account.
+        if (error.detail?.startsWith("This Home has no owner yet")) throw new Error(error.detail);
         if (error.status === 422) {
           try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
           catch (_) { throw new Error("Home cannot clear setup retry data. Check browser storage and retry."); }
           pendingRegistration = null;
-          if (pending.intent.purpose === "create") throw new Error("Choose a different display name.");
+          if (pending.intent.purpose === "create") throw new Error("Choose a different name.");
         }
+        if (setupRefused(error) && ["create", "resume_owner"].includes(unlockMode)) throw setupStartRefused();
         throw error;
       }
       if (begin?.schema !== "elastos.auth.passkey.register.begin/v1" || !boundedString(begin.ceremony_id, 128)) {
@@ -1433,11 +1684,23 @@ async function runPasskeyCreate() {
     }
     const completion = { ceremony_id: pending.ceremony_id, intent: pending.intent };
     if (pending.response) completion.response = pending.response;
-    const response = await fetchJson("/api/auth/passkey/register/complete", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(completion),
-    });
+    let response;
+    try {
+      response = await fetchJson("/api/auth/passkey/register/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(completion),
+      });
+    } catch (error) {
+      if (!await ownerSetupFinished(pending, error)) throw setupRefused(error) ? await setupFinishRefused() : error;
+      try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
+      catch (_) { throw new Error("Home cannot clear setup retry data. Check browser storage and retry."); }
+      pendingRegistration = null;
+      await showHomeUnlock(unlockCallback, { presentation: unlockPresentation });
+      throw Object.assign(new Error(pending.intent.purpose === "recover"
+        ? "Home is set up. Sign in with the passkey you made for it, then choose your Recovery Kit again."
+        : "Home is set up. Sign in with the passkey you made for it."), { signInFailure: true, tone: "muted" });
+    }
     if (response?.schema !== "elastos.auth.passkey.verify/v2"
       || ![response.principal_id, response.session_id, response.home_token].every(value => boundedString(value, 32768))) {
       throw new Error("Home setup returned an invalid completion.");
@@ -1450,16 +1713,34 @@ async function runPasskeyCreate() {
       recoverySession = response;
       await completeEnrollmentRecovery();
     } else {
+      enrolledName = pending.intent.public_name;
       await unlockComplete(response, { enrollmentPurpose: pending.intent.purpose });
     }
   } catch (error) {
-    if (enrollmentPurpose === "recover") clearRecoverySelection();
-    throw error;
+    const recovering = enrollmentPurpose === "recover";
+    if (recovering && !error?.keepsRecoveryKit) clearRecoverySelection();
+    throw error?.status === 429 ? waitError(recovering ? "recover an account" : "add an account", error) : error;
   } finally {
     busy = false;
     setButtonsDisabled(false);
     renderEnrollmentChoice();
   }
+}
+
+// Home names the wait in seconds. A full sign-up can take hours to open again.
+// Sign-up and recovery share their limits, so the words name no cause.
+function waitError(action, error) {
+  const seconds = error.retryAfter > 0 ? Math.ceil(error.retryAfter) : 0;
+  const wait = !seconds ? "later" : seconds < 120 ? `in ${seconds} seconds`
+    : seconds < 7200 ? `in ${Math.ceil(seconds / 60)} minutes` : `in about ${Math.ceil(seconds / 3600)} hours`;
+  return new Error(`This Home cannot ${action} yet. Try again ${wait}.`);
+}
+
+// Why Home did not even look at the code or the kit, or "" when it refused them.
+function recoveryNotChecked(error) {
+  const status = Number(error?.status) || 0;
+  if (!status) return HOME_SILENT;
+  return status === 507 ? HOME_NOT_SAVED : "";
 }
 
 // Owner lost every passkey: an operator code from this computer lets one new
@@ -1496,8 +1777,9 @@ async function runOwnerRecovery() {
     let begin;
     try {
       begin = await fetchJson("/api/auth/owner-recovery/begin", { method: "POST", headers });
-    } catch (_) {
-      throw new Error("This code was not accepted. Run the command again and enter the new code.");
+    } catch (error) {
+      if (error.status === 429) throw waitError("recover an account", error);
+      throw new Error(recoveryNotChecked(error) || "This code was not accepted. Run the command again and enter the new code.");
     }
     if (begin?.schema !== "elastos.auth.passkey.register.begin/v1" || !boundedString(begin.ceremony_id, 128)
       || !begin.options?.publicKey?.user) {
@@ -1518,8 +1800,9 @@ async function runOwnerRecovery() {
       response = await fetchJson("/api/auth/owner-recovery/complete", {
         method: "POST", headers, body: JSON.stringify(body),
       });
-    } catch (_) {
-      throw new Error("Recovery was not accepted. Use the Recovery Kit of this Home's owner and its password, then try again.");
+    } catch (error) {
+      if (error.status === 429) throw waitError("recover an account", error);
+      throw new Error(recoveryNotChecked(error) || "Recovery was not accepted. Use the Recovery Kit of this Home's owner and its password, then try again.");
     } finally {
       delete body.password;
     }
@@ -1532,7 +1815,7 @@ async function runOwnerRecovery() {
     recoverySession = response;
     await completeEnrollmentRecovery();
   } catch (error) {
-    clearRecoverySelection();
+    if (!error?.keepsRecoveryKit) clearRecoverySelection();
     throw error;
   } finally {
     busy = false;
@@ -1591,6 +1874,11 @@ const PASSKEY_NOT_SAVED = "No passkey was saved. Save it on this computer (Touch
   + "Settings → Accounts → Sign-in options), on a phone that can save passkeys, or on a security key. "
   + "Then choose Resume setup.";
 
+const HOME_SILENT = "Home is not responding. If it is not running, open a terminal on its computer, run this and try again: elastos home --browser";
+// Home answers 507 when its disk is full, whatever it was about to save.
+const HOME_NOT_SAVED = "Home could not save. Check free disk space, then try again.";
+const waitSeconds = (error) => Number.isFinite(error.retryAfter) && error.retryAfter > 0 ? Math.ceil(error.retryAfter) : 300;
+
 // One plain reason and one next step per failed sign-in; never a status code
 // or server text. Stages: start (begin or status), passkey (the browser),
 // verify (Home checks the passkey), open (Home opens after sign-in).
@@ -1602,11 +1890,12 @@ function signInFailure(stage, error) {
   if (stage === "open") {
     message = "Home could not open after sign-in. Reload this page.";
   } else if (status === 429) {
-    const seconds = Number.isFinite(error.retryAfter) && error.retryAfter > 0 ? Math.ceil(error.retryAfter) : 300;
-    message = `Sign-in is busy. Try again in ${seconds} seconds.`;
+    message = `Sign-in is busy. Try again in ${waitSeconds(error)} seconds.`;
+  } else if (status === 507) {
+    message = HOME_NOT_SAVED;
   } else if (stage === "passkey") {
     if (name === "NotAllowedError" || name === "AbortError") {
-      message = "No passkey was used. Select your account to try again.";
+      message = "No passkey was used. Select your account to try again. Use the browser, phone or key where you saved it. If it is gone, choose Recover.";
       tone = "muted";
     } else if (name === "SecurityError") {
       message = "Passkeys do not work at this address. Open Home at the address where you created your passkey.";
@@ -1614,7 +1903,7 @@ function signInFailure(stage, error) {
       message = "This browser could not use your passkey. Try again in the browser where you created it.";
     }
   } else if (!status) {
-    message = "Home is not responding. Check that ElastOS is running, then try again.";
+    message = HOME_SILENT;
   } else if (stage === "verify") {
     message = "Home did not accept this passkey. Use the passkey you created for this Home.";
   } else {
@@ -1624,9 +1913,18 @@ function signInFailure(stage, error) {
 }
 
 async function unlockComplete(response, flow = null) {
+  // After a sign-in, the next sign-in page does not come back to a setup or recovery that this browser saved.
+  try { if (endsWithSetup(readPendingRegistration())) window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
+  catch (_) { /* The next sign-in page names what is wrong with it. */ }
   setUnlockStatus("Opening Home", "success");
   if (unlockCallback) {
-    await unlockCallback(response, flow);
+    unlockHeld = flow?.enrollmentPurpose === "create";
+    try {
+      await unlockCallback(response, flow);
+    } catch (error) {
+      releaseHomeUnlock();
+      throw error;
+    }
     return;
   }
   hideHomeUnlock();
@@ -1670,10 +1968,6 @@ function setUnlockNameVisible(visible) {
   }
   unlockName.hidden = !visible;
   unlockName.disabled = !visible;
-  for (const id of ["home-unlock-name-label", "home-unlock-name-hint"]) {
-    const element = document.getElementById(id);
-    if (element) element.hidden = !visible;
-  }
   if (visible) {
     unlockName.placeholder = "Your name";
   }
@@ -1694,6 +1988,8 @@ function setUnlockStatus(message, tone) {
     node.hidden = !message;
     node.dataset.tone = tone || "muted";
   }
+  // With large text the line can stand below the edge of the screen.
+  if (message) unlockFaceStatus?.scrollIntoView?.({ block: "nearest" });
 }
 
 function readUnlockPersonLabel(value) {

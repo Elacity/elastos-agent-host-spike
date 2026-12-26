@@ -12,6 +12,23 @@ const APPS = {
   library: "Documents", "chat-room": "Community", wallet: "Addresses", marketplace: "Discover",
 };
 
+// What every Home has. An empty list of icons is no proof that all of them open.
+const ALWAYS = ["browser", "chat-room", "gba-nonogram", "gba-ucity", "inbox", "library", "marketplace", "people",
+  "wallet"];
+
+// Documents has no icon, because it opens a file. Marketplace offers to open every installed app: then Documents shows
+// what is open, and without a document it says how to come to one.
+async function documents(maya, words) {
+  const market = await maya.open("marketplace");
+  await market.locator('.store-row[data-app="documents"] [data-action="open"]').first().click(WAIT);
+  const shown = maya.page.locator('#home-v2-frame[data-app="documents"]');
+  await shown.getByText(words).waitFor(WAIT);
+  await maya.look(`6-documents-itself-${words.split(" ")[0].toLowerCase()}`);
+  await shown.getByRole("button", { name: "Close", exact: true }).click(WAIT);
+  await shown.waitFor({ state: "hidden", ...WAIT });
+  await maya.close("marketplace");
+}
+
 // She keeps a note in Library and opens it with a double click: Documents shows it.
 async function note(maya) {
   const library = await maya.open("library");
@@ -44,7 +61,7 @@ await journey(screens, async ({ person, step }) => {
     begun.then(async () => { setupKey = (await cookies())[0]?.value; }).catch(() => {});
     const desktop = await maya.signUp();
     assert.equal(await desktop.locator("#toolbar-identity-menu-name").textContent(), "Maya");
-    await maya.look("2-setup", desktop, { controls: ["#setup-sheet-recovery"] });
+    await maya.look("2-setup", desktop, { controls: ["#setup-sheet-close"] });
   });
 
   await step("the key that set Home up is gone from the disk", async () => {
@@ -56,7 +73,7 @@ await journey(screens, async ({ person, step }) => {
   await step("the Recovery Kit is saved with a password", async () => {
     await maya.later();
     const system = await maya.system("security");
-    await system.locator("#recovery-password").fill(KIT_PASSWORD, WAIT);
+    for (const field of ["#recovery-password", "#recovery-password-repeat"]) await system.locator(field).fill(KIT_PASSWORD, WAIT);
     await maya.look("3-recovery", system, { controls: ["#recovery-download"] });
     const saved = maya.page.waitForEvent("download", WAIT);
     await system.locator("#recovery-download").click(WAIT);
@@ -65,6 +82,8 @@ await journey(screens, async ({ person, step }) => {
     assert.equal(kit.schema, "elastos.full-recovery-bundle.package/v1");
     assert(!text.includes(KIT_PASSWORD) && !text.includes(installedHomePassphrase), "the kit says its own password");
     await ask("kit", { kit: text });
+    // Home cannot see that the browser kept the file, so she says so.
+    await system.locator("#recovery-have-file").click(WAIT);
     await system.getByText("Store it offline. It includes your Profile.").waitFor(WAIT);
     await maya.close("system");
   });
@@ -77,6 +96,24 @@ await journey(screens, async ({ person, step }) => {
     await until("the new address", async () => /0x/.test(await wallet.locator("#wallet-accounts").innerText()));
     await maya.look("4-wallet", wallet);
     await maya.close("wallet");
+  });
+
+  // Before she has any file: an icon that only works with one is found here.
+  await step("every app on the desktop opens from its icon", async () => {
+    const icons = await maya.icons();
+    assert.deepEqual(ALWAYS.filter((target) => !icons.includes(target)), [], `icons are missing: she sees ${icons}`);
+    assert(!icons.includes("demo"), "Home offers an app that only shows something made up");
+    assert(!icons.includes("documents"), "Documents has an icon, and it opens nothing by itself");
+    const menu = await maya.menu();
+    assert(menu.includes("About ElastOS"), `the menu was not open: ${menu}`);
+    assert.deepEqual(menu.filter((name) => /versions|approval/i.test(name)), [], "the menu offers what only shows made-up rows");
+    const closed = [];
+    for (const target of icons) {
+      const why = await maya.tryIcon(target);
+      if (why) closed.push(`${target}: ${why}`);
+    }
+    assert.deepEqual(closed, [], `${closed.length} of ${icons.length} icons do not open: ${closed.join("; ")}`);
+    return `${icons.length} icons: ${icons.join(", ")}`;
   });
 
   await step("People shows the person their own ID", async () => {
@@ -102,7 +139,9 @@ await journey(screens, async ({ person, step }) => {
     await maya.look("6-assistant", assistant);
     await assistant.locator("#agent-shelf-flip-back").click(WAIT);
     await (await maya.desktop()).locator("#assistant-space").waitFor({ state: "hidden", ...WAIT });
+    await documents(maya, "No document is open");
     await note(maya);
+    await documents(maya, "Bread and milk.");
   });
 
   await step("signing in with the person's own wallet", async () => {
@@ -119,6 +158,8 @@ await journey(screens, async ({ person, step }) => {
     // The next day. Nobody was signed in, so Home closed its keys: after the wallet it asks for the passphrase.
     await maya.page.locator("#home-unlock-person").click(WAIT);
     await hers.click(WAIT);
+    // The question for the passphrase stands behind the wallet's window already. What is typed before that has gone is lost.
+    await dialog.waitFor({ state: "detached", ...WAIT });
     const desktop = await maya.unlock();
     assert.equal(await desktop.locator("#toolbar-identity-menu-name").textContent(), "Maya", "the wallet opened another account");
   });

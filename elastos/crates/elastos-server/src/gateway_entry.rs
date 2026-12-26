@@ -21,6 +21,13 @@ pub async fn run_gateway(
 }
 
 pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
+    start_browser_home(no_open).await.map_err(|error| {
+        let data_dir = elastos_server::sources::default_data_dir();
+        elastos_server::update_controller::explain_lost_rights(&data_dir, error)
+    })
+}
+
+async fn start_browser_home(no_open: bool) -> anyhow::Result<()> {
     elastos_server::update_controller::enter_browser_home(no_open).await?;
     open_home(
         no_open,

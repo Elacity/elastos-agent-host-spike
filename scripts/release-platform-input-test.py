@@ -3,6 +3,7 @@
 
 import base64
 import copy
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -380,6 +381,10 @@ class PlatformInputTest(unittest.TestCase):
                 info = json.loads(args.output.read_bytes())["external"][inputs.BROWSER_IMAGE]["platforms"][setup_platform]
                 self.assertEqual(info["release_path"], release_path)
                 self.assertEqual((stage / "artifacts" / release_path).read_bytes(), package.read_bytes())
+                part = lambda name, data: {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                self.assertEqual(info["vm_image"], {
+                    **part("rootfs.ext4", b"tiny rootfs"), "image_cid": signer.raw_cid(b"tiny rootfs"),
+                    "kernel": part("vmlinux", b"image kernel"), "initrd": part("initrd", b"image initrd")})
 
     def test_browser_image_signed_input_keeps_install_strategy(self):
         for platform in self.bundles:
@@ -400,11 +405,21 @@ class PlatformInputTest(unittest.TestCase):
             component = copy.deepcopy(self.template["external"][inputs.BROWSER_IMAGE])
             descriptor = component["platforms"][setup_platform]
             shutil.copyfile(package, root / "artifacts" / descriptor["release_path"])
-            descriptor.update(checksum="sha256:" + inputs.digest(package), size=package.stat().st_size)
+            descriptor.update(checksum="sha256:" + inputs.digest(package), size=package.stat().st_size,
+                              vm_image=inputs.check_browser_image_archive(package, setup_platform))
             data["external"][inputs.BROWSER_IMAGE] = component
             self.write_json(root / "components.json", data)
             self.refresh(root)
             inputs.verify(root)
+            # A row without its entry, or with one of other files, stops here and not at the signer.
+            named = descriptor["vm_image"]
+            for other in (None, {**named, "size": 1}, {**named, "kernel": named["initrd"]}):
+                descriptor["vm_image"] = other
+                self.write_json(root / "components.json", data)
+                self.refresh(root)
+                with self.assertRaisesRegex(ValueError, "name the files in its archive"):
+                    inputs.verify(root)
+            descriptor["vm_image"] = named
             descriptor["strategy"] = "other-installer"
             self.write_json(root / "components.json", data)
             self.refresh(root)
@@ -1473,8 +1488,7 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         with self.assertRaisesRegex(ValueError, "candidate checkout"):
             inputs.validate_inputs(self.values())
 
-    def signing_fixture(self):
-        platform = "aarch64-darwin"
+    def signing_fixture(self, platform="aarch64-darwin"):
         stage = self.root / "signing-stage"
         record = inputs.stage_inputs([f"{platform}={self.bundles[platform]}"], "0.7.1", stage,
                                      preview_platform=platform)
@@ -1588,7 +1602,36 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
                 self.assertFalse(fixture.output.exists())
 
     def test_unsigned_mac_canary_handoff_binds_exact_files_installer_and_source(self):
-        fixture = self.signing_fixture()
+        self.check_unsigned_handoff("aarch64-darwin")
+
+    def test_both_arm64_releases_with_the_browser_image_reach_the_signer(self):
+        # The row is the one that the package build writes, from the checkout's own components.json.
+        checkout = json.loads((Path(__file__).resolve().parents[1] / "components.json").read_bytes())
+        self.template["external"][inputs.BROWSER_IMAGE] = checkout["external"][inputs.BROWSER_IMAGE]
+        self.write_json(inputs.SOURCE_ROOT / "components.json", self.template)
+        package = self.browser_image_package()
+        for platform in ("aarch64-darwin", "aarch64-linux"):
+            root = self.bundles[platform]
+            overlay = self.root / f"{platform}-image.json"
+            inputs.stage_browser_image(SimpleNamespace(root=root, platform=platform, package=str(package),
+                                                       sha256=inputs.digest(package), output=overlay))
+            key = inputs.PLATFORMS[platform][0]
+            row = json.loads(overlay.read_bytes())["external"][inputs.BROWSER_IMAGE]["platforms"][key]
+            manifest = json.loads((root / "components.json").read_bytes())
+            manifest["external"][inputs.BROWSER_IMAGE] = copy.deepcopy(self.template["external"][inputs.BROWSER_IMAGE])
+            manifest["external"][inputs.BROWSER_IMAGE]["platforms"][key] = row
+            self.write_json(root / "components.json", manifest)
+            self.write_json(root / "components-template.json", self.template)
+            self.refresh(root)
+            with self.subTest(platform=platform):
+                prepared = self.check_unsigned_handoff(platform)
+                components = json.loads(dict(prepared.files)[f"components-{platform}.json"].read_bytes())
+                self.assertEqual(components["external"][inputs.BROWSER_IMAGE]["platforms"][key]["vm_image"], row["vm_image"])
+            for name in ("signing-stage", "work", "custodian-public-snapshot"):
+                shutil.rmtree(self.root / name)
+
+    def check_unsigned_handoff(self, platform):
+        fixture = self.signing_fixture(platform)
         (inputs.SOURCE_ROOT / "elastos/CHANGELOG.md").write_text(
             "## [0.7.1]\n- System shows signed change notes.\n")
         manifest = self.prepare_signing_fixture(fixture)
@@ -1656,8 +1699,9 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
                "path": signer.PACKAGE_WORKFLOW, "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
                "repository": {"id": 1234, "full_name": signer.REPOSITORY},
                "head_repository": {"id": 1234, "full_name": signer.REPOSITORY}}
-        artifact = {"id": 1, "name": f"release-mac-{commit}-1", "digest": "sha256:" + "6" * 64, "attempt": 1}
-        proof_artifact = {"id": 101, "name": f"release-proof-mac-{commit}-2", "digest": "sha256:" + "7" * 64, "attempt": 2}
+        native = "mac" if fixture.platform == "aarch64-darwin" else fixture.platform
+        artifact = {"id": 1, "name": f"release-{native}-{commit}-1", "digest": "sha256:" + "6" * 64, "attempt": 1}
+        proof_artifact = {"id": 101, "name": f"release-proof-{native}-{commit}-2", "digest": "sha256:" + "7" * 64, "attempt": 2}
         receipt = {"schema": "elastos.release-platform-input/v1", "platform": fixture.platform, "version": manifest["version"],
                    "source": {**manifest["source"], "clean": True},
                    "producer": {"artifact": artifact, "run_id": run["id"], "workflow_commit": workflow, "attestation_attempt": 2},
@@ -1729,7 +1773,8 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
                                  (approved["sha256"], approved["size"], approved["cid"], policy["publisher_did"]))
                 self.assertEqual(record["schema"], "elastos.capsule.record/v2")
                 self.assertTrue(signer.cid_info(record["bundle_cid"]))
-                self.assertNotEqual(record["bundle_cid"], record["cid"])
+                # Only Browser's image is not walked; its files stand in the vm_image entry.
+                (self.assertEqual if record["name"] == inputs.BROWSER_IMAGE else self.assertNotEqual)(record["bundle_cid"], record["cid"])
                 self.assertIsNone(record["capsule_version"])
             self.assertEqual(verifier.call_count, 1)
             self.assertEqual(verifier.call_args.args[0], approval)
@@ -1741,6 +1786,7 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
             receipt_path.write_bytes(signer.json_bytes(receipt))
             with self.assertRaisesRegex(ValueError, "attested platform source/version differs"):
                 signer.prepare(policy, fixture.output.resolve(), "signing-input.json", api.__getitem__, snapshot)
+        return prepared
 
     def test_unsigned_handoff_refuses_existing_and_symlink_output(self):
         fixture = self.signing_fixture()
@@ -2513,6 +2559,22 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
                         archive.addfile(member, io.BytesIO(payload))
                 with self.assertRaisesRegex(ValueError, message):
                     inputs.check_upstream_archive(archive_path, recipe, receipt, "aarch64-darwin")
+
+    def test_a_published_package_is_admitted_by_its_exact_bytes(self):
+        root, recipe, receipt = self.upstream_fixture()
+        archive_path = root / "artifacts" / receipt["release_path"]
+        original = archive_path.read_bytes()
+        # The release that built this package had another recipe, so its provenance differs.
+        recipe["max_unpacked_entries"] = 16384
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            inputs.check_upstream_archive(archive_path, recipe, receipt, "aarch64-darwin")
+        recipe["published"] = {"checksum": "sha256:" + hashlib.sha256(original).hexdigest(), "max_bytes": len(original),
+                               "url": "https://example.test/package"}
+        inputs.check_upstream_archive(archive_path, recipe, receipt, "aarch64-darwin")
+        # The same files in another archive are another package.
+        archive_path.write_bytes(gzip.compress(gzip.decompress(original), mtime=1))
+        with self.assertRaisesRegex(ValueError, "differs from the published package"):
+            inputs.check_upstream_archive(archive_path, recipe, receipt, "aarch64-darwin")
 
     def test_upstream_root_and_original_recipe_receipt_pins_are_checked(self):
         root, _, receipt = self.upstream_fixture()

@@ -256,11 +256,27 @@ async fn check_for_words(state: &GatewayState, c: &Consent) -> anyhow::Result<()
 fn update_finishing(checked: &anyhow::Result<()>) -> bool {
     matches!(checked, Err(error) if error.is::<crate::saved_permission::UpdateFinishing>())
 }
+/// A granted permission ends when its check fails for good: the passkey that allowed it was
+/// removed, or its person is no longer an admin. WalletConnect is then off, and an admin can
+/// allow it again. While an update can still go back, the saved answer stays as it is.
+fn has_ended(state: &GatewayState, c: &Consent, checked: &anyhow::Result<()>) -> bool {
+    c.status == "granted"
+        && checked.is_err()
+        && !update_finishing(checked)
+        && state.browser_internet.capability_manager().is_ok()
+        && !crate::update_controller::update_can_roll_back(&state.data_dir)
+}
 async fn public(state: &GatewayState, c: Option<&Consent>) -> serde_json::Value {
     match c {
         Some(c) => {
-            json!({"status":c.status, "request":request(c).ok(), "cleanup_pending":c.cleanup_pending,
-                "update_finishing":update_finishing(&check_for_words(state, c).await)})
+            let checked = check_for_words(state, c).await;
+            let status = if has_ended(state, c, &checked) {
+                "off"
+            } else {
+                &c.status
+            };
+            json!({"status":status, "request":request(c).ok(), "cleanup_pending":c.cleanup_pending,
+                "update_finishing":update_finishing(&checked)})
         }
         None => json!({"status":"off"}),
     }
@@ -336,6 +352,7 @@ async fn check_owner_inner(
         {
             c.capability = Some(renewed.to_base64().map_err(anyhow::Error::msg)?);
             save(data, &c)?;
+            crate::saved_permission::retire(&manager, &token).await;
             token = renewed;
         }
     }
@@ -480,7 +497,7 @@ pub(super) async fn notification(
     let c = load(&state.data_dir).ok()??;
     let pending = c.status == "requested" && request(&c).is_ok();
     let checked = check_for_words(state, &c).await;
-    let active = c.status == "granted"
+    let active = (c.status == "granted" && !has_ended(state, &c, &checked))
         || (c.status == "revoked"
             && (c.cleanup_pending
                 || state
@@ -529,8 +546,10 @@ pub(super) async fn notification(
         },
         secondary_action_ref: None,
         passkey_approval: false,
+        asked_in: None,
         step_up_request: None,
         request_binding: None,
+        step_bindings: Vec::new(),
     })
 }
 #[derive(Deserialize)]
@@ -564,7 +583,7 @@ pub(super) async fn internet(
                 input.action == "request",
                 "Home could not complete this WalletConnect request. Try again."
             );
-            ensure_consent_request(&state, &authority.home_launch_context(), &inner)?;
+            ensure_consent_request(&state, &authority.home_launch_context(), &inner).await?;
         }
         Ok::<_, anyhow::Error>(public(&state, load(&state.data_dir)?.as_ref()).await)
     }
@@ -590,7 +609,7 @@ pub(super) async fn internet(
     }
 }
 
-fn ensure_consent_request(
+async fn ensure_consent_request(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     inner: &Inner,
@@ -600,10 +619,25 @@ fn ensure_consent_request(
         current.as_ref().is_none_or(|c| !c.cleanup_pending),
         "Finish clearing the previous WalletConnect session in Inbox first."
     );
-    if current.as_ref().is_none_or(|c| {
-        c.status != "granted" && (c.status != "requested" || c.at + 1800 <= now_ts())
-    }) {
+    let ended = match &current {
+        Some(c) => has_ended(state, c, &check_for_words(state, c).await),
+        None => false,
+    };
+    if ended
+        || current.as_ref().is_none_or(|c| {
+            c.status != "granted" && (c.status != "requested" || c.at + 1800 <= now_ts())
+        })
+    {
         ensure_admin_context(&state.data_dir, context).map_err(|_| AdminConsentRequired)?;
+        if ended {
+            // The next check would close these connections. The new question does not wait for it.
+            for socket in inner.sockets.values() {
+                socket.cancel.send_replace(true);
+                let mut done = socket.done.clone();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(3), done.wait_for(|done| *done)).await;
+            }
+        }
         anyhow::ensure!(
             inner.sockets.values().all(|s| *s.done.borrow()),
             "Finish stopping WalletConnect first"

@@ -352,11 +352,9 @@ struct Desk {
 async fn run_front(doors: Vec<StdTcpListener>, lifeline: StdUnixStream) -> anyhow::Result<()> {
     let mut lifeline = UnixStream::from_std(lifeline)?;
     let desk = Desk {
-        home: crate::tls_provider::reqwest_client_builder()
+        home: crate::tls_provider::reqwest_loopback_client_builder()
             .unix_socket(SOCKET)
             .http1_only()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
             .build()?,
     };
     let connections = Handle::new();

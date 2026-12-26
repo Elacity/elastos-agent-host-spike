@@ -3336,7 +3336,10 @@ fn load_fresh_browser_reaped_page_tombstones(
         MAX_BROWSER_REAPED_PAGE_TOMBSTONE_BYTES,
     )?;
     let mut fresh = Vec::with_capacity(tombstones.len());
-    for tombstone in tombstones {
+    for mut tombstone in tombstones {
+        // The page is closed whatever the clock says. A receipt from ahead of
+        // the clock was saved before the clock was put back and counts as new.
+        tombstone.reaped_at_unix_ms = tombstone.reaped_at_unix_ms.min(now_unix_ms);
         if !browser_reaped_page_tombstone_is_safe(&tombstone, now_unix_ms) {
             return Err("Browser terminal close receipt is invalid".to_string());
         }
@@ -4114,9 +4117,8 @@ fn sanitize_browser_lifecycle_url(value: &str) -> String {
 
 fn sanitize_failure_reason(value: String) -> String {
     let mut text = value.replace(['\r', '\n', '\0'], " ");
-    if text.len() > 240 {
-        text.truncate(240);
-    }
+    // At most 240 bytes, and never a part of a letter.
+    text.truncate(text.floor_char_boundary(240));
     text
 }
 
@@ -4191,6 +4193,19 @@ pub(in crate::api::gateway) async fn plant_active_browser_session_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_failure_reason_ends_after_a_whole_letter() {
+        for letter in ["a", "ü", "王", "🙂"] {
+            for before in 236..=240 {
+                let start = "x".repeat(before);
+                let reason = sanitize_failure_reason(format!("{start}{letter}/Library"));
+                assert!(reason.len() <= 240 && reason.starts_with(&start));
+                assert!(reason.len() > 240 - letter.len(), "{before} {letter}");
+            }
+        }
+        assert_eq!(sanitize_failure_reason("a\nb".into()), "a b");
+    }
 
     fn test_session_record(
         scope: &str,

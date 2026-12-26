@@ -325,12 +325,14 @@ fn cited_message(
             body: row.body,
         });
     }
+    // Chat shows earlier messages on request, so any stored one can be cited.
     let messages = service
         .direct_message_service()
-        .message_summaries(
+        .newest_message_summaries(
             authority.store.as_ref(),
             &authority.profile,
             &source.conversation_id,
+            crate::collaboration_direct_messages::MAX_DIRECT_MESSAGES,
             now_ts(),
         )
         .map_err(|_| anyhow::anyhow!("message not found"))?;

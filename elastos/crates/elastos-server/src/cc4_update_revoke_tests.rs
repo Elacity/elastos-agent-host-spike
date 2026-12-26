@@ -334,7 +334,7 @@ async fn journey() -> Result<()> {
     let refresh = || {
         Box::pin(CATALOG_LOOPBACK.scope(
             remote.into(),
-            refresh_publisher_catalog(&rt, data, key.did(), &source),
+            refresh_publisher_catalog(&rt, data, key.did(), [&source]),
         ))
     };
     let old = publish(remote, "0.1.0", false)?;
@@ -479,7 +479,7 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     let refresh = || {
         Box::pin(CATALOG_LOOPBACK.scope(
             remote.into(),
-            refresh_publisher_catalog(&rt, data, key.did(), &source),
+            refresh_publisher_catalog(&rt, data, key.did(), [&source]),
         ))
     };
     let old = publish(remote, "0.1.0", false)?;
@@ -560,6 +560,72 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     Ok(())
 }
 
+/// Inbox and the app list stop asking about an update that its publisher
+/// withdrew. The version that works stays, and a newer update is offered.
+#[tokio::test]
+async fn a_withdrawn_update_is_no_longer_offered() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, other, source) = homes(remote, data).await?;
+    let refresh = || {
+        Box::pin(CATALOG_LOOPBACK.scope(
+            remote.into(),
+            refresh_publisher_catalog(&rt, data, key.did(), [&source]),
+        ))
+    };
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    let grant = &auth::load_auth_state(data)?.sessions[0].grant;
+    let asked = async || -> Vec<String> {
+        inbox_request_entries_for_test(
+            data,
+            &grant.principal_id,
+            Some(&grant.proof_binding_id),
+            auth::PrincipalKind::Human,
+        )
+        .await
+        .into_iter()
+        .filter(|(_, kind, _)| kind == "app_update_request")
+        .map(|(id, ..)| id)
+        .collect()
+    };
+    let row = || {
+        let list = capsule_catalog_snapshot(data);
+        let mut rows = list["capsules"].as_array().unwrap().iter();
+        rows.find(|row| row["name"] == "notes-app").unwrap().clone()
+    };
+    let wide = publish(remote, "0.2.0", true)?.bundle_cid;
+    refresh().await?;
+    // Another publisher's withdrawal of the same files says nothing about it.
+    record_revocations(data, &[withdrawal(other.signing_key(), &wide)])?;
+    assert_eq!(asked().await, [format!("app-update-request:{wide}")]);
+    assert_eq!(row()["update_pending"], true);
+    assert_eq!(
+        row()["description"],
+        "Review the permissions for version 0.2.0 in Inbox."
+    );
+
+    publish_catalog_revocation(remote, &wide, "Withdrawn")?;
+    refresh().await?;
+    assert!(asked().await.is_empty(), "{:?}", asked().await);
+    let now = row();
+    assert_eq!(now["update_pending"], false);
+    assert_eq!(
+        now["description"],
+        "The publisher withdrew version 0.2.0. You keep 0.1.0."
+    );
+    assert_eq!(now["active_cid"], old.bundle_cid);
+    assert_eq!(now["launchable"], true);
+
+    let next = publish(remote, "0.3.0", true)?.bundle_cid;
+    refresh().await?;
+    assert_eq!(asked().await, [format!("app-update-request:{next}")]);
+    assert_eq!(row()["update_pending"], true);
+    Ok(())
+}
+
 async fn remove(data: &Path, did: &str) -> Result<(u16, Value)> {
     let apps = list_installed_apps(data)?;
     let app = apps.iter().find(|app| app.publisher_did == did);
@@ -596,7 +662,7 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
     let refresh = || {
         Box::pin(CATALOG_LOOPBACK.scope(
             remote.into(),
-            refresh_publisher_catalog(&rt, data, did, &source),
+            refresh_publisher_catalog(&rt, data, did, [&source]),
         ))
     };
     let old = publish(remote, "0.1.0", false)?;
@@ -726,8 +792,10 @@ async fn home_learns_of_a_withdrawal_by_itself() -> Result<()> {
     let (rt, key, _, _) = homes(remote, data).await?;
     let old = publish(remote, "0.1.0", false)?;
     install(data, &rt, remote, &old).await?;
-    // Marketplace keeps this address with the app that it installs.
-    remember_publisher(data, key.did(), "address".into())?;
+    // Marketplace keeps the publisher's device with the app that it installs.
+    let device = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public());
+    let ticket = crate::carrier::tests::encode_ticket_for(device);
+    remember_publisher(data, key.did(), ticket)?;
     let user = auth::load_auth_state(data)?.sessions[0]
         .grant
         .principal_id
@@ -741,7 +809,8 @@ async fn home_learns_of_a_withdrawal_by_itself() -> Result<()> {
         withdrawn.contains_key(&(key.did().into(), cid.into()))
     };
     let watch = |every: Duration, until: std::pin::Pin<Box<dyn Future<Output = ()>>>| {
-        let home = CATALOG_LOOPBACK.scope(remote.into(), watch_withdrawals(data.into(), every));
+        let home =
+            CATALOG_LOOPBACK.scope(remote.into(), watch_withdrawals(data.into(), None, every));
         async move {
             tokio::select! {
                 () = home => unreachable!("Home stopped asking"),
@@ -803,7 +872,7 @@ async fn withdrawal_during_an_install_keeps_the_working_version() -> Result<()> 
     let checked = rt.admit_app_install(data, &new.bundle_cid).await?;
     publish_catalog_revocation(remote, &new.bundle_cid, "Withdrawn")?;
     let did = key.did();
-    let refresh = refresh_publisher_catalog(&rt, data, did, &source);
+    let refresh = refresh_publisher_catalog(&rt, data, did, [&source]);
     CATALOG_LOOPBACK.scope(remote.into(), refresh).await?;
     let refused = install_admitted(
         data,
@@ -2119,7 +2188,7 @@ async fn assert_agent_plane_stop(restart: bool) -> Result<()> {
         CATALOG_LOOPBACK
             .scope(
                 remote.to_owned(),
-                refresh_publisher_catalog(&cli, data, key.did(), &source),
+                refresh_publisher_catalog(&cli, data, key.did(), [&source]),
             )
             .await?;
     }

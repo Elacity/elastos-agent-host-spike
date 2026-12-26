@@ -142,6 +142,12 @@ class HarnessRelease(unittest.TestCase):
         records = {record['payload']['name']: record for record in v2}
         self.assertEqual(set(records), set(PROVIDERS))
         self.assertEqual(manifest['capsules'], {})
+        # The app for agents is not in this release at all, and nothing here says that it is another kind of app.
+        self.assertTrue(self.original['external']['helper']['agent_app'])
+        self.assertNotIn('helper', manifest['external'])
+        self.assertNotIn('helper', manifest['profiles']['home']['components'])
+        self.assertNotIn('agent_apps', release['payload'])
+        self.assertEqual(set(manifest['external']), set(self.original['external']) - {'helper'})
         for name in CANONICAL:
             self.assertEqual(manifest['external'][name]['provider_runtime'],
                              self.original['external'][name]['provider_runtime'])

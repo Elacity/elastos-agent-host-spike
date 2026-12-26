@@ -1,0 +1,696 @@
+//! The pass of a paid app: its price, one purchase, and every unlucky end of
+//! it, against the same chain and Wallet stubs as `buy_offer`.
+
+use super::listing_object::*;
+use super::*;
+use crate::carrier::CarrierNode;
+use crate::marketplace_capsule_discovery::{
+    sign_unchecked_for_test, CapsuleAnnouncementV1, Listing,
+};
+use crate::protected_content_market::RuntimeMarketPurchaseRecord;
+use crate::protected_content_runtime::RuntimeCustodyPurchaseProgress as Progress;
+
+struct Shop {
+    env: ListingEnv,
+    /// Wallet's launch, in the same session as Marketplace's.
+    wallet_token: String,
+    notice: CapsuleAnnouncementV1,
+    publisher: Publisher,
+    /// How the buyer's Home reaches the publisher's.
+    _node: (tempfile::TempDir, CarrierNode),
+}
+
+/// Another person's Home, which offers paid apps.
+struct Publisher {
+    home: tempfile::TempDir,
+    key: crate::publisher_key::PublisherKey,
+    node: CarrierNode,
+}
+
+/// An app that opens.
+const OPENS: &str = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
+
+async fn node(home: &std::path::Path) -> CarrierNode {
+    let (key, did) = elastos_identity::load_or_create_did(home).unwrap();
+    crate::carrier::start_isolated_carrier_node_with_registry(&key, &did, home.into(), None)
+        .await
+        .unwrap()
+}
+
+impl Publisher {
+    async fn open() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        Self {
+            key: crate::publisher_key::open_publisher_key(home.path()).unwrap(),
+            node: node(home.path()).await,
+            home,
+        }
+    }
+
+    /// Publish an app that opens for whoever holds this item.
+    fn publish(&self, name: &str, item: &str, code: &str) -> Listing {
+        let folder = tempfile::tempdir().unwrap();
+        let app = crate::runtime::tests::component_manifest_json(name);
+        let mut app: Value = serde_json::from_str(&app).unwrap();
+        app["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        app["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
+        app["access"] =
+            json!({"chain": "base-mainnet", "contract": LISTING_LEDGER, "item_id": item});
+        std::fs::write(folder.path().join("capsule.json"), app.to_string()).unwrap();
+        let code = wat::parse_str(code).unwrap();
+        std::fs::write(folder.path().join("app.component.wasm"), code).unwrap();
+        crate::marketplace_capsule_publish::publish_signed_third_party_bundle(
+            &self.home.path().canonicalize().unwrap(),
+            crate::carrier::public_key_to_did(&self.node.endpoint.id()).unwrap(),
+            folder.path(),
+        )
+        .unwrap()
+        .payload
+    }
+
+    /// Home signs no offer with a bad name. Another program can, so the Home
+    /// that buys has to refuse it.
+    fn sign(&self, offer: Listing) -> CapsuleAnnouncementV1 {
+        sign_unchecked_for_test(&self.key, offer)
+    }
+}
+
+fn offer(seller: &str, price: &str, pay_token: &str) -> Value {
+    let mut offer =
+        json!({"seller": seller, "quantity": "0x1", "price": price, "pay_token": pay_token});
+    if pay_token != LISTING_NATIVE_PAY_TOKEN {
+        offer["payment_processor"] = json!(LISTING_PAYMENT_PROCESSOR);
+    }
+    offer
+}
+
+fn agreed(seller: &str, price: &str, pay_token: &str) -> Value {
+    json!({"seller": seller, "price": price, "pay_token": pay_token})
+}
+
+fn coins() -> Value {
+    agreed(
+        LISTING_NATIVE_SELLER,
+        LISTING_NATIVE_PRICE,
+        LISTING_NATIVE_PAY_TOKEN,
+    )
+}
+
+impl Shop {
+    /// A Home that approved the publisher of a paid app whose pass is for sale.
+    async fn open() -> Self {
+        Self::of("pro-notes", true).await
+    }
+
+    async fn of(name: &str, trusted: bool) -> Self {
+        let mut chain = ListingChainFixture {
+            checks_rights: true,
+            ..Default::default()
+        };
+        // The pass is an item like any other. It names no asset folder.
+        chain.items.insert(
+            (LISTING_LEDGER.to_string(), "0x7".to_string()),
+            (LISTING_OPERATIVE.to_string(), String::new()),
+        );
+        let mut env = ListingEnv::new(chain, ListingContentFixture::default()).await;
+        let now = crate::auth::now_ts();
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", uuid_like_token()),
+            session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
+            principal_id: env.authority.principal_id.clone(),
+            proof_binding_id: env.authority.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![MARKETPLACE_CAPSULE_ID.into(), WALLET_CAPSULE_ID.into()],
+        };
+        let home = env._dir.path();
+        crate::auth::store_session_grant(home, grant.clone()).unwrap();
+        let launch = |app| issue_home_launch_token_for_auth_grant(home, app, &grant).unwrap();
+        let wallet_token = launch(WALLET_CAPSULE_ID);
+        env.token = launch(MARKETPLACE_CAPSULE_ID);
+        // As the real Wallet lists it. The check for a pass counts no other.
+        for account in env.wallet.accounts.lock().await.iter_mut() {
+            account["revoked_at"] = Value::Null;
+        }
+        let publisher = Publisher::open().await;
+        let key = &publisher.key;
+        if trusted {
+            let config = env._dir.path().join("config.toml");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1700000000\n",
+                key.did(),
+                key.fingerprint()
+            ));
+            std::fs::write(&config, text).unwrap();
+        }
+        let mut offer = publisher.publish("pro-notes", "7", OPENS);
+        offer.name = name.into();
+        let line = tempfile::tempdir().unwrap();
+        let line = (node(line.path()).await, line);
+        let port = publisher.node.endpoint.bound_sockets()[0].port();
+        line.0.memory_lookup.add_endpoint_info(
+            iroh::EndpointAddr::new(publisher.node.endpoint.id())
+                .with_ip_addr(([127, 0, 0, 1], port).into()),
+        );
+        env.connect(line.0.endpoint.clone());
+        Self {
+            env,
+            wallet_token,
+            notice: publisher.sign(offer),
+            publisher,
+            _node: (line.1, line.0),
+        }
+    }
+
+    fn chain(&self) -> std::sync::MutexGuard<'_, ListingChainFixture> {
+        self.env.chain.lock().unwrap()
+    }
+
+    async fn call(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(format!("/api/apps/marketplace/capsules/{path}"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.env.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn look(&self) -> Value {
+        let (status, answer) = self
+            .call(
+                &self.env.token,
+                "pass",
+                json!({"announcement": self.notice}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    async fn buy(&self, agreed: Value) -> Value {
+        let body = json!({"announcement": self.notice, "agreed": agreed});
+        self.call(&self.env.token, "buy", body).await.1
+    }
+
+    /// The one request that waits for the owner, as Wallet's page gets it.
+    async fn waiting_in_wallet(&self) -> Value {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri("/api/apps/wallet/wallet/summary")
+            .header("x-elastos-home-token", &self.wallet_token)
+            .body(Body::empty())
+            .unwrap();
+        let response = self.env.app.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let all = answer["wallet_approvals"]["approval_requests"].as_array();
+        let mut waiting = all.unwrap().iter().filter(|one| one["status"] == "pending");
+        let one = waiting.next().unwrap_or(&Value::Null).clone();
+        assert!(waiting.next().is_none(), "more than one waits: {answer}");
+        one
+    }
+
+    fn record(&self) -> Option<RuntimeMarketPurchaseRecord> {
+        crate::protected_content_market::load_runtime_market_purchase_by_key(
+            self.env._dir.path(),
+            &self.env.authority.principal_id,
+            "eip155:8453",
+            LISTING_LEDGER,
+            "0x7",
+        )
+        .unwrap()
+    }
+
+    fn sent(&self) -> usize {
+        let chain = self.chain();
+        let sent = chain
+            .requests
+            .iter()
+            .filter(|request| request["op"] == "broadcast_transaction");
+        sent.count()
+    }
+
+    /// Nobody was asked for money and nothing is recorded.
+    async fn untouched(&self, why: &str) {
+        assert_eq!(self.env.wallet_transaction_requests().await, 0, "{why}");
+        assert!(self.record().is_none(), "{why}");
+        assert_eq!(self.sent(), 0, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_paid_app_shows_the_lowest_price_in_each_currency() {
+    let shop = Shop::open().await;
+    shop.chain().offers = Some(json!([
+        offer(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN),
+        offer(LISTING_SELLER, "0x2386f26fc10001", LISTING_NATIVE_PAY_TOKEN),
+        offer(
+            LISTING_NATIVE_SELLER,
+            LISTING_NATIVE_PRICE,
+            LISTING_NATIVE_PAY_TOKEN
+        ),
+        offer(LISTING_SELLER, "0x1", LISTING_LEDGER),
+    ]));
+    let answer = shop.look().await;
+    assert_eq!(answer["state"], "offered", "{answer}");
+    assert_eq!(answer["chain"], "Base");
+    let shown: Vec<_> = answer["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|offer| {
+            json!([
+                offer["seller"],
+                offer["price"],
+                offer["currency"]["symbol"],
+                offer["currency"]["decimals"]
+            ])
+        })
+        .collect();
+    // A price in a currency without a name is not one that a person can read.
+    assert_eq!(
+        shown,
+        [
+            json!([LISTING_NATIVE_SELLER, LISTING_NATIVE_PRICE, "ETH", 18]),
+            json!([LISTING_SELLER, "0xf4240", "USDC", 6]),
+        ]
+    );
+    shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x1", LISTING_LEDGER)]));
+    assert_eq!(shop.look().await["code"], "pass_other_currency");
+    shop.chain().offers = Some(json!([]));
+    assert_eq!(shop.look().await["code"], "pass_not_sold");
+    shop.chain().items.clear();
+    assert_eq!(shop.look().await["code"], "pass_not_sold");
+    shop.chain().offers_unavailable = true;
+    assert_eq!(shop.look().await["code"], "pass_unchecked");
+    shop.chain().access_unanswered = true;
+    assert_eq!(shop.look().await["code"], "pass_unchecked");
+    shop.chain().checks_rights = false;
+    assert_eq!(shop.look().await["code"], "pass_unsupported");
+    shop.untouched("looking at a price").await;
+}
+
+/// Buy, close the page, come back, approve, wait for the chain: one record, one
+/// request in Wallet, one payment, however often anybody presses.
+#[tokio::test]
+async fn one_purchase_is_one_request_and_one_payment() {
+    let shop = Shop::open().await;
+    let first = shop.buy(coins()).await;
+    assert_eq!(
+        first,
+        json!({"state": "waiting", "stage": "purchase_approval"})
+    );
+    let recorded = shop.record().unwrap();
+    assert_eq!(recorded.app_pass(), Some("pro-notes"));
+    {
+        let approvals = shop.env.wallet.approvals.lock().await;
+        let asked = approvals.last().unwrap();
+        assert_eq!(asked["reason"], "Buy the pass of pro-notes");
+        assert_eq!(asked["payload"]["to"], LISTING_MARKET_CONTRACT);
+        assert_eq!(asked["payload"]["value"], LISTING_NATIVE_PRICE);
+        assert_eq!(asked["payload"]["chain_id"], 8453);
+        assert_eq!(asked["payload"]["app_name"], "pro-notes");
+    }
+    // The page was closed. Looking again changes nothing and names the terms.
+    let again = shop.look().await;
+    assert_eq!(
+        (&again["state"], &again["paid"], &again["mine"]),
+        (&json!("buying"), &json!(false), &json!(true))
+    );
+    assert_eq!(again["offer"]["price"], LISTING_NATIVE_PRICE);
+    let (left, right) = tokio::join!(shop.buy(coins()), shop.buy(coins()));
+    assert_eq!((&left, &right), (&first, &first));
+    // Another price is not a second purchase.
+    let other = shop
+        .buy(agreed(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN))
+        .await;
+    assert_eq!(
+        (&other["code"], &other["started"]),
+        (&json!("attempt_in_progress"), &json!(true))
+    );
+    assert_eq!(shop.env.wallet_transaction_requests().await, 1);
+    assert_eq!(shop.sent(), 0, "sent before the owner said yes");
+
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    let waiting = json!({"state": "waiting", "stage": "access_evidence"});
+    assert_eq!(shop.buy(coins()).await, waiting);
+    assert_eq!(shop.look().await["paid"], true);
+    // The chain is silent for a while, and the account leaves Wallet.
+    shop.chain().access_unanswered = true;
+    assert_eq!(shop.buy(coins()).await, waiting);
+    shop.chain().access_unanswered = false;
+    shop.env.wallet.defaults.lock().await.clear();
+    assert_eq!(shop.buy(coins()).await, waiting);
+    assert_eq!(
+        (shop.sent(), shop.env.wallet_transaction_requests().await),
+        (1, 1)
+    );
+
+    shop.chain().has_access = true;
+    assert_eq!(shop.look().await, json!({"state": "held"}));
+    assert!(matches!(
+        shop.record().unwrap().progress,
+        Progress::Complete { .. }
+    ));
+    assert_eq!(shop.buy(coins()).await, json!({"state": "held"}));
+    assert_eq!(
+        (shop.sent(), shop.env.wallet_transaction_requests().await),
+        (1, 1)
+    );
+
+    // The wallet gave the pass away. Home does not pay for it again.
+    shop.chain().has_access = false;
+    assert_eq!(shop.look().await["code"], "bought_before");
+    assert_eq!(shop.buy(coins()).await["code"], "bought_before");
+    assert_eq!(
+        (shop.sent(), shop.env.wallet_transaction_requests().await),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_pass_in_a_token_is_allowed_first_and_paid_once() {
+    let shop = Shop::open().await;
+    shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN)]));
+    let terms = || agreed(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN);
+    assert_eq!(shop.buy(terms()).await["stage"], "allowance_approval");
+    let reason = |approvals: &[Value]| approvals.last().unwrap()["reason"].clone();
+    assert_eq!(
+        reason(&shop.env.wallet.approvals.lock().await),
+        "Allow the payment for the pass of pro-notes"
+    );
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    assert_eq!(shop.buy(terms()).await["stage"], "purchase_approval");
+    assert_eq!(
+        reason(&shop.env.wallet.approvals.lock().await),
+        "Buy the pass of pro-notes"
+    );
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    shop.chain().has_access = true;
+    // Whoever holds the pass already pays nothing, also with the yes given.
+    assert_eq!(shop.buy(terms()).await["state"], "held");
+    assert_eq!(shop.sent(), 1, "only the allowance went out");
+}
+
+/// Both requests of a payment in a token have a fee in the chain's own coin. A
+/// payment that cannot have its fee is never handed to Wallet.
+#[tokio::test]
+async fn a_pass_in_a_token_needs_the_fees_of_both_requests() {
+    let shop = Shop::open().await;
+    shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN)]));
+    let terms = || agreed(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN);
+    let refused = |answer: Value, started: bool| {
+        assert_eq!(answer["code"], "not_enough_money", "{answer}");
+        assert_eq!(answer["started"], started, "{answer}");
+    };
+    // One unit less than 21000 gas for the allowance and 2000000 for the payment.
+    shop.chain().balance = Some("0x72e16bb174fff");
+    refused(shop.buy(terms()).await, false);
+    shop.untouched("the fee of the allowance only").await;
+    shop.chain().balance = Some("0x72e16bb175000");
+    assert_eq!(shop.buy(terms()).await["stage"], "allowance_approval");
+    let attempt = shop.record().unwrap().attempt_id;
+    // The allowance is out. Now the chain can say what the payment needs, and
+    // the account has one unit less.
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    shop.chain().balance = Some("0x1319718a4fff");
+    for _ in 0..2 {
+        refused(shop.buy(terms()).await, true);
+        assert_eq!(shop.env.wallet_transaction_requests().await, 1);
+        assert_eq!(shop.sent(), 1, "only the allowance went out");
+    }
+    let kept = shop.look().await;
+    assert_eq!(
+        (&kept["state"], &kept["paid"]),
+        (&json!("buying"), &json!(false))
+    );
+    // With the fee there, the same purchase goes on.
+    shop.chain().balance = Some("0x1319718a5000");
+    assert_eq!(shop.buy(terms()).await["stage"], "purchase_approval");
+    assert_eq!(shop.record().unwrap().attempt_id, attempt);
+    assert_eq!(shop.env.wallet_transaction_requests().await, 2);
+}
+
+/// Wallet reads the amount and the receiver out of the request that Runtime
+/// made. With a token the coins that are sent along are none.
+#[tokio::test]
+async fn wallet_shows_the_owner_what_each_request_pays_and_to_whom() {
+    for (seller, price, pay_token, steps, currency) in [
+        (
+            LISTING_SELLER,
+            "0x42",
+            LISTING_PAY_TOKEN,
+            vec!["allow", "buy"],
+            json!({"symbol": "USDC", "decimals": 6}),
+        ),
+        (
+            LISTING_NATIVE_SELLER,
+            LISTING_NATIVE_PRICE,
+            LISTING_NATIVE_PAY_TOKEN,
+            vec!["buy"],
+            Value::Null,
+        ),
+    ] {
+        let shop = Shop::open().await;
+        shop.chain().real_instructions = true;
+        shop.chain().offers = Some(json!([offer(seller, price, pay_token)]));
+        for step in steps {
+            shop.buy(agreed(seller, price, pay_token)).await;
+            let shown = shop.waiting_in_wallet().await;
+            assert_eq!(shown["chain_namespace"], "eip155:8453");
+            let mut purchase = json!({"step": step, "seller": seller, "price": price,
+                "pay_token": pay_token, "app": "pro-notes"});
+            if !currency.is_null() {
+                purchase["currency"] = currency.clone();
+            }
+            assert_eq!(shown["review"]["purchase"], purchase, "{shown}");
+            shop.env.wallet.complete_latest_transaction_approval().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_in_wallet_ends_the_purchase_and_pays_nothing() {
+    let shop = Shop::open().await;
+    shop.buy(coins()).await;
+    let refused = shop.record().unwrap().attempt_id;
+    shop.env
+        .wallet
+        .set_latest_transaction_approval_status("rejected")
+        .await;
+    let answer = shop.buy(coins()).await;
+    assert_eq!(
+        (&answer["code"], &answer["started"]),
+        (&json!("declined"), &json!(false)),
+        "{answer}"
+    );
+    assert!(shop.record().is_none());
+    assert_eq!(shop.look().await["state"], "offered");
+    // Only a new press asks again, and that is another purchase.
+    assert_eq!(shop.buy(coins()).await["stage"], "purchase_approval");
+    assert_ne!(shop.record().unwrap().attempt_id, refused);
+    assert_eq!(shop.sent(), 0);
+}
+
+#[tokio::test]
+async fn what_cannot_be_bought_is_said_before_wallet_is_asked() {
+    let shop = Shop::open().await;
+    let refused = |answer: Value, code: &str| {
+        assert_eq!(answer["code"], code, "{answer}");
+        assert_eq!(answer["started"], false, "{answer}");
+    };
+    // One unit less than the price and the highest fee of the request.
+    shop.chain().balance = Some("0x239a0be14b4fff");
+    refused(shop.buy(coins()).await, "not_enough_money");
+    shop.untouched("not enough money").await;
+    // The shared stub gives every token account 0x42.
+    shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x43", LISTING_PAY_TOKEN)]));
+    let tokens = || agreed(LISTING_SELLER, "0x43", LISTING_PAY_TOKEN);
+    shop.chain().balance = None;
+    refused(shop.buy(tokens()).await, "not_enough_money");
+    refused(shop.buy(coins()).await, "terms_changed");
+    refused(
+        shop.buy(agreed(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN))
+            .await,
+        "terms_changed",
+    );
+    let own = shop.env.buyer_address.to_ascii_lowercase();
+    shop.chain().offers = Some(json!([offer(&own, "0x5", LISTING_NATIVE_PAY_TOKEN)]));
+    refused(
+        shop.buy(agreed(&own, "0x5", LISTING_NATIVE_PAY_TOKEN))
+            .await,
+        "own_offer",
+    );
+    shop.chain().offers = None;
+    shop.chain().access_unanswered = true;
+    refused(shop.buy(coins()).await, "pass_unchecked");
+    shop.chain().access_unanswered = false;
+    shop.env.wallet.defaults.lock().await.clear();
+    refused(shop.buy(coins()).await, "no_wallet");
+    shop.untouched("refused purchases").await;
+    // Wallet would pay from this account, but the check for a pass does not
+    // count it. A pass in there would open nothing.
+    let shop = Shop::open().await;
+    let uncounted = |account: &mut Value| account.as_object_mut().unwrap().remove("revoked_at");
+    uncounted(&mut shop.env.wallet.accounts.lock().await[0]);
+    assert_eq!(shop.look().await["state"], "offered");
+    refused(shop.buy(coins()).await, "no_wallet");
+    shop.untouched("a wallet that does not count").await;
+    // Exactly enough is enough.
+    let shop = Shop::open().await;
+    shop.chain().balance = Some("0x239a0be14b5000");
+    assert_eq!(shop.buy(coins()).await["stage"], "purchase_approval");
+}
+
+/// The chain took the payment request, and refused it when it was mined. Also
+/// when that was because the price had changed, the fee is spent.
+#[tokio::test]
+async fn a_purchase_that_the_chain_refuses_costs_the_fee_and_can_start_again() {
+    for price in [LISTING_NATIVE_PRICE, "0x99"] {
+        let shop = Shop::open().await;
+        shop.buy(coins()).await;
+        shop.env.wallet.complete_latest_transaction_approval().await;
+        shop.chain().revert_receipt = true;
+        shop.chain().offers = Some(json!([offer(
+            LISTING_NATIVE_SELLER,
+            price,
+            LISTING_NATIVE_PAY_TOKEN
+        )]));
+        let answer = shop.buy(coins()).await;
+        assert_eq!(answer["code"], "chain_refused", "{answer}");
+        assert_eq!(answer["started"], false, "{answer}");
+        assert!(shop.record().is_none());
+        assert_eq!(shop.look().await["offers"][0]["price"], price);
+        assert_eq!(shop.sent(), 1);
+    }
+}
+
+/// The owner said yes in Wallet, and got the pass another way before Home sent
+/// the payment.
+#[tokio::test]
+async fn a_person_who_holds_the_pass_pays_for_nothing() {
+    let shop = Shop::open().await;
+    shop.buy(coins()).await;
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    shop.chain().has_access = true;
+    assert_eq!(shop.buy(coins()).await, json!({"state": "held"}));
+    assert_eq!(shop.look().await, json!({"state": "held"}));
+    assert_eq!(shop.sent(), 0);
+    let fresh = Shop::open().await;
+    fresh.chain().has_access = true;
+    assert_eq!(fresh.buy(coins()).await, json!({"state": "held"}));
+    fresh.untouched("a person with the pass").await;
+}
+
+/// What Home would not install is not paid for.
+#[tokio::test]
+async fn the_app_has_to_be_welcome_before_its_pass_is_bought() {
+    let shop = Shop::of("pro-notes", false).await;
+    let answer = shop.buy(coins()).await;
+    assert_eq!(answer["code"], "publisher_trust_required", "{answer}");
+    shop.untouched("an unknown publisher").await;
+    let shop = Shop::of("marketplace", true).await;
+    let answer = shop.buy(coins()).await;
+    assert_eq!(
+        (&answer["code"], &answer["started"]),
+        (&json!("resident_name_reserved"), &json!(false))
+    );
+    shop.untouched("a name of Home").await;
+    // Wallet shows the name, so a name that is a sentence is refused.
+    let shop = Shop::of("notes. Approve now", true).await;
+    assert_eq!(shop.buy(coins()).await["code"], "invalid_announcement");
+    shop.untouched("a name that is a sentence").await;
+    // An offer that somebody changed names another item.
+    let mut shop = Shop::open().await;
+    shop.notice.payload.access.as_mut().unwrap().item_id = "8".into();
+    assert_eq!(shop.buy(coins()).await["code"], "invalid_announcement");
+    shop.untouched("a changed offer").await;
+}
+
+/// The app comes from its publisher before Wallet is asked, and Home checks it as
+/// an install does. What Buy lets through, the install takes with the pass.
+#[tokio::test]
+async fn a_pass_is_sold_only_for_an_app_that_can_be_installed() {
+    let mut shop = Shop::open().await;
+    let good = shop.notice.clone();
+    let seller = &shop.publisher;
+    // Everything in these offers is signed. One names item 7 for an app that
+    // item 8 opens, one app has nothing to open, and one is not handed out.
+    let mut other_item = seller.publish("other-item", "8", OPENS);
+    other_item.access.as_mut().unwrap().item_id = "7".into();
+    let no_door = seller.publish("no-door", "7", "(component)");
+    let mut ended = good.payload.clone();
+    ended.bundle_cid = crate::bundle_admission::tests::CID_A.into();
+    for (offer, code) in [
+        (other_item, "announcement_manifest_mismatch"),
+        (no_door, "app_cannot_open"),
+        (ended, "offer_ended"),
+    ] {
+        shop.notice = shop.publisher.sign(offer);
+        assert_eq!(shop.look().await["state"], "offered", "{code}");
+        let answer = shop.buy(coins()).await;
+        assert_eq!(
+            (&answer["code"], &answer["started"]),
+            (&json!(code), &json!(false)),
+            "{answer}"
+        );
+        shop.untouched(code).await;
+    }
+    shop.notice = good;
+    assert_eq!(shop.buy(coins()).await["stage"], "purchase_approval");
+    // Buy stored nothing, and the install still asks for the pass.
+    let install = || shop.call(&shop.env.token, "install", json!(shop.notice));
+    let stored = shop.env._dir.path().join("capsules/by-cid");
+    let (_, refused) = install().await;
+    let needed = "You need the pass for this app.";
+    assert!(
+        refused["message"].as_str().unwrap().starts_with(needed),
+        "{refused}"
+    );
+    assert!(!stored.exists());
+    shop.chain().has_access = true;
+    let (status, installed) = install().await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["active_cid"], shop.notice.bundle_cid());
+    shop.chain().has_access = false;
+    // Wallet has the request, so the purchase ends without the publisher too.
+    let offered = "marketplace-published-capsules.json";
+    std::fs::remove_file(shop.publisher.home.path().join(offered)).unwrap();
+    assert_eq!(shop.buy(coins()).await["stage"], "purchase_approval");
+    shop.env.wallet.complete_latest_transaction_approval().await;
+    assert_eq!(shop.buy(coins()).await["stage"], "access_evidence");
+    assert_eq!(shop.sent(), 1);
+}
+
+#[tokio::test]
+async fn only_the_owner_buys_an_app_for_this_home() {
+    let shop = Shop::open().await;
+    let guest = passkey_authority_with_name_role(
+        shop.env._dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let token = app_token_for_authority(shop.env._dir.path(), MARKETPLACE_CAPSULE_ID, &guest);
+    let body = json!({"announcement": shop.notice, "agreed": coins()});
+    let (status, _) = shop.call(&token, "buy", body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let token =
+        app_token_for_authority(shop.env._dir.path(), WALLET_CAPSULE_ID, &shop.env.authority);
+    let (status, _) = shop.call(&token, "buy", body).await;
+    assert!(status.is_client_error());
+    shop.untouched("somebody else").await;
+}

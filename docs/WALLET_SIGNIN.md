@@ -279,7 +279,12 @@ grant. Without an active grant, begin returns HTTP 403 with
 while that update can still go back: the code is then
 `walletconnect_update_finishing`, and Home, Inbox and WalletConnect say
 "WalletConnect continues when the update finishes." A grant that fails a check
-does not wait, and Inbox says "WalletConnect is off on this Home." The retired
+does not wait, and Inbox says "WalletConnect is off on this Home." A grant ends
+when the passkey that approved it is removed, or its person is no longer an
+admin. Its status is then `off`, Inbox offers Allow, and a new request closes
+the connections that are still open. Home clears no saved phone connection then;
+an open WalletConnect window drops its own. While an update can still go back,
+Home leaves the saved grant as it is. The retired
 `allow_temporary_internet` field is ignored and grants no authority. Turn Off
 cancels all open WalletConnect sockets, clears relay admissions and retires
 pending sign-in/add transports. Every new relay use requires Inbox Allow again.
@@ -303,7 +308,12 @@ Turning guest creation on through `/api/apps/system/access/guest-registration`
 requires a fresh passkey token in `x-elastos-step-up-token`, operation
 `auth.account.guest-registration`, request `{"enabled":true}`, from every session.
 A wallet session also needs one to turn it off, with `{"enabled":false}`.
-Host terminal and host audit controls require a passkey session. Update approvals
+Host terminal and host audit controls require a passkey session. So do getting and
+removing apps in Marketplace, the automatic update check, joining or leaving
+Community, the Web access list in System, and answers to terminal and publisher
+requests. An owner with a wallet session reads there "Sign in with your passkey to
+do this.", and Home says when such a request waits. An owner can put an update
+notice away from either session. Update approvals
 use the existing fresh passkey step-up flow from either sign-in session. Profile
 and Library account access accept the Runtime-verified wallet account binding.
 

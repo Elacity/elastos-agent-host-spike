@@ -93,6 +93,9 @@ if (body.schema === "elastos.browser.vz-launch-settle/v1") {
   await new Promise((resolve) => setTimeout(resolve, 150));
   fs.appendFileSync(asks, "end\n");
   const absent = !fs.existsSync(`${proofDir}/left-writer`);
+  if (absent) {
+    fs.rmSync(`${proofDir}/${authority.egress.stream_id.replace(/[^A-Za-z0-9_-]/g, "_")}.sock`, { force: true });
+  }
   process.stdout.write(`${JSON.stringify({
     schema: "elastos.browser.vz-launch-settlement/v1",
     state: absent ? "terminal_post_effect_cleanup" : "cleanup_pending",
@@ -1364,6 +1367,35 @@ if (process.env.PHASE === "binding-equality") {
 } else if (process.env.PHASE === "open-for-restart") {
   const page = await request("POST", "/pages", openBody(streamId));
   fs.writeFileSync(process.env.PAGE_FILE, JSON.stringify(page), { mode: 0o600 });
+} else if (process.env.PHASE === "close-after-power-cut") {
+  // The page was open when the computer stopped. Home still has its record.
+  const proof = (name) => path.join(process.env.PROOF_DIR, name);
+  const page = JSON.parse(fs.readFileSync(process.env.PAGE_FILE, "utf8"));
+  const journalPath = socketPath + ".launch-reconciliations.json";
+  const close = { ...runtimeSerializedCloseBody(page), profile: openBody(streamId).profile };
+  const refused = async (body, why) => {
+    const answer = await requestRaw("POST", "/shutdown", body);
+    if (answer.status !== 400) throw new Error(`${why}: ${JSON.stringify(answer)}`);
+  };
+  await refused({ ...close, profile: undefined }, "a page ended without a proof");
+  fs.writeFileSync(proof("left-writer"), "");
+  await refused(close, "a left writer was ignored");
+  const kept = fs.existsSync(journalPath)
+    ? JSON.parse(fs.readFileSync(journalPath, "utf8")).records.map((record) => record.state) : [];
+  if (kept.includes("terminal_post_effect_cleanup")) throw new Error("a page ended without its proof");
+  fs.unlinkSync(proof("left-writer"));
+  // The same answer again when Home did not hear the first one.
+  for (const ask of ["first", "second"]) {
+    const closed = await request("POST", "/shutdown", close);
+    if (closed.terminal !== true || !isDeepStrictEqual(closed.binding, close.runtime_cleanup) ||
+        Object.values(closed.effects).some((value) => value !== true)) {
+      throw new Error(`${ask} close after a power cut did not end the page: ${JSON.stringify(closed)}`);
+    }
+  }
+  const next = await request("POST", "/pages", openBody(`${streamId}-next`));
+  if ((await request("POST", "/shutdown", closeBody(next))).terminal !== true) {
+    throw new Error("the next page after a power cut did not close");
+  }
 } else if (process.env.PHASE === "verify-restart") {
   const page = JSON.parse(fs.readFileSync(process.env.PAGE_FILE, "utf8"));
   const pending = await reconcile(streamId);
@@ -2491,6 +2523,34 @@ records = json.load(open(sys.argv[1]))["records"]
 assert records and all(r["state"] == "terminal_post_effect_cleanup" for r in records if "inherited-stop" in r["launch"]["stream_id"]), records
 PY
   fi
+done
+
+# The computer stops while a page is open. The service's files in the temporary
+# folder stay, or they are gone. Then another program has the launcher's number:
+# here the first launcher itself stands for it.
+for after_cut in kept gone; do
+  power_cut_socket="$tmp_dir/power-cut-$after_cut-control.sock"
+  power_cut_page="$tmp_dir/power-cut-$after_cut-page.json"
+  start_service "$power_cut_socket" "" "power-cut-$after_cut-first"
+  TRANSPORT=1 CONTROL_SOCKET="$power_cut_socket" PAGE_FILE="$power_cut_page" \
+  STREAM_ID="stream:settlement-power-cut-$after_cut" PHASE="open-for-restart" \
+    "$node_bin" "$client"
+  kill -KILL "$service_pid"
+  wait "$service_pid" 2>/dev/null || true
+  service_pid=""
+  rm -f "$power_cut_socket"
+  power_cut_launcher="$("$node_bin" -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).process.pid' "$power_cut_page")"
+  if [[ "$after_cut" == gone ]]; then
+    rm "$power_cut_socket.launch-reconciliations.json" "$power_cut_socket.identity.json"
+  else
+    kill -KILL "$power_cut_launcher"
+  fi
+  start_service "$power_cut_socket" "" "power-cut-$after_cut-second"
+  TRANSPORT=1 CONTROL_SOCKET="$power_cut_socket" PAGE_FILE="$power_cut_page" PROOF_DIR="$proof_dir" \
+  STREAM_ID="stream:settlement-power-cut-$after_cut" PHASE="close-after-power-cut" \
+    "$node_bin" "$client"
+  if [[ "$after_cut" == gone ]]; then kill -TERM "$power_cut_launcher"; fi
+  stop_service
 done
 rm "$proof_dir/settles-ended-launches"
 

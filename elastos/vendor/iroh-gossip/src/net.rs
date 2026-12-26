@@ -178,6 +178,7 @@ pub struct Builder {
     alpn: Option<Bytes>,
     send_queue: QueueOptions,
     received_addr_filter: iroh::address_lookup::AddrFilter,
+    shared_addr_filter: iroh::address_lookup::AddrFilter,
 }
 
 impl Builder {
@@ -241,6 +242,13 @@ impl Builder {
         self
     }
 
+    /// Filters this endpoint's own addresses before gossip messages carry them
+    /// to other peers. The default shares all of them.
+    pub fn shared_addr_filter(mut self, filter: iroh::address_lookup::AddrFilter) -> Self {
+        self.shared_addr_filter = filter;
+        self
+    }
+
     /// Spawn a gossip actor and get a handle for it
     ///
     /// This has to run inside a tokio runtime. The actor stops when you drop the last clone of
@@ -266,6 +274,7 @@ impl Builder {
         );
         actor.send_queue_size =
             queue::queue_size(self.send_queue.size, actor.state.max_message_size());
+        actor.shared_addr_filter = self.shared_addr_filter;
         let me = actor.endpoint.id().fmt_short();
         let max_message_size = actor.state.max_message_size();
 
@@ -351,6 +360,7 @@ impl Gossip {
             alpn: None,
             send_queue: Default::default(),
             received_addr_filter: Default::default(),
+            shared_addr_filter: Default::default(),
         }
     }
 
@@ -439,6 +449,8 @@ struct Actor {
     metrics: Arc<Metrics>,
     topic_event_forwarders: JoinSet<TopicId>,
     address_lookup: GossipAddressLookup,
+    /// What our messages say about our own addresses.
+    shared_addr_filter: iroh::address_lookup::AddrFilter,
     /// The size of the queue to each peer, see [`QueueOptions::size`].
     send_queue_size: usize,
     /// Events that the handling of an event caused, handled after it.
@@ -495,6 +507,7 @@ impl Actor {
             local_rx,
             topic_event_forwarders: Default::default(),
             address_lookup,
+            shared_addr_filter: Default::default(),
             send_queue_size,
             follow_ups: Default::default(),
             scratch_touched_peers: Vec::new(),
@@ -655,7 +668,10 @@ impl Actor {
 
     fn handle_addr_update(&mut self, endpoint_addr: EndpointAddr) {
         // let peer_data = our_peer_data(&self.endpoint, current_addresses);
-        let peer_data = encode_peer_data(&endpoint_addr.into());
+        let own = endpoint_addr.addrs.into_iter().collect::<Vec<_>>();
+        let shared = self.shared_addr_filter.apply(&own).into_owned();
+        let shared = EndpointAddr::from_parts(endpoint_addr.id, shared);
+        let peer_data = encode_peer_data(&shared.into());
         self.handle_in_event(InEvent::UpdatePeerData(peer_data), Instant::now());
     }
 

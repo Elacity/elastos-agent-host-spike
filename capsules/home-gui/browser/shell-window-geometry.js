@@ -108,6 +108,33 @@ export function fitBrowserWindow(node) {
     : fitWindowBounds(normalWindowBounds(node), { allowPartial: true }));
 }
 
+/* A smaller screen brings every window back inside: docked ones to their edge,
+   and the place a fullscreen or docked window returns to as well. A larger one
+   leaves them where they stand. */
+let fittedScreen = { width: window.innerWidth, height: window.innerHeight };
+
+export function fitWindowsToScreen(nodes) {
+  const screen = { width: window.innerWidth, height: window.innerHeight };
+  const smaller = screen.width < fittedScreen.width || screen.height < fittedScreen.height;
+  fittedScreen = screen;
+  for (const node of nodes) {
+    if (node.dataset.snap) {
+      applyWindowBounds(node, snappedWindowBounds(node.dataset.snap));
+    } else if (smaller && node.dataset.maximized !== "true" && node.dataset.browserMaximized !== "true") {
+      applyWindowBounds(node, fitWindowBounds(normalWindowBounds(node)));
+    }
+    if (smaller && node.dataset.restoreLeft) {
+      rememberRestoreBounds(node, savedWindowRestoreBounds(node));
+    }
+  }
+}
+
+function rememberRestoreBounds(node, bounds) {
+  node.dataset.restoreLeft = `${bounds.x}px`;
+  node.dataset.restoreTop = `${bounds.y}px`;
+  node.dataset.restoreWidth = `${bounds.width}px`;
+  node.dataset.restoreHeight = `${bounds.height}px`;
+}
 
 export function rememberWindowRestoreBounds(node) {
   if (
@@ -117,11 +144,7 @@ export function rememberWindowRestoreBounds(node) {
   ) {
     return;
   }
-  const bounds = normalWindowBounds(node);
-  node.dataset.restoreLeft = `${bounds.x}px`;
-  node.dataset.restoreTop = `${bounds.y}px`;
-  node.dataset.restoreWidth = `${bounds.width}px`;
-  node.dataset.restoreHeight = `${bounds.height}px`;
+  rememberRestoreBounds(node, normalWindowBounds(node));
 }
 
 export function restoreWindowFromSpecialState(node) {

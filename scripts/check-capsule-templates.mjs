@@ -53,6 +53,13 @@ assert.ok(!("authority" in manifests.component));
 assert.ok(!("capabilities" in manifests.component));
 assert.ok(!("interfaces" in manifests.component));
 assert.ok(read("templates/capsules/component-app/src/lib.rs").includes('world: "product-capsule-v1"'));
+// A copy belongs in capsules/<name>, so that is where its interface path starts.
+const witPath = /^\s*path: "([^"]+)",$/m.exec(read("templates/capsules/component-app/src/lib.rs"))?.[1];
+assert.equal(
+  resolve(root, "capsules/example-component-app", witPath || ""),
+  resolve(root, "elastos/wit"),
+  "a copied component template must find the Bus interface",
+);
 
 assert.equal(manifests.web.execution, "web-projection");
 assert.equal(manifests.web.runtime_abi, "elastos.runtime-projection/v1");
@@ -64,6 +71,10 @@ assert.equal(manifests.viewer.role, "viewer");
 assert.equal(manifests.content.role, "content");
 assert.equal(manifests.content.type, "data");
 assert.equal(manifests.content.viewer, manifests.viewer.name);
+// Home refuses content that has a field for a program.
+assert.deepEqual(Object.keys(manifests.content).sort(), [
+  "author", "description", "entrypoint", "name", "role", "schema", "type", "version", "viewer",
+]);
 const accepts = manifests.viewer.interfaces
   .flatMap((entry) => entry.methods || [])
   .flatMap((method) => method.input_schema?.accepts || []);

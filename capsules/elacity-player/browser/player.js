@@ -614,6 +614,9 @@ export function createPlayerController({
   let renditionBuffers = [];
   // Whether the v2 read loop is running (a seek after it ended restarts it).
   let reading = false;
+  // The film played to its end, so its session was handed back. Playing it
+  // again opens a new one when the browser no longer holds what is needed.
+  let finished = false;
 
   /** Lets a read waiting on the playhead go and look at the page again. */
   function releaseLookahead() {
@@ -1035,11 +1038,24 @@ export function createPlayerController({
     await attemptPlayback();
   }
 
-  /** Seconds of this rendition already buffered ahead of the playhead. */
-  function bufferedAhead(sourceBuffer) {
+  /**
+   * The held stretch that contains `time`, by its number, or -1. A first
+   * picture a moment after 0 is the beginning.
+   */
+  function stretchAt(sourceBuffer, time) {
     const ranges = sourceBuffer.buffered;
-    if (!ranges || !ranges.length) return 0;
-    return ranges.end(ranges.length - 1) - (Number(video.currentTime) || 0);
+    for (let index = 0; index < (ranges?.length ?? 0); index += 1) {
+      const start = typeof ranges.start === "function" ? ranges.start(index) : 0;
+      if ((start < 1 ? 0 : start) <= time && time <= ranges.end(index)) return index;
+    }
+    return -1;
+  }
+
+  /** Seconds of this rendition the playhead can go on without another read. */
+  function bufferedAhead(sourceBuffer) {
+    const time = Number(video.currentTime) || 0;
+    const stretch = stretchAt(sourceBuffer, time);
+    return stretch < 0 ? 0 : sourceBuffer.buffered.end(stretch) - time;
   }
 
   async function waitForLookahead(sourceBuffer) {
@@ -1056,15 +1072,13 @@ export function createPlayerController({
     }
   }
 
-  /** Whether `time` lies inside one of the ranges this SourceBuffer holds. */
+  /**
+   * Whether this SourceBuffer can play on from `time`. When every part was
+   * read, only the last stretch goes on to the end of the film.
+   */
   function isBuffered(sourceBuffer, time) {
-    const ranges = sourceBuffer.buffered;
-    if (!ranges || !ranges.length) return false;
-    for (let index = 0; index < ranges.length; index += 1) {
-      const start = typeof ranges.start === "function" ? ranges.start(index) : 0;
-      if (start <= time && time <= ranges.end(index)) return true;
-    }
-    return false;
+    const stretch = stretchAt(sourceBuffer, time);
+    return stretch >= 0 && (reading || stretch === sourceBuffer.buffered.length - 1);
   }
 
   /**
@@ -1085,14 +1099,21 @@ export function createPlayerController({
    * J3-F8 (STAB-39): a v2 seek into a range the browser evicted. Runtime
    * releases a session's parts in order and never again, so the range is
    * read on a reopened session, which starts where its first read asks
-   * (D6): the same path a renewal takes, the Wallet prompt included.
+   * (D6): the same path a renewal takes, the Wallet prompt included. Playing
+   * again after the end starts with such a seek, to the beginning.
    */
   function onSeeking() {
-    if (disposed || closed || failed || !session?.renditions || !renditionBuffers.length) return;
+    if (disposed || (closed && !finished) || failed || !session?.renditions || !renditionBuffers.length) return;
     const time = Number(video.currentTime) || 0;
     if (renditionBuffers.every((sourceBuffer) => isBuffered(sourceBuffer, time))) return;
-    seekTo = segmentFor(time);
-    showOverlay("Loading media...");
+    // A held stretch plays on while what comes after it is read.
+    const ends = renditionBuffers.map((sourceBuffer) => {
+      const stretch = stretchAt(sourceBuffer, time);
+      return stretch < 0 ? time : sourceBuffer.buffered.end(stretch);
+    });
+    const heldUntil = Math.min(...ends);
+    seekTo = segmentFor(heldUntil);
+    if (heldUntil <= time) showOverlay("Loading media...");
     // A read waiting on the playhead, or stalled, looks at the seek now.
     releaseLookahead();
     wakeReopen();
@@ -1103,7 +1124,14 @@ export function createPlayerController({
   async function reopenAtSeek() {
     const target = seekTo;
     seekTo = null;
-    await closeHandle(session);
+    if (finished) {
+      await closePromise;
+      finished = false;
+      closed = false;
+      closePromise = null;
+    } else {
+      await closeHandle(session);
+    }
     await reopenOnce();
     return target;
   }
@@ -1292,6 +1320,7 @@ export function createPlayerController({
   }
 
   video.addEventListener("ended", () => {
+    finished = true;
     void closeViewer({ quiet: true });
   });
   video.addEventListener("timeupdate", releaseLookahead);
@@ -1329,6 +1358,18 @@ export function createPlayerController({
   };
 }
 
+// A browser can keep a failed look at a module, so each next one has an address
+// of its own. While the window is open, the next look is a minute away at most.
+async function homeNavigationClient() {
+  for (let tries = 0; ; tries += 1) {
+    try { return await import(`/apps/home/home-navigation-client.js${tries ? `?try=${tries}` : ""}`); }
+    catch (error) {
+      console.warn("Home cannot renew this window's access yet", error);
+      await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
+    }
+  }
+}
+
 /**
  * Lets Home renew this frame's launch authority before it expires (#532).
  * Home serves its navigation client at an absolute path, so it is loaded in
@@ -1337,7 +1378,7 @@ export function createPlayerController({
  */
 function connectHomeNavigation(controller, locationLike) {
   const { mintId, homeToken } = readLaunchContext(locationLike);
-  return import("/apps/home/home-navigation-client.js")
+  return homeNavigationClient()
     .then(({ createHomeNavigationClient }) => {
       const navigation = createHomeNavigationClient({
         homeToken,

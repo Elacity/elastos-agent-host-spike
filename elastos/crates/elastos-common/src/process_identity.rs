@@ -34,17 +34,42 @@ pub fn observe_exit(pid: u32) -> io::Result<Option<ExitStatus>> {
     }
 }
 
+/// Whether two births come from the same kernel reader. Only such births say by
+/// their difference that they belong to two processes.
+pub fn same_kernel_birth_format(current: &str, recorded: &str) -> bool {
+    fn format(birth: &str) -> Option<u8> {
+        let fields: Vec<_> = birth.split(':').collect();
+        let numeric = |value: &str| {
+            !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value.parse::<u64>().is_ok()
+        };
+        match fields.as_slice() {
+            ["linux", ticks] if numeric(ticks) => Some(1),
+            ["linux", boot, ticks] if !boot.is_empty() && numeric(ticks) => Some(2),
+            ["macos", seconds, micros] if numeric(seconds) && numeric(micros) => Some(3),
+            _ => None,
+        }
+    }
+    format(current).is_some_and(|current| Some(current) == format(recorded))
+}
+
 /// Recovery observes an old generation; it gives signal authority only to owners.
-/// A reused PID or incomplete kernel view keeps restoration blocked.
+/// The kernel gives a PID to a new process only when the old one and its whole
+/// group are gone, so a reused PID proves the end. A birth that cannot be compared
+/// or an incomplete kernel view keeps restoration blocked.
 pub fn generation_gone(pid: u32, start: &str) -> io::Result<bool> {
     for inspection in 0..2 {
         if let Some(current) = process_identity(pid)? {
-            if current != start {
-                return Err(io::Error::other(
-                    "update child process ID belongs to another generation",
-                ));
+            if current == start {
+                return Ok(false);
             }
-            return Ok(false);
+            if same_kernel_birth_format(&current, start) {
+                return Ok(true);
+            }
+            return Err(io::Error::other(
+                "update child process ID belongs to another generation",
+            ));
         }
         // macOS hides zombie birth records from libproc. A direct-child event
         // still proves that this process has a reserved PID and needs reaping.
@@ -447,5 +472,16 @@ mod tests {
         let said = String::from_utf8(said).unwrap();
         assert_eq!(said.trim().len(), 36);
         assert_eq!(boot_identity().as_deref(), Some(said.trim()));
+    }
+
+    /// This process has the number that an earlier one had.
+    #[test]
+    fn a_reused_number_with_a_comparable_birth_proves_the_end() {
+        let pid = std::process::id();
+        let birth = process_identity(pid).unwrap().unwrap();
+        let (reader, last) = birth.rsplit_once(':').unwrap();
+        let earlier = format!("{reader}:{}", last.parse::<u64>().unwrap() + 1);
+        assert!(generation_gone(pid, &earlier).unwrap());
+        assert!(generation_gone(pid, &format!("{birth}:0")).is_err());
     }
 }

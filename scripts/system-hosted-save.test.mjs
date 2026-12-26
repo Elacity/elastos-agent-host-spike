@@ -36,7 +36,10 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
   let timerId = 0, gate = null;
   let stagedConnections = staged.slice();
   let rejectActivation = true;
-  let consentPending = false, rejectKey = false, failDiscard = false, failReads = false;
+  let consentPending = false, rejectKey = false, failDiscard = false, failReads = false, homeBusy = false;
+  // Home's reply to a change: every connection as it is now, without what only a list read adds.
+  const reply = () => structuredClone({ storage_home: "this Home",
+    connections: connections.map(({ egress_state, egress_approval_state, approval_state, ...entry }) => entry) });
   const stateNode = element();
   const document = {
     hidden: false, querySelector: node, createElement: element,
@@ -68,6 +71,12 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
         stagedConnections = stagedConnections.filter(entry => entry.id !== id);
         return { discarded: true };
       }
+      if (init.method === "DELETE") {
+        const { id } = JSON.parse(init.body);
+        connections = connections.filter(entry => entry.id !== id);
+        stagedConnections = stagedConnections.filter(entry => entry.id !== id);
+        return reply();
+      }
       if (init.method !== "POST") {
         reads.push(_url);
         if (guest) throw new Error("request failed: 403 admin passkey required");
@@ -96,9 +105,20 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
         }
         throw new Error("request failed: 400 Approve this hosted connection in Inbox, then check the key again.");
       }
+      if (homeBusy) {
+        // Home puts the earlier setting back and keeps the checked key apart.
+        stagedConnections = [{ id: body.id, provider: body.provider, has_saved_model: connections.some(entry => entry.id === body.id) }];
+        throw new Error("request failed: 409 model activation pending");
+      }
       saved.set(body.id, body);
+      stagedConnections = stagedConnections.filter(entry => entry.id !== body.id);
+      const label = body.provider === "venice" ? "Venice" : "OpenRouter";
+      const kept = { operation: "text.generate", id: body.id, name: body.name || label, provider: body.provider,
+        connected: true, processor_label: label, processor_kind: "external", selected_model: body.model, key_present: true };
+      connections = connections.some(entry => entry.id === body.id)
+        ? connections.map(entry => entry.id === body.id ? { ...entry, ...kept } : entry) : [...connections, kept];
       if (rejectActivation) throw new Error("request failed: 409 provider error: selection_unavailable: model offer is not available");
-      return { connections: [] };
+      return reply();
     },
   });
   node("#www-open").hidden = node("#shared-models-section").hidden = true; // as in index.html
@@ -122,7 +142,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     shown: () => listeners.get("document:visibilitychange")(),
     activate: () => { rejectActivation = false; }, pending: () => { consentPending = true; },
     rejectKey: () => { rejectKey = true; }, failDiscard: () => { failDiscard = true; },
-    failReads: () => { failReads = true; },
+    failReads: (value = true) => { failReads = value; }, busy: value => { homeBusy = value; },
     staged: () => stagedConnections };
 }
 
@@ -171,12 +191,29 @@ test("wallet admin sees hosted connections read-only and keeps Use in Assistant"
     assert.ok(!buttons.includes(label), label);
   }
   assert.equal(f.messages.at(-1), "Sign in with a passkey to change hosted AI.");
+  assert.equal(f.node("#www-sign-in").hidden, false, "Models says how to reach Web access");
   await new Promise(setImmediate);
   f.node("#ai-provider-add").handlers.click();
   await f.node("#ai-provider-validate").handlers.click();
   await f.node("#ai-provider-save").handlers.click();
   assert.equal(f.node("#ai-provider-form").hidden, true);
   assert.equal(f.attempts.length, 0);
+});
+
+test("System tells an owner who signed in with a wallet to use the passkey", async () => {
+  const index = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+  assert.match(index, /<p id="www-sign-in"[^>]* hidden>Web access: sign in with your passkey to change it\.<\/p>/);
+  const passkey = fixture();
+  await new Promise(setImmediate);
+  assert.equal(passkey.node("#www-sign-in").hidden, true, "a passkey session has the button itself");
+  const context = vm.createContext({});
+  const names = ["readText", "recoveryRefusal", "homeSentence", "publicSystemError"];
+  vm.runInContext(names.map(name => source.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]).join("\n"), context);
+  const shown = text => context.publicSystemError({ message: `request failed: 403 ${text}` }, "Community setting could not be changed.");
+  const sentence = "Sign in with your passkey to do this.";
+  assert.equal(shown(sentence), sentence, "leaving Community");
+  assert.equal(shown(JSON.stringify({ error: sentence })), sentence, "the update switch");
+  assert.equal(shown("admin passkey required"), "Community setting could not be changed.");
 });
 
 test("saved hosted connections keep management controls while Inbox owns access", async () => {
@@ -215,7 +252,7 @@ test("saved hosted card labels only states that need attention", async () => {
   await new Promise(setImmediate);
   const labels = f.node("#ai-provider-instances").children
     .map(node => node.children[0].children.map(child => child.textContent));
-  assert.deepEqual(labels, [["Hosted approval ended"], ["External HTTPS paused"], [], ["Needs web access"]]);
+  assert.deepEqual(labels, [["Hosted approval ended"], ["Does not work here yet"], [], ["Needs web access"]]);
   // Services is hidden, so a card shared by an earlier version offers no way into it.
   const shared = f.node("#ai-provider-instances").children[2];
   assert.deepEqual([...shared.children[2].children, ...shared.children[3].children[1].children].map(node => node.textContent),
@@ -386,6 +423,141 @@ test("hosted Save keeps one identity and entered key across activation failure a
   assert.notEqual(f.attempts[2].id, first.id);
 });
 
+const UNCONFIRMED = "This Home could not confirm whether the change was saved. It may already be in use. Select Save again.";
+
+test("a change that Home put back while a model was at work is not called saved", async () => {
+  const card = { id: `model:hosted-${"c".repeat(32)}`, name: "Chat", provider: "openrouter", selected_model: "costly/model", connected: true };
+  for (const unread of [false, true]) {
+    const f = fixture([card]);
+    await new Promise(setImmediate);
+    f.activate(); f.busy(true);
+    const edit = f.node("#ai-provider-instances").children[0].children.flatMap(child => [child, ...(child.children || [])])
+      .find(node => node.textContent === "Edit");
+    edit.handlers.click();
+    f.node("#ai-provider-model").value = "cheap/model";
+    if (unread) f.failReads();
+    await f.node("#ai-provider-save").handlers.click();
+    assert.equal(f.messages.at(-1), unread ? UNCONFIRMED
+      : "Not saved yet. This Home is still at work with a reply or a model download. Select Save again when that has ended.");
+    assert.equal(f.node("#ai-provider-form").hidden, false);
+    assert.equal(f.saved.size, 0);
+    f.busy(false);
+    await f.node("#ai-provider-save").handlers.click();
+    assert.equal(f.saved.get(card.id).model, "cheap/model");
+    assert.equal(f.messages.at(-1), "This hosted model is saved on this Home.", "a list that cannot be read does not undo a Save");
+    assert.equal(f.stateNode.dataset.tone, "success");
+  }
+});
+
+test("a change that Home kept is not called unsaved when the list cannot be read", async () => {
+  const card = { id: `model:hosted-${"c".repeat(32)}`, name: "Chat", provider: "openrouter", selected_model: "cheap/model", connected: true };
+  const f = fixture([card]);
+  await new Promise(setImmediate);
+  f.node("#ai-provider-instances").children[0].children.flatMap(child => [child, ...(child.children || [])])
+    .find(node => node.textContent === "Edit").handlers.click();
+  f.node("#ai-provider-model").value = "costly/model";
+  f.failReads();
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.saved.get(card.id).model, "costly/model", "Home kept the change");
+  assert.deepEqual(f.staged(), []);
+  assert.equal(f.messages.at(-1), UNCONFIRMED);
+  assert.equal(f.stateNode.dataset.tone, "error");
+  assert.equal(f.node("#ai-provider-form").hidden, false, "Save can be selected again");
+});
+
+const chatCard = () => ({ id: `model:hosted-${"c".repeat(32)}`, name: "Chat", provider: "openrouter",
+  processor_label: "OpenRouter", selected_model: "cheap/model", connected: true, operation: "text.generate",
+  egress_state: "ready", egress_approval_state: "approved" });
+const cards = f => f.node("#ai-provider-instances").children;
+const onCard = node => [node, ...node.children.flatMap(onCard)];
+const press = (card, label) => onCard(card).find(node => node.textContent === label).handlers.click();
+const cardLines = f => cards(f).map(card => card.children[1].textContent);
+
+test("a Save that Home confirmed is on its card also when the list cannot be read", async () => {
+  const f = fixture([chatCard()]);
+  await new Promise(setImmediate);
+  f.activate();
+  press(cards(f)[0], "Edit");
+  f.node("#ai-provider-model").value = "costly/model";
+  f.failReads();
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.messages.at(-1), "This hosted model is saved on this Home.");
+  assert.equal(f.node("#ai-provider-form").hidden, true);
+  assert.deepEqual(cardLines(f), ["OpenRouter · costly/model"]);
+  const labels = onCard(cards(f)[0]).map(node => node.textContent);
+  for (const label of ["Use in Assistant", "Edit", "End hosted approval", "Disconnect"]) assert.ok(labels.includes(label), label);
+  assert.equal(f.node("#ai-provider-add").hidden, false, "the owner can still change hosted models");
+  press(cards(f)[0], "Edit");
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.attempts.at(-1).model, "costly/model", "Edit starts from the saved model");
+  f.node("#ai-provider-add").handlers.click();
+  f.node("#ai-provider-model").value = "other/model";
+  await f.node("#ai-provider-save").handlers.click();
+  assert.deepEqual(cardLines(f), ["OpenRouter · costly/model", "OpenRouter · other/model"]);
+});
+
+test("closing the form after a Save that could not be confirmed reads the list again", async () => {
+  const f = fixture([chatCard()]);
+  await new Promise(setImmediate);
+  press(cards(f)[0], "Edit");
+  f.node("#ai-provider-model").value = "costly/model";
+  f.failReads();
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.messages.at(-1), UNCONFIRMED);
+  f.failReads(false);
+  f.node("#ai-provider-cancel").handlers.click();
+  await f.runTimers();
+  assert.deepEqual(cardLines(f), ["OpenRouter · costly/model"]);
+});
+
+test("a Disconnect that Home confirmed takes the card away also when the list cannot be read", async () => {
+  const other = { ...chatCard(), id: `model:hosted-${"e".repeat(32)}`, name: "Other", selected_model: "other/model" };
+  const f = fixture([chatCard(), other]);
+  await new Promise(setImmediate);
+  f.failReads();
+  await press(cards(f)[0], "Disconnect");
+  assert.equal(f.messages.at(-1), "Chat is disconnected.");
+  assert.deepEqual(cardLines(f), ["OpenRouter · other/model"]);
+  assert.ok(onCard(cards(f)[0]).some(node => node.textContent === "Disconnect"), "the other connection keeps its controls");
+});
+
+const sharedChat = () => {
+  const other = { ...chatCard(), id: `model:hosted-${"e".repeat(32)}`, name: "Other" };
+  const line = (id, name) => ({ id, name, people: 1, can_stop: true });
+  return fixture([chatCard(), other], false, [], { shared_models: [
+    line("local:provider:model", "AI model"), line(chatCard().id, "Chat"), line(other.id, "Other")] });
+};
+const sharedLines = f => f.node("#shared-models").children.map(card => onCard(card).map(node => node.textContent).filter(Boolean));
+
+test("a model that Home disconnected is gone from Shared also when the list cannot be read", async () => {
+  const f = sharedChat();
+  await new Promise(setImmediate);
+  f.failReads();
+  await press(cards(f)[0], "Disconnect");
+  assert.equal(f.messages.at(-1), "Chat is disconnected.");
+  assert.deepEqual(sharedLines(f), [["AI model is shared with 1 person.", "Stop sharing"],
+    ["Other is shared with 1 person.", "Stop sharing"]], "what is still shared can still be stopped");
+});
+
+test("Shared names a model as Home saved it also when the list cannot be read", async () => {
+  const f = sharedChat();
+  await new Promise(setImmediate);
+  f.activate();
+  press(cards(f)[0], "Edit");
+  f.node("#ai-provider-name").value = "Work";
+  f.failReads();
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.messages.at(-1), "This hosted model is saved on this Home.");
+  assert.deepEqual(sharedLines(f), [["AI model is shared with 1 person.", "Stop sharing"],
+    ["Work is shared with 1 person.", "Stop sharing"], ["Other is shared with 1 person.", "Stop sharing"]]);
+});
+
+test("the form for an online model says that Home sets no spending limit", () => {
+  const page = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+  const form = page.slice(page.indexOf('id="ai-provider-form"'), page.indexOf('id="ai-provider-save"'));
+  assert.match(form, />Home sets no spending limit\. Set one where you got the key\.</);
+});
+
 test("hosted key check names each known Runtime outcome and hides unknown detail", () => {
   const context = vm.createContext({ readText: value => typeof value === "string" ? value.trim() : "" });
   vm.runInContext(keyCheckOutcomes, context);
@@ -409,7 +581,7 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
     ["request failed: 400 Runtime blocked this hosted route. Review the connection configuration.",
       "This Home blocked the route to the host."],
     ["request failed: 400 Hosted HTTPS could not reach the host. Check the network and try again.",
-      "Could not reach the host. Check the network and try again."],
+      "Could not reach the host. Check this computer's connection and try again."],
     ["request failed: 400 invalid Venice key", "The provider rejected this key."],
     ["request failed: 400 invalid OpenRouter key", "The provider rejected this key."],
     ["request failed: 500 Venice validation unavailable", "The provider sent an unexpected response. Try again later."],
@@ -417,7 +589,7 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
     ["request failed: 403 admin passkey required", "Sign in with an admin passkey to check keys."],
     ["request failed: 403 proof-bound passkey session required", "Sign in with an admin passkey to check keys."],
     ["request failed: 400 Hosted external HTTPS is paused until Runtime network authority is available.",
-      "External HTTPS is paused on this Home."],
+      "Online AI models do not work on this Home yet."],
   ];
   for (const [detail, expected] of outcomes) assert.equal(message(detail), expected, detail);
   const generic = "This Home could not check the key. Try again.";
@@ -746,7 +918,7 @@ function updateFixture(overrides = {}) {
     runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateFeedback: "",
     RUNTIME_UPDATE_RESTART_TEXT: source.match(/RUNTIME_UPDATE_RESTART_TEXT = "([^"]+)"/)?.[1],
     RUNTIME_UPDATE_RESTART_POLLS: Number(source.match(/RUNTIME_UPDATE_RESTART_POLLS = (\d+)/)?.[1]),
-    systemSummaryInFlight: null, homeParentOrigin: "https://home.example",
+    systemSummaryInFlight: null, choices: 0, homeParentOrigin: "https://home.example",
     document: { hidden: false, addEventListener: (type, handler) => listeners.set(`document:${type}`, handler) },
     window: {
       top, crypto: { randomUUID },
@@ -986,8 +1158,57 @@ test("System reloaded by its update says to reload Home; opened again it does no
     [navigation("reload"), { ...updated, phase: "failed", message: "The update failed." }, "The update failed."],
   ]) {
     const f = updateFixture(overrides);
-    f.context.renderRuntimeUpdate({ ...f.offer, available: false, controller });
+    f.context.renderRuntimeUpdate({ ...f.offer, available: false, message: "Home is up to date.", controller });
     assert.equal(f.status.textContent, text, controller.phase);
+  }
+});
+
+test("the card says what Home finds now, and why an update did not work only for that release", () => {
+  const offered = "An update is available. Home will restart after your approval.";
+  const refused = "The downloaded update did not match what the publisher signed. Your current version is unchanged. Select Update again.";
+  const failed = "Could not check for updates. Check that the computer that runs Home is online.";
+  const [worked, stopped, back] = [["updated", "Home is up to date."], ["failed", refused], ["restored", "The previous Runtime is ready."]];
+  for (const [[phase, ended], version, now, text] of [
+    // Home has been running since an update that worked. How that one ended is no news.
+    [worked, "1.0.0", { message: offered }, offered], [worked, "1.0.0", { can_apply: false, message: failed }, failed], [worked, "1.0.0", {}, offered],
+    [worked, "1.0.0", { available: false, message: "Checking for updates." }, "Checking for updates."],
+    [worked, "1.0.0", { available: false, message: failed }, failed],
+    [worked, "1.0.0", { available: false, message: "Home is up to date." }, "Home is up to date."],
+    // Another release than the one that did not work.
+    [stopped, "1.0.1", { message: offered }, offered], [back, "1.0.1", { message: offered }, offered],
+    // The same release, or an updater that does not say which one it was.
+    [stopped, "1.1.0", { message: offered }, refused], [back, "1.1.0", { message: offered }, "The previous Runtime is ready."],
+    [stopped, undefined, { message: offered }, refused], [stopped, "1.1.0", { available: false, message: "Checking for updates." }, refused],
+  ]) {
+    const f = updateFixture();
+    f.context.renderRuntimeUpdate({ ...f.offer, ...now, controller: { phase, new_version: version, id: "a".repeat(32), message: ended } });
+    assert.equal(f.fields.get("update-heading"), now.available === false ? "ElastOS update" : "Update to ElastOS 1.1.0");
+    assert.equal(f.status.textContent, text, `${phase} ${version}, ${JSON.stringify(now)}`);
+    assert.equal(f.button.hidden, now.available === false || now.can_apply === false, "a known offer waits for an answer");
+  }
+});
+
+test("why an update did not work goes when another release of the same version is offered", () => {
+  const offered = "An update is available. Home will restart after your approval.";
+  const ended = "ElastOS 1.1.0 needs the install command once; this Home cannot apply it itself.";
+  const id = "a".repeat(32), later = "b".repeat(32);
+  for (const phase of ["failed", "restored"]) {
+    for (const [last_approved, now, text] of [
+      [{ id, release_cid: "release-exact" }, {}, ended],
+      [{ id, release_cid: "release-before" }, {}, offered],
+      // The publisher signed the same release again.
+      [{ id, release_cid: "release-exact" }, { head_cid: "head-later" }, ended],
+      // The owner approved an update after that one, and it did not begin.
+      [{ id: later, release_cid: "release-exact" }, {}, offered],
+      // Home does not know which release it was, or offers nothing now.
+      [null, {}, ended], [{ id }, {}, ended],
+      [{ id, release_cid: "release-before" }, { available: false, message: "Checking for updates." }, ended],
+    ]) {
+      const f = updateFixture();
+      f.context.renderRuntimeUpdate({ ...f.offer, message: offered, ...now, last_approved,
+        controller: { phase, new_version: "1.1.0", id, message: ended } });
+      assert.equal(f.status.textContent, text, `${phase}, ${JSON.stringify([last_approved, now])}`);
+    }
   }
 });
 
@@ -1330,7 +1551,7 @@ test("System startup and recovery stay ready while the background Carrier check 
       refreshActiveShell: async () => calls.push("shell"),
       refreshAccountList: async () => calls.push("accounts"),
       refreshRecoveryStatus: async () => calls.push("recovery"),
-      refreshChainNetworks: async () => calls.push("chains"),
+      showChainNetworks: async () => calls.push("chains"),
     });
     for (const name of ["configureSettingsTabs", "configureSettingsSearch", "activateSettingsTab",
       "configureAppearanceEditor", "configureAppearancePreferences", "configureGuestAccess", "configureCommunityMembership", "configureCommunityPresence",
@@ -1380,7 +1601,7 @@ test("System shows matching download and verification progress while Home stays 
     assert.equal(reopened.status.textContent, message);
     assert.equal(reopened.button.disabled, true);
   }
-  const message = "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again.";
+  const message = "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again.";
   f.context.renderRuntimeUpdate({ ...f.offer, controller: { id, phase: "failed", message } });
   assert.equal(f.status.textContent, message);
   assert.equal(f.context.runtimeUpdatePending, null);
@@ -1389,7 +1610,8 @@ test("System shows matching download and verification progress while Home stays 
 
 test("System cancellation explains the unchanged Home and keeps private errors out of update copy", async () => {
   for (const error of [Object.assign(new Error("private detail"), { name: "NotAllowedError" }),
-    new Error("Passkey verification was cancelled."), new Error("The operation timed out or was not allowed.")]) {
+    new Error("Passkey verification was cancelled."), new Error("The operation timed out or was not allowed."),
+    new Error("You did not confirm with your passkey, so Home did not go on.")]) {
     const f = updateFixture({ requestPasskeyStepUp: async () => { throw error; } });
     await f.context.onRuntimeUpdateApply();
     assert.equal(f.status.textContent, "You cancelled the update. Home is unchanged.");
@@ -1404,16 +1626,20 @@ test("System cancellation explains the unchanged Home and keeps private errors o
   }
   const f = updateFixture({ requestPasskeyStepUp: async () => { throw new Error("private signing path"); } });
   await f.context.onRuntimeUpdateApply();
-  assert.match(f.status.textContent, /verification failed/);
+  assert.match(f.status.textContent, /^Home could not start the update\./);
+  assert.doesNotMatch(f.status.textContent, /refused|verification/);
   assert(!f.status.textContent.includes("private"));
 });
 
 test("System explains an unreachable source or another tab's update before queueing and allows a new choice", async () => {
   for (const [status, text] of [
-    [424, "Home could not reach the update source. Your current version is unchanged. Connect to the internet and select Update again."],
+    [424, "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again."],
     [423, "Another update was started on this Home. Wait for it to finish, then check the update again."],
     [410, "This approval is no longer valid. Check for the update again and approve it once more."],
     [412, "Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update."],
+    [422, "The update could not start: the release was refused or verification failed. Select Update again."],
+    // The cause is unknown, so no release and no signature is blamed.
+    [409, "Home could not start the update. Your current version is unchanged. Check that the computer that runs Home has free disk space, then select Update again. Home's log has the reason."],
   ]) {
     const f = updateFixture();
     f.context.fetchJson = async (_url, init) => {
@@ -1463,7 +1689,7 @@ function communityFixture(role = "admin") {
   const end = source.indexOf("async function onGuestRegistrationChange", start);
   const fetchStart = source.indexOf("async function fetchRuntimeUpdateJson(");
   const fetchEnd = source.indexOf("async function onRuntimeUpdateApply(", fetchStart);
-  vm.runInContext(`let communityMembership = null; let communityBusy = false; ${source.slice(start, end)} ${source.slice(fetchStart, fetchEnd)}`, context);
+  vm.runInContext(`let communityMembership = null; let communityBusy = false; let choices = 0; ${source.slice(start, end)} ${source.slice(fetchStart, fetchEnd)}`, context);
   context.renderCommunityMembership({ schema: "elastos.community-membership/v1", configured: true, joined: true, detail: "Joined" });
   return { context, section, button, fields, hidden, requests, timers };
 }

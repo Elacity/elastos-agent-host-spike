@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import runpy
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -234,6 +235,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 checkout.mkdir()
                 operator.mkdir()
                 (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
+                shutil.copyfile(ROOT/'components.json', checkout/'components.json')
                 calls, staged = [], []
                 def stage_helper(cleanup, *, parent):
                     self.assertIn('install', calls)
@@ -260,6 +262,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 def run(command, **kwargs):
                     if command[0] == 'openssl':
                         Path(command[command.index('-keyout')+1]).write_bytes(b'test key')
+                    elif 'scripts/build-component-capsule.sh' in command:
+                        self.assertNotIn('install', calls)
+                        calls.append(Path(command[-1]).relative_to(checkout).as_posix())
                     elif 'scripts/install-source-home-runtime.py' in command:
                         calls.append('install')
                     elif command[0] == 'unshare':
@@ -267,8 +272,14 @@ class TwoHomeReceiptTests(unittest.TestCase):
                         self.assertTrue(staged[0].is_file())
                         self.assertEqual(command[-2:], ['--bundle-cid-bin', str(staged[0])])
                         if fail:
+                            evidence = Path(command[command.index('--two-home-messages')-1])
+                            evidence.mkdir()
+                            for name in ('installed-journeys.json', 'two-home-ui.json', 'failed-b-0.png'):
+                                (evidence/name).write_text('{}')
                             return subprocess.CompletedProcess(command, 1)
                     return subprocess.CompletedProcess(command, 0)
+                saved = base/'saved'
+                arguments = ['--evidence-dir', str(saved)] if fail else []
                 with mock.patch.dict(function.__globals__, {
                         'runpy':types.SimpleNamespace(run_path=lambda _: helpers), 'importlib':importer,
                         'certificate_spki_sha256':lambda _: 'a'*64, 'prepare_assets':lambda *_: None,
@@ -280,10 +291,16 @@ class TwoHomeReceiptTests(unittest.TestCase):
                      contextlib.redirect_stdout(io.StringIO()):
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, 'installed message journey failed: two-nat'):
-                            function([], platform='linux')
+                            function(arguments, platform='linux')
                     else:
-                        function([], platform='linux')
+                        function(arguments, platform='linux')
+                if fail:
+                    # The fixture is removed, so a failed arrangement leaves its record and pictures here.
+                    self.assertEqual({path.name for path in (saved/'two-nat').iterdir()},
+                                     {'installed-journeys.json', 'two-home-ui.json', 'failed-b-0.png'})
+                    self.assertFalse((saved/'matrix.json').exists())
                 module.bundle_helper.assert_called_once()
+                self.assertEqual(calls[:2], ['capsules/helper', 'install'])
                 self.assertEqual(calls.count('unshare'), 1 if fail else 4)
                 self.assertFalse(staged[0].exists())
                 self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
@@ -749,6 +766,29 @@ class TwoHomeReceiptTests(unittest.TestCase):
         self.assertIn('restart_b: Home a did not receive the direct answer from Home b', text)
         self.assertNotIn(secret, text)
         self.assertNotIn(home, text)
+
+    def test_a_failed_journey_records_what_stood_on_each_page_without_private_text(self):
+        secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary).resolve()
+            (control/'error.private.txt').write_text('page.reload: net::ERR_ABORTED at '+str(control/'secret-home/x'))
+            # The cut comes after the redaction, so it leaves no half of a token.
+            limit, before = JOURNEY['PAGE_TEXT_CHARS'], 'Home was restarted, so it asks once.\n'
+            texts = [before+'x'*(limit-len(before)-20)+' home_token='+secret+' end', '', None]
+            (control/'pages.private.json').write_text(json.dumps(texts))
+            pages = [{'home':'b', 'path':'/home/', 'picture':'failed-b-0.png'}, {'home':'b', 'path':'', 'picture':None},
+                     {'home':'a', 'path':'/apps/chat-room/', 'picture':None}]
+            record = {'failed_step':'B asks for the passphrase', 'pages_at_failure':copy.deepcopy(pages)}
+            JOURNEY['record_browser_failure'](record, control, [str(control)])
+        self.assertIn('page.reload: net::ERR_ABORTED', record['browser_failure'])
+        self.assertEqual([{key:page[key] for key in ('home','path','picture')} for page in record['pages_at_failure']], pages)
+        self.assertIn('Home was restarted, so it asks once.', record['pages_at_failure'][0]['text'])
+        self.assertEqual(len(record['pages_at_failure'][0]['text']), limit)
+        self.assertNotIn(secret[:8], record['pages_at_failure'][0]['text'])
+        # A page that shows nothing is not a page that gave no answer.
+        self.assertEqual([page['text'] for page in record['pages_at_failure'][1:]], ['', None])
+        for private in (secret, str(control)):
+            self.assertNotIn(private, json.dumps(record))
 
     def test_browser_log_tail_keeps_the_last_lines_within_its_bound_and_redacts_private_text(self):
         tail = JOURNEY['browser_log_tail']
@@ -1268,11 +1308,38 @@ class FixtureManifestTests(unittest.TestCase):
             root = Path(temporary).resolve()
             data = root / "data"
             (data / "bin").mkdir(parents=True)
-            binary = root / "checksum-input"
-            binary.write_bytes(b"fixture for hashing only; this is never executed")
-            JOURNEY["prepare_assets"](ROOT, data, binary)
+            programs = root / "programs"
+            programs.mkdir()
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                (programs / name).write_bytes(name.encode() + b" fixture for hashing only; this is never executed")
+            source = root / "source"
+            (source / "capsules").mkdir(parents=True)
+            for name in ("scripts", "components.json"):
+                (source / name).symlink_to(ROOT / name)
+            apps = JOURNEY["agent_apps"](ROOT)
+            self.assertEqual(apps, ("helper",))
+            for name in (*JOURNEY["MESSAGE_CAPSULES"], *apps, "wallet-provider"):
+                shutil.copytree(ROOT / "capsules" / name, source / "capsules" / name,
+                                ignore=shutil.ignore_patterns("target", "*.component.wasm"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                JOURNEY["prepare_assets"](source, data, programs)
+            shutil.rmtree(data)
+            (data / "bin").mkdir(parents=True)
+            for name in apps:
+                (source / "capsules" / name / f"{name}.component.wasm").write_bytes(b"stand-in for the built program")
+            JOURNEY["prepare_assets"](source, data, programs)
             manifest = json.loads((data / "components.json").read_text())
-            self.assertEqual(set(manifest["capsules"]), set(JOURNEY["MESSAGE_CAPSULES"]))
+            self.assertEqual(set(manifest["capsules"]), {*JOURNEY["MESSAGE_CAPSULES"], *apps})
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                self.assertEqual((data / "bin" / name).read_bytes(), (programs / name).read_bytes())
+                self.assertEqual(manifest["external"][name]["platforms"]["linux-amd64"]["checksum"],
+                                 "sha256:" + JOURNEY["digest"](programs / name))
+            self.assertEqual((data / "capsules/wallet-provider/capsule.json").read_bytes(),
+                             (ROOT / "capsules/wallet-provider/capsule.json").read_bytes())
+            # The signer takes this list as it is: each marked app has its files here.
+            self.assertEqual({name for name, row in manifest["external"].items() if "agent_app" in row}, set(apps))
+            for name in apps:
+                self.assertTrue((data / "capsules" / name / f"{name}.component.wasm").is_file())
             INSTALL["validate_source_components"](manifest, "linux-amd64")
             # A stray source capsule from the full catalogue reopens the gap.
             manifest["capsules"]["uninstalled"] = {

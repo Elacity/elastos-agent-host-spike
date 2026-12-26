@@ -820,6 +820,7 @@ pub enum SourceCommand {
     /// Change the subscribed channel for a source
     SwitchChannel {
         /// Source name (defaults to the current default source)
+        #[arg(long)]
         name: Option<String>,
         /// New channel name
         channel: String,

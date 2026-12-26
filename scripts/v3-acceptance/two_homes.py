@@ -1,4 +1,4 @@
-"""Installed Homes in one community, for paths 5 and 13."""
+"""Installed Homes in one community, for paths 5, 6 and 13."""
 import contextlib
 import json
 import os
@@ -8,14 +8,18 @@ import socket
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
 
 
-def fixed_home(case, name, edit=None):
-    """An installed Home whose direct address stays the same when it starts again. `edit` is Home.install's."""
+def fixed_address(home):
+    """Give this Home a direct address that stays the same when it starts again."""
     with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
+    (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
 
+
+def fixed_home(case, name, edit=None):
+    """An installed Home whose direct address stays the same when it starts again. `edit` is Home.install's."""
     def fixed(home):
-        (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
+        fixed_address(home)
         if edit:
             edit(home)
     return case.home(name).install(fixed)

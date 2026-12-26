@@ -94,8 +94,8 @@ pub fn record_ephemeral_browser_app_url(
         ephemeral_url: ephemeral_url.map(normalize_public_url),
         updated_at: Some(now_ts()),
     };
-    std::fs::write(&path, serde_json::to_vec_pretty(&record)?)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    Ok(elastos_common::durable_file::replace(&path, &bytes, None)?)
 }
 
 pub fn record_ephemeral_browser_app_urls<'a>(
@@ -158,6 +158,21 @@ fn now_ts() -> u64 {
 mod tests {
     use super::*;
     use crate::sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig};
+
+    #[test]
+    fn the_address_of_an_app_is_replaced_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |url: &str| record_ephemeral_browser_app_url(tmp.path(), "chat", Some(url));
+        write("https://one.example").unwrap();
+        let path = edge_browser_app_path(tmp.path(), "chat");
+        let whole = std::fs::read(&path).unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        write("https://two.example").unwrap();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+        assert_eq!(seen, whole);
+        assert_ne!(std::fs::read(&path).unwrap(), whole);
+    }
 
     #[test]
     fn canonical_browser_app_url_uses_default_trusted_source_gateway() {

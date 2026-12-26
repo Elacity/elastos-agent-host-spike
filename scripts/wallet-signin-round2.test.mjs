@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -20,7 +21,7 @@ for(const width of [1280,390])test(`connected Add and uncertain save keep their 
     const system=page.frameLocator('iframe[title=system]'),wallet=page;
     await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();await capture('chooser');
     await page.evaluate(()=>{window.walletFixture.signaturePending=true;window.walletFixture.passkeyMode='pending';});
-    await wallet.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+    await pressSeen(wallet.locator('.connection-option').filter({hasText:'MetaMask'}));
     await wallet.getByRole('button',{name:'Sign message',exact:true}).click();
     await wallet.locator('.signin-dialog[data-state=signing]').waitFor();await capture('signature');
     assert.equal(await page.locator('iframe[title=wallet-metamask]').count(),0,'connected extension goes straight to its signature');
@@ -81,7 +82,7 @@ for(const phase of ['passkey','sent'])test(`a person switch closes the Add walle
     await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
     await page.locator('.signin-dialog[data-state=options]').waitFor();
     if(phase==='passkey')await page.evaluate(()=>{window.walletFixture.passkeyMode='pending';});
-    await page.locator('.connection-option').filter({hasText:'MetaMask'}).click();
+    await pressSeen(page.locator('.connection-option').filter({hasText:'MetaMask'}));
     await page.getByRole('button',{name:'Sign message',exact:true}).click();
     await page.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     await page.locator(`.signin-dialog[data-state=${phase==='sent'?'completing':'passkey'}]`).waitFor();

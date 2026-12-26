@@ -114,6 +114,7 @@ state.linked=${saved};
 if(${JSON.stringify(requests)}) state.requests=[{request_id:'approval-1',status:'pending',intent:${JSON.stringify(requests)}==='transaction'?'transaction_intent':${JSON.stringify(requests)}==='typed'?'browser_typed_data_sign':kind==='metamask'?'browser_personal_sign':'bitcoin_bip322_proof',proof_type:kind==='metamask'?'siwe':'bip322_simple',capsule_id:'browser',reason:'Test signing',requesting_origin:'https://shop.example.com',connector_id:id,address:state.address,chain_namespace:kind==='metamask'?(${JSON.stringify(requests)}==='transaction'?'eip155:20':'eip155:1'):'bip122:000000000019d6689c085ae165831e93',expires_at:Math.floor(Date.now()/1000)+300}];
 if(${JSON.stringify(requests)}==='multiple') state.requests.push({...state.requests[0],request_id:'approval-2',reason:'Second test signing'});
 const lifetime={retired:false,generation:'document-1'}, walletEffectState={inFlight:false,requestIds:new Set()};
+window.homeWorks=()=>Boolean(walletEffectState.inFlight);
 addEventListener('message',event=>{
  if(event.source!==document.querySelector('iframe')?.contentWindow) return;
  const data=event.data;
@@ -186,12 +187,17 @@ export function renderConnection(document,view) {
   });
   await top.goto('https://extensions.test/');
   const frame = top.frames().find(f => f !== top.mainFrame());
+  // The window starts with what it has read from Home. Its state is due once that read has ended.
+  if (!oldWindow && launch) await frame.waitForFunction(() => window.__windowReadsFinished > 0);
   await frame.waitForSelector(oldWindow ? '#wallet-connect' : 'main[data-state]', { timeout: stateTimeout });
   // Home opens a 480 by 560 window with a 38px title bar (design's -window PNGs).
   assert.deepEqual(await frame.evaluate(() => ({width:innerWidth,height:innerHeight})), {width:480,height:522});
   if (recording) await top.evaluate(() => __walletReplay.advance(1000));
   const action = id => frame.locator(`[data-action="${id}"]`);
-  const state = async expected => { try { await frame.locator(`main[data-state="${expected}"]`).waitFor({ timeout: stateTimeout }); } catch (e) { throw Error(e.message + JSON.stringify(await frame.locator('body').innerText()) + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})))) }
+  // While Home and the wallet still work on what the window asked for, their turn takes as long as it takes. The time below
+  // is for the window's own turn. In a recording the test itself moves the time.
+  const othersTurn = async () => recording || await top.waitForFunction(() => testState.mode === 'pending' || !window.homeWorks());
+  const state = async expected => { await othersTurn(); try { await frame.locator(`main[data-state="${expected}"]`).waitFor({ timeout: stateTimeout }); } catch (e) { throw Error(e.message + JSON.stringify(await frame.locator('body').innerText()) + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})))) }
     if (process.env.EXTENSION_WINDOW_PICTURES && pictures && !mutate && !oldHost && !oldWindow) {
       const receipts = process.env.EXTENSION_WINDOW_RECEIPTS || process.env.EXTENSION_WINDOW_PICTURES;
       const dir = join(receipts, 'window-extensions-captures', randomUUID());

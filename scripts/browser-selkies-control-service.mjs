@@ -3863,6 +3863,25 @@ export class SelkiesPage {
   }
 }
 
+// Until the person answers a page's question, Chromium holds back every other
+// reply about that page.
+function pageAsksError() {
+  return Object.assign(new Error("The page waits for an answer from the person."), { code: "page_asks" });
+}
+
+function browserPageQuestion(params) {
+  let site = "";
+  try { site = new URL(params?.url).host; } catch {}
+  return {
+    schema: "elastos.browser.page-question/v1",
+    id: `page-question:${crypto.randomBytes(8).toString("hex")}`,
+    kind: ["alert", "confirm", "prompt", "beforeunload"].includes(params?.type) ? params.type : "alert",
+    site: site.slice(0, 255),
+    message: String(params?.message || "").slice(0, 4000),
+    default_text: String(params?.defaultPrompt || "").slice(0, 4000),
+  };
+}
+
 class CdpClient {
   constructor(webSocketUrl, defaultTimeoutMs = 15000, { maxIncomingBytes, retainEvents = true } = {}) {
     this.ws = new MinimalWebSocketClient(new URL(webSocketUrl), { maxIncomingBytes });
@@ -3875,7 +3894,36 @@ class CdpClient {
     this.eventHandlers = new Map();
     this.scriptContexts = new Map();
     this.shown = null;
+    this.question = null;
     this.closed = true;
+  }
+
+  // The same connection for work that is over once the page asks the person something.
+  untilPageAsks() {
+    return new Proxy(this, {
+      get(cdp, name) {
+        if (name === "connection") return cdp;
+        if (name === "request") {
+          return (method, params = {}, timeoutMs = cdp.defaultTimeoutMs) => cdp.request(method, params, timeoutMs, true);
+        }
+        if (name === "waitForEvent") {
+          return (method, timeoutMs, label = method) => cdp.waitForEvent(method, timeoutMs, label, true);
+        }
+        const value = cdp[name];
+        return typeof value === "function" ? value.bind(cdp) : value;
+      },
+    });
+  }
+
+  endWorkUntilPageAsks() {
+    const waiting = [...this.pending.entries()].filter(([, entry]) => entry.untilPageAsks);
+    for (const [id] of waiting) this.pending.delete(id);
+    const waiters = this.waiters.filter((entry) => entry.untilPageAsks);
+    this.waiters = this.waiters.filter((entry) => !entry.untilPageAsks);
+    for (const entry of [...waiting.map(([, pending]) => pending), ...waiters]) {
+      clearTimeout(entry.timer);
+      entry.reject(pageAsksError());
+    }
   }
 
   async connect(timeoutMs) {
@@ -3902,10 +3950,11 @@ class CdpClient {
     });
   }
 
-  request(method, params = {}, timeoutMs = this.defaultTimeoutMs) {
+  request(method, params = {}, timeoutMs = this.defaultTimeoutMs, untilPageAsks = false) {
     if (this.closed) {
       return Promise.reject(new Error("browser CDP WebSocket closed"));
     }
+    if (untilPageAsks && this.question) return Promise.reject(pageAsksError());
     const id = this.nextId++;
     this.ws.sendText(JSON.stringify({ id, method, params }));
     return new Promise((resolve, reject) => {
@@ -3913,22 +3962,23 @@ class CdpClient {
         this.pending.delete(id);
         reject(new Error(`timed out waiting for browser CDP response ${method}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, untilPageAsks });
     });
   }
 
-  waitForEvent(method, timeoutMs, label = method) {
+  waitForEvent(method, timeoutMs, label = method, untilPageAsks = false) {
     const existingIndex = this.events.findIndex((event) => event.method === method);
     if (existingIndex >= 0) {
       const [event] = this.events.splice(existingIndex, 1);
       return Promise.resolve(event.params || {});
     }
+    if (untilPageAsks && this.question) return Promise.reject(pageAsksError());
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters = this.waiters.filter((entry) => entry.timer !== timer);
         reject(new Error(`timed out waiting for browser CDP event ${label}`));
       }, timeoutMs);
-      this.waiters.push({ method, label, timer, resolve, reject });
+      this.waiters.push({ method, label, timer, resolve, reject, untilPageAsks });
     });
   }
 
@@ -3971,8 +4021,15 @@ class CdpClient {
     if (typeof message.method !== "string") {
       return;
     }
-    if (message.method === "Page.javascriptDialogOpening") this.javascriptDialogOpen = true;
-    if (message.method === "Page.javascriptDialogClosed") this.javascriptDialogOpen = false;
+    if (message.method === "Page.javascriptDialogOpening") {
+      this.javascriptDialogOpen = true;
+      this.question = browserPageQuestion(message.params);
+      this.endWorkUntilPageAsks();
+    }
+    if (message.method === "Page.javascriptDialogClosed") {
+      this.javascriptDialogOpen = false;
+      this.question = null;
+    }
     const { context, executionContextId, frame, frameId, url } = message.params || {};
     // Which page the window shows. Chromium reports it by itself, but answers no
     // question about it while that page waits for the next one.
@@ -4107,6 +4164,23 @@ async function applyBrowserViewport(cdp, config) {
     screenHeight: displaySize.height,
   });
   return displaySize;
+}
+
+/** The page sees the time zone and the languages of the person's own device,
+    not those of this machine. What Chromium does not know stays as it is. */
+export async function applyViewerSettings(cdp, viewer) {
+  const zone = typeof viewer?.time_zone === "string" ? viewer.time_zone : "";
+  const languages = Array.isArray(viewer?.languages) ? viewer.languages.filter((language) => typeof language === "string") : [];
+  const set = (method, params) => cdp.request(method, params).catch((error) =>
+    logControlEvent("viewer_setting_refused", { method, message: error instanceof Error ? error.message : String(error) }));
+  if (zone) {
+    await set("Emulation.setTimezoneOverride", { timezoneId: zone });
+  }
+  if (languages.length) {
+    await set("Emulation.setLocaleOverride", { locale: languages[0] });
+    // An empty user agent leaves Chromium's own in place.
+    await set("Emulation.setUserAgentOverride", { userAgent: "", acceptLanguage: languages.join(",") });
+  }
 }
 
 export async function projectRuntimeProxyOnlineState(cdp, runtimeFetchProxyUrl) {
@@ -4864,7 +4938,9 @@ async function installWalletRuntimeBinding(cdp, wallet, timeoutMs) {
     return;
   }
   await cdp.request("Runtime.addBinding", { name: WALLET_RUNTIME_BINDING });
-  cdp.onEvent("Runtime.bindingCalled", (params) => handleWalletRuntimeBinding(cdp, runtime, params));
+  // An answer from Wallet waits until the page takes it.
+  const connection = cdp.connection || cdp;
+  cdp.onEvent("Runtime.bindingCalled", (params) => handleWalletRuntimeBinding(connection, runtime, params));
   cdp.walletRuntimeBindingInstalled = true;
 }
 
@@ -4938,6 +5014,7 @@ async function openBrowserPage(config, url, wallet, launch, options = {}) {
     file_chooser: createBrowserFileChooserState(),
     runtimeFetchProxyUrl: config.runtimeFetchProxyUrl,
     navigationInProgress: false,
+    viewer: launch?.viewer,
     _cdp: cdp,
   };
   let initScriptId = "";
@@ -4957,6 +5034,7 @@ async function openBrowserPage(config, url, wallet, launch, options = {}) {
     await cdp.request("Log.enable").catch(() => {});
     await ensureBrowserFileChooserInterception(cdp, browserPage);
     await applyBrowserViewport(cdp, config);
+    await applyViewerSettings(cdp, launch?.viewer);
     logControlEvent("browser_page_wallet_bridge_start", { target_id: body.id || null });
     initScriptId = await installWalletBridge(cdp, wallet);
     logControlEvent("browser_page_wallet_bridge_done", { target_id: body.id || null });
@@ -5116,7 +5194,7 @@ export async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, su
     await cdp.request("Input.insertText", { text });
   };
   if (suppliedCdp) await insert(suppliedCdp);
-  else await withBrowserCdp(browserPage, timeoutMs, insert);
+  else await withBrowserCdp(browserPage, timeoutMs, insert, { untilPageAsks: true });
   return {
     url: browserPage._cdp?.shown?.url || browserPage.url || "",
     title: browserPage.title || "Selkies Browser",
@@ -5128,7 +5206,10 @@ export async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, su
 
 async function browserPageStateFromCdp(browserPage, cdp, timeoutMs) {
   const page = await readBrowserAddressAndTitle(cdp, timeoutMs);
-  const history = await cdp.request("Page.getNavigationHistory").catch(() => ({}));
+  const history = await cdp.request("Page.getNavigationHistory").catch((error) => {
+    if (error?.code === "page_asks") throw error;
+    return {};
+  });
   const currentIndex = Number(history.currentIndex ?? -1);
   const entryCount = Array.isArray(history.entries) ? history.entries.length : 0;
   browserPage.url = page.url || browserPage.url;
@@ -5151,7 +5232,59 @@ export function cachedBrowserPageState(browserPage) {
     can_go_back: browserPage?.can_go_back === true,
     can_go_forward: browserPage?.can_go_forward === true,
     file_chooser: summarizeBrowserFileChooser(browserPage),
+    page_question: browserPage?._cdp?.question || null,
+    state_source: "cache",
   };
+}
+
+// A page that is busy, or that waits for an answer from the person, is still
+// open. Its last known state stands until it replies.
+function browserPageIsOccupied(error) {
+  return error?.code === "page_asks" || /timed out waiting for browser CDP response/.test(error?.message || "");
+}
+
+export async function currentBrowserPageState(browserPage, timeoutMs) {
+  let late = false;
+  try {
+    return await withTimeout("browser page state", Math.min(timeoutMs, 5000),
+      refreshBrowserPageState(browserPage, timeoutMs), () => { late = true; });
+  } catch (error) {
+    if (!late && !browserPageIsOccupied(error)) throw error;
+    return cachedBrowserPageState(browserPage);
+  }
+}
+
+// Browser asks for this state every few seconds. The stored state goes out at
+// once, and the page is asked for the next one. A page that is gone is reported.
+export function quickBrowserPageState(browserPage, timeoutMs) {
+  const failure = browserPage?._stateFailure;
+  if (browserPage && !browserPage._stateRefresh) {
+    browserPage._stateRefresh = refreshBrowserPageState(browserPage, timeoutMs)
+      .then(() => null, (error) => (browserPageIsOccupied(error) ? null : error))
+      .then((error) => {
+        browserPage._stateFailure = error;
+        browserPage._stateRefresh = null;
+      });
+  }
+  if (failure) throw failure;
+  return cachedBrowserPageState(browserPage);
+}
+
+// The person's answer to the question that the page shows now.
+export async function answerBrowserPageQuestion(browserPage, event, timeoutMs) {
+  const cdp = browserPage?._cdp;
+  const question = cdp?.question;
+  if (!question || event?.question_id !== question.id) return { accepted: false, ...cachedBrowserPageState(browserPage) };
+  const accept = event.accept === true;
+  await cdp.request("Page.handleJavaScriptDialog", {
+    accept,
+    ...(accept && question.kind === "prompt" ? { promptText: String(event.text ?? "").slice(0, 65536) } : {}),
+  }, Math.min(timeoutMs, 5000)).catch((error) => {
+    // Without the question there is nothing left to answer.
+    if (cdp.question === question) throw error;
+  });
+  if (cdp.question === question) cdp.question = null;
+  return { accepted: true, ...await currentBrowserPageState(browserPage, timeoutMs) };
 }
 
 async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
@@ -5182,48 +5315,59 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
       browserPage.upload_temp_files = [];
     }
     browserPage.upload_temp_files.push(uploadPath);
-    await cdp.request("DOM.setFileInputFiles", {
-      backendNodeId: chooser.backend_node_id,
-      files: [uploadPath],
-    });
-    requireCurrentChooser();
-    const node = await cdp.request("DOM.resolveNode", {
-      backendNodeId: chooser.backend_node_id,
-    });
-    const objectId = node?.object?.objectId;
-    requireCurrentChooser();
-    if (!objectId) {
-      throw new Error("Browser file picker target is no longer available.");
-    }
-    const result = await cdp.request("Runtime.callFunctionOn", {
-      objectId,
-      awaitPromise: true,
-      returnByValue: true,
-      functionDeclaration: `function() {
-        if (!(this instanceof HTMLInputElement) || this.type !== "file") {
-          throw new Error("Browser file picker target is not a file input.");
-        }
-        this.dispatchEvent(new Event("input", { bubbles: true }));
-        this.dispatchEvent(new Event("change", { bubbles: true }));
-        const file = this.files && this.files[0];
-        if (!file) {
-          throw new Error("Browser file picker target has no selected file.");
-        }
-        return { ok: true, file_name: file.name, size: file.size, type: file.type };
-      }`,
-    });
-    if (result?.exceptionDetails) {
-      throw new Error(
-        result.exceptionDetails.text || "Browser file picker injection failed.",
-      );
-    }
-    const uploadResult = result?.result?.value || {};
-    if (uploadResult.ok !== true) {
-      throw new Error("Browser file picker did not accept the Library item.");
+    const asked = Boolean(cdp.question);
+    let uploadResult;
+    try {
+      await cdp.request("DOM.setFileInputFiles", {
+        backendNodeId: chooser.backend_node_id,
+        files: [uploadPath],
+      });
+      requireCurrentChooser();
+      const node = await cdp.request("DOM.resolveNode", {
+        backendNodeId: chooser.backend_node_id,
+      });
+      const objectId = node?.object?.objectId;
+      requireCurrentChooser();
+      if (!objectId) {
+        throw new Error("Browser file picker target is no longer available.");
+      }
+      const result = await cdp.request("Runtime.callFunctionOn", {
+        objectId,
+        awaitPromise: true,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          if (!(this instanceof HTMLInputElement) || this.type !== "file") {
+            throw new Error("Browser file picker target is not a file input.");
+          }
+          this.dispatchEvent(new Event("input", { bubbles: true }));
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+          const file = this.files && this.files[0];
+          if (!file) {
+            throw new Error("Browser file picker target has no selected file.");
+          }
+          return { ok: true, file_name: file.name, size: file.size, type: file.type };
+        }`,
+      });
+      if (result?.exceptionDetails) {
+        throw new Error(
+          result.exceptionDetails.text || "Browser file picker injection failed.",
+        );
+      }
+      uploadResult = result?.result?.value || {};
+      if (uploadResult.ok !== true) {
+        throw new Error("Browser file picker did not accept the Library item.");
+      }
+    } catch (error) {
+      // A site that asks the person about the file has it already.
+      if (error?.code !== "page_asks" || asked) throw error;
+      uploadResult = { ok: true };
     }
     requireCurrentChooser();
     browserPage.file_chooser.pending = null;
-    const state = await browserPageStateFromCdp(browserPage, cdp, timeoutMs);
+    const state = await browserPageStateFromCdp(browserPage, cdp, timeoutMs).catch((error) => {
+      if (error?.code !== "page_asks") throw error;
+      return cachedBrowserPageState(browserPage);
+    });
     return {
       ...state,
       file_upload: {
@@ -5235,7 +5379,7 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
         object_uri: upload.objectUri || null,
       },
     };
-  });
+  }, { untilPageAsks: true });
 }
 
 export async function refreshBrowserPageState(browserPage, timeoutMs) {
@@ -5247,7 +5391,7 @@ export async function refreshBrowserPageState(browserPage, timeoutMs) {
     await cdp.request("Runtime.enable");
     await ensureBrowserFileChooserInterception(cdp, browserPage);
     return browserPageStateFromCdp(browserPage, cdp, timeoutMs);
-  });
+  }, { untilPageAsks: true });
 }
 
 async function collectBrowserDiagnostics(browserPage, timeoutMs) {
@@ -6104,7 +6248,7 @@ async function browserRefInput(page, event, isCurrent) {
   }
 }
 
-async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = true } = {}) {
+async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = true, untilPageAsks = false } = {}) {
   if (!browserPage?.debugger_url) {
     throw new Error("browser page debugger URL is unavailable");
   }
@@ -6123,7 +6267,7 @@ async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = tr
   if (browserPage._cdp && !browserPage._cdp.closed) {
     const cachedCdp = prepare(browserPage._cdp);
     try {
-      return await action(cachedCdp);
+      return await action(untilPageAsks ? cachedCdp.untilPageAsks() : cachedCdp);
     } catch (error) {
       if (!cdpClosed(error) && !cachedCdp.closed) {
         throw error;
@@ -6137,7 +6281,7 @@ async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = tr
   try {
     await cdp.connect(timeoutMs);
     browserPage._cdp = prepare(cdp);
-    return await action(browserPage._cdp);
+    return await action(untilPageAsks ? cdp.untilPageAsks() : cdp);
   } catch (error) {
     if (cdpClosed(error) || cdp.closed) {
       cdp.close();
@@ -6252,7 +6396,7 @@ async function dispatchBrowserInputEvent(browserPage, event, timeoutMs, supplied
     }
     throw new Error("unsupported browser input event");
   };
-  return suppliedCdp ? dispatch(suppliedCdp) : withBrowserCdp(browserPage, timeoutMs, dispatch);
+  return suppliedCdp ? dispatch(suppliedCdp) : withBrowserCdp(browserPage, timeoutMs, dispatch, { untilPageAsks: true });
 }
 
 function validateBrowserNavigationUrl(value) {
@@ -6322,7 +6466,7 @@ async function applyBrowserCommand(config, browserPage, event, timeoutMs) {
         browserPage.target_id,
         `after_${command}_navigation`,
       );
-    });
+    }, { untilPageAsks: true });
     const state = await refreshBrowserPageState(browserPage, timeoutMs);
     if (command === "navigate") {
       assertBrowserStateDidNotLandOnErrorPage(state, "navigation");
@@ -6352,6 +6496,37 @@ function isRecoverableCommandNavigationFailure(error) {
   return isRetryableBrowserNavigationException(message) || message.includes("chrome-error://");
 }
 
+// The person's own input, with the state of the page after it. Null is an event
+// that the display's own channel carries.
+export async function ownerBrowserInput(config, browserPage, event) {
+  const timeoutMs = config.signalTimeoutMs;
+  if (event?.type === "page_answer") return answerBrowserPageQuestion(browserPage, event, timeoutMs);
+  if (!["browser_command", "paste_text", "file_upload", "click", "wheel", "key"].includes(event?.type)) return null;
+  // Behind an open question nothing reaches the page. An input that made the
+  // page ask is done, and the question goes to Browser.
+  const asked = Boolean(browserPage?._cdp?.question);
+  try {
+    if (asked) throw pageAsksError();
+    if (event.type === "browser_command") {
+      return { accepted: true, ...await applyBrowserCommand(config, browserPage, event, timeoutMs) };
+    }
+    if (event.type === "paste_text") {
+      return { accepted: true, ...await pasteTextIntoBrowserPage(browserPage, event, timeoutMs) };
+    }
+    if (event.type === "file_upload") {
+      return { accepted: true, ...await uploadFileIntoBrowserPage(browserPage, event, timeoutMs) };
+    }
+    await dispatchBrowserInputEvent(browserPage, event, timeoutMs);
+    const state = await currentBrowserPageState(browserPage, timeoutMs);
+    return { accepted: true, ...state, width: browserPage?.width, height: browserPage?.height };
+  } catch (error) {
+    if (error?.code !== "page_asks") throw error;
+    // Without its receipt the site does not have the file.
+    const accepted = !asked && event.type !== "file_upload";
+    return { accepted, ...cachedBrowserPageState(browserPage) };
+  }
+}
+
 async function replaceBrowserPageTarget(config, browserPage, url, timeoutMs) {
   const oldTargetId = browserPage.target_id || "";
   const oldCdp = browserPage._cdp || null;
@@ -6360,7 +6535,7 @@ async function replaceBrowserPageTarget(config, browserPage, url, timeoutMs) {
     config,
     url,
     normalizeWalletBridge(browserPage.wallet || {}),
-    {},
+    { viewer: browserPage.viewer },
     { forceNewTarget: true },
   );
   if (typeof oldStopWalletBridgeWatch === "function") {
@@ -6419,6 +6594,12 @@ async function closeBrowserPage(_browserControl, browserPage) {
     browserPage._stopWalletBridgeWatch = null;
   }
   if (browserPage?._cdp) {
+    const cdp = browserPage._cdp;
+    // The person closes the page. It leaves without another question; an open
+    // one is not answered with yes.
+    const settle = (kind) => cdp.request("Page.handleJavaScriptDialog", { accept: kind === "beforeunload" }).catch(() => {});
+    cdp.onEvent("Page.javascriptDialogOpening", (params) => settle(params?.type));
+    if (cdp.question) await settle(cdp.question.kind);
     try {
       if (browserPage.init_script_id) {
         await browserPage._cdp
@@ -6858,8 +7039,8 @@ async function main() {
       if (req.method === "GET" && op === "status") {
         const fastStatus = url.searchParams.get("fast") === "1";
         const browserState = fastStatus
-          ? cachedBrowserPageState(page.browserPage)
-          : await refreshBrowserPageState(
+          ? quickBrowserPageState(page.browserPage, config.signalTimeoutMs)
+          : await currentBrowserPageState(
               page.browserPage,
               config.signalTimeoutMs,
             );
@@ -6877,12 +7058,13 @@ async function main() {
           direct_network: false,
           webrtc_connection_state: page.closed ? "closed" : "signaling",
           webrtc_signaling: page.signalingDebug(),
-          state_source: fastStatus ? "cache" : "cdp",
+          state_source: browserState.state_source || "cdp",
           actual_url: browserState.url,
           title: browserState.title,
           can_go_back: browserState.can_go_back === true,
           can_go_forward: browserState.can_go_forward === true,
           file_chooser: browserState.file_chooser || summarizeBrowserFileChooser(page.browserPage),
+          page_question: page.browserPage?._cdp?.question || null,
           principal_id: page.launchRequest?.principal_id || null,
           runtime_fetch_proxy_url: runtimeFetchProxyOrigin(config.runtimeFetchProxyUrl),
           wallet_bridge: {
@@ -6942,86 +7124,21 @@ async function main() {
           return;
         }
         if (ownerHandoff) await browserOperatorLease(page, { command: "release", admission_id: ownerHandoff.id }, () => pages.get(pageId) === page);
-        if (body?.event?.type === "browser_command") {
-          const state = await applyBrowserCommand(
-            config,
-            page.browserPage,
-            body.event,
-            config.signalTimeoutMs,
-          );
+        const state = await ownerBrowserInput(config, page.browserPage, body?.event);
+        if (state) {
           httpJson(res, 200, {
             schema: "elastos.browser.input-result/v1",
             page_id: pageId,
-            accepted: true,
+            accepted: state.accepted,
             actual_url: state.url,
             title: state.title,
             can_go_back: state.can_go_back,
             can_go_forward: state.can_go_forward,
+            width: state.width,
+            height: state.height,
             file_chooser: state.file_chooser || summarizeBrowserFileChooser(page.browserPage),
-            direct_network: false,
-          });
-          return;
-        }
-        if (body?.event?.type === "paste_text") {
-          const state = await pasteTextIntoBrowserPage(
-            page.browserPage,
-            body.event,
-            config.signalTimeoutMs,
-          );
-          httpJson(res, 200, {
-            schema: "elastos.browser.input-result/v1",
-            page_id: pageId,
-            accepted: true,
-            actual_url: state.url,
-            title: state.title,
-            can_go_back: state.can_go_back,
-            can_go_forward: state.can_go_forward,
-            file_chooser: state.file_chooser || summarizeBrowserFileChooser(page.browserPage),
-            direct_network: false,
-          });
-          return;
-        }
-        if (body?.event?.type === "file_upload") {
-          const state = await uploadFileIntoBrowserPage(
-            page.browserPage,
-            body.event,
-            config.signalTimeoutMs,
-          );
-          httpJson(res, 200, {
-            schema: "elastos.browser.input-result/v1",
-            page_id: pageId,
-            accepted: true,
-            actual_url: state.url,
-            title: state.title,
-            can_go_back: state.can_go_back,
-            can_go_forward: state.can_go_forward,
-            file_chooser: state.file_chooser || summarizeBrowserFileChooser(page.browserPage),
+            page_question: page.browserPage?._cdp?.question || null,
             file_upload: state.file_upload,
-            direct_network: false,
-          });
-          return;
-        }
-        if (["click", "wheel", "key"].includes(body?.event?.type)) {
-          await dispatchBrowserInputEvent(
-            page.browserPage,
-            body.event,
-            config.signalTimeoutMs,
-          );
-          const state = await refreshBrowserPageState(
-            page.browserPage,
-            config.signalTimeoutMs,
-          );
-          httpJson(res, 200, {
-            schema: "elastos.browser.input-result/v1",
-            page_id: pageId,
-            accepted: true,
-            actual_url: state.url,
-            title: state.title,
-            can_go_back: state.can_go_back,
-            can_go_forward: state.can_go_forward,
-            width: page.browserPage?.width,
-            height: page.browserPage?.height,
-            file_chooser: state.file_chooser || summarizeBrowserFileChooser(page.browserPage),
             direct_network: false,
           });
           return;

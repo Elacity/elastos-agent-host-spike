@@ -6,15 +6,19 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
   const STATES = new Set(["capacity_pending", "reserved", "preparing", "verifying", "admission_pending", "admitted", "reclaimed", "failed", "uncertain", "cancelled", "expired"]);
   const active = p => p && ["capacity_pending", "reserved", "preparing", "verifying", "admission_pending", "uncertain"].includes(p.state);
   const MEMORY_FIT_TEXT = Object.freeze({
-    fits: "This device has enough memory for this model. Replies also need some of it free when the model runs.",
-    insufficient: "This device has less memory than this model requires. Choose a smaller model.",
+    fits: "The computer that runs Home has enough memory for this model. Replies also need some of it free when the model runs.",
+    insufficient: "The computer that runs Home has less memory than this model requires. Choose a smaller model.",
     unavailable: "This Home could not check the device memory. Ask an admin of this Home to check the memory limits, then try again.",
   });
   // The Marketplace detail shows one short memory line under the model's status.
   const COMPACT_MEMORY_FIT_TEXT = Object.freeze({
-    fits: "Fits this device's memory. It needs some free memory to reply.",
-    insufficient: "Needs more memory than this device has. Choose a smaller model.",
-    unavailable: "Couldn't check this device's memory. Ask an admin of this Home to check the memory limits.",
+    fits: "Fits the memory of the computer that runs Home. It needs some free memory to reply.",
+    insufficient: "Needs more memory than the computer that runs Home has. Choose a smaller model.",
+    unavailable: "Couldn't check the memory of the computer that runs Home. Ask an admin of this Home to check the memory limits.",
+  });
+  // Runtime names what on this computer keeps a downloaded model from starting.
+  const START_BLOCKED_TEXT = Object.freeze({
+    unprivileged_user_namespaces: "This Linux keeps a model from starting until an admin of this computer allows it once. The install guide shows how: github.com/elastos/elastos-runtime/blob/HEAD/docs/INSTALL.md#models-on-linux",
   });
   const FAILURE_TEXT = Object.freeze({
     authorization_unavailable: "Preparation stopped. Open Models again to check access.",
@@ -26,16 +30,16 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
     memory_budget_unavailable: "This model exceeds the local model memory budget. Choose a smaller model or increase the budget, then Retry.",
     model_memory_insufficient: MEMORY_FIT_TEXT.insufficient,
     model_memory_observation_unavailable: MEMORY_FIT_TEXT.unavailable,
-    request_expired: "This request is no longer valid. Check your device's clock, then try again.",
+    request_expired: "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.",
     content_unavailable: "Preparation failed. Model content could not be read.",
     local_storage_unavailable: "Preparation failed. Local storage could not be written.",
     verification_failed: "Preparation failed. Model verification did not pass.",
     preparation_unavailable: "Preparation failed.",
-    activation_unavailable: "Local AI could not start. The model stays on this device. Retry.",
+    activation_unavailable: "Local AI could not start. The model stays on this Home. Retry.",
   });
   const failureText = p => FAILURE_TEXT[p.failure_class] || "Preparation failed.";
   const DISPATCH_UNAVAILABLE_TEXT = Object.freeze({
-    unsupported_host: "Local AI is not supported on this device.",
+    unsupported_host: "Local AI is not supported on the computer that runs Home.",
     source_engine_required: "This source Home needs its local model engine. Install the engine through source setup, then Retry.",
     catalog_updated: "Model list updated. Press Use to keep using this model.",
     cache_budget_unavailable: FAILURE_TEXT.cache_budget_unavailable,
@@ -57,21 +61,24 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
   const FINISHING_DEADLINE_MS = 120000;
   const activating = (r, p) => Boolean(r.admitted && p?.activation_pending && !p.failure_class && !r.dispatch_unavailable_reason);
   const PHASE_TEXT = Object.freeze({
-    unavailable: "Current status unavailable", ready: "Available on this device",
-    service_unavailable: "Available on this device. Model service unavailable.",
+    unavailable: "Current status unavailable", ready: "Available on this Home",
+    service_unavailable: "Available on this Home. Model service unavailable.",
     finishing: "Finishing setup…",
     cancelling: "Cancelling preparation…", settling: "Waiting for preparation to settle…",
     verifying: "Checking model files…", preparing: "Preparing local files…", absent: "Ready to prepare",
     reclaimed: "Model removed from local cache.", cancelled: "Preparation cancelled.", expired: "Preparation expired.",
   });
   // The compact detail sits under the model's own title, so it speaks about
-  // this device and the Get action instead of the preparation mechanism.
+  // this Home and the Get action instead of the preparation mechanism.
   const COMPACT_PHASE_TEXT = Object.freeze({
-    ...PHASE_TEXT, absent: "Not on this device yet", preparing: "Getting the model…",
-    reclaimed: "Removed from this device", cancelled: "Stopped before finishing", expired: "Not finished in time",
+    ...PHASE_TEXT, absent: "Not on this Home yet", preparing: "Getting the model…",
+    reclaimed: "Removed from this Home", cancelled: "Stopped before finishing", expired: "Not finished in time",
   });
-  const RECLAIM_CONFIRM_TEXT = "This removes prepared model files from this device. Conversations stay. Other copies, if any, keep their files.";
-  const RECLAIM_BUSY_TEXT = "Stop the current reply in Assistant, then try Remove again.";
+  const RECLAIM_CONFIRM_TEXT = "This removes prepared model files from the computer that runs Home. Conversations stay. Other copies, if any, keep their files.";
+  const RECLAIM_REFUSED_TEXT = Object.freeze({
+    busy: "Stop the current reply in Assistant, then try Remove again.",
+    kept: "Another person on this Home keeps this model, so its files stay.",
+  });
   const text = (v, max = 256) => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f]/.test(v);
   function check(ok) { if (!ok) throw new Error("Invalid model response"); }
   function parseRuntime(r, cid) {
@@ -179,7 +186,7 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
           if (bound && result.code === "not_enough_free_space" && text(result.message, 300)
             && /^Not enough free disk space on this Home: this needs \d+(?:\.\d)? GB plus 2 GB kept free\. Free some space, then select Get again\.$/.test(result.message)) denial = result.message;
           if (denial) throw Object.assign(new Error(denial), { refusal: denial, code: result.code });
-          throw new Error("Model request failed");
+          throw Object.assign(new Error("Model request failed"), { kept: bound && result.code === "kept_by_another_person" });
         }
         return result;
       }
@@ -327,7 +334,7 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
                   const candidate = parseCatalog(catalog);
                   if (candidate?.cid === cid && candidate.model_runtime.admitted) {
                     model = candidate;
-                    reclaimStep = "busy";
+                    reclaimStep = error?.kept ? "kept" : "busy";
                     return;
                   }
                 }
@@ -413,6 +420,8 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
         row.append(fact(label));
         if (compact) row.append(fact(`Download size: ${formatBytes(model.content_size_bytes)}`, "model-size"));
         row.append(fact((compact ? COMPACT_MEMORY_FIT_TEXT : MEMORY_FIT_TEXT)[model.model_memory_fit], "model-memory-fit"));
+        const blockedBy = model.model_start_blocked_by || "";
+        if (Object.hasOwn(START_BLOCKED_TEXT, blockedBy)) row.append(fact(START_BLOCKED_TEXT[blockedBy], "model-start-blocked"));
         announceTransferProgress(announceRoot, active(p) ? p.completed_bytes : null, p?.total_bytes, "Model download");
         if (active(p)) {
           const progress = createTransferProgress(p.completed_bytes, p.total_bytes, "Model download progress");
@@ -431,8 +440,8 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
           open.dataset.modelControl = "open-assistant";
           controls.append(open);
         }
-        if (r.admitted && !active(p) && reclaimStep === "busy") {
-          row.append(fact(RECLAIM_BUSY_TEXT, "model-reclaim-busy"));
+        if (r.admitted && !active(p) && RECLAIM_REFUSED_TEXT[reclaimStep]) {
+          row.append(fact(RECLAIM_REFUSED_TEXT[reclaimStep], "model-reclaim-busy"));
         }
         if (!compact && r.admitted && !active(p) && reclaimStep === "confirm") {
           row.append(element("p", RECLAIM_CONFIRM_TEXT, "model-reclaim-confirm"));
@@ -442,7 +451,7 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
           confirm.dataset.modelControl = "reclaim-confirm";
           controls.append(decline, confirm);
         } else if (!compact && r.admitted && !active(p)) {
-          const reclaim = button("Remove from this device", () => { reclaimStep = "confirm"; render(); }, reconcileRequired);
+          const reclaim = button("Remove from this Home", () => { reclaimStep = "confirm"; render(); }, reconcileRequired);
           reclaim.dataset.modelControl = "reclaim";
           controls.append(reclaim);
         }
@@ -451,12 +460,12 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
           const labelNode = element("label", "", "model-keep"), toggle = element("input");
           toggle.type = "checkbox"; toggle.checked = r.kept; toggle.disabled = !(r.admitted || active(p)) || p?.cancel_requested || busy || loading || reconcileRequired; toggle.dataset.modelControl = "keep";
           toggle.addEventListener("change", () => void act("retention", toggle.checked));
-          labelNode.append(toggle, document.createTextNode("Keep on this device")); controls.append(labelNode);
+          labelNode.append(toggle, document.createTextNode("Keep on this Home")); controls.append(labelNode);
         }
         if (!actionsRoot) row.append(controls);
         if (!compact) {
           row.append(element("p", r.kept
-            ? (r.admitted ? "Kept on this device. Release this choice to allow cache cleanup." : "Keep choice saved for this preparation.")
+            ? (r.admitted ? "Kept on this Home. Release this choice to allow cache cleanup." : "Keep choice saved for this preparation.")
             : "Prepared files can be removed during cache cleanup.", "model-hint"));
           row.append(element("p", "The model loads into memory when you use it in Assistant.", "model-hint"));
         }

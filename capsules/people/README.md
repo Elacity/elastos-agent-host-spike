@@ -12,6 +12,7 @@ It asks Home for everything it shows. The calls are the closed list `PeopleCall`
 | `summary` | the picture of now; with `seen`, Home answers when there is another one |
 | `profile` | creates the Profile or changes the name |
 | `public`, `refresh` | turns Public on or off, or looks again |
+| `look` | says who an ID belongs to, as far as Home knows, and sends nothing |
 | `request`, `add` | asks somebody who is public, or somebody by their ID, to be a contact |
 | `remove` | ends a contact on both sides |
 
@@ -21,6 +22,12 @@ app stops. No question is asked, and no other app can ask.
 
 Two buttons are for Home's page: `open.inbox`, and `open.chat-room.` with the key
 of a contact. Home copies the shown ID by itself.
+
+An invite is a short message with the person's ID in it. The app writes it as a
+code block, and Home's page (`capsules/home/browser/home-invite.js`) shows the ID
+in it as a picture to scan and has the button that copies the message. Whoever
+pastes it into People sends the same signed request as before, and both people
+still say yes.
 
 `src/tests.rs` tests every screen against Home's limits. A changed screen also
 needs `tests/screens.json`, which the layout check draws in a real browser.

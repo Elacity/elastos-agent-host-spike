@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use elastos_runtime::provider::ProviderRegistry;
+
 pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
     match cmd {
         crate::SharesCommand::List => {
@@ -68,6 +72,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
             }
         }
         crate::SharesCommand::DeleteLocal { channel } => {
+            let _changing = elastos_server::shares::lock_share_catalog().await?;
             let mut catalog = elastos_server::shares::load_share_catalog()?;
             if catalog.channels.remove(&channel).is_some() {
                 elastos_server::shares::save_share_catalog(&catalog)?;
@@ -79,6 +84,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
         }
         crate::SharesCommand::Archive { channel } => {
             mutate_channel_status(
+                crate::get_content_registry(),
                 &channel,
                 elastos_server::shares::ChannelStatus::Archived,
                 None,
@@ -89,6 +95,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
         }
         crate::SharesCommand::Unarchive { channel } => {
             mutate_channel_status(
+                crate::get_content_registry(),
                 &channel,
                 elastos_server::shares::ChannelStatus::Active,
                 None,
@@ -99,10 +106,11 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
         }
         crate::SharesCommand::Revoke { channel, reason } => {
             mutate_channel_status(
+                crate::get_content_registry(),
                 &channel,
                 elastos_server::shares::ChannelStatus::Revoked,
                 Some(reason),
-                "Channel '{}' revoked.",
+                "Channel '{}' is marked as revoked. Only this Home marks it: other Homes are not told.",
                 "",
             )
             .await?;
@@ -112,6 +120,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
             if !did.starts_with("did:key:") {
                 anyhow::bail!("DID must start with 'did:key:'. Got: {}", did);
             }
+            let _changing = elastos_server::shares::lock_share_catalog().await?;
             let mut catalog = elastos_server::shares::load_share_catalog()?;
             catalog.author_did = Some(did.clone());
             elastos_server::shares::save_share_catalog(&catalog)?;
@@ -180,17 +189,25 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn mutate_channel_status(
+/// `connect` runs only for a channel that is there and changes.
+pub(crate) async fn mutate_channel_status(
+    connect: impl std::future::Future<Output = anyhow::Result<Arc<ProviderRegistry>>>,
     channel: &str,
     new_status: elastos_server::shares::ChannelStatus,
     revoke_reason: Option<String>,
     success_message: &str,
     no_op_message: &str,
 ) -> anyhow::Result<()> {
+    let _changing = elastos_server::shares::lock_share_catalog().await?;
     let mut catalog = elastos_server::shares::load_share_catalog()?;
 
     match catalog.channels.get_mut(channel) {
         Some(share_channel) => {
+            anyhow::ensure!(
+                new_status != elastos_server::shares::ChannelStatus::Archived
+                    || share_channel.status != elastos_server::shares::ChannelStatus::Revoked,
+                "You revoked the channel '{channel}', so it stays revoked and was not archived. To share on it again, use `elastos share <path> --channel '{channel}' --reactivate`."
+            );
             let already_no_op = match new_status {
                 elastos_server::shares::ChannelStatus::Archived => {
                     share_channel.status == elastos_server::shares::ChannelStatus::Archived
@@ -218,7 +235,7 @@ async fn mutate_channel_status(
             let prev_head = share_channel.head_cid.clone();
             let author_did = share_channel.author_did.clone();
 
-            let content_registry = crate::get_content_registry().await?;
+            let content_registry = connect.await?;
             let signing_key = elastos_server::shares::load_or_create_share_key()?;
             let head_cid = elastos_server::shares::publish_channel_head_via_provider(
                 &content_registry,
@@ -234,6 +251,7 @@ async fn mutate_channel_status(
             )
             .await;
 
+            let published = head_cid.is_some();
             if let Some(new_head_cid) = head_cid {
                 if let Some(share_channel) = catalog.channels.get_mut(channel) {
                     share_channel.head_cid = Some(new_head_cid);
@@ -241,9 +259,13 @@ async fn mutate_channel_status(
             }
 
             elastos_server::shares::save_share_catalog(&catalog)?;
+            anyhow::ensure!(
+                published || new_status != elastos_server::shares::ChannelStatus::Revoked,
+                "This Home marks the channel '{channel}' as revoked, but the signed notice was not sent. Run this command again to send it."
+            );
             println!("{}", success_message.replace("{}", channel));
         }
-        None => println!("Channel '{}' not found.", channel),
+        None => anyhow::bail!("Channel '{channel}' not found. See `elastos shares list`."),
     }
 
     Ok(())

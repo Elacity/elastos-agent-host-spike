@@ -406,7 +406,7 @@ test("Home's question about this device's ID uses the words of System", () => {
   const prompt = createHomeClipboardPrompt({ root: texts(), title, copy, allowButton, cancelButton: texts() });
   void prompt.request({ requestId: "id:1", targetId: "system", operation: "write", purpose: "identity.did" });
   const words = [title.textContent, copy.textContent, allowButton.textContent].join(" ");
-  assert.match(title.textContent, /^Copy this device's ID\?$/);
+  assert.match(title.textContent, /^Copy the ID of the computer that runs Home\?$/);
   assert.doesNotMatch(words, /\b(?:DID|Carrier|Internet|network)\b/i, words);
 });
 

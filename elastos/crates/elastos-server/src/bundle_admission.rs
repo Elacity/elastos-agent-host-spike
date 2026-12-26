@@ -127,6 +127,8 @@ pub enum BundleRefusal {
     SlotDiffers { cid: String, found: String },
     /// The store could not be read or written.
     Store(String),
+    /// Home is being updated, and until that ends nothing is stored.
+    HomeIsUpdating,
     /// The text given as a bundle's CID is not one.
     CidFormInvalid(String),
     /// The store has no slot for this CID. A start by CID fetches nothing.
@@ -143,6 +145,9 @@ pub enum BundleRefusal {
     /// The admitted component could not be compiled or started, or it ended
     /// in an error. Everything before this passed.
     StartFailed(String),
+    /// Home could not try the app before its install: it had no time, no room
+    /// or no program for that. It says nothing about the app.
+    NotTried(String),
     /// The admitted resident name belongs to a first-party or installed component.
     ResidentNameReserved,
     /// This app is installed, and another of its versions is the active one.
@@ -229,6 +234,8 @@ impl BundleRefusal {
                 _ => "Home could not check your pass right now. The app was not installed. Try again.",
             }.into()),
             BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
+            BundleRefusal::HomeIsUpdating => Some("Home is being updated. Install the app afterwards.".into()),
+            BundleRefusal::NotTried(_) => Some("Home could not check this app now. It was not installed. Try again.".into()),
             _ => None,
         }
     }
@@ -246,6 +253,7 @@ impl BundleRefusal {
             BundleRefusal::SlotDiffers { .. } => "bundle_slot_differs",
             BundleRefusal::Revoked { .. } => "bundle_revoked",
             BundleRefusal::Store(_) => "bundle_store_io",
+            BundleRefusal::HomeIsUpdating => "bundle_home_is_updating",
             BundleRefusal::CidFormInvalid(_) => "bundle_cid_form_invalid",
             BundleRefusal::Missing(_) => "bundle_missing",
             BundleRefusal::CidMismatch { .. } => "bundle_cid_mismatch",
@@ -253,6 +261,7 @@ impl BundleRefusal {
             BundleRefusal::ManifestInvalid(_) => "bundle_manifest_invalid",
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
+            BundleRefusal::NotTried(_) => "bundle_not_tried",
             BundleRefusal::ResidentNameReserved => "resident_name_reserved",
             BundleRefusal::NotActiveVersion => "bundle_not_active_version",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
@@ -335,7 +344,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::ManifestFieldRefused(key) => write!(f, "{code}: {key}"),
             BundleRefusal::ManifestInvalid(why) => write!(f, "{code}: {why}"),
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
-            BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::StartFailed(why) | BundleRefusal::NotTried(why) => {
+                write!(f, "{code}: {why}")
+            }
             BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
             BundleRefusal::NotActiveVersion => {
                 write!(f, "{code}: Home has another version of this app installed")
@@ -351,6 +362,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::InstalledFromAnotherPublisher
             | BundleRefusal::PublisherChanged(_)
             | BundleRefusal::PaidAppNotInstallable
+            | BundleRefusal::HomeIsUpdating
             | BundleRefusal::ClosedToVisitors => {
                 write!(f, "{code}: {}", self.advice().unwrap_or_default())
             }
@@ -2387,6 +2399,9 @@ pub(crate) async fn close_staged_bundle(
     {
         let pins = match crate::setup::installed_stage_release_pins(store) {
             Ok(pins) => pins,
+            Err(error) if error.is::<crate::installed_release::PendingRecoveryOwner>() => {
+                return Err(BundleRefusal::HomeIsUpdating)
+            }
             Err(error) => return Err(stage_release_refusal(error)),
         };
         return admit_capsule(

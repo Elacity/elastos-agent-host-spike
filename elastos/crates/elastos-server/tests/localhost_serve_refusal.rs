@@ -589,6 +589,80 @@ fn start_serve(root: &Path) -> (Serve, String) {
     (serve, addr)
 }
 
+/// `elastos run` of a content folder is a preview on this computer. It starts
+/// no helper that gives the page a public address, and it suggests none.
+#[test]
+fn a_local_preview_gets_no_public_address() {
+    use elastos_server::bundle_admission::bundle_signature_path;
+    use elastos_server::publisher_key::{open_publisher_key, sign_bundle};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    #[cfg(target_os = "macos")]
+    let data = home.join("Library/Application Support/elastos");
+    #[cfg(not(target_os = "macos"))]
+    let data = home.join(".local/share/elastos");
+    std::fs::create_dir_all(data.join("bin")).unwrap();
+    std::fs::write(data.join("bin/localhost-provider"), STUB).unwrap();
+    write_manifest(&data);
+    let key = open_publisher_key(&data).unwrap();
+    let key = hex::encode(key.signing_key().verifying_key().as_bytes());
+    std::fs::write(
+        data.join("config.toml"),
+        format!("trusted_keys = [\"{key}\"]\n"),
+    )
+    .unwrap();
+    let pages = temp.path().join("pages");
+    std::fs::create_dir(&pages).unwrap();
+    std::fs::write(pages.join("index.html"), "<p>a draft</p>").unwrap();
+    std::fs::write(
+        pages.join("capsule.json"),
+        r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"pages","role":"content","type":"data","entrypoint":"index.html"}"#,
+    )
+    .unwrap();
+    let signed = sign_bundle(&data, &pages, None).unwrap();
+    let kept = bundle_signature_path(&data, &signed.cid.parse().unwrap());
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::copy(&signed.signature_file, kept).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
+        .args(["run", pages.to_str().unwrap()])
+        .env_clear()
+        .env("HOME", &home)
+        // No program here opens a browser on the test machine.
+        .env("PATH", temp.path().join("no-bin"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let output = Arc::new(Mutex::new(String::new()));
+    pump(child.stdout.take().unwrap(), Arc::clone(&output));
+    pump(child.stderr.take().unwrap(), Arc::clone(&output));
+    let mut serve = Serve {
+        child,
+        output,
+        data,
+        _port: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(180);
+    // The line comes after everything that this command starts.
+    let shown = loop {
+        let shown = serve.output.lock().unwrap().clone();
+        if shown.contains("  Local preview: http://127.0.0.1:") {
+            break shown;
+        }
+        if let Some(status) = serve.child.try_wait().unwrap() {
+            panic!("the preview ended {status}\n{shown}");
+        }
+        assert!(Instant::now() < deadline, "no preview\n{shown}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for word in ["ublic preview", "tunnel", "cloudflare"] {
+        assert!(!shown.contains(word), "{word}: {shown}");
+    }
+}
+
 fn sentence_from(output: &str) -> Option<&str> {
     let line = output
         .lines()

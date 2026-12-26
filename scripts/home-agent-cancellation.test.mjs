@@ -200,6 +200,13 @@ test("explicit local model selection awaits Keep while restore and nonlocal choi
   live.selectLiveOffer("operator");
   reply.resolve(ack(calls.at(-1)));
   assert.equal(await stale, false, "a late Keep acknowledgement preserves newer restored selection");
+  live.selectLiveOffer("hosted"); reply = defer();
+  const staleFailure = live.selectLiveOfferForUse("local", cid);
+  assert.equal(live.selectedLiveOffer(), null, "nothing goes to the earlier model while Keep is pending");
+  live.selectLiveOffer("operator");
+  assert.equal(live.selectedLiveOffer().offerId, "operator");
+  reply.reject(new Error("private failure"));
+  assert.equal(await staleFailure, false, "a late failure says nothing about a newer choice");
   const count = calls.length;
   for (const id of ["hosted", "remote:grant:local", "operator"]) {
     assert.equal(await live.selectLiveOfferForUse(id), true);
@@ -244,6 +251,7 @@ test("explicit admitted model selection requires its catalog mapping after refre
   for (const previous of otherIds) {
     assert.equal(await live.selectLiveOfferForUse(previous), true);
     await assert.rejects(live.selectLiveOfferForUse(localId), /Select it again to retry/);
+    assert.equal(live.modelKeepWord(), live.KEEP_FAILED_STATUS);
     assert.equal(live.liveOfferChoice(), previous, "failed local selection preserves the previous choice");
     assert.equal(live.liveContentChoice(), null);
   }
@@ -258,6 +266,35 @@ test("explicit admitted model selection requires its catalog mapping after refre
   assert.equal(await live.selectLiveOfferForUse(localId), true);
   assert.deepEqual(calls.map(call => call.input), [{ cid, keep: true }]);
   assert.equal(live.liveContentChoice(), cid);
+});
+
+test("a model that Home could not look up is unknown, not gone", async t => {
+  t.after(() => live.selectLiveOffer(""));
+  const cid = `bafybei${"a".repeat(52)}`;
+  const localId = `model:${"b".repeat(64)}`;
+  const offer = id => ({ id, title: id, operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"] });
+  const verified = ready => ({ schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{
+    source: "signed-model-catalog", role: "content", installed: false, launchable: false, cid, title: "Local",
+    signature_state: "catalog-signature-verified", model_runtime: { admitted: true, dispatch_ready: ready, offer_id: ready ? localId : null } }] });
+  const none = { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [] };
+  live.selectLiveOffer(localId, cid);
+  for (const [name, offers, catalog, word] of [
+    ["known", [localId], verified(true), ""],
+    ["not joined yet, and nothing else to choose", [localId], verified(false), live.CHECKING_MODELS_STATUS],
+    ["not joined yet beside another", [localId, "hosted"], verified(false), ""],
+    ["the catalog cannot be read", [localId, "hosted"], null, live.MODELS_UNREAD_STATUS],
+    ["Home says so itself", [localId, "hosted"], { ...none, model_catalog_state: "unavailable" }, live.MODELS_UNREAD_STATUS],
+    ["no model at all", [], null, ""],
+    ["the list cannot be read", null, none, live.MODELS_UNREAD_STATUS],
+  ]) {
+    globalThis.fetch = async url => {
+      const answer = new URL(url).pathname === "/api/capsules/catalog" ? catalog : offers && { offers: offers.map(offer) };
+      return { ok: Boolean(answer), status: answer ? 200 : 503, json: async () => answer };
+    };
+    await live.probeLiveInference({ force: true });
+    assert.equal(live.modelUnknownWord(), word, name);
+    assert.equal(Boolean(live.selectedLiveOffer()), name === "known", name);
+  }
 });
 
 test("a ready local model is listed by its catalog title, never by its raw offer name", async t => {
@@ -366,6 +403,45 @@ test("an open Assistant follows download through activation before selecting the
   const failedReads = reads;
   t.mock.timers.tick(60000);
   assert.equal(reads, failedReads, "a settled activation failure stops polling");
+});
+
+test("Assistant says that it checks only as long as it looks again by itself", async t => {
+  t.after(() => { live.watchLiveModels(false); live.selectLiveOffer(""); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  live.selectLiveOffer("");
+  const cid = `bafybei${"a".repeat(52)}`;
+  const localId = `model:${"a".repeat(64)}`;
+  const offer = { id: localId, title: "raw", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"] };
+  // One of the two lists has the model and the other never gets it.
+  for (const [name, first, ready] of [["ready and not offered", [], true], ["offered and not ready", [offer], false]]) {
+    let offers = first, runtime = { admitted: true, dispatch_ready: ready, offer_id: ready ? localId : null }, reads = 0;
+    globalThis.fetch = async url => ({ ok: true, json: async () => {
+      if (new URL(url).pathname !== "/api/capsules/catalog") return { offers };
+      reads++;
+      return { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{
+        source: "signed-model-catalog", role: "content", installed: false, launchable: false, cid,
+        title: "Local", signature_state: "catalog-signature-verified", model_runtime: runtime }] };
+    } });
+    live.watchLiveModels(true);
+    await live.probeLiveInference({ force: true });
+    for (let more = true; more;) {
+      assert.equal(live.modelUnknownWord(), live.CHECKING_MODELS_STATUS, `${name}, look ${reads}`);
+      const before = reads;
+      t.mock.timers.tick(3000);
+      await live.probeLiveInference();
+      more = live.modelUnknownWord() === live.CHECKING_MODELS_STATUS;
+      assert.equal(reads, before + 1, `${name}: the word stands for a look that comes`);
+    }
+    const last = reads;
+    t.mock.timers.tick(60000);
+    assert.equal(reads, last, name);
+    assert.equal(live.modelUnknownWord(), live.MODEL_NOT_READY_STATUS, `${name}: both lists were read`);
+    offers = [offer];
+    runtime = { admitted: true, dispatch_ready: true, offer_id: localId };
+    await live.probeLiveInference({ force: true });
+    assert.equal(live.modelUnknownWord(), "", name);
+    assert.equal(live.selectedModelName(), "Local", name);
+  }
 });
 
 test("an in-flight offers refresh keeps the current offer selectable", async t => {
@@ -831,6 +907,47 @@ test("late creation acknowledgement after detach retains its run ID", async () =
   assert.deepEqual(calls, ["runs_create"]);
 });
 
+for (const left of [false, true]) test(`a run whose chat is deleted before its ID arrives is stopped once, when the ID arrives${left ? ", also after the chat was left" : ""}`, async () => {
+  const requested = defer(), acknowledgement = defer(), calls = [];
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    calls.push([op, JSON.parse(init.body).run_id]);
+    if (op !== "runs_create") return { ok: true, json: async () => ({ run_id: "late-run", status: "cancelling" }) };
+    requested.resolve();
+    return { ok: true, json: async () => acknowledgement.promise };
+  };
+  let turn;
+  const result = live.streamChatViaContract([], { onState: (next) => { turn = { ...next }; } });
+  await requested.promise;
+  if (left) live.detachLiveChatStream();
+  live.cancelModelTurn(turn);
+  live.detachLiveChatStream();
+  assert.deepEqual(calls.map(([op]) => op), ["runs_create"], "there is no ID to stop yet");
+  acknowledgement.resolve({ run_id: "late-run", sequence_cursor: 0 });
+  await result;
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [["runs_create", undefined], ["runs_cancel", "late-run"]]);
+});
+
+test("a run whose chat is deleted while the page looks it up again is stopped", async () => {
+  const requested = defer(), view = defer(), calls = [];
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    calls.push([op, JSON.parse(init.body).run_id]);
+    if (op !== "runs_get") return { ok: true, json: async () => ({ run_id: "exact-run", status: "cancelling" }) };
+    requested.resolve();
+    return { ok: true, json: async () => view.promise };
+  };
+  const turn = { turnId: "looked-up", providerRunId: "exact-run", state: "settlement_unknown" };
+  const result = live.streamChatViaContract([], { turnManifest: turn });
+  await requested.promise;
+  live.cancelModelTurn(turn);
+  live.detachLiveChatStream();
+  view.resolve({ run_id: "exact-run", status: "running" });
+  await result;
+  assert.deepEqual(calls, [["runs_get", "exact-run"], ["runs_cancel", "exact-run"]]);
+});
+
 for (const mode of ["lost_response", "invalid_json", "missing_run_id", "invalid_run_id", "server_error", "invalid_typed_response_400", "unauthorized", "forbidden", "remote_local_error_code"]) test(`uncertain create acceptance stays unresolved: ${mode}`, async () => {
   const { ctx, status } = controllerFixture();
   ctx.turnBusy = false;
@@ -1173,6 +1290,152 @@ test("immediate failed create shows the provider result and restores it after sa
   assert.deepEqual(calls.filter((op) => op.startsWith("runs_")), ["runs_create"]);
 });
 
+// Home answers `busy` with a refusal that is final before anything ran.
+const refusedAsBusy = (n) => ({ run_id: `run-busy-${n}`, sequence_cursor: 2, status: "failed",
+  terminal: { status: "failed", error: { class: "rate_limited", code: "model_busy", message: "Model is busy." } } });
+const answered = { run_id: "run-answered", sequence_cursor: 2, status: "completed",
+  terminal: { status: "completed", output: { schema: "elastos.model.output.text/v1", text: "Done" } } };
+
+/** A Home whose model is busy for the first `busyFor` askings. */
+async function busyHome(t, busyFor, offer = {}) {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  const asked = [];
+  let next = defer();
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [
+      { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext, ...offer },
+    ] }) };
+    if (op !== "runs_create") throw new Error(`unexpected operation ${op}`);
+    asked.push(JSON.parse(init.body).request_id);
+    return { ok: true, json: async () => asked.length <= busyFor ? refusedAsBusy(asked.length) : answered };
+  };
+  live.selectLiveOffer("fixture");
+  await live.probeLiveInference({ force: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  return { asked,
+    waits: () => next.promise,
+    onWaiting: (waiting) => { if (waiting) { const now = next; next = defer(); now.resolve(); } } };
+}
+
+test("a question waits for the running answer and then gets its own", async t => {
+  const home = await busyHome(t, 2);
+  let saved;
+  const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], {
+    onWaiting: home.onWaiting, onState: (turn) => { saved = cheapTurnSnapshot(turn); },
+  });
+  await home.waits();
+  // A page that closes now finds the refusal, as after a question that did not wait.
+  assert.equal(saved.state, "failed");
+  assert.equal(saved.error, "model_busy");
+  assert.equal(saved.providerRunId, "run-busy-1");
+  assert.equal(home.asked.length, 1);
+  const again = home.waits();
+  t.mock.timers.tick(3000);
+  await again;
+  assert.equal(home.asked.length, 2);
+  t.mock.timers.tick(4999);
+  await new Promise(setImmediate);
+  assert.equal(home.asked.length, 2, "the pauses between two askings grow");
+  t.mock.timers.tick(1);
+  const settled = await result;
+  assert.equal(settled.turnManifest.state, "completed");
+  assert.equal(settled.turnManifest.providerRunId, "run-answered");
+  assert.ok(!settled.turnManifest.error);
+  assert.equal(new Set(home.asked).size, 3, "each asking is a question of its own");
+});
+
+test("Stop ends the wait for a busy model, and nothing is asked again", async t => {
+  const home = await busyHome(t, Infinity);
+  let saved;
+  const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], {
+    onWaiting: home.onWaiting, onState: (turn) => { saved = cheapTurnSnapshot(turn); },
+  });
+  await home.waits();
+  await live.abortLiveChatStream();
+  await assert.rejects(result, (error) => error.code === "model_busy" && error.message === "Model is busy.");
+  assert.equal(saved.state, "failed");
+  assert.ok(saved.completedAt > 0);
+  t.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(home.asked.length, 1);
+});
+
+test("leaving the chat ends the wait for a busy model and keeps the refusal", async t => {
+  const home = await busyHome(t, Infinity);
+  let saved;
+  const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], {
+    onWaiting: home.onWaiting, onState: (turn) => { saved = cheapTurnSnapshot(turn); },
+  });
+  await home.waits();
+  live.detachLiveChatStream();
+  assert.equal((await result).detached, true);
+  assert.equal(saved.state, "failed");
+  assert.equal(saved.error, "model_busy");
+  assert.equal(live.unresolvedModelTurn(saved), false);
+  t.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(home.asked.length, 1);
+});
+
+test("the wait for a busy model ends after five minutes", async t => {
+  const home = await busyHome(t, Infinity);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let settled = false;
+  const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], { onWaiting: home.onWaiting });
+  result.catch(() => {}).finally(() => { settled = true; });
+  const start = now;
+  while (!settled) {
+    now += 1000;
+    t.mock.timers.tick(1000);
+    await new Promise(setImmediate);
+    assert.ok(now - start <= 5 * 60_000, "the person decides after five minutes");
+  }
+  await assert.rejects(result, (error) => error.code === "model_busy");
+  assert.ok(now - start > 4 * 60_000);
+  assert.ok(home.asked.length <= 20, `few askings: ${home.asked.length}`);
+});
+
+test("only a model on this Home is asked again by itself", async t => {
+  const home = await busyHome(t, Infinity, { remote_service: { display_name: "Anna" } });
+  await assert.rejects(
+    live.streamChatViaContract([{ role: "user", content: "fixture" }], { onWaiting: () => assert.fail("no wait") }),
+    (error) => error.code === "model_busy");
+  assert.equal(home.asked.length, 1);
+});
+
+test("the chat says that another answer is running until its own turn comes", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  const { ctx, status } = streamControllerFixture();
+  const event = (sequence, kind, data = {}) => ({ sequence, kind, data, terminal: kind === "output" });
+  const pages = [
+    [event(1, "prepared"), event(2, "dispatched"), event(3, "waiting")],
+    [event(4, "started")],
+    [event(5, "output", { schema: "elastos.model.output.text/v1", text: "Done" })],
+  ];
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [
+      { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext },
+    ] }) };
+    if (op === "runs_create") return { ok: true, json: async () => ({ run_id: "run-second-model", sequence_cursor: 0, status: "running" }) };
+    if (op !== "runs_events") throw new Error(`unexpected operation ${op}`);
+    seen.push(status.textContent);
+    const events = pages[seen.length - 1];
+    return { ok: true, json: async () => ({ events, next_cursor: events.at(-1).sequence, has_more: false }) };
+  };
+  await live.probeLiveInference({ force: true });
+  controller.startTurnForPrompt("fixture");
+  const deadline = Date.now() + 5000;
+  while (ctx.sessions[0].lastTurn?.state !== "completed" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(ctx.sessions[0].lastTurn.state, "completed");
+  assert.deepEqual(seen, ["", "Another answer is running. Yours starts when it ends.", ""]);
+});
+
 test("saved model_busy lastTurn shows Busy after restore", () => {
   const { ctx, status } = streamControllerFixture();
   const saved = {
@@ -1390,6 +1653,102 @@ test("an answer that a lock of Home ended says so, before and after the unlock",
   }
 });
 
+const listed = offer => ({ title: "Fixture", operation: "text.generate", input_modalities: ["text/plain"], output_modalities: ["text/plain"], ...offer });
+const oneRequest = async (t, offer, answer) => {
+  t.after(() => live.selectLiveOffer(""));
+  const { ctx, status } = controllerFixture();
+  ctx.turnBusy = false;
+  ctx.sessions[0].lastTurn = null;
+  const creates = [], settled = defer();
+  controller.bindAgentStream(ctx, { streamEl: () => null, titleEl: () => null, persistAgentWorkspaceSoon: () => {
+    if (ctx.sessions[0].lastTurn?.error) settled.resolve();
+  } });
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [offer] }) };
+    if (op === "catalog") return { ok: false };
+    assert.equal(op, "runs_create");
+    creates.push(JSON.parse(init.body));
+    return answer(creates.at(-1));
+  };
+  live.selectLiveOffer(offer.id);
+  await live.probeLiveInference({ force: true });
+  return { ctx, status, creates, ask: async text => {
+    ctx.sessions[0].messages.push({ role: "user", text });
+    controller.startTurnForPrompt(text);
+    await settled.promise;
+    await new Promise(setImmediate);
+  } };
+};
+
+test("a guest reads why Home does not send to an online model, and the chat goes on", async t => {
+  const sentence = "Hosted AI on this Home is for admins. Local models are still available.";
+  for (const [status, refused] of [[403, true], [400, false], [200, false]]) {
+    const offer = listed({ id: "model:hosted-fixture", hosted: { placement: "hosted", backend_provider_label: "OpenRouter" } });
+    const page = await oneRequest(t, offer, () => ({ ok: status === 200, status,
+      json: async () => ({ status: "error", code: "hosted_run_admin_only", message: sentence }) }));
+    await page.ask("Hello");
+    assert.equal(page.creates.length, 1);
+    const turn = page.ctx.sessions[0].lastTurn;
+    // Only Home's own refusal says that nothing was sent. The same word from elsewhere does not.
+    assert.equal(turn.state, refused ? "failed" : "settlement_unknown", String(status));
+    assert.equal(live.unresolvedModelTurn(turn), !refused);
+    assert.equal(controller.canSubmitNewTurn(), refused);
+    if (!refused) continue;
+    assert.equal(page.status.textContent, sentence);
+    assert.equal(controller.formatStreamError({ code: turn.error }), sentence, "the opened chat still says it");
+  }
+});
+
+test("a long chat leaves out its oldest messages until it fits what Home takes for this model", async t => {
+  const limit = 32_768;
+  const bytes = body => Buffer.byteLength(JSON.stringify(body.input));
+  const lost = () => { throw new TypeError("this test reads the request, not the answer"); };
+  const chats = {
+    "Chinese answers": Array.from({ length: 4 }, (_, i) => [{ role: "user", text: `问题${i}` }, { role: "agent", text: `答${i}`.repeat(2_100) }]).flat(),
+    "Russian answers": Array.from({ length: 6 }, (_, i) => [{ role: "user", text: `Вопрос ${i}` }, { role: "agent", text: `Ответ ${i} `.repeat(500) }]).flat(),
+    "pasted questions": Array.from({ length: 6 }, (_, i) => [{ role: "user", text: `Paste ${i} `.repeat(875) }, { role: "agent", text: `Answer ${i}` }]).flat(),
+    "a long history": Array.from({ length: 200 }, (_, i) => [{ role: "user", text: `计划 Plan ${i}` }, { role: "agent", text: `计划 plan ${i} `.repeat(600) }]).flat(),
+  };
+  for (const input_schemas of [undefined, ["elastos.model.input.text/v1", "elastos.model.input.text/v2"]]) {
+    for (const [name, history] of Object.entries(chats)) {
+      const offer = listed({ id: "model:hosted-fixture", input_schemas, policy: { input_bytes_limit: limit },
+        hosted: { placement: "hosted", backend_provider_label: "OpenRouter" } });
+      const page = await oneRequest(t, offer, lost);
+      page.ctx.sessions[0].messages = history.map(message => ({ ...message }));
+      await page.ask("What is my plan now?");
+      assert.equal(page.creates.length, 1, name);
+      const [body] = page.creates;
+      assert.ok(bytes(body) <= limit, `${name}: ${bytes(body)} bytes`);
+      const sent = JSON.stringify(body.input);
+      assert.ok(sent.includes("What is my plan now?"), name);
+      assert.ok(sent.includes(history.at(-1).text.slice(0, 40)), `${name}: the newest answer goes along`);
+      assert.ok(sent.includes("This chat has no tools"), name);
+    }
+  }
+});
+
+test("a message that is too long for the model is not sent, and the chat goes on", async t => {
+  const offer = bytes => listed({ id: "model:hosted-fixture", policy: { input_bytes_limit: bytes },
+    hosted: { placement: "hosted", backend_provider_label: "OpenRouter" } });
+  const long = `${"row ".repeat(9_000)} Audit all rows.`;
+  // Assistant cuts a long text to the room of the model, and says how much of it went.
+  const cut = await oneRequest(t, offer(32_768), () => { throw new TypeError("this test reads the request, not the answer"); });
+  await cut.ask(long);
+  assert.equal(cut.creates.length, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(cut.creates[0].input)) <= 32_768);
+  const { modelGot } = cut.ctx.sessions[0].messages.find(message => message.text === long);
+  assert.equal(modelGot.of, long.length);
+  assert.ok(modelGot.sent > 20_000 && modelGot.sent < long.length, String(modelGot.sent));
+  // A model with no room for even a part of it gets nothing.
+  const page = await oneRequest(t, offer(3_000), () => assert.fail("nothing may be sent"));
+  await page.ask(long);
+  assert.equal(page.creates.length, 0);
+  assert.equal(page.status.textContent, "This message is too long for this model. Shorten it, or choose another model.");
+  assert.equal(page.ctx.sessions[0].lastTurn.state, "failed");
+  assert.equal(controller.canSubmitNewTurn(), true);
+});
+
 test("actual composer preserves draft for missing runs and unknown acceptance until explicit new chat", async () => {
   const { status } = controllerFixture();
   const node = () => ({ dataset: {}, style: {}, value: "", scrollHeight: 28,
@@ -1524,7 +1883,7 @@ test("only an exact provider-refused expired fresh create permits deliberate ret
     await live.probeLiveInference({ force: true });
     const confirmed = ["valid", "remote"].includes(mode);
     await assert.rejects(live.streamChatViaContract([{ role: "user", content: "fixture" }], { onState: state => states.push(state) }), error => {
-      if (confirmed) assert.equal(controller.formatStreamError(error), "This request is no longer valid. Check your device's clock, then try again.");
+      if (confirmed) assert.equal(controller.formatStreamError(error), "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.");
       return error.code === (confirmed ? mode === "remote" ? "remote_model_invocation_refused" : "model_invocation_refused" : "run_acceptance_unknown");
     });
     assert.match(calls[0].request_id, /^model-v1:\d+:/);
@@ -1532,6 +1891,15 @@ test("only an exact provider-refused expired fresh create permits deliberate ret
     assert.equal(states.at(-1).state, confirmed ? "failed" : "settlement_unknown");
     assert.equal(Boolean(states.at(-1).completedAt), confirmed);
   }
+});
+
+test("a model that did not answer is said in plain words with a next step", () => {
+  for (const [error, text] of [
+    [{ code: "no_body" }, "The model sent no answer. Try again, or choose another model."],
+    [{ code: "upstream_http", status: 502 }, "The model did not answer (502). Try again, or choose another model."],
+    [{ name: "TimeoutError" }, "The model took too long. Try again, or choose another model."],
+    [{ code: "missing-home-launch-token" }, "Assistant is not connected to Home. Close Assistant and open it again."],
+  ]) assert.equal(controller.formatStreamError(error), text);
 });
 
 test("a same-Home authority timeout tells the person to try again", async t => {

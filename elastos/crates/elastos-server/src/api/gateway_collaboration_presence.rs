@@ -339,8 +339,22 @@ pub(super) fn community_presence_state(
         .ok()?
 }
 
+/// Whether this person still has to say how Community shows them. No, where
+/// there is no Community that could show anybody.
+pub(super) fn community_question_is_open(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> bool {
+    let port = state.collaboration_presence_product_port.as_ref();
+    port.is_some_and(|port| port.community_joined() && port.presence_authority().is_some())
+        && matches!(
+            community_presence_state(state, context),
+            None | Some("requested")
+        )
+}
+
 /// Chat asks on Community open (`asked_by_person` false), or when the person
-/// taps "Show me in Community" after Later. It never grants anything.
+/// presses "Join" after "Just look". It never grants anything.
 pub(super) fn request_community_presence(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -361,7 +375,7 @@ pub(super) fn request_community_presence(
     )
 }
 
-/// Chat's "Show me in Community" line: opens the Inbox card again.
+/// Chat's "Join" button in Community: opens the question again.
 pub(super) async fn chat_room_community_presence_request(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -507,9 +521,7 @@ fn presence_answer_text(
     match decision {
         PresenceDecision::Always => "Community shows you while your Home is online.",
         PresenceDecision::WhileOpen => "Community shows you while Community is open.",
-        PresenceDecision::Later => {
-            "Not now. Choose Show me in Community in Chat when you want to decide."
-        }
+        PresenceDecision::Later => "Not now. Choose Join in Community when you want to.",
         _ => "Hidden. Change it in System → Security, under Community.",
     }
 }
@@ -518,9 +530,11 @@ const COMMUNITY_PRESENCE_REQUEST_BODY: &str = "Community members would see your 
     Profile ID, this Home's device address, and that your Home is online, announced every 15 \
     seconds while you are shown. Every Home in Community sees it, including the seed's Community \
     node. It lets members see who is online and lets you load earlier posts. Change it any time \
-    in System → Security, under Community.";
+    in System → Security, under Community. Also when you are hidden, the Community server gets \
+    your name and your Home's address while you are signed in. Leave Community stops sending \
+    your name.";
 
-/// The one Inbox card a person with an open request sees.
+/// The open question. Home puts it into Community, with Inbox's own page.
 pub(super) fn community_presence_request_notification(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -532,9 +546,14 @@ pub(super) fn community_presence_request_notification(
         &scope,
     )
     .ok()??;
+    // The question says which name everybody in Community would see.
+    let profile = gateway_home_system::load_profile_authority_for_context(&state.data_dir, context)
+        .ok()??;
+    let name = profile.document().display_name.trim();
     Some(HomeNotificationEntrySummary {
         requesting_origin: None,
-        id: format!("community-presence-request:{issued_at}"),
+        request_binding: Some(serde_json::json!({ "name": name })),
+        id: "community-presence:permission".to_string(),
         source_app: CHAT_ROOM_CAPSULE_ID.to_string(),
         kind: "community_presence_request".to_string(),
         title: "Show yourself in Community?".to_string(),
@@ -546,6 +565,7 @@ pub(super) fn community_presence_request_notification(
         severity: "attention".to_string(),
         read: false,
         created_at: issued_at,
+        asked_in: Some(CHAT_ROOM_CAPSULE_ID),
         ..Default::default()
     })
 }

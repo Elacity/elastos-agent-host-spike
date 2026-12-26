@@ -114,7 +114,7 @@ fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
             file: "elastos-server/src/worker_load_home.rs",
-            function: "spawn",
+            function: "confined",
             call: "ProviderBridge::spawn",
             class: "n/a",
             checks: "admitted rights+bound executable+OS confinement",
@@ -182,7 +182,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
+            evidence: ["Self::spawn_model_", "checked(binary, config).await"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -195,7 +195,7 @@ fn columns() -> Vec<TrustColumn> {
             verified_when: "at-every-start",
             evidence: [
                 "Self::spawn_model_",
-                "checked(binary, config).await?; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
+                "checked(binary, config).await; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
             ]
             .concat(),
             os_path: "/usr/bin/sandbox-exec",
@@ -376,12 +376,12 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/api/gateway_server.rs",
             function: "detect_advertisable_ips",
             call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new", "(\"hostname\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: ["Command::new", "(\"/bin/hostname\")"].concat(),
+            os_path: "/bin/hostname",
         },
         TrustColumn {
             file: "elastos-server/src/api/viewer_gateway.rs",
@@ -605,25 +605,14 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
-            function: "open_browser",
+            function: "browser_openers",
             call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command:", ":new(cmd)"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/main.rs",
-            function: "open_browser",
-            call: "spawn()",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command:", ":new(cmd)"].concat(),
-            os_path: "",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: ["Command::new", "(\"/usr/bin/open\")"].concat(),
+            os_path: "/usr/bin/open",
         },
         TrustColumn {
             file: "elastos-server/src/page_launch.rs",
@@ -967,12 +956,12 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/runtime_control.rs",
             function: "current_process_child_pids",
             call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"ps\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: ["Command::", "new(\"/bin/ps\")"].concat(),
+            os_path: "/bin/ps",
         },
         TrustColumn {
             file: "elastos-server/src/runtime_control.rs",
@@ -1000,12 +989,12 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/runtime_control.rs",
             function: "process_env_contains_runtime_kind",
             call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"ps\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: ["Command::", "new(\"/bin/ps\")"].concat(),
+            os_path: "/bin/ps",
         },
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
@@ -2292,14 +2281,26 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
     for (file, function, expression, expected) in [
         (
             "elastos-server/src/main.rs",
-            "open_browser",
-            ["Command::", "new(cmd)"].concat(),
+            "browser_openers",
+            ["Command::", "new(\"/usr/bin/wslview\")"].concat(),
             1,
         ),
         (
             "elastos-server/src/main.rs",
-            "open_browser",
-            ["Command::", "new(\"open\")"].concat(),
+            "browser_openers",
+            ["Command::", "new(\"/usr/bin/xdg-open\")"].concat(),
+            1,
+        ),
+        (
+            "elastos-server/src/main.rs",
+            "browser_openers",
+            ["Command::", "new(\"/run/current-system/sw/bin/xdg-open\")"].concat(),
+            1,
+        ),
+        (
+            "elastos-server/src/main.rs",
+            "browser_openers",
+            ["Command::", "new(\"/usr/bin/open\")"].concat(),
             1,
         ),
         (
@@ -2559,17 +2560,20 @@ fn trust_column_counts_and_chokepoint_queue() {
     // CORE-2 adds the browser front, the running elastos program itself: its
     // command and its spawn, class n/a, so the gate queue is unchanged.
     // The four rows of the web terminal went with it.
-    assert_eq!(columns.len(), 150);
+    // hostname, ps and the three page openers are named by their full path:
+    // five rows go from other/none/never to os-tool/fixed-os-tool.
+    // Home waits for a page opener to end, so its one row is the command.
+    assert_eq!(columns.len(), 149);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&4)
     );
     assert_eq!(times.get("at-every-read"), Some(&3));
-    assert_eq!(roots.get("fixed-os-tool"), Some(&8));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&8));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&12));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&12));
     assert_eq!(classes.get("n/a"), Some(&79));
-    assert_eq!(classes.get("os-tool"), Some(&11));
-    assert_eq!(classes.get("other"), Some(&36));
+    assert_eq!(classes.get("os-tool"), Some(&15));
+    assert_eq!(classes.get("other"), Some(&31));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
@@ -2581,12 +2585,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&27));
+        assert_eq!(roots.get("none"), Some(&22));
         assert_eq!(roots.get("release-signature"), Some(&69));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&42));
+        assert_eq!(roots.get("none"), Some(&37));
         assert_eq!(roots.get("release-signature"), Some(&53));
     }
     assert_eq!(
@@ -2612,11 +2616,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&27));
+    assert_eq!(times.get("never"), Some(&22));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 17);
+    assert_eq!(to_gate, 12);
     #[cfg(windows)]
-    assert_eq!(to_gate, 23);
+    assert_eq!(to_gate, 18);
 }
 
 #[test]

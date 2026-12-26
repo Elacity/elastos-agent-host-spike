@@ -25,7 +25,7 @@ import app_journey
 import kit_journey
 import sealed_builder
 import v3home
-from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
+from v3home import ROOT, Case, NoResult, Outside, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
 APP, EVERY_BLOCK = "files-demo", "every-block"
@@ -53,6 +53,10 @@ FILES = {"small.png": png(24), "small.jpg": (PICTURES / "small.jpg").read_bytes(
          "limit.png": png(48, noise=True, size=LIMIT_BYTES), "over.png": png(48, noise=True, size=LIMIT_BYTES + 1),
          "wide.png": png(600, width=1600), "page.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
          "huge.png": png(24).replace(struct.pack(">II", 24, 24), struct.pack(">II", 65535, 65535))}
+
+
+# A folder with more files than Home's page lists at once. One name has a character that an app cannot be given.
+MANY = [*(f"Page {number:02d}.txt" for number in range(38)), "Invoice #12.txt", "zebra.txt"]
 
 
 def make_app(home):
@@ -263,6 +267,31 @@ def journey(person, words, others):
     return person.choose("Documents/small.png", "The file is a picture.", screen)
 
 
+def long_folder(person, screen):
+    """The person looks through 40 files, page after page as Home's page asks for them. They come in the order of their
+    names, there is a way back, the last one can be chosen, and the one that cannot be shared is there and says so."""
+    def page(start):
+        choice = {"kind": "browse", "directory": "Documents/Many", **({"start": start} if start else {})}
+        reply = person.pick(choice, screen)
+        assert reply.status == 200, f"{person.name} cannot look through a folder of {len(MANY)} files: {reply}"
+        return reply.json
+    shown, start = [], 0
+    while start is not None:
+        found = page(start)
+        if start:
+            back = found.get("previous")
+            assert back is not None, f"from file {start} there is no way back"
+            assert page(back)["entries"] == shown[back:start], f"the way back from file {start} leads to other files"
+        shown += found["entries"]
+        start = found["next"]
+    names = [row["name"] for row in shown]
+    assert names == sorted(MANY, key=str.lower), f"{person.name} sees the files in this order: {names}"
+    assert [row["name"] for row in shown if row["uri"] is None] == ["Invoice #12.txt"], f"other files cannot be shared: {shown}"
+    person.refused({"kind": "selected", "uri": "Documents/Many/Invoice #12.txt"}, screen, 409,
+                   "the selected file is not available")
+    return person.choose(shown[-1]["uri"], "The file says: zebra.txt", screen)
+
+
 def after_sign_out(person):
     """The person leaves. The app still runs, but what they shared is out of its reach, also in another window."""
     left = person.another_window()
@@ -284,7 +313,7 @@ def browser(home, people):
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     node = v3home.browser_node()
     if not node:
-        raise NoResult("this machine has no browser for tests, so nobody looked at Home's page")
+        raise Outside("tool", "this machine has no browser for tests, so nobody looked at Home's page")
     files = home.folder / "browser-files"
     files.mkdir()
     for name, data in dict(FILES, **{"note.txt": b"seen in a browser"}).items():
@@ -298,7 +327,7 @@ def browser(home, people):
     for person in people:
         person.home.passkey.count += 1000  # the browser counted on from the number it was given
     if "BROWSER DID NOT START" in done.stderr:
-        raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
+        raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"Home's page: {one_line(done.stderr)}"
     assert done.stdout.count("PASS ") == 10, f"not every size and person was tried: {one_line(done.stdout)}"
 
@@ -318,6 +347,8 @@ with Case("KIT-1") as case:
             person.keep("Pictures", "private.txt", b"not for this app")
             for name, data in FILES.items():
                 person.keep("Documents", name, data)
+        for name in MANY[::-1]:
+            owner.keep("Documents/Many", name, name.encode())
         assert len(FILES["limit.png"]) == LIMIT_BYTES == len(FILES["over.png"]) - 1 and len(FILES["wide.png"]) < LIMIT_BYTES
         roots = {person.name: person.home.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
                  for person, _ in people}
@@ -325,6 +356,8 @@ with Case("KIT-1") as case:
         for (person, words), (other, _) in zip(people, people[::-1]):
             foreign = roots[other.name].split("://", 1)[1] + "/Documents/note.txt"
             screen = journey(person, words, foreign)
+            if person is owner:
+                screen = long_folder(person, screen)
             # The other person can neither see nor answer this person's app.
             seen = other.home.get(f"/api/apps/home/frame?app={person.app}")
             assert "media-surface" not in seen.text, f"{other.name} sees the app of {person.name}"
@@ -346,5 +379,5 @@ with Case("KIT-1") as case:
         proven("the apps came out of the pinned builder with the content ID that they have on every system, and so did an app with "
                "a part; a new project used every kind of block and a part of its own, and renewed its library; the owner and a guest "
                "each used every block in Home, in its page with the keyboard too; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
-               "folder or a name; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
+               "folder or a name; a folder of 40 files was listed by name, forwards and back; Home showed a picture of exactly 12 KiB and refused one byte more; the right ended at "
                "sign-out, and the picture left the pages that were open; and all of it was used in Home's page at desktop and phone size")

@@ -262,6 +262,23 @@ pub(super) fn lookup_filter(relay: Option<RelayUrl>) -> AddrFilter {
     })
 }
 
+/// What gossip tells other Homes about this one. With a meeting point it is the
+/// public addresses only, as in the tickets that Home exports: Homes behind a
+/// router meet there first. A direct-only Home has no such place and shares its
+/// local routes too.
+pub(super) fn shared_gossip_filter(relay: Option<&RelayUrl>) -> AddrFilter {
+    if relay.is_none() {
+        return AddrFilter::default();
+    }
+    AddrFilter::new(|addrs| {
+        let shared = |transport: &&iroh::TransportAddr| match transport {
+            iroh::TransportAddr::Ip(addr) => super::is_public_ip(addr.ip()),
+            _ => true,
+        };
+        std::borrow::Cow::Owned(addrs.iter().filter(shared).cloned().collect())
+    })
+}
+
 pub(super) fn endpoint_policy(
     builder: iroh::endpoint::Builder,
     relay: Option<&RelayUrl>,

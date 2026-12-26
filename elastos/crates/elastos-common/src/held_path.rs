@@ -33,6 +33,30 @@ pub struct HeldEntry {
     pub size: u64,
     /// Whole seconds since 1970, when the disk has them.
     pub modified: Option<u64>,
+    /// `None` where the disk does not number its files.
+    pub mark: Option<FileMark>,
+}
+
+/// Which file this is on its disk, and when it last changed. Another file with
+/// this name, and any write into this one, has another mark: a program can set
+/// the shown time of a file back, but not the time of that change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileMark {
+    number: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileMark {
+    /// Whether the last change was before `moment`.
+    pub fn changed_before(&self, moment: std::time::SystemTime) -> bool {
+        let (seconds, nanos) = self.changed;
+        let (Ok(seconds), Ok(nanos)) = (u64::try_from(seconds), u32::try_from(nanos)) else {
+            return false;
+        };
+        std::time::UNIX_EPOCH + std::time::Duration::new(seconds, nanos) < moment
+    }
 }
 
 fn refused(message: &str) -> io::Error {
@@ -112,6 +136,15 @@ mod platform {
         Ok(())
     }
 
+    fn mark_of(stat: &libc::stat) -> FileMark {
+        FileMark {
+            number: stat.st_ino,
+            size: u64::try_from(stat.st_size).unwrap_or(0),
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        }
+    }
+
     fn kind_of(stat: &libc::stat) -> NameKind {
         match stat.st_mode & libc::S_IFMT {
             libc::S_IFREG => NameKind::File,
@@ -168,6 +201,11 @@ mod platform {
             }
         }
 
+        /// The mark of what has this name now, without following it.
+        pub fn mark(&self) -> io::Result<Option<FileMark>> {
+            Ok(Some(mark_of(&lstat_at(&self.folder, &self.name)?)))
+        }
+
         fn leaf(&self, flags: libc::c_int) -> io::Result<File> {
             open_at(self.folder.as_raw_fd(), &self.name, flags | LEAF)
                 .map(File::from)
@@ -191,6 +229,29 @@ mod platform {
 
         pub fn open(&self) -> io::Result<File> {
             self.leaf(libc::O_RDONLY)
+        }
+
+        /// This name as the disk writes it. A Mac finds `Sea.jpg` also as
+        /// `sea.jpg`; elsewhere those are two names.
+        pub fn name_on_disk(&self) -> io::Result<OsString> {
+            if self.kind()?.is_none() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let file = self.leaf(libc::O_RDONLY)?;
+                let mut path = vec![0u8; libc::PATH_MAX as usize];
+                // SAFETY: F_GETPATH writes one C string of at most PATH_MAX bytes.
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                path.truncate(path.iter().position(|byte| *byte == 0).unwrap_or(0));
+                if let Some(name) = Path::new(OsStr::from_bytes(&path)).file_name() {
+                    return Ok(name.to_owned());
+                }
+            }
+            Ok(OsStr::from_bytes(self.name.as_bytes()).to_owned())
         }
 
         /// Opens for writing, made when it is missing: at its end with
@@ -218,6 +279,7 @@ mod platform {
                     kind: kind_of(&stat),
                     size: u64::try_from(stat.st_size).unwrap_or(0),
                     modified: u64::try_from(stat.st_mtime).ok(),
+                    mark: Some(mark_of(&stat)),
                     name: OsString::from_vec(name.into_bytes()),
                 });
             }
@@ -424,12 +486,22 @@ mod platform {
             }
         }
 
+        pub fn mark(&self) -> io::Result<Option<FileMark>> {
+            Ok(None)
+        }
+
         pub fn metadata(&self) -> io::Result<Metadata> {
             std::fs::metadata(self.not_a_link()?)
         }
 
         pub fn open(&self) -> io::Result<File> {
             File::open(self.not_a_link()?)
+        }
+
+        pub fn name_on_disk(&self) -> io::Result<OsString> {
+            std::fs::symlink_metadata(&self.path)?;
+            let name = self.path.file_name();
+            Ok(name.map(ToOwned::to_owned).unwrap_or_default())
         }
 
         pub fn open_to_write(&self, append: bool) -> io::Result<File> {
@@ -455,6 +527,7 @@ mod platform {
                             .ok()
                             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                             .map(|since| since.as_secs()),
+                        mark: None,
                     })
                 })
                 .collect()
@@ -555,6 +628,25 @@ mod tests {
         old.move_link(&new).unwrap();
         assert!(fs::symlink_metadata(at("mine/way")).is_err());
         assert_eq!(says("mine/inner/way"), Path::new("../theirs"));
+    }
+
+    /// Whether "NOTE" is there too is up to the disk. If it is, it is "Note".
+    #[test]
+    fn a_name_is_told_as_the_disk_writes_it() {
+        let home = home();
+        fs::write(home.path().join("mine/Note"), b"").unwrap();
+        let mut told = 0;
+        for asked in ["mine/Note", "mine/NOTE", "MINE/note"] {
+            if home.path().join(asked).exists() {
+                let held = HeldName::hold(home.path(), Path::new(asked)).unwrap();
+                assert_eq!(held.name_on_disk().unwrap(), "Note", "{asked}");
+                told += 1;
+            }
+        }
+        assert!(told > 0);
+        let missing = HeldName::hold(home.path(), Path::new("mine/new")).unwrap();
+        let missing = missing.name_on_disk().unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

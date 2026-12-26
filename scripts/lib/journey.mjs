@@ -1,4 +1,4 @@
-// What people do in a real browser on their installed Homes, for the journeys of scripts/v3-acceptance (paths 21 to 24).
+// What people do in a real browser on their installed Homes, for the journeys of scripts/v3-acceptance (paths 10 and 21 to 24).
 // Every step says how it ended on standard output, one line of JSON. ask() hands a question to the path file, which sees
 // the computer and not only the page, and waits for its answer on standard input.
 import assert from "node:assert/strict";
@@ -6,18 +6,19 @@ import { createInterface } from "node:readline";
 import { installedHomePassphrase, openInstalledHomeKeys } from "../ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "../product-smoke-browser.mjs";
 import {
-  DESKTOP_VIEWPORT, PHONE_VIEWPORT, assertPlainUserSurface, attachVirtualPasskey, captureView,
+  DESKTOP_VIEWPORT, PHONE_VIEWPORT, assertPlainUserSurface, attachVirtualPasskey, captureView, pressPhoneIcon,
 } from "./e2e-journey-common.mjs";
 
 export const WAIT = { timeout: 60000 };
 const SIZES = { desk: DESKTOP_VIEWPORT, phone: PHONE_VIEWPORT };
-const answers = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+let answers;
 const say = (line) => console.log(JSON.stringify(line));
 
 // The installed program does not offer this yet. The journey goes on without it.
 export class NotConnected extends Error {}
 
 export async function ask(question, about = {}) {
+  answers ??= createInterface({ input: process.stdin })[Symbol.asyncIterator]();
   say({ ask: question, about });
   const { value, done } = await answers.next();
   assert(!done, `nobody answered ${question}`);
@@ -81,10 +82,14 @@ export class Person {
 
   async signOut() {
     const desktop = await this.desktop();
+    // Home loads its page again after a sign-out. What is pressed before that is lost.
+    const again = this.page.waitForEvent("load", WAIT);
+    again.catch(() => {});
     await desktop.locator("#toolbar-home").click(WAIT);
     await desktop.locator("#identity-menu-sign-out").click(WAIT);
     const sure = desktop.getByRole("button", { name: /^Sign out$/i }).last();
     if (await sure.isVisible().catch(() => false)) await sure.click();
+    await again;
     await this.page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, WAIT);
   }
 
@@ -112,8 +117,7 @@ export class Person {
     const frame = await (await found.elementHandle()).contentFrame();
     await frame.waitForURL((url) => url.pathname.startsWith(`/apps/${target}/`), WAIT);
     // It opens slowly. An animation without an end belongs to a page that still loads.
-    await found.evaluate((node) => Promise.all(node.closest(".window").getAnimations({ subtree: true })
-      .filter((one) => one.effect.getComputedTiming().endTime !== Infinity).map((one) => one.finished.catch(() => {}))));
+    await this.still(desktop.locator(`section.window[data-target="${target}"]`).last());
     return frame;
   }
 
@@ -130,15 +134,106 @@ export class Person {
   async press(target) {
     const desktop = await this.desktop();
     const dock = desktop.locator(`#taskbar-targets .taskbar-item[data-target="${target}"]`).first();
-    const icon = desktop.locator(`#phone-home .phone-home-app[data-target="${target}"]`).first();
     if (await dock.isVisible()) {
       await dock.click(WAIT);
     } else if (this.size === "phone") {
-      await icon.click(WAIT);
+      await pressPhoneIcon(desktop, target, WAIT);
     } else {
       await desktop.locator("#launcher-toggle").click(WAIT);
       await desktop.locator(`#launcher-grid .launcher-card[data-target="${target}"]`).first().click(WAIT);
     }
+  }
+
+  // The apps, games and files that this person's screen offers: in the Dock, and on a phone's screen or among a desktop's
+  // apps. It is read from the page, so that nobody has to add a new app here.
+  async icons() {
+    const desktop = await this.desktop();
+    const targets = (found) => found.evaluateAll((all) => all.map((one) => one.dataset.target));
+    const dock = await targets(desktop.locator("#taskbar-targets .taskbar-item[data-target]"));
+    if (this.size === "phone") {
+      const screen = desktop.locator("#phone-home .phone-home-app[data-target]");
+      await screen.first().waitFor({ state: "attached", ...WAIT });
+      return [...new Set([...dock, ...await targets(screen)])];
+    }
+    await desktop.locator("#launcher-toggle").click(WAIT);
+    const cards = desktop.locator("#launcher-grid .launcher-card[data-target]");
+    await cards.first().waitFor({ state: "visible", ...WAIT });
+    const all = await targets(cards);
+    await this.still(desktop.locator("#launcher"));
+    await this.page.screenshot({ path: `${this.screens}/apps-${this.size}.png` });
+    await desktop.locator("#launcher-toggle").click(WAIT);
+    await desktop.locator('#launcher[data-open="false"]').waitFor({ state: "attached", ...WAIT });
+    return [...new Set([...dock, ...all])];
+  }
+
+  // What moves in to its place has arrived.
+  async still(shown) {
+    await shown.evaluate((node) => Promise.all(node.getAnimations({ subtree: true })
+      .filter((one) => one.effect.getComputedTiming().endTime !== Infinity).map((one) => one.finished.catch(() => {}))));
+  }
+
+  // What the menu behind the logo offers this person.
+  async menu() {
+    const desktop = await this.desktop();
+    const list = desktop.locator("#toolbar-identity-menu");
+    await desktop.locator("#toolbar-home").click(WAIT);
+    await list.waitFor({ state: "visible", ...WAIT });
+    await this.still(list);
+    await this.page.screenshot({ path: `${this.screens}/menu-${this.size}.png` });
+    const names = await list.getByRole("menuitem").allInnerTexts();
+    await desktop.locator("#toolbar-home").click(WAIT);
+    await list.waitFor({ state: "hidden", ...WAIT });
+    return names.map((name) => name.trim());
+  }
+
+  // Presses the icon of an app, waits for what comes, and puts it away. What Home or the app says when it does not
+  // open, else nothing.
+  async tryIcon(target) {
+    const desktop = await this.desktop();
+    const error = desktop.locator("section.window .window-error").filter({ visible: true });
+    const drawn = this.page.locator(`#home-v2-frame[data-app="${target}"]`);
+    const room = desktop.locator("#assistant-space-frame"); // Assistant has a room and no window
+    const shown = target === "assistant" ? room
+      : desktop.locator(`section.window[data-target="${target}"] iframe.window-frame`).last();
+    const words = async () => {
+      if (await error.count()) return { refused: await error.first().innerText() };
+      if (await drawn.isVisible()) return { text: await drawn.innerText() };
+      if (!await shown.isVisible()) return null;
+      const page = await (await shown.elementHandle()).contentFrame();
+      // An app that only draws, as a game does, has a picture in place of words.
+      return page && { text: await page.locator("body").innerText(), picture: await page.locator("canvas, img, video").filter({ visible: true }).count() > 0 };
+    };
+    await this.press(target);
+    let seen;
+    try {
+      seen = await until(`the page of ${target}`, async () => {
+        const now = await words();
+        return (now?.refused || now?.text?.trim() || now?.picture) && now;
+      }, 60);
+    } catch (late) {
+      seen = { refused: late.message };
+    }
+    await this.page.screenshot({ path: `${this.screens}/icon-${target}-${this.size}.png` });
+    const refused = seen.refused ?? seen.text.match(/[^\n]*(could not (be )?open|did not start)[^\n]*/i)?.[0];
+    if (await drawn.isVisible()) {
+      await drawn.getByRole("button", { name: "Close", exact: true }).click(WAIT);
+      await drawn.waitFor({ state: "hidden", ...WAIT });
+    }
+    if (target === "assistant" && await room.isVisible()) {
+      const page = await (await room.elementHandle()).contentFrame();
+      await page.locator("#agent-shelf-flip-back").click(WAIT);
+      await desktop.locator("#assistant-space").waitFor({ state: "hidden", ...WAIT });
+    }
+    const windows = desktop.locator("section.window").filter({ visible: true });
+    // An app may bring another one along, as Browser does with its question in Inbox. All of them go, and stay away.
+    let empty = 0;
+    await until(`the windows of ${target} close`, async () => {
+      if (!await windows.count()) return (empty += 1) > 2;
+      empty = 0;
+      await windows.last().locator('[data-action="close"]').click({ timeout: 5000 });
+      return false;
+    });
+    return refused?.replace(/\s+/g, " ").trim();
   }
 
   // People, which Home draws in a panel of its own page. It runs on when the panel is closed, so it can still show
@@ -146,7 +241,7 @@ export class Person {
   async people() {
     const panel = this.page.locator('#home-v2-frame[data-app="people"]');
     if (!await panel.isVisible()) await this.press("people");
-    const [contacts, back] = [panel.getByText(/^Contacts \(/), panel.getByRole("button", { name: "Back to your contacts" })];
+    const [contacts, back] = [panel.getByText(/^Contacts \(/), panel.getByRole("button", { name: /^(Back to your|Your) contacts$/ })];
     await contacts.or(back).first().waitFor(WAIT);
     if (await back.isVisible()) await back.click(WAIT);
     await contacts.waitFor(WAIT);
@@ -198,8 +293,13 @@ export class Person {
   async close(target) {
     const desktop = await this.desktop();
     const shown = desktop.locator(`section.window[data-target="${target}"]`).last();
+    // Another app's window can lie over its button. Its icon brings it to the front.
+    const others = desktop.locator(`section.window.window-active:not([data-target="${target}"])`);
+    if (this.size !== "phone" && await others.first().isVisible()) await this.press(target);
     await shown.locator('[data-action="close"]').click(WAIT);
     await shown.waitFor({ state: "detached", ...WAIT });
+    // A finger leaves the glass. A mouse would stay at the left edge, where Home then keeps its switch between spaces open.
+    if (this.size === "phone") await this.page.mouse.move(this.page.viewportSize().width / 2, this.page.viewportSize().height / 2);
   }
 
   // One screen as this person sees it: plain words, nothing cut off, and a picture of it.

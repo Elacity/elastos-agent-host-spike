@@ -64,8 +64,15 @@ export async function crashInstalledModelRun({ startTurn, runStatus, resourceAct
   }, print);
 }
 
+/** The page of a refused question asks again by itself until the person stops it. */
+async function stopWaitingQuestion(assistant) {
+  await assistant.waitForFunction(() => document.querySelector("[data-agent-stream-status]")?.textContent
+    === "Another answer is running. Yours starts when it ends.", null, { timeout: 10000 });
+  await assistant.locator('#agent-composer-send[data-mode="stop"]').click();
+}
+
 /** Ask for a second turn while the first one runs; Home must refuse it. */
-export async function refuseBusyModelRun({ startOwner, startContender, runStatus, visibleFailure, print = console.error }) {
+export async function refuseBusyModelRun({ startOwner, startContender, contenderAssistant, runStatus, visibleFailure, print = console.error }) {
   return untilTurnCaught("Busy", async round => {
     const owner = await startOwner(round);
     if (!await turnRuns(owner, runStatus)) return null;
@@ -77,6 +84,7 @@ export async function refuseBusyModelRun({ startOwner, startContender, runStatus
     if (final.status === "completed" && held === "completed") return null;
     assertJourneyEqual("busy_terminal_status", final.status, "failed");
     assert.equal(final.error?.code, "model_busy");
+    await stopWaitingQuestion(contenderAssistant);
     await visibleFailure("Model is busy.");
     return { owner, contender, final };
   }, print);

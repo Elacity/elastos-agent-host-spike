@@ -940,7 +940,7 @@ fn sample_snapshot() -> HomeSnapshot {
             ActionInfo {
                 id: "capsule-browser".to_string(),
                 label: "browser".to_string(),
-                description: "Browse websites from this device.".to_string(),
+                description: "Browse websites from this Home.".to_string(),
                 command: "elastos capsule browser --lifecycle interactive --interactive"
                     .to_string(),
                 ready: true,
@@ -973,7 +973,7 @@ fn sample_snapshot() -> HomeSnapshot {
             HomeTargetStatus {
                 target: "browser".to_string(),
                 title: "Browser".to_string(),
-                description: "Browse websites from this device.".to_string(),
+                description: "Browse websites from this Home.".to_string(),
                 role: "app".to_string(),
                 target_kind: "app".to_string(),
                 viewer: None,

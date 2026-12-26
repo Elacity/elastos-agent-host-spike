@@ -9,8 +9,8 @@ curl -fsSL https://elastos.elacitylabs.com/install.sh | bash
 ```
 
 The installer installs Runtime, sets up the Home profile, and opens Home. Keep
-the terminal open while you use Home. Add `$HOME/.local/bin` to PATH when you
-later run `elastos` from a new shell. The
+the terminal open while you use Home. If a new shell does not find `elastos`,
+add `$HOME/.local/bin` to PATH. The
 [installation guide](INSTALL.md#installed-files) explains how to inspect the
 selected signed manifest and installed component registry. A public install
 receives only the components in that manifest. Source and installed artifacts
@@ -19,12 +19,14 @@ owns publication-parity evidence. The normal Home path does not need a separate 
 
 The current default Home exposes Assistant, Chat (Community), System, People,
 Wallet, Documents, Library, Marketplace, and Inbox. On Apple Silicon
-Macs it also exposes Browser; Linux Homes do not show Browser in 2.0.0.
+Macs it also exposes Browser. On some Linux ARM64 computers you can
+[turn Browser on](INSTALL.md#jetson); on Linux x86-64 there is none.
 
-Welcome to Home lists the first steps in order: create your Profile and save
-the Recovery Kit, join Community in Chat, get a model and ask the Assistant,
-open a website in Browser (Apple Silicon Macs), then check Updates in System →
-About.
+The first page asks for your name and your passkey. Then Home offers a strong
+passphrase, which you need after a restart, and saves your Recovery Kit with
+the same button. Keep the kit away from this computer. The first desktop asks
+what you would like to do first: invite a friend, bring in photos and files, or
+ask the Assistant. If the kit is not saved, Home reminds you.
 
 Home runs while its terminal is open. To open Home again after you close it,
 run `elastos home --browser`.
@@ -45,14 +47,15 @@ Open Documents or Library from Home to work with your files. The source Home
 profile includes these apps and their content backend. For an installed release,
 its signed manifest determines the available components.
 
-In 2.0.0, Library can lose a save when the same file is saved from two places at
+Library can lose a save when the same file is saved from two places at
 once, or renamed, moved or deleted while it saves (#480). Edit a file in one
 window at a time, and let a save or upload finish before you rename, move or
 delete it.
 
 The same install also provides the operator runtime for `serve`, remote node
-control, WASM or microVM `run`, and non-interactive capsule work. Data
-`run` and interactive packaged capsules use the lanes in the command matrix.
+control, WASM `run`, and non-interactive capsule work. Data `run` and
+interactive packaged capsules use the lanes in the command matrix. MicroVM
+capsules are not available in this release: `elastos run` refuses them.
 [Installing ElastOS](INSTALL.md) documents setup, trust, and updates.
 [Sites](SITES.md) documents the `elastos site` operator commands.
 
@@ -102,9 +105,10 @@ gate, including lint and workspace tests.
 If you operate a trusted release source, add it explicitly:
 
 ```bash
-ELASTOS_DEV_DATA_HOME="$HOME/.local/share/elastos-dev"
+ELASTOS_DEV_HOME="$HOME/elastos-dev-home"
+mkdir -p "$ELASTOS_DEV_HOME"
 
-XDG_DATA_HOME="$ELASTOS_DEV_DATA_HOME" \
+HOME="$ELASTOS_DEV_HOME" XDG_DATA_HOME="$ELASTOS_DEV_HOME/.local/share" \
 ./elastos/target/release/elastos source add \
   --name local-dev \
   --publisher did:key:PUBLISHER_KEY \
@@ -112,20 +116,22 @@ XDG_DATA_HOME="$ELASTOS_DEV_DATA_HOME" \
   --publisher-node-id PUBLISHER_NODE_ID \
   --install-path "$PWD/elastos/target/release/elastos"
 
-XDG_DATA_HOME="$ELASTOS_DEV_DATA_HOME" \
+HOME="$ELASTOS_DEV_HOME" XDG_DATA_HOME="$ELASTOS_DEV_HOME/.local/share" \
 ./elastos/target/release/elastos source show
 
-XDG_DATA_HOME="$ELASTOS_DEV_DATA_HOME" \
+HOME="$ELASTOS_DEV_HOME" XDG_DATA_HOME="$ELASTOS_DEV_HOME/.local/share" \
 ./elastos/target/release/elastos setup
 
-XDG_DATA_HOME="$ELASTOS_DEV_DATA_HOME" \
+HOME="$ELASTOS_DEV_HOME" XDG_DATA_HOME="$ELASTOS_DEV_HOME/.local/share" \
 ./elastos/target/release/elastos
 ```
 
 Replace the uppercase placeholders with values from the source you control.
 `source add` follows an existing source; it does not create a publisher from a
-checkout. The separate data root isolates this run from the installed Home. Do
-not copy another installation's `sources.json` into it.
+checkout. The separate data root isolates this run from the installed Home. A Mac
+finds the data root from `HOME` and does not read `XDG_DATA_HOME`; Linux reads
+`XDG_DATA_HOME` first. So set both in every command. Do not copy another
+installation's `sources.json` into it.
 
 ## macOS source staging
 
@@ -137,12 +143,20 @@ by hand.
 
 ## Create a capsule
 
-The supported WASM executable is a Component that uses
-`elastos.component/v1` and `elastos:bus@v1`:
+An app is a WASM Component that uses `elastos.component/v1` and the interfaces
+of Bus v2. This makes a small one, signs it with your own key and opens it in
+your browser:
 
 ```bash
-./elastos/target/release/elastos init my-capsule
+elastos capsule init my-capsule
+cd my-capsule
+elastos capsule build
+elastos capsule sign
+elastos capsule dev
 ```
+
+Run `elastos setup` once before `dev`, and install Rust with the
+`wasm32-unknown-unknown` target before `build`. `init` names what is missing.
 
 See [Capsule authoring](CAPSULE_AUTHORING.md) for roles, manifests, templates,
 build commands, and verification. Product Components do not receive WASI,
@@ -152,8 +166,8 @@ template; shipped first-party UI Apps remain web projections.
 
 ## Operator paths
 
-`elastos serve`, remote node control, WASM or microVM `run`, non-interactive
-capsule execution, Browser target maintenance, and release handoff are operator
+`elastos serve`, remote node control, WASM `run`, non-interactive capsule
+execution, Browser target maintenance, and release handoff are operator
 work. Data `run` needs no Runtime, while interactive packaged capsules use the
 managed Home lane. See the command matrix for these paths:
 

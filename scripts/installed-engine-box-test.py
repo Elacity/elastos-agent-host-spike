@@ -738,6 +738,12 @@ class LiveRules(unittest.TestCase):
             with self.subTest(rule=rule), self.assertRaisesRegex(BoxError, "engine can .*" + message):
                 BOX["macos_try_rules"](self.CLOSED + rule, ENGINE)
 
+    def test_rules_that_name_a_path_need_it(self):
+        named = self.CLOSED + '(allow process-exec (literal (param "PROGRAM")))'
+        self.assertEqual(set(BOX["macos_try_rules"](named, ENGINE, ["PROGRAM", "/bin/cat"]).values()), {BOX["REFUSED_RULES"]})
+        with self.assertRaisesRegex(Unsure, "could not be tried"):
+            BOX["macos_try_rules"](named, ENGINE)
+
     def test_the_rules_come_from_the_watchers_start_data(self):
         data = json.dumps([5, 6, 7, [list(b"-p"), list(self.CLOSED.encode()), list(b"/engine")], "(watcher rules)"])
         with mock.patch.object(subprocess, "check_output", return_value=f"/copy/provider ELASTOS_CHILD_WATCH={data} A=b\n"):
@@ -1035,6 +1041,21 @@ class Observer(unittest.TestCase):
                     else:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse(folder.exists())
+
+
+class Record(unittest.TestCase):
+    def test_a_folder_that_cannot_be_deleted_takes_no_result_with_it(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            out = Path(folder, "record.json")
+            words = ["box", "--binaries", folder, "--engine", folder, "--model", folder, "--home", f"{folder}/h",
+                     "--remove-home", "--out", str(out)]
+            before = os.umask(0o022)
+            self.addCleanup(os.umask, before)
+            with mock.patch.object(sys, "argv", words), mock.patch.object(os, "chmod", side_effect=PermissionError), \
+                    mock.patch.dict(BOX["main"].__globals__, stage=mock.Mock(side_effect=BoxError("no program"))), \
+                    self.assertRaises(PermissionError):
+                BOX["main"]()
+            self.assertEqual(json.loads(out.read_text())["status"], "failed")
 
 
 class Wiring(unittest.TestCase):

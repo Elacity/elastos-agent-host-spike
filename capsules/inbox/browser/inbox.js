@@ -5,8 +5,19 @@
     const launchParams = new URLSearchParams(window.location.search);
     const homeParentOrigin = launchParams.get("home_origin") || "";
     const requestedNotificationId = launchParams.get("notification_id") || "";
-    const presentation = launchParams.get("presentation") === "rail" ? "rail" : "window";
+    const presentation = ["rail", "question"].includes(launchParams.get("presentation"))
+      ? launchParams.get("presentation") : "window";
     document.documentElement.dataset.inboxPresentation = presentation;
+    // `question`: this page shows one request and nothing else. Home places it
+    // where the request belongs, over the app or as a notice. The answer is
+    // given here, so neither the desktop nor the app can give it.
+    const asked = {
+      kind: launchParams.get("question") || "",
+      id: requestedNotificationId.trim(),
+      site: siteName(launchParams.get("site")),
+      drawn: "",
+    };
+    if (presentation === "question") document.documentElement.dataset.inboxQuestion = asked.kind;
 
     const state = {
       homeToken: new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "",
@@ -20,6 +31,7 @@
       walletconnectInternet: null,
       walletSession: false,
       readGeneration: 0,
+      onScreen: true,
       walletAcknowledgement: null,
       focusWalletAcknowledgement: false,
       walletDecisions: new Set(),
@@ -35,6 +47,7 @@
       entryRows: document.getElementById("entry-rows"),
       entryDetail: document.getElementById("entry-detail"),
       entrySplit: document.getElementById("entry-split"),
+      question: document.getElementById("question"),
       emptyState: document.getElementById("empty-state"),
       emptyTitle: document.getElementById("empty-title"),
       listTitle: document.getElementById("list-title"),
@@ -43,22 +56,47 @@
 
     configureInboxWindowSelection();
     announceHomeChrome();
+    renewWithHome().catch((error) => console.warn("Home cannot renew Inbox's access", error));
+
+    // Home renews this window's access before it ends. A question in another
+    // window is asked anew instead.
+    async function renewWithHome() {
+      if (!state.homeToken || presentation === "question") return;
+      const { createHomeNavigationClient } = await homeNavigationClient();
+      createHomeNavigationClient({ homeToken: state.homeToken, homeOrigin: homeParentOrigin,
+        target: "inbox", enabled: false, onHomeToken(token) { state.homeToken = token; } });
+    }
+
+    // A browser can keep a failed look at a module, so each next one has an address
+    // of its own. While the window is open, the next look is a minute away at most.
+    async function homeNavigationClient() {
+      // This script is no module and comes from another origin than its own
+      // page, so the browser takes a whole address only.
+      const client = new URL("/apps/home/home-navigation-client.js", window.location.href);
+      for (let tries = 0; ; tries += 1) {
+        try { return await import(`${client}${tries ? `?try=${tries}` : ""}`); }
+        catch (error) {
+          console.warn("Home cannot renew this window's access yet", error);
+          await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
+        }
+      }
+    }
 
     function configureInboxWindowSelection() {
       if (presentation !== "window" || !state.homeToken || window.parent === window.top) return;
-      const homeToken = state.homeToken;
       const documentNonce = window.crypto.randomUUID();
       let active = true;
       let busy = false;
       let lastSequence = 0;
       window.addEventListener("pagehide", () => {
         active = false;
-        window.parent.postMessage({ type: "home:app-unloading", homeToken, documentNonce }, "*");
+        window.parent.postMessage({ type: "home:app-unloading", homeToken: state.homeToken, documentNonce }, "*");
       }, { once: true });
       window.addEventListener("message", async (event) => {
         const data = event.data;
+        const homeToken = state.homeToken;
         if (!active || event.source !== window.parent || event.origin !== "null"
-          || homeToken !== state.homeToken || !data || data.homeToken !== homeToken
+          || !data || data.homeToken !== homeToken
           || typeof data.requestId !== "string" || !/^[a-zA-Z0-9-]{1,64}$/.test(data.requestId)) return;
         if (data.type === "elastos.inbox.window-ready.request/v1"
           && hasExactKeys(data, ["type", "homeToken", "requestId"])) {
@@ -82,9 +120,9 @@
           try {
             const payload = await api("/api/apps/inbox/summary");
             if (current() && !elements.refresh.disabled) {
+              state.requestedSelectionId = data.query.notification_id;
               state.entries = inboxEntries(payload);
               state.walletSession = payload.wallet_session === true;
-              state.requestedSelectionId = data.query.notification_id;
               state.selectedId = "";
               setFilter("all");
               ok = true;
@@ -97,7 +135,7 @@
         if (active) window.parent.postMessage({ type: "elastos.inbox.window.result/v1",
           homeToken, documentNonce, requestId: data.requestId, ok }, "*");
       });
-      window.parent.postMessage({ type: "home:app-ready", homeToken, documentNonce }, "*");
+      window.parent.postMessage({ type: "home:app-ready", homeToken: state.homeToken, documentNonce }, "*");
     }
 
     function showLocked() {
@@ -107,7 +145,9 @@
 
     function showInbox() {
       elements.lockedShell.classList.add("hidden");
-      elements.inboxShell.classList.remove("hidden");
+      elements.inboxShell.classList.toggle("hidden", presentation === "question");
+      // Cards with buttons are no list to choose from.
+      if (presentation === "rail") elements.entryRows.setAttribute("role", "region");
     }
 
     function setStatus(text) {
@@ -211,12 +251,20 @@
       return "";
     }
 
+    // Home's own words at the end of a card about an app's right (YES_LASTS).
+    const YES_LASTS = " This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.";
+    // Home's own words when the app had this right before (TAKEN_BACK).
+    const TAKEN_BACK = " This right was taken back, so the app cannot do this now.";
+
     function inboxOutsidePlaces(entry) {
       if (!entry || entry.kind !== "capability_request") {
         return [];
       }
-      const body = String(entry.body || "");
-      const asked = / asks to (?:read|write|use) (.+)\.$/.exec(body);
+      const text = String(entry.body || "");
+      const asks = text.endsWith(YES_LASTS) ? text.slice(0, -YES_LASTS.length) : text;
+      const body = asks.endsWith(TAKEN_BACK) ? asks.slice(0, -TAKEN_BACK.length) : asks;
+      // Home's words for an action (action_word in capability_summary.rs).
+      const asked = / asks to (?:read|write|delete|message|run|administer|buy through|use(?: \([^)]*\))?) (.+)\.$/.exec(body);
       if (asked && asked[1]) {
         return [asked[1]];
       }
@@ -344,7 +392,9 @@
         return;
       }
       if (message.events.some(runtimeEventIsRelevant)) {
-        requestInboxRefresh().catch(() => {});
+        // A look that is under way may have been answered before this change.
+        const earlier = state.refreshInFlight;
+        (earlier ? earlier.catch(() => {}).then(requestInboxRefresh) : requestInboxRefresh()).catch(() => {});
       }
     }
 
@@ -406,8 +456,26 @@
         triggerRefresh().catch(() => {});
         return;
       }
+      if (presentation === "question" && message.type === "elastos:inbox-question") {
+        // Home gave this page the keyboard, or the person typed another address.
+        if (message.focus === true) document.getElementById("question-title")?.focus();
+        if (typeof message.site === "string" && siteName(message.site) !== asked.site) {
+          asked.site = siteName(message.site);
+          renderInbox();
+        }
+        return;
+      }
       if (message.type === "elastos:menu-command" && typeof message.cmd === "string") {
         handleMenuCommand(message.cmd);
+      }
+      if (message.type === "elastos:shell-layout") {
+        // Home says when this page is on the screen and when it is closed. What
+        // came while it was on the screen is marked already.
+        const visible = message.layout?.visible !== false;
+        if (visible !== state.onScreen) {
+          state.onScreen = visible;
+          markVisibleRead();
+        }
       }
     });
 
@@ -714,7 +782,7 @@
       state.walletSession = payload.wallet_session === true;
       state.walletconnectInternet = permission;
       renderInbox();
-      markVisibleRead();
+      if (presentation !== "question") markVisibleRead();
       notifyHome();
     }
 
@@ -736,7 +804,7 @@
           source_app: String(route.offer_id || "").startsWith("validation:") ? "system" : "assistant",
           title: `${route.provider || "Hosted model"} ${route.connection ? "connection" : "route"} · ${status}`,
           body: route.connection
-            ? `Provider: ${route.provider || "Hosted model"}\nApproved HTTPS origin: ${route.origin || ""}\nRuntime may check the key and send configured Assistant model prompts to its pinned provider routes at this origin. Runtime checks each route and effect before dispatch. The key stays on this Home.\nRecipient: ${route.recipient || ""}\nPayer: ${route.payer || ""}\nExpires: ${expires}`
+            ? `Provider: ${route.provider || "Hosted model"}\nApproved HTTPS origin: ${route.origin || ""}\nRuntime may check the key and send prompts from Assistant, and from agents that you allowed, to its pinned provider routes at this origin. Runtime checks each route and effect before dispatch. The key stays on this Home.\nRecipient: ${route.recipient || ""}\nPayer: ${route.payer || ""}\nExpires: ${expires}`
             : `Provider: ${route.provider || "Hosted model"}\nRoute: ${route.method || ""} ${route.origin || ""}${route.path || ""}\nExact URL SHA-256: ${route.url_sha256 || ""}\nOrigin: ${route.origin || ""}\nRecipient: ${route.recipient || ""}\nPayer: ${route.payer || ""}\nPurpose: ${route.purpose || ""}\nExpires: ${expires}`,
           severity: route.status === "pending" ? "attention" : "info",
           read: true,
@@ -744,7 +812,12 @@
           action_ref: actionId ? { app: "inbox", action_id: actionId } : null,
         });
       }
-      return entries.filter(entry => !state.walletDecisions.has(entry.id))
+      // What an app asks in its own window is answered there. Here it stands
+      // only for a person who was sent to it, when that window cannot show it,
+      // and stays until it is answered.
+      const here = (entry) => presentation === "question" || !entry?.asked_in || entry.id === state.requestedSelectionId
+        || state.entries.some((shown) => shown.id === entry.id);
+      return entries.filter(entry => !state.walletDecisions.has(entry.id) && here(entry))
         .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     }
 
@@ -810,6 +883,7 @@
     }
 
     function renderInbox() {
+      if (presentation === "question") return renderQuestion();
       const before = requestCards();
       const entries = filteredEntries();
       for (const id of state.refusals.keys()) {
@@ -835,10 +909,14 @@
           // When the open request ends, the person chooses the next one.
           : state.selectedId || (entries.length ? entryId(entries[0]) : "");
       }
+      const focusedButton = document.hasFocus?.() ? askedBy(document.activeElement) : "";
       elements.entryRows.replaceChildren();
       if (presentation === "rail") {
-        for (const entry of entries) {
-          elements.entryRows.appendChild(createRailCard(entry));
+        for (const [title, group] of railGroups(entries)) {
+          const heading = document.createElement("h2");
+          heading.className = "entry-group";
+          heading.textContent = title;
+          elements.entryRows.append(heading, ...group.map(createRailCard));
         }
         if (state.walletAcknowledgement) {
           elements.entryRows.appendChild(createRailCard(state.walletAcknowledgement));
@@ -854,17 +932,196 @@
           requestedSelectionMissing,
         );
       }
+      // Drawing took the focused button off the page. The keyboard goes on at the
+      // same button of the same request, if it still asks the same.
+      if (focusedButton) {
+        [...document.querySelectorAll(".entry-action")].find((button) => askedBy(button) === focusedButton)?.focus({ preventScroll: true });
+      }
       const empty = entries.length === 0 && !state.walletAcknowledgement;
       elements.emptyState.classList.toggle("hidden", !empty);
       elements.entrySplit.classList.toggle("hidden", empty);
       elements.emptyTitle.textContent =
         state.filter === "review" && state.entries.length !== 0
           ? "No requests need review"
-          : "No requests";
+          : presentation === "rail" ? "Nothing needs your answer" : "No requests";
       setStatus(requestedSelectionMissing && state.requestedSelectionId.startsWith("wallet-approval-request:")
         ? WALLET_REQUEST_UNAVAILABLE : pendingCount === 0 ? "" : `${pendingCount} pending.`);
       holdMovedCards(before);
       notifyRailChrome();
+    }
+
+    // What waits for an answer stands on top, under the number that Home's bell
+    // shows too. What the person has settled already rests below.
+    const SETTLED_KINDS = ["browser_internet_decision", "walletconnect_internet_decision",
+      "service_access_grant", "hosted_route_history"];
+    const FEW = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+
+    function railGroups(entries) {
+      const part = (entry) => entry.severity === "attention" ? "asks"
+        : SETTLED_KINDS.includes(entry.kind) ? "Done" : "News";
+      const of = (name) => entries.filter((entry) => part(entry) === name);
+      const count = of("asks").length;
+      const title = count === 0 ? "Nothing needs your answer"
+        : `${FEW[count] || count} ${count === 1 ? "thing needs" : "things need"} your answer`;
+      const below = ["News", "Done"].map((name) => [name, of(name)]).filter(([, group]) => group.length);
+      return entries.length ? [[title, of("asks")], ...below] : [];
+    }
+
+    // The words of each question. `name` in a line is a word from outside.
+    const QUESTIONS = {
+      community: {
+        kind: "community_presence_request",
+        prefix: "community-presence-always:",
+        draw(entry, request) {
+          const name = entry.request_binding?.name;
+          return {
+            face: "#",
+            title: ["Say hello to the Community?"],
+            lead: ["One room, open to everyone with a Home."],
+            seen: ["If you join, everyone there sees", [
+              ["person", typeof name === "string" && name ? ["your name, ", { name }] : ["your name"]],
+              ["clock", ["when you are here"]],
+              ["house", ["the address of your Home"]],
+            ]],
+            no: ["Just look", () => runAction("community-presence-later:" + request)],
+            yes: ["Join", () => runAction("community-presence-open:" + request)],
+            details: entry.body,
+          };
+        },
+      },
+      browser: {
+        kind: "browser_internet_request",
+        prefix: "browser-internet-allow:",
+        draw(entry, request) {
+          return {
+            icon: "/apps/browser/icons/icon-128.png",
+            title: ["Let Browser open websites?"],
+            lead: ["They open from this computer, like in any browser. You can switch this off at any time."],
+            no: ["Not now", () => runAction("browser-internet-deny:" + request)],
+            yes: [asked.site ? `Open ${asked.site}` : "Allow", () => allowInternet("browser-internet-allow:" + request)],
+            passkey: true,
+            details: entry.body,
+          };
+        },
+      },
+      contact: {
+        kind: "contact_request",
+        prefix: "contact-accept-request:",
+        draw(entry, request) {
+          const name = inboxOutsideName(entry);
+          return {
+            face: [...elastosSheet.clean(name).trim()][0]?.toUpperCase() || "?",
+            title: name ? [{ name }, " wants to add you"] : [inboxEntryText(entry, "title", "Request")],
+            lead: [inboxEntryText(entry, "body", "This request needs your review.")],
+            no: ["Not now", () => runAction("contact-decline-request:" + request)],
+            yes: [addLabel(name), () => runAction("contact-accept-request:" + request)],
+          };
+        },
+      },
+    };
+
+    // "Add Nora". A name that is long or empty stays out of the button.
+    function addLabel(name) {
+      const first = elastosSheet.clean(name).trim().split(/\s+/)[0] || "";
+      return first && first.length <= 20 ? `Add ${first}` : "Add";
+    }
+
+    function siteName(value) {
+      return typeof value === "string" && /^[a-z0-9.:[\]-]{1,60}$/i.test(value) ? value : "";
+    }
+
+    function tellHome(message) {
+      window.parent.postMessage({ type: "inbox:question", homeToken: state.homeToken, ...message }, "*");
+    }
+
+    function renderQuestion() {
+      const wanted = Object.hasOwn(QUESTIONS, asked.kind) ? QUESTIONS[asked.kind] : null;
+      const entry = wanted && state.entries.find((item) => item && item.kind === wanted.kind
+        && (!asked.id || entryId(item) === asked.id));
+      const actionId = entry?.action_ref?.action_id;
+      if (typeof actionId !== "string" || !actionId.startsWith(wanted.prefix)) {
+        // Answered, here or elsewhere.
+        elements.question.classList.add("hidden");
+        tellHome({ state: "over" });
+        return;
+      }
+      const key = `${actionId} ${asked.site}`;
+      if (asked.drawn === key) return;
+      asked.drawn = key;
+      const before = requestCards();
+      drawQuestion(entry, wanted.draw(entry, actionId.slice(wanted.prefix.length)));
+      holdMovedCards(before);
+      tellHome({ state: "shown", height: questionHeight() });
+    }
+
+    const QUESTION_SIGNS = {
+      person: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4.5 20a7.5 7.5 0 0 1 15 0",
+      clock: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17ZM12 7.5V12l3 2",
+      house: "m3.5 11.5 8.5-7 8.5 7M6 10v9.5h12V10",
+      finger: "M12 11v3a9 9 0 0 1-1.2 4.5M8.5 20a12 12 0 0 0 1-5v-3a2.5 2.5 0 0 1 5 0v2a14 14 0 0 1-.8 5M5.5 17.5A10 10 0 0 0 6 14v-2a6 6 0 0 1 12 0v2a17 17 0 0 1-.4 3.5M4.5 8.5A8.5 8.5 0 0 1 12 4a8.5 8.5 0 0 1 7 3.5",
+    };
+
+    function questionSign(name) {
+      const sign = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      sign.setAttribute("viewBox", "0 0 24 24");
+      sign.setAttribute("aria-hidden", "true");
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", QUESTION_SIGNS[name]);
+      sign.append(path);
+      return sign;
+    }
+
+    function drawQuestion(entry, words) {
+      const node = (tag, className, parts) => {
+        const made = document.createElement(tag);
+        if (className) made.className = className;
+        if (parts) elastosSheet.fill(made, parts);
+        return made;
+      };
+      const card = node("div", "question-card");
+      const face = words.icon ? node("img", "question-icon") : node("span", "question-face", [words.face]);
+      if (words.icon) { face.src = words.icon; face.alt = ""; }
+      else face.setAttribute("aria-hidden", "true");
+      const title = node("h1", "question-title", words.title);
+      title.id = "question-title";
+      title.tabIndex = -1;
+      const lead = node("p", "question-lead", words.lead);
+      lead.id = "question-lead";
+      const copy = node("div", "question-copy");
+      copy.append(title, lead);
+      card.append(face, copy);
+      if (words.seen) {
+        const seen = node("div", "question-seen");
+        const label = node("strong", "", [words.seen[0]]);
+        const list = node("ul");
+        for (const [sign, parts] of words.seen[1]) {
+          const row = node("li");
+          row.append(questionSign(sign), node("span", "", parts));
+          list.append(row);
+        }
+        seen.append(label, list);
+        card.append(seen);
+      }
+      const actions = node("div", "question-actions entry-actions");
+      actions.dataset.entryId = entryId(entry);
+      const no = createButton(words.no[0], words.no[1]);
+      const yes = createButton(words.yes[0], words.yes[1], "primary");
+      if (words.passkey) yes.prepend(questionSign("finger"));
+      actions.append(no, yes);
+      card.append(actions);
+      if (words.details) {
+        const details = node("details", "question-details");
+        details.append(node("summary", "", ["All details"]), node("p", "", [String(words.details)]));
+        details.addEventListener("toggle", () => tellHome({ state: "shown", height: questionHeight() }));
+        card.append(details);
+      }
+      elements.question.replaceChildren(card);
+      elements.question.classList.remove("hidden");
+      placeRefusal(actions);
+    }
+
+    function questionHeight() {
+      return Math.ceil(elements.question.firstElementChild?.getBoundingClientRect().height || 0);
     }
 
     function entryId(entry) {
@@ -945,7 +1202,7 @@
           actions.replaceChildren();
           fillEntryActions(actions, entry);
           placeRefusal(actions);
-        }));
+        }, "", false));
       } else {
         fillEntryActions(actions, entry);
       }
@@ -1104,7 +1361,13 @@
       } finally {setButtonsDisabled(false);}
     }
 
+    function askedBy(button) {
+      const asks = button?.closest?.(".entry-actions")?.dataset.asks;
+      return asks ? asks + button.textContent : "";
+    }
+
     function fillEntryActions(actions, entry) {
+      actions.dataset.asks = JSON.stringify([entry.id, entry.title, entry.body, entry.action_ref]);
       if (entry.localAcknowledgement) {
         const result = document.createElement("p");
         result.textContent = entry.localAcknowledgement;
@@ -1196,7 +1459,7 @@
       }
       // A request Inbox decides itself has no other app to open. Nor has one
       // that waits for the owner of this Home.
-      if (entry.kind !== "browser_internet_request"
+      if (entry.kind !== "browser_internet_request" && entry.kind !== "contact_request"
         && !(entry.kind === "capability_request" && !actionId)
         && !(entry.kind === "wallet_approval_request" && actionId?.startsWith("wallet-review-request:"))
         && typeof entry.source_app === "string" && entry.source_app.trim() && entry.source_app.trim() !== "inbox") {
@@ -1226,8 +1489,8 @@
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "room-deny-request:" + actionId.slice("room-approve-request:".length), "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("contact-accept-request:")) {
-        actions.appendChild(createActionButton("Accept", actionId, "primary"));
-        actions.appendChild(createActionButton("Decline", "contact-decline-request:" + actionId.slice("contact-accept-request:".length), "danger"));
+        actions.appendChild(createActionButton("Not now", "contact-decline-request:" + actionId.slice("contact-accept-request:".length)));
+        actions.appendChild(createActionButton(addLabel(inboxOutsideName(entry)), actionId, "primary"));
       } else if (typeof actionId === "string" && actionId.startsWith("service-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "service-deny-request:" + actionId.slice("service-approve-request:".length), "danger"));
@@ -1255,14 +1518,21 @@
         // Approving can no longer finish: only declining settles it.
         actions.appendChild(createActionButton("Decline", actionId, "danger"));
       } else if (typeof actionId === "string" && actionId.startsWith("capability-approve-request:")) {
-        actions.appendChild(createActionButton("Approve", actionId, "primary"));
-        actions.appendChild(createActionButton("Deny", "capability-deny-request:" + actionId.slice("capability-approve-request:".length), "danger"));
+        actions.appendChild(createActionButton("Don't allow", "capability-deny-request:" + actionId.slice("capability-approve-request:".length)));
+        actions.appendChild(createActionButton("Allow", actionId, "primary"));
       } else if (typeof actionId === "string" && actionId.startsWith("agent-plan-approve-request:")) {
         const requestId = actionId.slice("agent-plan-approve-request:".length);
-        const approveButton = createButton("Approve", () => approveAgentPlan(
+        const several = Array.isArray(entry.step_bindings) && entry.step_bindings.length > 1;
+        if (several) {
+          const allButton = createButton(`Approve all ${entry.step_bindings.length} steps`,
+            () => approveWholeAgentPlan(requestId, entry.step_bindings), "primary");
+          allButton.dataset.actionId = "agent-plan-approve-all:" + requestId;
+          actions.appendChild(allButton);
+        }
+        const approveButton = createButton(several ? "Approve only the next step" : "Approve", () => approveAgentPlan(
           requestId,
           entry.request_binding,
-        ), "primary");
+        ), several ? undefined : "primary");
         approveButton.dataset.actionId = actionId;
         actions.appendChild(approveButton);
         actions.appendChild(createActionButton("Deny", "agent-plan-deny-request:" + requestId, "danger"));
@@ -1400,7 +1670,7 @@
       const exact = document.createElement("details");
       exact.className = "entry-fact-details";
       const summary = document.createElement("summary");
-      summary.textContent = "Exact step";
+      summary.textContent = lines.filter((line) => /^Step \d+: /.test(line)).length > 1 ? "Exact steps" : "Exact step";
       exact.append(summary, createFactList(lines.filter((line) => EXACT_PLAN.test(line)).join("\n")));
       list.append(exact);
       return list;
@@ -1432,12 +1702,14 @@
       return list;
     }
 
-    function createButton(label, onClick, className) {
+    // `asks` is false for a button that only shows more of its card.
+    function createButton(label, onClick, className, asks = true) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "entry-action" + (className ? " " + className : "");
       button.textContent = label;
       button.addEventListener("click", () => {
+        if (asks) forgetRefusal(button);
         Promise.resolve(onClick(button)).catch((error) => {
           setStatus(error.message || "Action failed.");
           showRefusal(button);
@@ -1456,6 +1728,16 @@
       state.refusals.set(id, text);
       const actions = [...document.querySelectorAll(".entry-actions")].find((node) => node.dataset.entryId === id);
       if (actions) placeRefusal(actions)?.scrollIntoView({ block: "nearest" });
+      if (presentation === "question") tellHome({ state: "shown", height: questionHeight() });
+    }
+
+    // A card keeps its id when its request is decided. So the answer to an
+    // earlier press goes when somebody presses again.
+    function forgetRefusal(button) {
+      const actions = button.closest?.(".entry-actions");
+      if (!actions) return;
+      state.refusals.delete(actions.dataset.entryId);
+      actions.parentElement?.querySelector(".entry-refusal")?.remove();
     }
 
     function placeRefusal(actions) {
@@ -1583,16 +1865,35 @@
       }
     }
 
+    function isPlanBinding(binding) {
+      return Boolean(binding) && binding.schema === "elastos.esp.request-binding/v1"
+        && typeof binding.request_id === "string" && Boolean(binding.request_id)
+        && typeof binding.sha256 === "string" && binding.sha256.length === 64;
+    }
+
     async function approveAgentPlan(requestId, binding) {
-      if (!requestId || !binding || binding.schema !== "elastos.esp.request-binding/v1"
-        || binding.request_id !== requestId || typeof binding.sha256 !== "string"
-        || binding.sha256.length !== 64) {
+      if (!requestId || !isPlanBinding(binding) || binding.request_id !== requestId) {
         throw new Error("This agent plan card has no exact binding to approve.");
       }
+      await sendPlanApproval("agent-plan-approve-request:" + requestId, binding, { request_id: requestId });
+    }
+
+    // One passkey for every step that this card shows, and for no other.
+    async function approveWholeAgentPlan(requestId, bindings) {
+      if (!requestId || !bindings.every(isPlanBinding) || bindings[0].request_id !== requestId) {
+        throw new Error("This agent plan card has no exact binding to approve.");
+      }
+      await sendPlanApproval("agent-plan-approve-all:" + requestId, bindings, {
+        request_id: requestId,
+        steps: bindings.map((binding) => binding.request_id),
+      });
+    }
+
+    async function sendPlanApproval(actionId, binding, passkeyRequest) {
       setButtonsDisabled(true);
       try {
-        const stepUpToken = await requestPasskeyStepUp("agent_plan.approve", { request_id: requestId });
-        const outcome = await inboxAction("agent-plan-approve-request:" + requestId, {
+        const stepUpToken = await requestPasskeyStepUp("agent_plan.approve", passkeyRequest);
+        const outcome = await inboxAction(actionId, {
           request_binding: binding,
           step_up_token: stepUpToken,
         });
@@ -1683,7 +1984,7 @@
     }
 
     function setButtonsDisabled(disabled) {
-      for (const container of [elements.entryRows, elements.entryDetail]) {
+      for (const container of [elements.entryRows, elements.entryDetail, elements.question]) {
         for (const button of container.querySelectorAll("button")) {
           button.disabled = disabled;
         }
@@ -1705,6 +2006,7 @@
     }
 
     function markVisibleRead() {
+      if (!state.onScreen) return;
       const unreadIds = state.entries
         .filter((entry) => entry && entry.id && !entry.read
           && entry.kind !== "wallet_approval_request"
@@ -1805,7 +2107,10 @@
       showLocked();
     } else {
       showInbox();
-      requestInboxRefresh().catch(() => {});
+      requestInboxRefresh().catch(() => {
+        // Without an answer from Home there is nothing to show in its place.
+        if (presentation === "question" && !asked.drawn) tellHome({ state: "failed" });
+      });
       window.addEventListener("message", onRuntimeEvents);
       window.setInterval(() => {
         if (document.hidden) {

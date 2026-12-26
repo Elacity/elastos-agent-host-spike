@@ -99,7 +99,7 @@ fn places() -> Vec<Place> {
     let mut listed = vec![
         place(
             "elastos-server/src/worker_load_home.rs",
-            "spawn",
+            "confined",
             spawn.clone(),
             1,
             "installed worker, checked executable, zero rights",
@@ -267,13 +267,6 @@ fn places() -> Vec<Place> {
             "spawn()".to_string(),
             1,
             "held signed executable and owned update child process",
-        ),
-        place(
-            "elastos-server/src/main.rs",
-            "open_browser",
-            "spawn()".to_string(),
-            2,
-            "OS URL opener; no capsule starts",
         ),
         place(
             "elastos-server/src/protected_content_config.rs",
@@ -1294,9 +1287,16 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     (
         "elastos-server/src/worker_load_home.rs",
         "run_app",
-        "spawn",
+        "spawn_in",
         1,
         "an app that load_checked took; checked worker",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "spawn",
+        "spawn_in",
+        1,
+        "a worker of its own; checked worker",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
@@ -1355,6 +1355,7 @@ const ENGINE_FILES: &[&str] = &[
     "elastos-compute/src/providers/component.rs",
     "elastos-compute/src/providers/component/access.rs",
     "elastos-compute/src/providers/component/app_bus.rs",
+    "elastos-compute/src/providers/component/guest_clock.rs",
     "elastos-compute/src/providers/component/worker.rs",
     "elastos-compute/src/providers/fuel_bucket.rs",
     "elastos-compute/src/providers/module_instantiate.rs",
@@ -1396,9 +1397,14 @@ fn compiler_mentions(
     for (file, text) in sources {
         let code = tight(&code_only(text));
         let private: &[&str] = match file.as_str() {
-            "elastos-server/src/worker_load_home.rs" => {
-                &["compile", "spawn", "prepare", "launcher", "preparing"]
-            }
+            "elastos-server/src/worker_load_home.rs" => &[
+                "compile",
+                "spawn",
+                "spawn_in",
+                "prepare",
+                "launcher",
+                "preparing",
+            ],
             "elastos-compute/src/providers/component.rs" => &["prepare", "launcher"],
             _ => &["prepare"],
         };
@@ -1559,6 +1565,7 @@ fn an_added_way_to_a_compiler_is_found() {
         ),
         ("worker_load_home.rs", "compile(h, w, n, s, m, e);"),
         ("worker_load_home.rs", "spawn(h, w, b, None);"),
+        ("worker_load_home.rs", "spawn_in(g, h, w, b, None);"),
         (
             "../../elastos-compute/src/providers/component/worker.rs",
             "use wasmtime::component::Component as C; C::new(&e, b);",
@@ -1978,7 +1985,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
 }
 
 /// The same sources and those of `more` crate roots.
-fn sources_with(more: &[&str]) -> BTreeMap<String, String> {
+pub(super) fn sources_with(more: &[&str]) -> BTreeMap<String, String> {
     let crates = fs::canonicalize(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

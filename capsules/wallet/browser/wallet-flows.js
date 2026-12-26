@@ -1,5 +1,5 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20260720k";
+import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261225a";
 
 export function createWalletFlows({
   modalNode,
@@ -105,8 +105,11 @@ export function createWalletFlows({
       showHeroBack(() => heading.focus({ preventScroll: true }));
       return;
     }
+    captureRestoreFocus();
+    modalNode.setAttribute("aria-label", elastosSheet.clean(title));
     modalNode.hidden = false;
     modalBackdropNode.hidden = false;
+    heading.focus({ preventScroll: true });
   }
 
   function showHeroBack(onReady = null) {
@@ -315,7 +318,9 @@ export function createWalletFlows({
         backNode.replaceChildren();
         sectionNode.classList.remove("is-morph-back");
       }
-      if (focusTarget?.isConnected) {
+      if (!modalNode.hidden) {
+        restoreFocusNode ||= focusTarget; // The question that opened meanwhile gives it back.
+      } else if (focusTarget?.isConnected) {
         focusTarget.focus({ preventScroll: true });
       }
     };
@@ -429,6 +434,9 @@ export function createWalletFlows({
 
   function closeModal() {
     sheetRun.end();
+    const question = !modalNode.hidden && !accountsFlowActive && !heroFlowActive;
+    modalNode.hidden = true;
+    modalBackdropNode.hidden = true;
     if (accountsFlowActive) {
       accountsFlowActive = false;
       hideAccountsBack();
@@ -437,8 +445,10 @@ export function createWalletFlows({
       heroFlowActive = false;
       hideHeroBack();
     }
-    modalNode.hidden = true;
-    modalBackdropNode.hidden = true;
+    if (question) {
+      if (restoreFocusNode?.isConnected && document.hasFocus()) restoreFocusNode.focus({ preventScroll: true });
+      restoreFocusNode = null;
+    }
   }
 
   function flowHost() {

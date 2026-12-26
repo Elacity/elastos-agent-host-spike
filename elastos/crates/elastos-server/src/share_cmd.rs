@@ -10,8 +10,8 @@ use elastos_server::content::{
 };
 use elastos_server::shares::{
     build_share_bundle, create_provenance, derive_share_id, load_or_create_share_key,
-    load_share_catalog, parse_share_uri, publish_channel_head_via_provider, save_share_catalog,
-    ChannelStatus, ShareCatalog, ShareChannel, ShareEntry, ShareMeta,
+    load_share_catalog, lock_share_catalog, parse_share_uri, publish_channel_head_via_provider,
+    save_share_catalog, ChannelStatus, ShareCatalog, ShareChannel, ShareEntry, ShareMeta,
 };
 
 pub async fn run_share(
@@ -19,15 +19,23 @@ pub async fn run_share(
     channel: Option<String>,
     no_attest: bool,
     no_head: bool,
-    public: bool,
-    public_timeout: u64,
+    reactivate: bool,
+    public_timeout: Option<u64>,
 ) -> anyhow::Result<()> {
     let content_registry = crate::get_content_registry().await?;
-    let cid = publish_share(&content_registry, &path, channel, no_attest, no_head).await?;
+    let cid = publish_share(
+        &content_registry,
+        &path,
+        channel,
+        no_attest,
+        no_head,
+        reactivate,
+    )
+    .await?;
 
-    if !public {
+    let Some(public_timeout) = public_timeout else {
         return Ok(());
-    }
+    };
 
     let ipfs = crate::get_operator_ipfs_bridge().await?;
     let (tunnel, public_url) =
@@ -51,10 +59,16 @@ async fn publish_share(
     channel: Option<String>,
     no_attest: bool,
     no_head: bool,
+    reactivate: bool,
 ) -> anyhow::Result<String> {
+    let _changing = lock_share_catalog().await?;
     let mut catalog = load_share_catalog()?;
     let share_id = derive_share_id(path, channel.as_deref())?;
     let existing = catalog.channels.get(&share_id);
+    anyhow::ensure!(
+        reactivate || existing.is_none_or(|ch| ch.status != ChannelStatus::Revoked),
+        "You revoked the channel '{share_id}', so nothing was shared. Add --reactivate to share on it again, or choose another name with --channel."
+    );
     let version = existing.map(|ch| ch.latest_version + 1).unwrap_or(1);
     let prev_cid =
         existing.and_then(|ch| (!ch.latest_cid.is_empty()).then(|| ch.latest_cid.clone()));
@@ -156,11 +170,7 @@ async fn publish_share(
     println!();
     println!("Shared: elastos://{}", cid);
     println!();
-    println!(
-        "  Preview local:   elastos open elastos://{} --browser",
-        cid
-    );
-    println!("  Use this Home to preview the share with its local publisher signature.");
+    println!("{}", preview_lines(&crate::default_data_dir(), &cid).await);
     println!(
         "  Public link:     run `elastos share --public {}`",
         path.display()
@@ -172,6 +182,21 @@ async fn publish_share(
     println!("  Channel: {}  Version: {}", share_id, meta.version);
 
     Ok(cid)
+}
+
+/// How the person sees what they shared. `elastos open` starts nothing on a Home
+/// with a passphrase, so it is named only on a Home without one.
+async fn preview_lines(data_dir: &Path, cid: &str) -> String {
+    let open_starts = crate::runtime_control::refuse_with_a_passphrase(data_dir).await;
+    match open_starts {
+        Ok(()) => format!(
+            "  Preview local:   elastos open elastos://{cid} --browser\n  \
+             Use this Home to preview the share with its local publisher signature."
+        ),
+        Err(_) => "  Preview local:   upload the documents in Library and open them there.\n  \
+             This Home has a passphrase, so `elastos open` starts nothing here."
+            .to_string(),
+    }
 }
 
 pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::Result<()> {
@@ -293,7 +318,7 @@ async fn open_capsule_dir(
     } else {
         crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid).await?
     };
-    crate::serve_web_capsule(runtime, folders, addr, browser, None).await
+    crate::serve_web_capsule(runtime, folders, addr, browser).await
 }
 
 /// Trust the Home's publisher for this admission only, not for the preview server.
@@ -430,8 +455,9 @@ mod tests {
         use super::*;
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         use elastos_runtime::provider::{
-            Provider, ProviderError, ResourceRequest, ResourceResponse,
+            Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
         };
+        use elastos_server::shares::ChannelStatus;
         use serde_json::{json, Value};
         use sha2::{Digest, Sha256};
         use std::{collections::BTreeMap, sync::Arc};
@@ -525,7 +551,7 @@ mod tests {
                 .register_sub_provider("content", Arc::new(ContentFixture::default()))
                 .await
                 .unwrap();
-            let published = publish_share(&registry, &md, None, false, false)
+            let published = publish_share(&registry, &md, None, false, false, false)
                 .await
                 .unwrap();
             let cid = parse_share_uri(&format!("elastos://{published}")).unwrap();
@@ -593,6 +619,191 @@ mod tests {
                     .to_string()
                     .contains("bundle_cid_mismatch")
             );
+        }
+
+        /// One shared file, `notes`, in a Home of its own.
+        async fn a_shared_file(home: &std::path::Path) -> Arc<ProviderRegistry> {
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("content", Arc::new(ContentFixture::default()))
+                .await
+                .unwrap();
+            std::fs::write(home.join("notes.md"), "# Shared notes").unwrap();
+            share(home, &registry, false).await.unwrap();
+            assert_eq!(state(), (ChannelStatus::Active, 1));
+            registry
+        }
+
+        async fn share(
+            home: &std::path::Path,
+            registry: &ProviderRegistry,
+            reactivate: bool,
+        ) -> anyhow::Result<String> {
+            let file = home.join("notes.md");
+            super::super::publish_share(registry, &file, None, false, false, reactivate).await
+        }
+
+        async fn archive(registry: Arc<ProviderRegistry>) -> anyhow::Result<()> {
+            crate::shares_cmd::mutate_channel_status(
+                async move { Ok(registry) },
+                "notes",
+                ChannelStatus::Archived,
+                None,
+                "",
+                "",
+            )
+            .await
+        }
+
+        async fn revoke(name: &str, registry: Arc<ProviderRegistry>) -> anyhow::Result<()> {
+            crate::shares_cmd::mutate_channel_status(
+                async move { Ok(registry) },
+                name,
+                ChannelStatus::Revoked,
+                Some("a mistake".into()),
+                "",
+                "",
+            )
+            .await
+        }
+
+        /// What this Home notes about `notes`: its state and its newest version.
+        fn state() -> (ChannelStatus, u64) {
+            let catalog = elastos_server::shares::load_share_catalog().unwrap();
+            let channel = &catalog.channels["notes"];
+            (channel.status.clone(), channel.latest_version)
+        }
+
+        #[tokio::test]
+        async fn revoking_a_share_that_is_not_there_is_a_failure() {
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let _home = ScopedEnvVar::set("HOME", temp.path());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+            let registry = a_shared_file(temp.path()).await;
+            let error = revoke("nots", registry).await.unwrap_err();
+            assert!(error.to_string().contains("'nots' not found"), "{error}");
+            assert_eq!(state(), (ChannelStatus::Active, 1));
+        }
+
+        /// The mark in this Home stays, and the command says that it is not done.
+        #[tokio::test]
+        async fn a_revocation_whose_notice_was_not_sent_is_a_failure() {
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let _home = ScopedEnvVar::set("HOME", temp.path());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+            let registry = a_shared_file(temp.path()).await;
+            // Nothing answers in this one.
+            let silent = Arc::new(ProviderRegistry::new());
+            let error = revoke("notes", silent).await.unwrap_err();
+            assert!(error.to_string().contains("notice was not sent"), "{error}");
+            assert_eq!(state(), (ChannelStatus::Revoked, 1));
+            revoke("notes", registry).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_revoked_share_stays_revoked_until_its_owner_says_otherwise() {
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let _home = ScopedEnvVar::set("HOME", temp.path());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+            let registry = a_shared_file(temp.path()).await;
+            revoke("notes", registry.clone()).await.unwrap();
+            let error = share(temp.path(), &registry, false).await.unwrap_err();
+            assert!(error.to_string().contains("--reactivate"), "{error}");
+            assert_eq!(state(), (ChannelStatus::Revoked, 1));
+            share(temp.path(), &registry, true).await.unwrap();
+            assert_eq!(state(), (ChannelStatus::Active, 2));
+        }
+
+        /// Each command that changes the list waits for the one before it, and
+        /// makes its change to the list which that one wrote.
+        #[tokio::test]
+        async fn two_commands_at_the_same_time_keep_both_changes() {
+            use elastos_server::shares::{
+                load_share_catalog, lock_share_catalog, save_share_catalog,
+            };
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let _home = ScopedEnvVar::set("HOME", temp.path());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+            let registry = a_shared_file(temp.path()).await;
+            let run = |command| crate::shares_cmd::run_shares(command);
+
+            type Change<'a> =
+                std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>>;
+            let changes: [(&str, Change<'_>); 4] = [
+                (
+                    "share",
+                    Box::pin(async { share(temp.path(), &registry, false).await.map(|_| ()) }),
+                ),
+                ("revoke", Box::pin(revoke("notes", registry.clone()))),
+                (
+                    "set-did",
+                    Box::pin(run(crate::SharesCommand::SetDid {
+                        did: "did:key:zAuthor".into(),
+                    })),
+                ),
+                (
+                    "delete-local",
+                    Box::pin(run(crate::SharesCommand::DeleteLocal {
+                        channel: "notes".into(),
+                    })),
+                ),
+            ];
+            for (name, mut change) in changes {
+                // The other command has read the list and not written it yet.
+                let other = lock_share_catalog().await.unwrap();
+                let mut catalog = load_share_catalog().unwrap();
+                let wait = std::time::Duration::from_millis(500);
+                let early = tokio::time::timeout(wait, &mut change).await;
+                assert!(early.is_err(), "{name} did not wait");
+                catalog.channels.insert(name.into(), Default::default());
+                save_share_catalog(&catalog).unwrap();
+                drop(other);
+                change.await.unwrap();
+                let now = load_share_catalog().unwrap();
+                assert!(now.channels.contains_key(name), "{name}");
+                match name {
+                    "share" => assert_eq!(state(), (ChannelStatus::Active, 2)),
+                    "revoke" => assert_eq!(state(), (ChannelStatus::Revoked, 2)),
+                    "set-did" => assert_eq!(now.author_did.as_deref(), Some("did:key:zAuthor")),
+                    _ => assert!(!now.channels.contains_key("notes")),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_revoked_share_is_not_archived() {
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let _home = ScopedEnvVar::set("HOME", temp.path());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", temp.path());
+            let registry = a_shared_file(temp.path()).await;
+            revoke("notes", registry.clone()).await.unwrap();
+            let error = archive(registry.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("--reactivate"), "{error}");
+            assert_eq!(state(), (ChannelStatus::Revoked, 1));
+            share(temp.path(), &registry, true).await.unwrap();
+            archive(registry).await.unwrap();
+            assert_eq!(state(), (ChannelStatus::Archived, 2));
+        }
+
+        #[tokio::test]
+        async fn a_share_names_a_preview_that_this_home_can_show() {
+            let home = tempfile::tempdir().unwrap();
+            let open = format!("elastos open elastos://{CID}");
+            let told = super::super::preview_lines(home.path(), CID).await;
+            assert!(told.contains(&open), "{told}");
+
+            // A wrapped key that this process cannot open: Home has a passphrase.
+            let auth = home.path().join("ElastOS/System/Auth");
+            std::fs::create_dir_all(&auth).unwrap();
+            std::fs::write(auth.join("recovery-archive.key.enc"), b"{}").unwrap();
+            let told = super::super::preview_lines(home.path(), CID).await;
+            assert!(!told.contains(&open), "{told}");
+            assert!(told.contains("in Library"), "{told}");
         }
 
         fn publisher_signature_exists() -> bool {

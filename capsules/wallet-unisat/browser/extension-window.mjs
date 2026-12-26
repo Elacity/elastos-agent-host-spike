@@ -16,7 +16,7 @@ export function startExtensionWindow(kind, homeClipboard) {
   let picked = false, linkObserved = false;
   let stage = 'ready', accounts = [], requests = [], selected = null;
   let uncertain = false, fixedOutcome = false;
-  let operation = null, revision = 0, refreshing = null, disposed = false;
+  let operation = null, revision = 0, refreshing = null, readAgain = null, disposed = false;
   let accountEvent = null, networkEvent = null, disconnected = false;
   let preflightFailure = null, refusal = null;
   let providerAvailability = 'unknown';
@@ -201,7 +201,9 @@ export function startExtensionWindow(kind, homeClipboard) {
   }
 
   async function refresh() {
-    if (disposed || refreshing) return refreshing;
+    if (disposed) return;
+    // Asked while a read is under way, it reads once more: what came since then is not in that answer.
+    if (refreshing) return readAgain ||= refreshing.then(() => { readAgain = null; return refresh(); });
     if (!frameHomeToken || !homeOrigin || window.top === window) { fixedOutcome = true; stage = 'window-expired'; draw(); return; }
     const observedRevision = revision;
     refreshing = (async () => {
@@ -267,7 +269,6 @@ export function startExtensionWindow(kind, homeClipboard) {
       walletChoicesFromHome = [];
       chosenWalletChoiceId = null;
       if (action.kind === 'check-access') {
-        if (refreshing) await refreshing;
         await refresh();
         return;
       }
@@ -278,7 +279,6 @@ export function startExtensionWindow(kind, homeClipboard) {
       notifyHomeSummaryChanged();
       if (action.kind === 'link') {
         selected = null;
-        if (refreshing) await refreshing;
         await refresh();
       } else {
         fixedOutcome = true;
@@ -320,7 +320,6 @@ export function startExtensionWindow(kind, homeClipboard) {
           fixedOutcome = true; stage = 'request-consumed';
           requests = requests.filter(request => request.request_id !== selected.id);
           draw();
-          if (refreshing) await refreshing;
           await refresh();
         } else { stage = preflightFailure; draw(); }
         return;
@@ -362,7 +361,7 @@ export function startExtensionWindow(kind, homeClipboard) {
     else if (action === 'refresh-status') {
       if (kind === 'metamask' && selected && ['link-error','request-unsendable'].includes(preflightFailure)) { void perform({kind:'check-access',linkedAddress:selected.address}); }
       else if (kind === 'metamask' && !selected && ['extension-missing','extension-choose-wallet','link-error'].includes(stage)) { chosenWalletChoiceId = null; void perform({kind:'link'}); }
-      else { if (['request-unsendable','link-error'].includes(preflightFailure)) preflightFailure = null; void refresh(); }
+      else { if (['request-unsendable','link-error'].includes(preflightFailure)) preflightFailure = null; if (!refreshing) void refresh(); }
     }
     else if (action === 'select-wallet') {
       chosenWalletChoiceId = button.dataset.focusKey.slice('select-wallet:'.length);

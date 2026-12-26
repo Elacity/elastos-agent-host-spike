@@ -97,7 +97,6 @@ export function normalizeLiveSystemPrompt(value) {
 }
 
 let liveState = {
-  live: false,
   checking: false,
   model: "",
   endpointState: "",
@@ -106,6 +105,7 @@ let liveState = {
   /** Live model rows (from advertised model offers). */
   models: [],
   catalogModels: [],
+  catalogRead: false,
 };
 
 let probePromise = null;
@@ -147,8 +147,10 @@ function publishLiveState(next) {
   window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
+/** `live` is asked anew each time. A kept answer stayed "no" for a model chosen
+   while the list was being read, and the message sent to it was dropped. */
 export function getLiveInferenceState() {
-  return { ...liveState, models: liveState.models.slice() };
+  return { ...liveState, live: Boolean(selectedLiveOffer()), models: liveState.models.slice() };
 }
 
 /** Chat offers → model-menu rows. An offer exists only when its backend is
@@ -207,18 +209,44 @@ export function clearBackendReports() {
 }
 
 /* CID intent uses its current verified offer. Service intent stays exact.
-   Only a workspace with no choice uses the initial first advertised offer. */
+   A workspace with no choice uses the first model on this Home. Any other
+   model sends the messages away, so only the person chooses it. */
 let selectedLiveOfferId = "";
 let selectedContentCid = null;
 let selectionEpoch = 0;
+
+/* While Home is asked to keep the model just chosen, the one chosen before gets
+   nothing more: no model is selected until Home has answered. */
+export const KEEPING_MODEL_STATUS = "Keeping this model on this Home…";
+export const KEEP_FAILED_STATUS = "Could not keep this model on this Home. Select it again to retry.";
+export const CHECKING_MODELS_STATUS = "Checking models on this Home…";
+export const MODELS_UNREAD_STATUS = "Could not read the models. Try again.";
+export const MODEL_NOT_READY_STATUS = "The model is not ready yet. Try again.";
+let keep = { epoch: -1, word: "" };
+/** How the last wish to keep a model stands; "" once there is a newer choice. */
+export function modelKeepWord() { return keep.epoch === selectionEpoch ? keep.word : ""; }
+export function keepingModel() { return modelKeepWord() === KEEPING_MODEL_STATUS; }
+
+/** Why Assistant cannot say whether the chosen model is there, or "" when it can.
+   Asked where no model is selected: not known is not the same as not there. */
+export function modelUnknownWord() {
+  if (keepingModel()) return KEEPING_MODEL_STATUS;
+  if (!liveState.endpointState) return CHECKING_MODELS_STATUS;
+  if (liveState.endpointState === "unreachable") return MODELS_UNREAD_STATUS;
+  const pending = liveCatalogPending();
+  // After its last look by itself, Assistant checks no more.
+  const looking = liveState.checking || liveRefreshTimer !== null || catalogJoinRetries < CATALOG_JOIN_RETRIES
+    ? CHECKING_MODELS_STATUS : MODEL_NOT_READY_STATUS;
+  if (!liveState.models.length) return pending ? looking : "";
+  if (!liveState.catalogRead && (selectedContentCid != null || pending)) return MODELS_UNREAD_STATUS;
+  return pending && !liveMenuOffers().length && !liveContentModels().length ? looking : "";
+}
 
 export function selectLiveOffer(offerId, modelCid = null) {
   ++selectionEpoch;
   selectedLiveOfferId = typeof offerId === "string" ? offerId : "";
   selectedContentCid = modelCid;
-  if (!liveState.checking) {
-    liveState.live = Boolean(currentChoice(liveState.models, liveState.catalogModels));
-  }
+  if (liveState.models.length) liveState.model = choiceLabel(liveState.models, liveState.catalogModels);
   window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
@@ -231,16 +259,17 @@ export async function selectLiveOfferForUse(offerId, modelCid = null) {
     selectLiveOffer(offerId);
     return true;
   }
-  const failure = () => new Error("Could not keep this model on this device. Select it again to retry.");
-  if (!local) throw failure();
+  const failure = () => new Error(KEEP_FAILED_STATUS);
   const epoch = selectionEpoch;
   const token = getHomeGuiLaunchToken();
-  if (!token) throw failure();
-  const body = { capsule: "assistant", interface: "elastos.assistant.model", method: "content.retention",
-    request_id: newRequestId(), input: { cid: local.cid, keep: true } };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 35000);
+  keep = { epoch, word: KEEPING_MODEL_STATUS };
+  window.dispatchEvent(new CustomEvent("assistant:live-models"));
   try {
+    if (!local || !token) throw failure();
+    const body = { capsule: "assistant", interface: "elastos.assistant.model", method: "content.retention",
+      request_id: newRequestId(), input: { cid: local.cid, keep: true } };
     const response = await fetch(new URL("/api/capsules/interfaces/invoke", window.location.href).href, {
       method: "POST", headers: { "content-type": "application/json", "x-elastos-home-token": token },
       body: JSON.stringify(body), signal: controller.signal,
@@ -254,8 +283,14 @@ export async function selectLiveOfferForUse(offerId, modelCid = null) {
     selectLiveOffer(offerId, local.cid);
     return true;
   } catch {
+    // A newer choice stands; that this one failed says nothing about it.
+    if (epoch !== selectionEpoch) return false;
+    keep = { epoch, word: KEEP_FAILED_STATUS };
     throw failure();
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+    window.dispatchEvent(new CustomEvent("assistant:live-models"));
+  }
 }
 
 export function liveContentChoice() { return selectedContentCid; }
@@ -279,9 +314,13 @@ export function liveDownloadingModel() {
   return downloadingModel(liveState.catalogModels || []);
 }
 function currentChoice(models, content) {
-  // An empty workspace may use the first offer; saved CID and service intent stay exact.
-  const id = selectedLiveOfferId || (selectedContentCid == null ? models[0]?.offerId : "");
+  // An empty workspace may use the first model on this Home; saved CID and service intent stay exact.
+  const id = selectedLiveOfferId || (selectedContentCid == null ? models.find(m => m.routeKind === "local")?.offerId : "");
   return selectedModelOffer(models.map(m => ({ ...m, id: m.offerId })), id, selectedContentCid, content || []);
+}
+function choiceLabel(models, content) {
+  return currentChoice(models, content)?.label ||
+    (selectedLiveOfferId || selectedContentCid != null ? "Chosen model unavailable" : "Choose a model");
 }
 
 export function liveOfferChoice() {
@@ -291,7 +330,12 @@ export function liveOfferChoice() {
 }
 
 export function selectedLiveOffer() {
-  return currentChoice(liveState.models, liveState.catalogModels) || null;
+  return keepingModel() ? null : currentChoice(liveState.models, liveState.catalogModels) || null;
+}
+/** The chosen model's name as the menu shows it: the catalog's title for a model of this Home. */
+export function selectedModelName() {
+  const offer = selectedLiveOffer();
+  return liveContentModels().find(model => model.offerId === offer?.offerId)?.title || offer?.label || "";
 }
 
 /** Cached offers_list — model menu + Configure panel + probe share it. */
@@ -340,37 +384,39 @@ export async function probeLiveInference({ force = false } = {}) {
         fetchModelOffers({ force: true }),
         fetch(new URL("/api/capsules/catalog", window.location.href).href, {
           headers: { "x-elastos-home-token": getHomeGuiLaunchToken() },
-        }).then(async response => response.ok ? catalogModels(await response.json()) : []).catch(() => []),
+        }).then(async response => {
+          const catalog = response.ok ? await response.json() : null;
+          return catalog?.model_catalog_state === "unavailable" ? null : catalogModels(catalog);
+        }).catch(() => null),
       ]);
       if (epoch !== probeEpoch) return;
       const models = chatOfferRows(offers);
       if (!models.length) {
         publishLiveState({
-          live: false,
           checking: false,
           model: "",
           endpointState: "no-model-offers",
           reason: "no-model-offers",
           checkedAt: Date.now(),
           models: [],
-          catalogModels: content,
+          catalogModels: content || [],
+          catalogRead: Boolean(content),
         });
         return;
       }
       publishLiveState({
-        live: Boolean(currentChoice(models, content)),
         checking: false,
-        model: currentChoice(models, content)?.label || "Chosen model unavailable",
+        model: choiceLabel(models, content || []),
         endpointState: "model-offers",
         reason: "ready",
         checkedAt: Date.now(),
         models,
-        catalogModels: content,
+        catalogModels: content || [],
+        catalogRead: Boolean(content),
       });
     } catch (error) {
       if (epoch !== probeEpoch) return;
       publishLiveState({
-        live: false,
         checking: false,
         model: "",
         endpointState: "unreachable",
@@ -378,6 +424,7 @@ export async function probeLiveInference({ force = false } = {}) {
         checkedAt: Date.now(),
         models: [],
         catalogModels: [],
+        catalogRead: false,
       });
     } finally {
       if (epoch === probeEpoch) probePromise = null;
@@ -385,6 +432,14 @@ export async function probeLiveInference({ force = false } = {}) {
   })();
   await probePromise;
   return getLiveInferenceState();
+}
+
+/** Home counts the bytes of the whole input and refuses one over the offer's limit. */
+function inputFits(offer, compiled) {
+  if (!offer?.inputBytesLimit) return true;
+  const { input } = textRunCreateBody({ offer, messages: compiled.messages, requestId: "size",
+    maxOutputTokens: compiled.manifest.outputReserve });
+  return new TextEncoder().encode(JSON.stringify(input)).length <= offer.inputBytesLimit;
 }
 
 /** Gather → compile → serialize. This is the only live context-policy owner. */
@@ -401,7 +456,8 @@ export function compileLiveContext({
 } = {}) {
   const offer = selectedLiveOffer();
   const effectiveCapabilities = capabilitiesForOffer(offer, capabilities);
-  const raw = sessionMessages || session?.messages || [];
+  // What a new reply replaces is no part of the question for it.
+  const raw = (sessionMessages || session?.messages || []).filter((message) => !message?.replaced);
   let { history, currentInput: splitCurrent } = splitSessionMessages(raw);
   const current = currentInput || splitCurrent;
   if (degradedFallback) {
@@ -440,17 +496,25 @@ export function compileLiveContext({
     (n, m) => n + String(m?.thinking || "").length,
     0,
   );
-  const compiled = compileContext({
-    history,
-    currentInput: current,
-    constraints,
-    intent: "",
-    budget: makeBudget(effectiveCapabilities.context, clampLiveMaxTokens(maxTokens)),
-    capabilities: effectiveCapabilities,
-    transcriptChars: transcriptCharCount(raw),
-    thinkingChars,
-  });
-  attachProviderPayload(compiled);
+  const earlier = history;
+  let compiled;
+  for (;;) {
+    compiled = attachProviderPayload(compileContext({
+      history,
+      leftOut: earlier.slice(0, earlier.length - history.length),
+      currentInput: current,
+      constraints,
+      intent: "",
+      budget: makeBudget(effectiveCapabilities.context, clampLiveMaxTokens(maxTokens)),
+      capabilities: effectiveCapabilities,
+      transcriptChars: transcriptCharCount(raw),
+      thinkingChars,
+    }));
+    if (inputFits(offer, compiled)) break;
+    // The oldest messages make room for the newer ones.
+    if (!history.length) throw contractError("message_too_long", "This message is too long for this model.");
+    history = history.slice(history.length > EMERGENCY_HISTORY_MESSAGE_LIMIT ? -EMERGENCY_HISTORY_MESSAGE_LIMIT : 1);
+  }
   compiled.manifest.offerId = offer?.offerId || "";
   logContextManifest(compiled.manifest, compiled.invariants, { debug });
   return compiled;
@@ -463,6 +527,10 @@ export function abortLiveChatStream() {
   const run = activeRun;
   if (!run) return Promise.resolve();
   run.cancelRequested = true;
+  if (run.endPause) {
+    run.endPause();
+    return Promise.resolve();
+  }
   if (run.cancelPromise) return run.cancelPromise;
   run.patch({ state: TurnState.CANCEL_PENDING, completedAt: null });
   if (!run.id) return Promise.resolve();
@@ -476,13 +544,30 @@ export function abortLiveChatStream() {
   return run.cancelPromise;
 }
 
+/** Per turn, the id of the run this page began for it, once Home names it. */
+const newRunIds = new Map();
+
+/** Stop the run of a turn whose chat goes away, whether the page still follows
+    it or not. A run without an id yet is stopped when the id arrives. */
+export function cancelModelTurn(turn) {
+  if (!unresolvedModelTurn(turn)) return;
+  if (turn.providerRunId) cancelLeftRun(turn.providerRunId);
+  else void newRunIds.get(turn.turnId)?.then(cancelLeftRun);
+}
+
+function cancelLeftRun(runId) {
+  modelRunCall("runs_cancel", { run_id: runId, request_id: newRequestId() }).catch(() => {});
+}
+
 /* Detach the UI from the in-flight run WITHOUT cancelling it. The model contract
    runs server-side (runs_events is a client cursor-poll, not a held connection),
    so the run continues; the UI simply stops consuming its events. Navigation-away
    uses this so a long generation isn't killed; explicit Stop still uses
    abortLiveChatStream (runs_cancel). */
 export function detachLiveChatStream() {
-  activeRun?.patch({ state: TurnState.SETTLEMENT_UNKNOWN, completedAt: null });
+  // Between two askings nothing runs, and the turn is saved as refused.
+  if (activeRun?.endPause) activeRun.endPause();
+  else activeRun?.patch({ state: TurnState.SETTLEMENT_UNKNOWN, completedAt: null });
   liveStreamEpoch += 1;
   activeRun = null;
 }
@@ -520,11 +605,13 @@ export async function modelRunCall(op, body = {}) {
     const expiredRefusal = op === "runs_create" && res.status === 409 && isExpiredInvocationRefusal(data, body);
     if (expiredRefusal) {
       error.reason = "request_expired";
-      error.message = "This request is no longer valid. Check your device's clock, then try again.";
+      error.message = "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.";
     }
     error.preDispatchRefusal =
       data?.code === "approval_required" || data?.code === "approval_denied"
       || expiredRefusal
+      // Home's own refusal before it asks any model.
+      || (op === "runs_create" && res.status === 403 && data?.code === "hosted_run_admin_only")
       || (op === "runs_create" && res.status === 409
         && /^remote:[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_.:-]{1,160}$/.test(body.offer_id)
         && data?.code === "remote_model_invocation_refused"
@@ -537,6 +624,13 @@ export async function modelRunCall(op, body = {}) {
 }
 
 const CONTRACT_POLL_MS = 250;
+
+/* A local model gives one answer at a time and refuses a second question before
+   it begins. The page then asks again by itself. Home keeps a record of every
+   asking for an hour, so the pauses grow, and after five minutes the person
+   decides. */
+const BUSY_PAUSES_MS = [3000, 5000, 8000, 12000, 20000];
+const BUSY_PATIENCE_MS = 5 * 60 * 1000;
 
 function newRequestId() {
   return globalThis.crypto?.randomUUID
@@ -557,6 +651,7 @@ export async function streamChatViaContract(
     onDelta,
     onAccepted,
     onState,
+    onWaiting,
     maxTokens = DEFAULT_LIVE_MAX_TOKENS,
     requestedEffort = "medium",
     contextManifest = null,
@@ -569,7 +664,7 @@ export async function streamChatViaContract(
   if (contextManifest) {
     assertProviderPayloadUnchanged(messages, contextManifest.providerPayloadHash);
   }
-  const startedAt = Date.now();
+  let startedAt = Date.now();
   /* Reasoning effort is recorded on the manifest, never faked via prompt text. */
   const reasoning = resolveReasoningPolicy(requestedEffort);
   const manifest = contextManifest
@@ -597,7 +692,7 @@ export async function streamChatViaContract(
     onState?.(next);
     return next;
   };
-  const run = { id: null, patch, cancelRequested: false, cancelPromise: null };
+  const run = { id: null, patch, cancelRequested: false, cancelPromise: null, endPause: null };
   activeRun = run;
   if (turn.createRequestId && !turn.providerRunId) {
     activeRun = null;
@@ -618,33 +713,56 @@ export async function streamChatViaContract(
   const resuming = Boolean(turn.providerRunId);
   let created;
   let runId;
-  const createRequestId = resuming ? null : newModelRequestId();
-  if (!resuming) {
-    backendReportRunId = "";
-    forgetBackendReport(offer?.offerId);
-    patch({ createRequestId, state: TurnState.SUBMITTED, completedAt: null });
-  }
-  try {
-    created = resuming
-      ? await modelRunCall("runs_get", { run_id: turn.providerRunId, request_id: newRequestId() })
-      : await modelRunCall("runs_create", textRunCreateBody({
-          offer, messages, requestId: createRequestId,
-          maxOutputTokens: manifest.outputReserve,
-        }));
-    runId = typeof created?.run_id === "string" ? created.run_id : "";
-    if (!runId || runId.trim() !== runId || runId.length > 80 || (resuming && runId !== turn.providerRunId)) {
-      throw contractError("no_run_id", "contract returned no run id");
-    }
-  } catch (error) {
-    if (activeRun === run) activeRun = null;
+  let named = null;
+  // One promise for the turn: who stops it meanwhile stops the run that began last.
+  if (!resuming) newRunIds.set(turn.turnId, new Promise((resolve) => { named = resolve; }));
+  const patienceEndsAt = startedAt + BUSY_PATIENCE_MS;
+  for (let asked = 0; ; asked += 1) {
+    const createRequestId = resuming ? null : newModelRequestId();
     if (!resuming) {
-      const refused = error.preDispatchRefusal === true;
-      patch({ state: refused ? TurnState.FAILED : TurnState.SETTLEMENT_UNKNOWN,
-        error: refused ? error.code : "run_acceptance_unknown", completedAt: refused ? Date.now() : null,
-        ...(error.approvalOfferId ? { approvalOfferId: error.approvalOfferId } : {}) });
-      if (!refused) throw contractError("run_acceptance_unknown", "Run acceptance is unknown. Start a new chat.");
+      backendReportRunId = "";
+      forgetBackendReport(offer?.offerId);
+      patch({ createRequestId, providerRunId: null, state: TurnState.SUBMITTED, completedAt: null, error: null });
     }
-    throw error;
+    try {
+      created = resuming
+        ? await modelRunCall("runs_get", { run_id: turn.providerRunId, request_id: newRequestId() })
+        : await modelRunCall("runs_create", textRunCreateBody({
+            offer, messages, requestId: createRequestId,
+            maxOutputTokens: manifest.outputReserve,
+          }));
+      runId = typeof created?.run_id === "string" ? created.run_id : "";
+      if (!runId || runId.trim() !== runId || runId.length > 80 || (resuming && runId !== turn.providerRunId)) {
+        throw contractError("no_run_id", "contract returned no run id");
+      }
+    } catch (error) {
+      if (activeRun === run) activeRun = null;
+      if (!resuming) {
+        const refused = error.preDispatchRefusal === true;
+        patch({ state: refused ? TurnState.FAILED : TurnState.SETTLEMENT_UNKNOWN,
+          error: refused ? error.code : "run_acceptance_unknown", completedAt: refused ? Date.now() : null,
+          ...(error.approvalOfferId ? { approvalOfferId: error.approvalOfferId } : {}) });
+        if (!refused) throw contractError("run_acceptance_unknown", "Run acceptance is unknown. Start a new chat.");
+      }
+      throw error;
+    }
+    const pause = BUSY_PAUSES_MS[Math.min(asked, BUSY_PAUSES_MS.length - 1)];
+    if (resuming || activeRun !== run || run.cancelRequested
+        || created.terminal?.error?.code !== "model_busy" || offer.routeKind !== "local"
+        || Date.now() + pause > patienceEndsAt) {
+      break;
+    }
+    patch({ providerRunId: runId, state: TurnState.FAILED, error: "model_busy", completedAt: Date.now() });
+    onWaiting?.(true);
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, pause);
+      run.endPause = () => { clearTimeout(timer); resolve(); };
+    });
+    run.endPause = null;
+    if (activeRun !== run) return { detached: true, turnManifest: turn };
+    // Stop ends the wait, and the refusal stands.
+    if (run.cancelRequested) break;
+    startedAt = Date.now();
   }
   if (resuming && activeRun !== run) {
     return { detached: true, turnManifest: turn };
@@ -653,6 +771,7 @@ export async function streamChatViaContract(
     ? Number(created.sequence_cursor)
     : 0;
   run.id = runId;
+  named?.(runId);
   backendReportRunId = runId;
   patch({
     providerRunId: runId,
@@ -720,7 +839,10 @@ export async function streamChatViaContract(
     patch({ state: activeRun === run ? TurnState.STREAMING : TurnState.SETTLEMENT_UNKNOWN, completedAt: null });
   }
   if (activeRun === run) onAccepted?.({ run_id: runId, turnId: turn.turnId });
-  if (!createdTerminal && run.cancelRequested && activeRun === run) void abortLiveChatStream();
+  if (!createdTerminal && run.cancelRequested) {
+    if (activeRun === run) void abortLiveChatStream();
+    else cancelLeftRun(runId);
+  }
 
   try {
     if (createdTerminal) {
@@ -740,6 +862,7 @@ export async function streamChatViaContract(
       }
       const applied = applyRunEventsPage(page, afterSequence);
       rememberBackendReport(offer?.offerId, applied.backendReport, runId);
+      if (applied.waiting !== undefined) onWaiting?.(applied.waiting);
       afterSequence = applied.nextCursor;
       let eventsInSlice = 0;
       let sliceStart = Date.now();

@@ -1,5 +1,15 @@
 import { execFileSync, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+// When a process started, as its system says it for all of its life. On Linux ps works a
+// start out from the clock, and each time the clock is put right it names another one.
+// The kernel itself counts it from the start of the computer.
+export function birthOf(pid, printed) {
+  if (process.platform !== "linux") return printed;
+  try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19]; }
+  catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) return ""; throw error; }
+}
 
 export function inspect(pid) {
   const output = execFileSync("ps", ["-p", [process.pid, pid].filter(Number.isSafeInteger).join(","),
@@ -8,7 +18,7 @@ export function inspect(pid) {
   for (const line of output.split("\n")) {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s+(\S+)\s*$/);
     if (match) rows.set(Number(match[1]), { pid: Number(match[1]), parent: Number(match[2]),
-      group: Number(match[3]), birth: match[4], state: match[5] });
+      group: Number(match[3]), birth: birthOf(Number(match[1]), match[4]), state: match[5] });
   }
   return { worker: rows.get(pid), supervisor: rows.get(process.pid) };
 }

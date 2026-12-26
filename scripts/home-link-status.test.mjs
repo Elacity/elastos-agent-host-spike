@@ -4,12 +4,15 @@ import test from "node:test";
 import {
   applyHomeLinkStatus,
   HOME_LINK_RECONNECTING,
+  HOME_LINK_STOPPED,
+  HOME_START_TEXT,
 } from "../capsules/home-gui/browser/shell-link-status.js";
 import {
   createHomeLinkStatus,
   isGatewayUnreachable,
   LINK_RETRY_MS,
   LINK_STATUS_MESSAGE,
+  LINK_STOPPED_MS,
 } from "../capsules/home/browser/home-link-status.js";
 
 function httpError(status) {
@@ -23,6 +26,7 @@ function harness() {
   const timers = new Map();
   let nextTimer = 1;
   let retries = 0;
+  let clock = 5;
   const link = createHomeLinkStatus({
     post: (message) => posted.push(message),
     retry: () => {
@@ -35,13 +39,14 @@ function harness() {
       return id;
     },
     clearTimer: (id) => timers.delete(id),
+    now: () => clock,
   });
   const fireTimers = () => {
     const pending = [...timers.values()];
     timers.clear();
     pending.forEach(({ callback }) => callback());
   };
-  return { link, posted, timers, fireTimers, retries: () => retries };
+  return { link, posted, timers, fireTimers, retries: () => retries, pass: (ms) => { clock += ms; } };
 }
 
 test("only a request that never reached the gateway, or a proxy saying it is gone, counts", () => {
@@ -121,12 +126,36 @@ test("a reloaded shell hears the state again only while the link is down", () =>
   ]);
 });
 
+test("a Home that stays silent for 30 seconds is called stopped, once, until it answers", () => {
+  const { link, posted, timers, pass } = harness();
+  const silent = () => link.reportFailure(new TypeError("Failed to fetch"));
+  assert.equal(LINK_STOPPED_MS, 30_000);
+  silent();
+  pass(LINK_STOPPED_MS - 1);
+  silent();
+  assert.equal(posted.length, 1, "a restart of Home is not called a stop");
+  pass(1);
+  silent();
+  silent();
+  const stopped = { type: LINK_STATUS_MESSAGE, reachable: false, stopped: true };
+  assert.deepEqual(posted.slice(1), [stopped]);
+  assert.equal(timers.size, 1, "Home is still asked");
+  link.replay();
+  assert.deepEqual(posted.at(-1), stopped, "a reloaded shell hears it too");
+  link.reportSuccess();
+  assert.deepEqual(posted.at(-1), { type: LINK_STATUS_MESSAGE, reachable: true });
+  silent();
+  assert.deepEqual(posted.at(-1), { type: LINK_STATUS_MESSAGE, reachable: false }, "the next outage starts anew");
+});
+
 function fakeShellDocument() {
   const bar = { textContent: "" };
+  const start = { textContent: "" };
   return {
     body: { dataset: {} },
-    querySelector: (selector) => (selector === "#toolbar-link-status-text" ? bar : null),
+    querySelector: (selector) => ({ "#toolbar-link-status-text": bar, "#notification-center-link-start": start })[selector] || null,
     bar,
+    start,
   };
 }
 
@@ -138,6 +167,19 @@ test("the shell keys the bar and Notification Centre on body[data-home-link]", (
   applyHomeLinkStatus({ reachable: true }, doc);
   assert.equal(doc.body.dataset.homeLink, undefined);
   assert.equal(doc.bar.textContent, "");
+});
+
+test("a stopped Home is named with the command that starts it", () => {
+  const doc = fakeShellDocument();
+  applyHomeLinkStatus({ reachable: false }, doc);
+  assert.equal(doc.start.textContent, "");
+  applyHomeLinkStatus({ reachable: false, stopped: true }, doc);
+  assert.equal(doc.body.dataset.homeLink, HOME_LINK_STOPPED);
+  for (const node of [doc.bar, doc.start]) assert.equal(node.textContent, HOME_START_TEXT);
+  assert.match(HOME_START_TEXT, /open a terminal there and run: elastos home --browser$/);
+  applyHomeLinkStatus({ reachable: true, stopped: true }, doc);
+  assert.equal(doc.body.dataset.homeLink, undefined);
+  for (const node of [doc.bar, doc.start]) assert.equal(node.textContent, "");
 });
 
 test("the shell ignores anything but a boolean reachable", () => {

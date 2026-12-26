@@ -4,6 +4,24 @@
 //! This crate provides the transport layer (HTTP) and binary entry point.
 //! The security-critical runtime logic lives in `elastos-runtime`.
 
+/// Where a person asks for help. Every sentence that a person cannot act on
+/// alone names it, and System > About does too.
+macro_rules! help_address {
+    () => {
+        "https://github.com/elastos/elastos-runtime/issues"
+    };
+}
+
+/// What `elastos --help` says about help, and what never to send to anybody.
+pub const ASK_FOR_HELP: &str = concat!(
+    "Help: ask at ",
+    help_address!(),
+    ". Everybody can read what you write there. Say your system, the output of \
+     `elastos --version` and the exact words you saw.\n\
+     Nobody from ElastOS ever asks for your Recovery Kit, its password, your passphrase \
+     or a Wallet key."
+);
+
 pub(crate) mod action_trace;
 pub(crate) mod agent_admission;
 pub(crate) mod agent_record_audit;
@@ -42,6 +60,7 @@ pub use carrier_www::set_policy as set_carrier_www_policy;
 #[cfg(test)]
 mod cc4_update_revoke_tests;
 pub mod collaboration_carrier;
+mod collaboration_clock;
 pub mod collaboration_config;
 pub(crate) mod collaboration_contact_store;
 pub(crate) mod collaboration_core;
@@ -109,6 +128,7 @@ pub(crate) mod custody_surface;
 pub mod dev_host;
 pub mod dev_loader;
 pub mod did_route_resolver;
+pub(crate) mod disk_reserve;
 pub mod documents;
 pub mod enclave;
 pub mod esp_binding;
@@ -134,7 +154,7 @@ pub mod access_gate;
 mod elacity_access_gate;
 #[cfg(unix)]
 pub(crate) use elacity_access_gate::managed::router as home_access_router;
-use elacity_access_gate::provider_access_gate;
+use elacity_access_gate::{decimal_uint256_to_hex_quantity, provider_access_gate};
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
@@ -146,6 +166,7 @@ pub mod ipfs;
 #[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
 pub(crate) mod jev_approval_lens;
+pub(crate) mod letter_forms;
 pub mod library;
 pub mod local_apps;
 pub mod local_http;
@@ -154,6 +175,7 @@ pub mod notifications;
 pub mod object_authority;
 pub(crate) mod object_store;
 pub mod operator_control;
+pub mod own_helper;
 pub mod ownership;
 pub(crate) mod page_launch;
 pub(crate) mod principal_did;

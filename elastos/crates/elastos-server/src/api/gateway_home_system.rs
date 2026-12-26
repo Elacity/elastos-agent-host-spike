@@ -124,6 +124,7 @@ struct HomeRealtimeEvent {
 
 #[derive(Debug, Clone, Serialize)]
 struct HomeRealtimeSnapshot {
+    prompts_signature: Vec<String>,
     principal_id: String,
     runtime_signature: String,
     recovery_readiness: RecoveryReadinessSummary,
@@ -173,8 +174,9 @@ pub(super) struct PeopleDiscoveryRequestCreate {
     advertisement_id: String,
 }
 
-/// `POST /api/apps/people/contacts/request`: add someone by the DID they
-/// shared. Response `{status, display_name}`; see `contact_request_response`.
+/// `POST /api/apps/people/contacts/request`, and `/look` before it: add
+/// someone by the DID they shared. Response `{status, message}`; see
+/// `contact_request_answer`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PeopleContactRequestCreate {
@@ -469,12 +471,15 @@ async fn build_home_summary(
         if let Some(context) = context {
             let identity = load_gateway_identity_summary_for_context(&state.data_dir, context)?;
             let data_dir = state.data_dir.clone();
-            let (runtime, mut home_state) =
+            let (mut runtime, mut home_state) =
                 tokio::join!(home_runtime_summary(&state.data_dir), async move {
                     tokio::task::spawn_blocking(move || home_state(&data_dir))
                         .await
                         .unwrap_or_default()
                 });
+            // Everybody's page says so, not only that of the person who started it.
+            runtime.restart_is_coming =
+                crate::update_controller::restart_is_coming(&state.data_dir, GATEWAY_VERSION);
             // An open Home page offers to reload once this names a new version,
             // and a reload must not meet Home's second start after an update.
             #[cfg(unix)]
@@ -658,7 +663,11 @@ pub(super) async fn people_for(
         {
             let snapshot = authority.store.read_only_snapshot()?;
             stamp_undeliverable_requests(&mut people, &snapshot, service, now)?;
-            stamp_community_names(&mut people, &snapshot, &community_names, now)?;
+            let mut names = community_names;
+            for (did, name) in service.names_asked_from_public() {
+                names.entry(did).or_insert(name);
+            }
+            stamp_community_names(&mut people, &snapshot, &names, now)?;
             let contact_snapshot = snapshot.snapshot()?;
             configured_people_discovery_summary(
                 &service.read_only_status_from_snapshot(&snapshot, &authority.profile, now)?,
@@ -795,7 +804,7 @@ pub(super) async fn people_discovery_request_for(
         true,
         move |service, authority, now| async move {
             service
-                .send_contact_request(
+                .request_listed_person(
                     authority.store.as_ref(),
                     &advertisement_id,
                     &authority.profile,
@@ -920,29 +929,9 @@ pub(super) async fn people_contact_request_for(
     context: HomeLaunchTokenContext,
     profile_id: &str,
 ) -> Response {
-    let Some(service) = state.collaboration_discovery_service.clone() else {
-        return (
-            StatusCode::CONFLICT,
-            "Contacts are unavailable on this Home.",
-        )
-            .into_response();
-    };
-    let data_dir = state.data_dir.clone();
-    let authority = match tokio::task::spawn_blocking({
-        let context = context.clone();
-        let service = service.clone();
-        move || load_configured_contact_authority_for_context(&data_dir, &context, Some(&service))
-    })
-    .await
-    {
-        Ok(Ok(Some(authority))) => authority,
-        Ok(Ok(None)) => {
-            return room_service_error_response(profile_required_error(
-                PROFILE_REQUIRED_PEOPLE_CONTACTS_MESSAGE,
-            ))
-        }
-        Ok(Err(err)) => return room_service_error_response(err),
-        Err(err) => return room_service_join_error_response(err),
+    let (service, authority) = match people_contact_authority(state, &context).await {
+        Ok(ready) => ready,
+        Err(response) => return response,
     };
     let recipient = profile_id.trim().to_string();
     let community_names = community_member_names_or_none(state).await;
@@ -955,6 +944,110 @@ pub(super) async fn people_contact_request_for(
         &recipient,
     )
     .await
+}
+
+pub(super) async fn people_contact_look(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<PeopleContactRequestCreate>,
+) -> Response {
+    match people_page_context(&state, &headers) {
+        Ok(context) => people_contact_look_for(&state, &context, &body.profile_id).await,
+        Err(err) => home_error_response(err),
+    }
+}
+
+/// Who a DID belongs to, as far as this Home knows, before a request is sent:
+/// `{status, message}`. It meets the checks and refusals of a request by DID,
+/// writes nothing about that DID and tells nobody of it. `status` is `new`
+/// when a request may go out, else as in `contact_request_answer`. The end of
+/// the DID is there to compare, because anyone can call themselves by any name.
+pub(super) async fn people_contact_look_for(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    profile_id: &str,
+) -> Response {
+    let (service, authority) = match people_contact_authority(state, context).await {
+        Ok(ready) => ready,
+        Err(response) => return response,
+    };
+    let did = profile_id.trim();
+    let community_names = community_member_names_or_none(state).await;
+    let now = now_ts();
+    let found = service
+        .look_up_profile_contact(
+            authority.store.as_ref(),
+            did,
+            &seen_device_dids(state, now),
+            &authority.profile,
+            now,
+        )
+        .await;
+    let name = authority
+        .store
+        .read_only_snapshot()
+        .and_then(|read| read.display_name_for(did, now));
+    let (found, name) = match found.and_then(|found| Ok((found, name?))) {
+        Ok(known) => known,
+        Err(err) => return room_service_error_response(err),
+    };
+    let name = name.or_else(|| community_names.get(did).cloned());
+    use crate::collaboration_discovery_runtime::ProfileContactRequestOutcome as Outcome;
+    let message = match (&found, name) {
+        (Some(Outcome::AlreadyRequested), Some(name)) => {
+            format!("You already sent {name} a request.")
+        }
+        (Some(Outcome::AlreadyRequested), None) => "You already sent them a request.".to_string(),
+        (Some(outcome), name) => return contact_request_answer(outcome, name.as_deref()),
+        (None, name) => {
+            let end = &did[did.len() - 6..];
+            let who = match name {
+                Some(name) => format!("This is {name}."),
+                None => "Your Home does not know this person yet.".to_string(),
+            };
+            format!("{who} Their ID ends in {end}. If that is right, send the request.")
+        }
+    };
+    let status = found.map_or("new", |outcome| outcome.status());
+    Json(serde_json::json!({ "status": status, "message": message })).into_response()
+}
+
+/// What contacts by DID need on this Home, for the person who asks from People.
+async fn people_contact_authority(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> Result<
+    (
+        crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+        ConfiguredContactAuthority,
+    ),
+    Response,
+> {
+    let Some(service) = state.collaboration_discovery_service.clone() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "Contacts are unavailable on this Home.",
+        )
+            .into_response());
+    };
+    let data_dir = state.data_dir.clone();
+    let authority = match tokio::task::spawn_blocking({
+        let context = context.clone();
+        let service = service.clone();
+        move || load_configured_contact_authority_for_context(&data_dir, &context, Some(&service))
+    })
+    .await
+    {
+        Ok(Ok(Some(authority))) => authority,
+        Ok(Ok(None)) => {
+            return Err(room_service_error_response(profile_required_error(
+                PROFILE_REQUIRED_PEOPLE_CONTACTS_MESSAGE,
+            )))
+        }
+        Ok(Err(err)) => return Err(room_service_error_response(err)),
+        Err(err) => return Err(room_service_join_error_response(err)),
+    };
+    Ok((service, authority))
 }
 
 /// Community names for presentation only: an unreadable source leaves the
@@ -971,6 +1064,29 @@ pub(super) async fn community_member_names_or_none(
     }
 }
 
+/// The device DIDs this Home knows from Community. The device check only adds a
+/// refusal; an unreadable Community store must not block a request by DID.
+fn seen_device_dids(state: &GatewayState, now: u64) -> Vec<String> {
+    let mut seen = Vec::new();
+    if let Some(port) = state.collaboration_presence_product_port.as_ref() {
+        match port.seen_device_dids(now) {
+            Ok(dids) => seen.extend(dids),
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community presence")
+            }
+        }
+    }
+    if let Some(port) = state.collaboration_chat_product_port.as_ref() {
+        match port.community_device_dids(now) {
+            Ok(dids) => seen.extend(dids),
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community posts")
+            }
+        }
+    }
+    seen
+}
+
 /// Queues a request by Profile DID and answers with `contact_request_answer`.
 /// A refusal is a 400 or 409 whose body is the refusal's text, and never
 /// echoes the DID. The device DIDs this Home knows from Community, presence
@@ -984,25 +1100,7 @@ pub(super) async fn send_profile_contact_request_response(
     recipient_profile_did: &str,
 ) -> Response {
     let now = now_ts();
-    // The device check only adds a refusal; an unreadable Community store
-    // must not block a request by DID.
-    let mut seen_device_dids = Vec::new();
-    if let Some(port) = state.collaboration_presence_product_port.as_ref() {
-        match port.seen_device_dids(now) {
-            Ok(dids) => seen_device_dids.extend(dids),
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community presence")
-            }
-        }
-    }
-    if let Some(port) = state.collaboration_chat_product_port.as_ref() {
-        match port.community_device_dids(now) {
-            Ok(dids) => seen_device_dids.extend(dids),
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community posts")
-            }
-        }
-    }
+    let seen_device_dids = seen_device_dids(state, now);
     // A Community node that refuses requests by DID is known before anything
     // is queued, so the first request is refused like the later ones.
     service
@@ -1279,7 +1377,7 @@ fn apply_contact_request_notification_projection_from_snapshot(
     let pending = match read {
         Some(read) => {
             let removed = read.snapshot()?.removed().to_vec();
-            read.pending_incoming_requests()?
+            read.pending_incoming_requests(now_ts())?
                 .iter()
                 .map(|request| {
                     let frozen =
@@ -1302,24 +1400,36 @@ fn apply_contact_request_notification_projection_from_snapshot(
         }
         None => Vec::new(),
     };
-    let mut summary = crate::notifications::load_summary_for(data_dir, None, admin)?;
-    if let Some(store) = contact_store {
-        crate::notifications::project_direct_message_notifications(
-            &mut summary,
-            data_dir,
-            store.local_profile_did(),
-        )?;
-    }
-    if let Some(authority) = contact_authority {
-        if let Some(port) = community {
-            port.community_unread(data_dir, &authority.profile, now_ts())?;
+    // Notifications or Chat history that cannot be read count as none here, so
+    // that Home and its Inbox still open. The file is named and left as it is.
+    let mut summary = (|| {
+        let mut summary = crate::notifications::load_summary_for(data_dir, None, admin)?;
+        if let Some(store) = contact_store {
+            crate::notifications::project_direct_message_notifications(
+                &mut summary,
+                data_dir,
+                store.local_profile_did(),
+            )?;
         }
-        crate::notifications::project_community_message_notifications(
-            &mut summary,
-            data_dir,
-            authority.profile.document().profile_did.as_str(),
-        )?;
-    }
+        if let Some(authority) = contact_authority {
+            if let Some(port) = community {
+                let unread = port.community_unread(data_dir, &authority.profile, now_ts());
+                if let Err(error) = unread {
+                    tracing::warn!("Home opens without new Community messages: {error:#}");
+                }
+            }
+            crate::notifications::project_community_message_notifications(
+                &mut summary,
+                data_dir,
+                authority.profile.document().profile_did.as_str(),
+            )?;
+        }
+        anyhow::Ok(summary)
+    })()
+    .unwrap_or_else(|error| {
+        tracing::warn!("Home opens without its notifications: {error:#}");
+        Default::default()
+    });
     crate::notifications::project_contact_request_notifications(&mut summary, &pending);
     *notifications = home_notifications_summary(summary);
     Ok(())
@@ -1504,9 +1614,13 @@ where
         return Err(home_error_response(err));
     }
     let store = Arc::clone(&authority.store);
-    let status = action(service, authority, now)
-        .await
-        .map_err(home_error_response)?;
+    let status = action(service, authority, now).await.map_err(|err| {
+        // A refused request says why, as it does when it is sent by DID.
+        if err.is::<crate::collaboration_discovery_runtime::ProfileContactRequestRefusal>() {
+            return room_service_error_response(err);
+        }
+        home_error_response(err)
+    })?;
     let snapshot = store.read_only_snapshot().map_err(home_error_response)?;
     let contact_snapshot = snapshot.snapshot().map_err(home_error_response)?;
     Ok(configured_people_discovery_summary(
@@ -1658,21 +1772,24 @@ pub(super) async fn home_v2_frame(
     let app = query.app.unwrap_or_default();
     #[cfg(unix)]
     super::super::home_door::looked_at(&state.data_dir, context.principal_id(), &app);
-    let (revision, nodes) = if app.is_empty() || app.len() > 128 {
-        (0, Vec::new())
+    let frame = if app.is_empty() || app.len() > 128 {
+        HomeFrame::default()
     } else {
-        managed_frame_nodes(&state.data_dir, &context, &token, &app, query.after).await
+        managed_frame(&state.data_dir, &context, &token, &app, query.after).await
     };
+    if !frame.nodes.is_empty() {
+        super::gateway_home_runtime::picture_ready(&state.data_dir, &app);
+    }
     // A read can wait for the app and does not hear of a sign-out meanwhile, so
     // the same gate is asked again. Whoever signed out or was removed gets none.
-    if query.after.is_some() || revision != 0 || !nodes.is_empty() {
+    if query.after.is_some() || frame != HomeFrame::default() {
         if let Err(refusal) = reader() {
             return *refusal;
         }
     }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "revision": revision, "nodes": nodes })),
+        Json(frame),
     )
         .into_response()
 }
@@ -2005,9 +2122,7 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
     static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         Mutex::new(FrameSlot {
-            client: crate::tls_provider::reqwest_client_builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+            client: crate::tls_provider::reqwest_loopback_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
                 .expect("local frame client"),
@@ -2338,8 +2453,18 @@ fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::Ru
     Some(coords)
 }
 
+/// What Home's page gets for one app: its screen, or nothing. An app that ended
+/// with an error has no screen, and `ended` says why.
+#[derive(Default, PartialEq, Serialize)]
+struct HomeFrame {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<String>,
+    nodes: Vec<serde_json::Value>,
+    revision: u64,
+}
+
 enum FrameAnswer {
-    Frame(u64, Vec<serde_json::Value>),
+    Frame(HomeFrame),
     Unauthorized,
     Other,
 }
@@ -2373,58 +2498,71 @@ async fn ask_resident_frame(
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    let (revision, nodes) = accepted_frame_nodes(&frame_bytes(response).await);
-    FrameAnswer::Frame(revision, nodes)
+    FrameAnswer::Frame(accepted_home_frame(&frame_bytes(response).await))
 }
 
 /// The managed Runtime's stored revision and nodes for this session's
-/// principal. A down Runtime, a stopped app, or a bad answer is revision 0
+/// principal. A down Runtime, an ended app, or a bad answer is revision 0
 /// with an empty node list. A poll reuses the shell it already holds. A 401
 /// attaches once more. A connection error does not attach. A dead pid or a
 /// coords file that fails the private read sends nothing.
-async fn managed_frame_nodes(
+async fn managed_frame(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     home_token: &str,
     app: &str,
     after: Option<u64>,
-) -> (u64, Vec<serde_json::Value>) {
+) -> HomeFrame {
     let Some(coords) = frame_coords(data_dir) else {
-        return (0, Vec::new());
+        return HomeFrame::default();
     };
     let principal = context.principal_id();
     let Some((client, shell)) =
         frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
     else {
-        return (0, Vec::new());
+        return HomeFrame::default();
     };
     match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
-        FrameAnswer::Frame(revision, nodes) => (revision, nodes),
-        FrameAnswer::Other => (0, Vec::new()),
+        FrameAnswer::Frame(frame) => frame,
+        FrameAnswer::Other => HomeFrame::default(),
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
                 frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
             else {
-                return (0, Vec::new());
+                return HomeFrame::default();
             };
             // The first try may have used up the wait, so this one answers at once.
             match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, None).await {
-                FrameAnswer::Frame(revision, nodes) => (revision, nodes),
+                FrameAnswer::Frame(frame) => frame,
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    (0, Vec::new())
+                    HomeFrame::default()
                 }
-                FrameAnswer::Other => (0, Vec::new()),
+                FrameAnswer::Other => HomeFrame::default(),
             }
         }
     }
 }
 
-fn accepted_frame_nodes(bytes: &[u8]) -> (u64, Vec<serde_json::Value>) {
-    elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
-        .map(|frame| (frame.revision, frame.nodes))
-        .unwrap_or_default()
+fn accepted_home_frame(bytes: &[u8]) -> HomeFrame {
+    use elastos_compute::providers::bus2_ui::accept_frame;
+    let ended = |bytes| -> Option<String> {
+        let answer: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let why = answer.get("ended")?.as_str()?;
+        (answer == crate::api::routes::ended_frame(why)).then(|| why.to_string())
+    };
+    match accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX) {
+        Some(frame) => HomeFrame {
+            ended: None,
+            nodes: frame.nodes,
+            revision: frame.revision,
+        },
+        None => HomeFrame {
+            ended: ended(bytes),
+            ..HomeFrame::default()
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -3435,7 +3573,7 @@ mod discovery_summary_tests {
             .record_incoming_contact_request(&incoming, now + 6)
             .unwrap();
         let read = fixture.store.read_only_snapshot().unwrap();
-        let pending = read.pending_incoming_requests().unwrap();
+        let pending = read.pending_incoming_requests(now + 6).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].display_name(), "Remote Renamed");
         assert_eq!(pending[0].handle(), Some("renamed"));
@@ -3781,7 +3919,8 @@ mod discovery_summary_tests {
 
 /// Stamps each accepted contact with whether its delivery device has an
 /// unexpired presence heartbeat right now. `None` when presence is not
-/// configured — no basis is not the same fact as offline. Reuses the same
+/// configured or holds no record of them: they may have chosen not to be
+/// shown, and no basis is not the same fact as offline. Reuses the same
 /// presence projection People's snapshot reads; this mints no new signal and
 /// touches no store. Heartbeat-derived, so it stays out of the People
 /// realtime signature the way `last_seen_at` does.
@@ -3799,13 +3938,18 @@ fn stamp_contact_reachability(
             continue;
         }
         if contact.relationship == "connected" {
-            contact.reachable = Some(profile_reachable(snapshot, profile_did, now));
+            contact.reachable = snapshot
+                .records()
+                .iter()
+                .any(|record| record.sender_profile_did() == profile_did)
+                .then(|| profile_reachable(snapshot, profile_did, now));
         }
     }
 }
 
 /// A waiting request to someone whose signed Profile this Home's contact
-/// store does not hold is named from Community, as Chat's card names them.
+/// store does not hold is named from Community, as Chat's card names them, or
+/// by the name they were chosen under in Public.
 fn stamp_community_names(
     people: &mut HomePeopleSummary,
     read: &crate::collaboration_contact_store::CollaborationContactReadSnapshot<'_>,
@@ -4982,6 +5126,101 @@ fn home_services_request_shared(
     }
 }
 
+/// How long a Home waits on the line for the contact it wants to tell something.
+const HOME_SERVICES_MEET_WAIT_MS: u64 = 5_000;
+
+/// Contacts who share something, and those who asked them for it, meet on one
+/// line. This Home is on it only then: everybody there learns its address, also
+/// contacts of contacts.
+fn home_services_meet_on_the_line(
+    runtime: &ServicesPeerRuntimeBlocking,
+    peer_id: &str,
+) -> anyhow::Result<()> {
+    services_peer_gossip_join_blocking(runtime, HOME_SERVICES_REQUESTS_TOPIC, "dht")?;
+    services_peer_provider_request_blocking(
+        &runtime.transport,
+        "gossip_join_peers",
+        serde_json::json!({
+            "topic": HOME_SERVICES_REQUESTS_TOPIC,
+            "peers": [peer_id],
+            "wait_ms": HOME_SERVICES_MEET_WAIT_MS,
+        }),
+    )
+    .map(|_| ())
+}
+
+/// Whether an answer to this request can still come, or can still end what the
+/// earlier answer allowed.
+fn remote_offer_request_is_open(request: &HomeServicesRemoteOfferRequestRecord, now: u64) -> bool {
+    request.pending_access_decision.is_some()
+        || match request.status.as_str() {
+            "denied" => false,
+            _ => !remote_offer_request_expired(request, now),
+        }
+}
+
+/// The other Home answers a catalog request for so long, and the answer counts
+/// for so long.
+fn model_catalog_is_open(catalog: &HomeServicesModelCatalogRecord, now: u64) -> bool {
+    catalog.expires_at > now
+        || now.saturating_sub(catalog.requested_at) <= HOME_MODEL_CATALOG_TTL_SECS
+}
+
+/// Whether this person shares something or has somebody's request to answer.
+fn home_services_answer_on_the_line(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<bool> {
+    let requests = home_services_requests_state(data_dir, context)?;
+    Ok(crate::api::any_hosted_model_shared(data_dir)
+        || !home_services_selection_state(data_dir, context)?
+            .local_offer_ids
+            .is_empty()
+        || !requests.pending_model_catalogs.is_empty()
+        || requests
+            .requests
+            .values()
+            .any(|request| request.status == "pending"))
+}
+
+/// Leaves the line when nobody on this Home needs it any more. An account that
+/// cannot be read keeps the Home on it.
+fn home_services_leave_unneeded_line(
+    data_dir: &std::path::Path,
+    discovery_service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    principals: &[crate::auth::PrincipalRecord],
+) -> anyhow::Result<()> {
+    if !discovery_service.is_on_services_line() {
+        return Ok(());
+    }
+    let mutation_lock = home_services_mutation_lock(data_dir)?;
+    let _guard = mutation_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Services state is unavailable"))?;
+    let now = now_ts();
+    for principal in principals {
+        let context = stored_passkey_principal_context(data_dir, principal)?;
+        let selection = home_services_selection_state(data_dir, &context)?;
+        let needed = home_services_answer_on_the_line(data_dir, &context)?
+            || selection
+                .remote_offer_requests
+                .values()
+                .any(|request| remote_offer_request_is_open(request, now))
+            || selection
+                .model_catalog_requests
+                .values()
+                .any(|catalog| model_catalog_is_open(catalog, now));
+        if needed
+            && !home_services_peer_contacts_state(data_dir, &context, Some(discovery_service))?
+                .contacts
+                .is_empty()
+        {
+            return Ok(());
+        }
+    }
+    discovery_service.leave_services_line_blocking(HOME_SERVICES_REQUESTS_TOPIC)
+}
+
 fn home_services_send_access_request(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -5001,12 +5240,7 @@ fn home_services_send_access_request(
         anyhow::bail!("service offer person has no Carrier peer route");
     }
     let runtime = services_attach_peer_runtime_blocking(data_dir, discovery_service)?;
-    services_peer_gossip_join_blocking(&runtime, HOME_SERVICES_REQUESTS_TOPIC, "dht")?;
-    services_gossip_join_known_peers_blocking(
-        &runtime,
-        HOME_SERVICES_REQUESTS_TOPIC,
-        &[target_peer_id.to_string()],
-    )?;
+    home_services_meet_on_the_line(&runtime, target_peer_id)?;
     let requester_did = home_services_local_device_did(data_dir)?;
     let profile = require_home_room_profile_card_projection_for_context(
         data_dir,
@@ -5045,18 +5279,13 @@ fn home_services_send_access_request(
         payload["model_offer_revision"] = serde_json::json!(revision);
     }
     crate::carrier::sign_service_message(data_dir, &mut payload)?;
-    let delivery = services_peer_provider_request_blocking(
-        &runtime.transport,
-        "gossip_send",
-        serde_json::json!({
-            "topic": HOME_SERVICES_REQUESTS_TOPIC,
-            "sender_id": &runtime.peer_id,
-            "sender": requester_display_name,
-            "message": payload.to_string(),
-            "ts": created_at,
-        }),
+    home_services_tell(
+        &runtime,
+        target_peer_id,
+        &requester_display_name,
+        &payload,
+        created_at,
     )?;
-    home_services_require_remote_request_delivery(&delivery)?;
     Ok(HomeServiceAccessRequestSent {
         request_id,
         target_peer_id: target_peer_id.to_string(),
@@ -5080,12 +5309,7 @@ fn home_services_request_model_catalog(
     let contact =
         home_services_peer_contact_record_for_offer(data_dir, context, discovery_service, offer)?;
     let runtime = services_attach_peer_runtime_blocking(data_dir, discovery_service)?;
-    services_peer_gossip_join_blocking(&runtime, HOME_SERVICES_REQUESTS_TOPIC, "dht")?;
-    services_gossip_join_known_peers_blocking(
-        &runtime,
-        HOME_SERVICES_REQUESTS_TOPIC,
-        std::slice::from_ref(&contact.peer_id),
-    )?;
+    home_services_meet_on_the_line(&runtime, &contact.peer_id)?;
     let request_id = home_services_new_access_request_id(&contact.peer_id)?;
     let requested_at = now_ts();
     let mut payload = serde_json::json!({
@@ -5099,18 +5323,13 @@ fn home_services_request_model_catalog(
         "created_at":requested_at,
     });
     crate::carrier::sign_service_message(data_dir, &mut payload)?;
-    let delivery = services_peer_provider_request_blocking(
-        &runtime.transport,
-        "gossip_send",
-        serde_json::json!({
-            "topic":HOME_SERVICES_REQUESTS_TOPIC,
-            "sender_id":runtime.peer_id,
-            "sender":"Services",
-            "message":payload.to_string(),
-            "ts":requested_at,
-        }),
+    home_services_tell(
+        &runtime,
+        &contact.peer_id,
+        "Services",
+        &payload,
+        requested_at,
     )?;
-    home_services_require_remote_request_delivery(&delivery)?;
     Ok(HomeServicesModelCatalogRecord {
         request_id,
         target_peer_id: contact.peer_id,
@@ -5204,23 +5423,30 @@ fn home_services_send_model_catalog_response(
         "offers":entries,
     });
     crate::carrier::sign_service_message(data_dir, &mut payload)?;
-    let delivery = services_peer_provider_request_blocking(
+    home_services_tell(runtime, requester_peer_id, "Services", &payload, now)
+}
+
+/// Sends one signed message to one Home on the line. It counts as sent only while
+/// that Home is there: nobody else on the line keeps it for later.
+fn home_services_tell(
+    runtime: &ServicesPeerRuntimeBlocking,
+    peer_id: &str,
+    sender: &str,
+    payload: &serde_json::Value,
+    ts: u64,
+) -> anyhow::Result<()> {
+    let response = services_peer_provider_request_blocking(
         &runtime.transport,
         "gossip_send",
         serde_json::json!({
-            "topic":HOME_SERVICES_REQUESTS_TOPIC,
-            "sender_id":runtime.peer_id,
-            "sender":"Services",
-            "message":payload.to_string(),
-            "ts":now,
+            "topic": HOME_SERVICES_REQUESTS_TOPIC,
+            "to": peer_id,
+            "sender_id": &runtime.peer_id,
+            "sender": sender,
+            "message": payload.to_string(),
+            "ts": ts,
         }),
     )?;
-    home_services_require_remote_request_delivery(&delivery)
-}
-
-fn home_services_require_remote_request_delivery(
-    response: &serde_json::Value,
-) -> anyhow::Result<()> {
     let remote_peer_count = response
         .get("data")
         .and_then(|data| data.get("remote_peer_count"))
@@ -5257,12 +5483,7 @@ fn home_services_send_access_decision(
         anyhow::bail!("service access request has no requester peer route");
     }
     let runtime = services_attach_peer_runtime_blocking(data_dir, discovery_service)?;
-    services_peer_gossip_join_blocking(&runtime, HOME_SERVICES_REQUESTS_TOPIC, "dht")?;
-    services_gossip_join_known_peers_blocking(
-        &runtime,
-        HOME_SERVICES_REQUESTS_TOPIC,
-        &[target_peer_id.to_string()],
-    )?;
+    home_services_meet_on_the_line(&runtime, target_peer_id)?;
     let profile = require_home_room_profile_card_projection_for_context(
         data_dir,
         context,
@@ -5325,18 +5546,13 @@ fn home_services_send_access_decision(
         });
     }
     crate::carrier::sign_service_message(data_dir, &mut payload)?;
-    let delivery = services_peer_provider_request_blocking(
-        &runtime.transport,
-        "gossip_send",
-        serde_json::json!({
-            "topic": HOME_SERVICES_REQUESTS_TOPIC,
-            "sender_id": &runtime.peer_id,
-            "sender": provider_display_name,
-            "message": payload.to_string(),
-            "ts": created_at,
-        }),
-    )?;
-    home_services_require_remote_request_delivery(&delivery)
+    home_services_tell(
+        &runtime,
+        target_peer_id,
+        &provider_display_name,
+        &payload,
+        created_at,
+    )
 }
 
 fn home_services_sync_access_decisions(
@@ -5356,9 +5572,11 @@ fn home_services_sync_access_decisions(
         return Ok(());
     }
     let contacts = home_services_peer_contacts_state(data_dir, context, discovery_service)?;
+    let now = now_ts();
     let current_requests = state
         .remote_offer_requests
         .values()
+        .filter(|request| remote_offer_request_is_open(request, now))
         .filter(|request| {
             contacts.contacts.values().any(|contact| {
                 home_services_supported_request(&request.service_kind, &request.service_uri)
@@ -5375,6 +5593,7 @@ fn home_services_sync_access_decisions(
     let current_catalog_requests = state
         .model_catalog_requests
         .iter()
+        .filter(|(_, catalog)| model_catalog_is_open(catalog, now))
         .filter(|(offer_id, catalog)| {
             contacts.contacts.values().any(|contact| {
                 *offer_id
@@ -6004,6 +6223,20 @@ pub(crate) fn carrier_sender_did_is_contact_of(
             )
             .is_ok_and(|contact| contact.is_some())
         })
+}
+
+/// The same for any person of this Home.
+pub(crate) fn carrier_sender_did_is_contact(
+    data_dir: &std::path::Path,
+    network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
+    sender_runtime_did: &str,
+) -> bool {
+    let people = crate::auth::active_passkey_principals(data_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|person| person.principal_id)
+        .collect();
+    carrier_sender_did_is_contact_of(data_dir, network, &people, sender_runtime_did)
 }
 
 /// One entry per principal from the active passkey records. A principal with
@@ -6650,7 +6883,8 @@ pub(crate) fn sync_runtime_services_mailboxes(
         Some(discovery_service),
         Some(provider_registry),
     );
-    requests.and(decisions)
+    let left = home_services_leave_unneeded_line(data_dir, discovery_service, &principals);
+    requests.and(decisions).and(left)
 }
 
 pub(super) fn home_services_sync_access_requests(
@@ -6676,7 +6910,7 @@ pub(super) fn home_services_sync_access_requests(
             (!peer_id.is_empty()).then(|| peer_id.to_string())
         })
         .collect::<BTreeSet<_>>();
-    if known_peers.is_empty() {
+    if known_peers.is_empty() || !home_services_answer_on_the_line(data_dir, context)? {
         return Ok(());
     }
     let runtime = services_attach_peer_runtime_blocking(data_dir, discovery_service)?;
@@ -7368,6 +7602,24 @@ pub(super) fn require_admin_principal(
     require_admin_proof_binding(data_dir, context.proof_binding_id())
 }
 
+/// What an owner reads whose session came from a wallet, where Home takes only
+/// a session from a passkey.
+pub(super) const SIGN_IN_WITH_PASSKEY: &str = "Sign in with your passkey to do this.";
+
+/// `require_admin_principal` for what a person does on a page. It refuses the
+/// same people, and tells an owner with a wallet session what to do.
+pub(super) fn require_owner_passkey(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    require_admin_principal(&home_launch_auth_data_dir(data_dir), context).map_err(|refusal| {
+        match require_admin_signin_principal(data_dir, context) {
+            Ok(()) => anyhow::anyhow!(SIGN_IN_WITH_PASSKEY),
+            Err(_) => refusal,
+        }
+    })
+}
+
 /// Account role check for actions whose consumer separately requires a fresh passkey.
 pub(super) fn require_admin_signin_principal(
     data_dir: &std::path::Path,
@@ -7690,6 +7942,8 @@ async fn home_realtime_snapshot(
     let mut home_state = tokio::task::spawn_blocking(move || home_state(&data_dir))
         .await
         .unwrap_or_default();
+    // Read once for the whole snapshot: each check reads the sign-in records.
+    let admin = ensure_admin_context(&state.data_dir, context).is_ok();
     let contact_authority = contact_authority_to_open_home(
         &state.data_dir,
         context,
@@ -7710,19 +7964,16 @@ async fn home_realtime_snapshot(
             .and_then(|authority| authority.as_ref()),
         contact_read.as_ref().ok().and_then(|read| read.as_ref()),
         state.community_reads(context),
-        ensure_admin_context(&state.data_dir, context).is_ok(),
+        admin,
         &mut home_state.notifications,
     )
     .is_err()
     {
         contact_authority_unavailable = true;
-        home_state.notifications = crate::notifications::load_summary_for(
-            &state.data_dir,
-            None,
-            ensure_admin_context(&state.data_dir, context).is_ok(),
-        )
-        .map(home_notifications_summary)
-        .unwrap_or_default();
+        home_state.notifications =
+            crate::notifications::load_summary_for(&state.data_dir, None, admin)
+                .map(home_notifications_summary)
+                .unwrap_or_default();
     }
     if apply_profile_people_authority_from_snapshot(
         &mut home_state.people,
@@ -7747,7 +7998,7 @@ async fn home_realtime_snapshot(
     if apply_home_services_selection(&state.data_dir, context, &mut home_state.services).is_err() {
         home_state.services = HomeServicesSummary::default();
     }
-    if ensure_admin_context(&state.data_dir, context).is_err() {
+    if !admin {
         hide_admin_chat_join_requests(&mut home_state.room);
     }
     // A new direct message refreshes its conversation's notification time,
@@ -7818,7 +8069,7 @@ async fn home_realtime_snapshot(
         notification_signature.push(public_metadata);
     }
     #[cfg(unix)]
-    if ensure_admin_context(&state.data_dir, context).is_ok() {
+    if admin {
         match crate::api::model_provider_egress_decision::realtime_signature(&state.data_dir) {
             Ok(hosted) => notification_signature.extend(hosted),
             Err(_) => notification_signature.push("hosted-routes-unavailable".to_string()),
@@ -7861,7 +8112,13 @@ async fn home_realtime_snapshot(
         }
     }
     let services_signature = home_services_realtime_signature(&home_state.services);
+    // Only an admin is asked. Home's page reads the questions themselves.
+    let prompts_signature = match admin {
+        true => home_prompts_realtime_signature(&state.data_dir),
+        false => Vec::new(),
+    };
     HomeRealtimeSnapshot {
+        prompts_signature,
         principal_id: context.principal_id().to_string(),
         runtime_signature: home_runtime_realtime_signature(&state.data_dir),
         recovery_readiness,
@@ -7879,6 +8136,14 @@ async fn home_realtime_snapshot(
         services_signature,
         browser_sessions,
     }
+}
+
+/// The questions of terminals and publishers that wait for an answer now.
+fn home_prompts_realtime_signature(data_dir: &std::path::Path) -> Vec<String> {
+    let mut waiting = super::gateway_home_cli_mint::waiting_ids().unwrap_or_default();
+    waiting.extend(super::gateway_home_publisher_trust::waiting_ids(data_dir).unwrap_or_default());
+    waiting.sort();
+    waiting
 }
 
 fn home_runtime_realtime_signature(data_dir: &std::path::Path) -> String {
@@ -7900,7 +8165,7 @@ fn home_runtime_realtime_signature(data_dir: &std::path::Path) -> String {
 fn home_realtime_cursor(snapshot: &HomeRealtimeSnapshot) -> String {
     let parts = home_realtime_cursor_parts(snapshot);
     format!(
-        "v1:home={};inbox={};wallet={};browser={};desktop={};chat-room={};people={};services={}",
+        "v1:home={};inbox={};wallet={};browser={};desktop={};chat-room={};people={};services={};prompts={}",
         parts.home,
         parts.inbox,
         parts.wallet,
@@ -7908,7 +8173,8 @@ fn home_realtime_cursor(snapshot: &HomeRealtimeSnapshot) -> String {
         parts.desktop,
         parts.chat_room,
         parts.people,
-        parts.services
+        parts.services,
+        parts.prompts
     )
 }
 
@@ -7921,6 +8187,7 @@ struct HomeRealtimeCursorParts {
     chat_room: String,
     people: String,
     services: String,
+    prompts: String,
 }
 
 fn home_realtime_cursor_parts(snapshot: &HomeRealtimeSnapshot) -> HomeRealtimeCursorParts {
@@ -7941,6 +8208,7 @@ fn home_realtime_cursor_parts(snapshot: &HomeRealtimeSnapshot) -> HomeRealtimeCu
         chat_room: stable_cursor_hash(&snapshot.room_signature),
         people: stable_cursor_hash(&snapshot.people_signature),
         services: stable_cursor_hash(&snapshot.services_signature),
+        prompts: stable_cursor_hash(&snapshot.prompts_signature),
     }
 }
 
@@ -8147,6 +8415,7 @@ fn home_realtime_events(
         ("chat-room", "chat-room.changed", current.chat_room),
         ("people", "people.changed", current.people),
         ("services", "services.changed", current.services),
+        ("prompts", "home.prompts.changed", current.prompts),
     ]
     .into_iter()
     .filter(|(scope, _kind, current_hash)| {
@@ -8393,6 +8662,9 @@ pub(super) fn recovery_readiness_for_context(
         Ok(PrincipalRootRecoveryReadiness::Ready) => RecoveryReadinessSummary::ready(),
         Ok(PrincipalRootRecoveryReadiness::KitOutdated) => {
             RecoveryReadinessSummary::setup_required(RECOVERY_READINESS_REASON_KIT_OUTDATED)
+        }
+        Ok(PrincipalRootRecoveryReadiness::Unfinished) => {
+            RecoveryReadinessSummary::setup_required(RECOVERY_READINESS_REASON_UNFINISHED)
         }
         Ok(PrincipalRootRecoveryReadiness::KitMissing) => {
             RecoveryReadinessSummary::setup_required(RECOVERY_READINESS_REASON_KIT_MISSING)
@@ -8763,12 +9035,20 @@ async fn home_desktop_objects_summary(
         "principal_id": context.principal_id(),
         "uri": uri,
     });
-    let response = match registry.send_raw("object", &request).await {
-        Ok(mut response) => {
-            crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
-            response
+    let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await;
+    let response = match answer {
+        Some(Ok(response)) => response,
+        // Stale without an error: the page keeps what it shows and asks again.
+        None => {
+            return HomeDesktopObjectsSummary {
+                schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
+                uri,
+                objects: Vec::new(),
+                stale: true,
+                error: None,
+            }
         }
-        Err(err) => {
+        Some(Err(err)) => {
             return HomeDesktopObjectsSummary {
                 schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
                 uri,
@@ -8803,9 +9083,9 @@ async fn home_desktop_objects_summary(
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if let Some(trash) = home_trash_desktop_object(state, context).await {
-        objects.push(trash);
-    }
+    let trash = home_trash_desktop_object(state, context).await;
+    let stale = trash.is_none();
+    objects.extend(trash.flatten());
     let uri = data
         .and_then(|data| data.get("uri"))
         .and_then(serde_json::Value::as_str)
@@ -8820,22 +9100,28 @@ async fn home_desktop_objects_summary(
         schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
         uri,
         objects,
-        stale: false,
+        stale,
         error: None,
     }
 }
 
+/// `None` when the file helper is at work on something longer.
 async fn home_trash_desktop_object(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
-) -> Option<serde_json::Value> {
-    let registry = state.provider_registry.as_ref()?;
+) -> Option<Option<serde_json::Value>> {
+    let Some(registry) = state.provider_registry.as_ref() else {
+        return Some(None);
+    };
     let request = serde_json::json!({
         "op": "roots",
         "principal_id": context.principal_id(),
     });
-    let mut response = registry.send_raw("object", &request).await.ok()?;
-    crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
+    let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await?;
+    Some(answer.ok().as_ref().and_then(trash_desktop_object))
+}
+
+fn trash_desktop_object(response: &serde_json::Value) -> Option<serde_json::Value> {
     if response.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
         return None;
     }
@@ -8878,10 +9164,21 @@ async fn home_trash_desktop_object(
     }))
 }
 
+/// What the Desktop was when the file helper last answered, by Home and person.
+/// A helper that is at work is no change of the Desktop.
+static DESKTOP_LAST_SEEN: std::sync::Mutex<BTreeMap<(PathBuf, String), Vec<String>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 async fn home_desktop_events_signature(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> Vec<String> {
+    let last_seen = || {
+        DESKTOP_LAST_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let who = (state.data_dir.clone(), context.principal_id().to_string());
     let Some(registry) = state.provider_registry.as_ref() else {
         return Vec::new();
     };
@@ -8896,10 +9193,12 @@ async fn home_desktop_events_signature(
             "uri": uri,
             "limit": 32,
         });
-        let Ok(mut response) = registry.send_raw("object", &request).await else {
-            continue;
+        let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await;
+        let response = match answer {
+            Some(Ok(response)) => response,
+            Some(Err(_)) => continue,
+            None => return last_seen().get(&who).cloned().unwrap_or_default(),
         };
-        crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
         let Some(events) = response
             .get("data")
             .and_then(|data| data.get("events"))
@@ -8926,6 +9225,7 @@ async fn home_desktop_events_signature(
         }));
     }
     signature.sort();
+    last_seen().insert(who, signature.clone());
     signature
 }
 
@@ -9081,8 +9381,8 @@ fn write_home_state_object_resolved(
 /// the last may still arrive. The page writes into each part which browser
 /// changed it and when; only two changes of one browser are compared.
 fn is_earlier_home_change(
-    sent: &Option<serde_json::Value>,
-    kept: &Option<serde_json::Value>,
+    sent: Option<&serde_json::Value>,
+    kept: Option<&serde_json::Value>,
 ) -> bool {
     let (Some(sent), Some(kept)) = (sent, kept) else {
         return false;
@@ -9096,6 +9396,34 @@ fn is_earlier_home_change(
             .is_some_and(|(sent, kept)| sent < kept)
 }
 
+/// Each browser keeps its own list of open windows, so a look on the phone
+/// leaves the computer's list alone.
+fn keep_other_browser_session(
+    state: &mut HomeBrowserStateSummary,
+    saved: Option<&serde_json::Value>,
+) {
+    let browser = |session: &serde_json::Value| {
+        let id = session.get("browser_context_id")?.as_str()?;
+        (!id.is_empty()).then(|| id.to_string())
+    };
+    let Some(saving) = saved.and_then(browser) else {
+        return;
+    };
+    if let Some(mut previous) = state.session.take() {
+        // The retained conversations live in `session` alone.
+        if let Some(previous) = previous.as_object_mut() {
+            previous.remove("agent");
+        }
+        state.other_sessions.insert(0, previous);
+    }
+    state
+        .other_sessions
+        .retain(|session| browser(session).is_some_and(|id| id != saving));
+    state
+        .other_sessions
+        .truncate(HOME_BROWSER_OTHER_SESSIONS_MAX);
+}
+
 fn home_save_browser_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -9105,12 +9433,15 @@ fn home_save_browser_state(
     gateway_assistant_workspace_v2::preserve_legacy_home_agent(data_dir, context, &mut input)?;
     let mut state = home_browser_state(data_dir, context)?;
     if let Some(layout) = input.layout {
-        if !is_earlier_home_change(&layout, &state.layout) {
+        if !is_earlier_home_change(layout.as_ref(), state.layout.as_ref()) {
             state.layout = layout;
         }
     }
     if let Some(session) = input.session {
-        if !is_earlier_home_change(&session, &state.session) {
+        // This browser's later list can be among the others by now.
+        let mut kept = state.session.iter().chain(&state.other_sessions);
+        if !kept.any(|kept| is_earlier_home_change(session.as_ref(), Some(kept))) {
+            keep_other_browser_session(&mut state, session.as_ref());
             state.session = session;
         }
     }
@@ -9120,13 +9451,17 @@ fn home_save_browser_state(
             .iter()
             .filter_map(|entry| serde_json::from_str::<serde_json::Value>(entry).ok())
             .find(|entry| entry["saved"].is_object());
-        if !is_earlier_home_change(&change, &state.recent_change) {
+        if !is_earlier_home_change(change.as_ref(), state.recent_change.as_ref()) {
             state.recent_targets = sanitize_recent_targets(recent_targets);
             state.recent_change = change;
         }
     }
     sanitize_home_browser_state_targets(data_dir, &mut state);
-    let bytes = serde_json::to_vec_pretty(&state)?;
+    let mut bytes = serde_json::to_vec_pretty(&state)?;
+    // What another browser left open gives way before a save is refused.
+    while bytes.len() > HOME_BROWSER_STATE_MAX_BYTES && state.other_sessions.pop().is_some() {
+        bytes = serde_json::to_vec_pretty(&state)?;
+    }
     if bytes.len() > HOME_BROWSER_STATE_MAX_BYTES {
         anyhow::bail!("Home browser state is too large");
     }
@@ -9371,7 +9706,7 @@ fn services_attach_peer_runtime_blocking(
     } else {
         let coords = load_home_runtime_coords(data_dir)
             .ok_or_else(|| anyhow::anyhow!("local ElastOS service is not running"))?;
-        let client = crate::tls_provider::reqwest_blocking_client_builder()
+        let client = crate::tls_provider::reqwest_blocking_loopback_client_builder()
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell_token = services_attach_scope_token_blocking(&client, &coords, "shell")
@@ -9524,13 +9859,14 @@ fn services_request_attached_capability_blocking(
         .and_then(|request_id| request_id.as_str())?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
-        let status: serde_json::Value = client
+        let answer = client
             .get(format!("{}/api/capability/request/{}", api, request_id))
             .header("Authorization", format!("Bearer {}", client_token))
-            .send()
-            .ok()?
-            .json()
-            .ok()?;
+            .send();
+        // For example when Home locks. This wait ends then too.
+        let Ok(status) = answer.and_then(|answer| answer.json::<serde_json::Value>()) else {
+            break;
+        };
         if let Some(token) = status.get("token").and_then(|token| token.as_str()) {
             return Some(token.to_string());
         }
@@ -9539,6 +9875,11 @@ fn services_request_attached_capability_blocking(
             _ => {}
         }
     }
+    // Nobody waits for the answer any more, so nobody is asked any more.
+    let _ = client
+        .delete(format!("{}/api/capability/request/{}", api, request_id))
+        .header("Authorization", format!("Bearer {}", client_token))
+        .send();
     None
 }
 
@@ -9617,6 +9958,10 @@ fn sanitize_home_browser_state_targets(
         .session
         .take()
         .and_then(|session| sanitize_home_session_targets(session, &known_targets));
+    state.other_sessions = std::mem::take(&mut state.other_sessions)
+        .into_iter()
+        .filter_map(|session| sanitize_home_session_targets(session, &known_targets))
+        .collect();
 }
 
 fn sanitize_home_layout_targets(
@@ -9716,8 +10061,12 @@ fn sanitize_home_session_targets(
     });
     if windows.is_empty() && !retains_agent {
         // The change that closed the last window is still the later one.
-        let saved = session.get("saved")?;
-        return Some(serde_json::json!({ "windows": [], "saved": saved }));
+        let mut closed = serde_json::json!({ "windows": [], "saved": session.get("saved")? });
+        // It stays this browser's list when another one saves.
+        if let Some(browser) = session.get("browser_context_id") {
+            closed["browser_context_id"] = browser.clone();
+        }
+        return Some(closed);
     }
     Some(session)
 }
@@ -9749,7 +10098,7 @@ pub(super) async fn home_runtime_ensure(
     let runtime = ensure_home_runtime(&state.data_dir).await;
     let context = gateway_home_token::require_home_token_context(&state.data_dir, &headers);
     if let (true, Ok(context)) = (runtime.running, context) {
-        super::gateway_home_runtime::prepare_home_apps(&state.data_dir, &context);
+        super::gateway_home_runtime::prepare_home_apps_now(&state.data_dir, &context);
     }
     Json(runtime).into_response()
 }
@@ -10094,7 +10443,7 @@ pub(super) async fn system_community_membership_update(
             Ok(context) => context,
             Err(error) => return system_error_response(error),
         };
-    if let Err(error) = require_admin_principal(&state.data_dir, &context) {
+    if let Err(error) = require_owner_passkey(&state.data_dir, &context) {
         return system_error_response(error);
     }
     let Some(port) = state.collaboration_chat_product_port.as_ref() else {
@@ -11159,6 +11508,41 @@ mod home_realtime_tests {
         );
     }
 
+    /// A contact who is not shown in Community has no presence record. That
+    /// says nothing about their Home, so People prints no label.
+    #[test]
+    fn a_contact_without_a_presence_record_gets_no_label() {
+        use crate::collaboration_presence::{
+            CollaborationPresenceSnapshot, CollaborationPresenceSnapshotRecord,
+        };
+        let mut people = HomePeopleSummary {
+            contact_count: 1,
+            contacts: vec![HomePeopleContactSummary {
+                contact_id: "contact:hidden".to_string(),
+                remote_profile_did: Some("did:key:zhidden".to_string()),
+                added_at: 10,
+                conversation_id: Some("conversation:hidden".to_string()),
+                display_name: "Hidden".to_string(),
+                handle: None,
+                relationship: "connected".to_string(),
+                can_message: true,
+                device_label: None,
+                profile_card: None,
+                last_seen_at: None,
+                reachable: None,
+                delivery_detail: None,
+            }],
+            ..HomePeopleSummary::default()
+        };
+        let snapshot = CollaborationPresenceSnapshot::for_test(vec![
+            CollaborationPresenceSnapshotRecord::for_test("did:key:zother", 90, 130),
+        ]);
+        stamp_contact_reachability(&mut people, &snapshot, 100);
+        assert_eq!(people.contacts[0].reachable, None);
+        let row = serde_json::to_value(&people.contacts[0]).unwrap();
+        assert!(row.get("reachable").is_none(), "{row}");
+    }
+
     #[test]
     fn people_realtime_signature_ignores_contact_last_seen_heartbeat() {
         let mut people = HomePeopleSummary {
@@ -11224,6 +11608,7 @@ mod home_realtime_tests {
     #[test]
     fn scoped_realtime_change_does_not_emit_home_summary_event() {
         let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
@@ -11261,9 +11646,40 @@ mod home_realtime_tests {
         );
     }
 
+    /// Home's page asks for waiting questions when this event comes, and not every two seconds.
+    #[test]
+    fn a_waiting_question_is_told_once_and_so_is_its_end() {
+        let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
+            principal_id: "person:local:test".to_string(),
+            runtime_signature: String::new(),
+            recovery_readiness: RecoveryReadinessSummary::ready(),
+            profile_readiness: ProfileReadinessSummary::ready(),
+            notification_signature: Vec::new(),
+            wallet_request_signature: Vec::new(),
+            desktop_signature: Vec::new(),
+            room_signature: String::new(),
+            people_signature: Vec::new(),
+            services_signature: Vec::new(),
+            browser_sessions: serde_json::json!({}),
+        };
+        let asked = HomeRealtimeSnapshot {
+            prompts_signature: vec!["0123456789abcdef0123456789abcdef".to_string()],
+            ..snapshot.clone()
+        };
+        for (before, after) in [(&snapshot, &asked), (&asked, &snapshot)] {
+            let events = home_realtime_events(&home_realtime_cursor(before), after);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, "home.prompts.changed");
+            assert_eq!(events[0].scope, "prompts");
+            assert!(home_realtime_events(&home_realtime_cursor(after), after).is_empty());
+        }
+    }
+
     #[test]
     fn people_realtime_change_emits_people_scoped_event_only() {
         let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
@@ -11307,6 +11723,7 @@ mod home_realtime_tests {
     #[test]
     fn runtime_generation_and_update_phase_emit_home_summary_event_only() {
         let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: "version-previous:ready".to_string(),
             recovery_readiness: RecoveryReadinessSummary::ready(),
@@ -11335,6 +11752,7 @@ mod home_realtime_tests {
     #[test]
     fn recovery_readiness_change_emits_home_summary_event_only() {
         let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::setup_required(
@@ -11569,6 +11987,7 @@ mod home_events_pacing_tests {
 
     fn snapshot_with_browser_session(session: serde_json::Value) -> HomeRealtimeSnapshot {
         HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
@@ -13068,7 +13487,9 @@ mod r8d_passkey_rows {
 
 #[cfg(test)]
 mod services_private_ticket_tests {
-    use super::services_attach_peer_runtime_blocking;
+    use super::{
+        services_attach_peer_runtime_blocking, services_request_attached_capability_blocking,
+    };
     use crate::api::handlers::provider::{provider_proxy, ProviderProxyState};
     use elastos_runtime::provider::{
         Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
@@ -13110,6 +13531,40 @@ mod services_private_ticket_tests {
                     "node_id": "private-services-node"
                 }
             }))
+        }
+    }
+
+    /// When nobody answers in time, or Home locks, the question is taken back.
+    #[tokio::test]
+    async fn services_take_their_question_back_when_they_stop_waiting() {
+        use axum::routing::{get, post};
+        let (heard, mut taken_back) = tokio::sync::mpsc::unbounded_channel();
+        let pending =
+            || async { axum::Json(serde_json::json!({"status": "pending", "request_id": "r-1"})) };
+        let cancel = move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+            heard.send(id).unwrap();
+        };
+        let locked = || async { (axum::http::StatusCode::LOCKED, "Home is locked") };
+        for status in [get(pending), get(locked)] {
+            let app = axum::Router::new()
+                .route("/api/capability/request", post(pending))
+                .route("/api/capability/request/:id", status.delete(cancel.clone()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let granted = tokio::task::spawn_blocking(move || {
+                let client = reqwest::blocking::Client::new();
+                services_request_attached_capability_blocking(
+                    &client,
+                    &api,
+                    "client",
+                    "elastos://peer/*",
+                    "execute",
+                )
+            });
+            assert_eq!(granted.await.unwrap(), None);
+            assert_eq!(taken_back.try_recv().unwrap(), "r-1");
+            server.abort();
         }
     }
 

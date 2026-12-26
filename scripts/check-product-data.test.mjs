@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkProductData, validateProductWording, parsePublishData, validatePublishData, validateCapsule, validateComponents, validateContracts, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
+import { checkProductData, validateProductWording, parsePublishData, validatePublishData, testInstalls, validateTestInstalls, validateCapsule, validateComponents, validateContracts, validateLocalNames, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -199,6 +199,9 @@ for (const [name, mutate, message] of [
   ["demo capsule in default publication", (_components, lists) => lists.shellDefault.push("gba-emulator"), /shellDefault: published capsules/],
   ["Home installation without publication parity", (value) => value.profiles.home.components = value.profiles.home.components.filter((name) => name !== "assistant"), /published capsules/],
   ["different supported capsule sets", (_components, lists) => lists.shellRequired.push("gba-emulator"), /supported publish capsules must match/],
+  ["an app for agents that no script packs", (_components, lists) => lists.shellUniversal = lists.shellUniversal.filter((name) => name !== "helper"), /no script packs helper, an app for agents/],
+  ["a listed app that no script packs", (_components, lists) => lists.shellUniversal = lists.shellUniversal.filter((name) => name !== "documents"), /shellUniversal: a release packs exactly/],
+  ["a packed app that components.json does not list for all systems", (_components, lists) => lists.shellUniversal.push("home-cli"), /shellUniversal: a release packs exactly/],
 ]) {
   test(`publication data refuse ${name}`, () => {
     const value = clone(components), lists = clone(publish);
@@ -224,6 +227,22 @@ for (const [name, shell, rust, message] of [
 ]) {
   test(`changed ${name} declared publication data is refused`, () => {
     assert.throws(() => validatePublishData(components, manifests, parsePublishData(shell, rust)), message);
+  });
+}
+
+for (const path of Object.keys(testInstalls)) {
+  test(`the test install of ${path} packs every app of Home`, () => {
+    const read = (name) => readFileSync(resolve(root, name), "utf8");
+    const without = (app) => (name) => {
+      const source = read(name), changed = source.replace(new RegExp(`^    "?${app}"?(:.*)?\\n`, "m"), "");
+      if (name === path) assert.notEqual(changed, source);
+      return name === path ? changed : source;
+    };
+    validateTestInstalls(components, read);
+    for (const app of ["helper", "library"]) {
+      assert.throws(() => validateTestInstalls(components, without(app)), { message: `${path}: does not pack ${app}, which every Home has` });
+    }
+    assert.throws(() => validateTestInstalls(components, (name) => name === path ? "" : read(name)), /missing declared list of apps/);
   });
 }
 
@@ -312,9 +331,9 @@ test("Archive is a sealed app that may ask only its three questions about an ope
   assert.equal(archive.permissions, undefined);
   assert.equal(archive.window_policy, "single");
   assert.deepEqual(archive.asks, [
-    { resource: "elastos://object/archive_entries", actions: ["read"] },
-    { resource: "elastos://object/archive_preview_entry", actions: ["read"] },
-    { resource: "elastos://object/archive_extract_entries", actions: ["write"] },
+    { resource: "localhost://object/archive_entries", actions: ["read"] },
+    { resource: "localhost://object/archive_preview_entry", actions: ["read"] },
+    { resource: "localhost://object/archive_extract_entries", actions: ["write"] },
   ]);
   assert(!existsSync(resolve(root, "capsules/archive-manager/browser")), "the web version is gone");
 });
@@ -372,6 +391,8 @@ for (const [name, mutate, message] of [
   ["shell authority mismatch", (value) => value["home-cli"].interfaces[0].methods.find((entry) => entry.id === "shell.switch").approval = "runtime_policy", /common authority/],
   ["a page for Terminal", (value) => Object.assign(value["home-cli"], { execution: "web-projection" }), /Terminal: execution/],
   ["a right for Terminal", (value) => value["home-cli"].asks = [{ resource: "localhost://home/facts", actions: ["read"] }], /asks would be a right/],
+  ["an app that asks under an old name", (value) => value["archive-manager"].asks[0].resource = "elastos://object/archive_entries", /archive-manager: use localhost:\/\/ for elastos:\/\/object\/archive_entries/],
+  ["a new app that asks under an old name", (value) => value.notes = { name: "notes", asks: [{ resource: "elastos://did/*", actions: ["read"] }] }, /notes: use localhost:\/\/ for elastos:\/\/did/],
   ["missing viewer launch schema", (value) => delete value.documents.interfaces[0].methods.find((entry) => entry.id === "document.open").input_schema, /input_schema/],
 ]) {
   test(`affordance contracts refuse ${name}`, () => {
@@ -399,6 +420,8 @@ for (const [name, mutate, message] of [
   ["Windows drive relative artifact path", (value) => value.external.browser.platforms["*"].extract_path = "C:outside", /safe artifact path/],
   ["Windows artifact traversal", (value) => value.external.browser.platforms["*"].extract_path = "..\\outside", /safe artifact path/],
   ["missing release platform", (value) => delete value.external["chain-provider"].platforms["linux-arm64"], /release metadata/],
+  ["an app for agents without its mark", (value) => delete value.external.helper.agent_app, /the mark of an app for agents/],
+  ["the mark on an app that is for people", (value) => value.external.library.agent_app = true, /the mark of an app for agents/],
   ["Runtime-only provider exposed as a capsule", (value) => value.capsules["custody-provider"] = {}, /Runtime owns provider inventory/],
 ]) {
   test(`component data refuse ${name}`, () => {
@@ -427,7 +450,7 @@ function dataFixture() {
       }
     }
     mkdirSync(resolve(fixture, "docs"));
-    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", "elastos/crates/elastos-server/src/publish.rs"]) {
+    for (const path of ["scripts/rejected-terms.txt", "scripts/walletconnect/adapter.mjs", "elastos/CHANGELOG.md", "components.json", "capsules/home/browser/manifest.webmanifest", "capsules/home/browser/elastos-home-icon-192.png", "capsules/home/browser/elastos-home-icon-512.png", "scripts/publish-release.sh", ...Object.keys(testInstalls), "elastos/crates/elastos-server/src/publish.rs", "elastos/crates/elastos-common/src/localhost.rs"]) {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
     }
@@ -489,6 +512,37 @@ for (const [name, mutate, message] of [
     }
   });
 }
+
+test("a new app of ours calls local services by their local names, in its manifest and in its source", () => {
+  const fixture = dataFixture();
+  const source = resolve(fixture, "capsules/notes/src/lib.rs");
+  const app = clone(manifests["archive-manager"]);
+  Object.assign(app, { name: "notes", asks: [{ resource: "localhost://object/read", actions: ["read"] }] });
+  delete app.icon;
+  const write = (asked, code) => {
+    writeFileSync(resolve(fixture, "capsules/notes/capsule.json"), JSON.stringify({ ...app, asks: [{ resource: asked, actions: ["read"] }] }));
+    writeFileSync(source, code);
+  };
+  try {
+    mkdirSync(dirname(source), { recursive: true });
+    write("localhost://object/read", 'let to = format!("localhost://object/{}", name);\nlet picture = "elastos://content/asset";\n');
+    checkProductData(fixture);
+    write("elastos://object/read", "");
+    assert.throws(() => checkProductData(fixture), /notes: use localhost:\/\/ for elastos:\/\/object\/read/);
+    for (const name of ["object", "did", "archive"]) {
+      write("localhost://object/read", `// first\nlet to = format!("elastos://${name}/{}", name);\n`);
+      assert.throws(() => checkProductData(fixture), new RegExp(`capsules/notes/src/lib.rs:2: use localhost:// for ${name}`));
+    }
+    // A reader of manifests takes both spellings.
+    write("localhost://object/read", 'matches!(name, "localhost://capsules/*" | "elastos://capsules/*");\n');
+    checkProductData(fixture);
+    // Without the product's own list the check says so and does not pass.
+    writeFileSync(resolve(fixture, "elastos/crates/elastos-common/src/localhost.rs"), "");
+    assert.throws(() => validateLocalNames(manifests, fixture), /list of local services is missing/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test("product data accepts a symlink alias for its repository root", () => {
   const fixture = dataFixture(), alias = `${fixture}-alias`;

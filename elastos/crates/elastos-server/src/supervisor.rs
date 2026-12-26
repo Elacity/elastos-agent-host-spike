@@ -26,6 +26,42 @@ use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::session::{SessionRegistry, SessionType};
 
+/// Remove the image and the kernel that a launch copied for its machine.
+async fn remove_launch_copies(overlay: &Path) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for copy in [overlay.to_path_buf(), overlay.with_extension("kernel")] {
+        match tokio::fs::remove_file(&copy).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => result = Err(error),
+            _ => {}
+        }
+    }
+    result
+}
+
+/// Give a machine an image and a kernel of its own, and keep them only when
+/// `files` are still those of before their check.
+async fn copy_boot_files(
+    vm_config: &mut VmConfig,
+    image: &Path,
+    overlay: &Path,
+    files: &elastos_crosvm::BootFiles,
+) -> Result<()> {
+    let kernel = overlay.with_extension("kernel");
+    remove_launch_copies(overlay).await?;
+    let copied = async {
+        elastos_crosvm::private_copy(image, overlay).await?;
+        elastos_crosvm::private_copy(&vm_config.kernel_path, &kernel).await?;
+        files.check()
+    };
+    if let Err(error) = copied.await {
+        remove_launch_copies(overlay).await?;
+        return Err(error.into());
+    }
+    vm_config.rootfs_path = overlay.to_path_buf();
+    vm_config.kernel_path = kernel;
+    Ok(())
+}
+
 /// TCP port used by VM provider capsules for raw JSON request/response over the
 /// Carrier-managed control network.
 const VM_PROVIDER_PORT: u16 = 7000;
@@ -54,11 +90,9 @@ async fn refuse_vm_claim(
         error = error.context(message);
     }
     if let Some(overlay) = overlay {
-        if let Err(cleanup_error) = tokio::fs::remove_file(overlay).await {
-            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
-                let message = format!("{error}; overlay cleanup failed: {cleanup_error}");
-                error = error.context(message);
-            }
+        if let Err(cleanup_error) = remove_launch_copies(overlay).await {
+            let message = format!("{error}; overlay cleanup failed: {cleanup_error}");
+            error = error.context(message);
         }
     }
     error
@@ -623,7 +657,7 @@ impl Supervisor {
                 .rootfs_cache_dir
                 .join("overlays")
                 .join(format!("{}.ext4", handle));
-            let _ = tokio::fs::remove_file(&overlay_path).await;
+            let _ = remove_launch_copies(&overlay_path).await;
             tracing::warn!(
                 "Reaped exited capsule '{}' and unregistered provider route",
                 handle
@@ -919,6 +953,10 @@ impl Supervisor {
             return Ok((String::new(), 0));
         }
         let capsule_dir = self.capsules_dir.join(name);
+        // Named by a manifest that is checked below, together with its files.
+        let unchecked = Self::read_capsule_manifest(name, &capsule_dir).await.ok();
+        let mut files =
+            elastos_crosvm::BootFiles::of_folder(&capsule_dir, unchecked.as_ref()).await;
         crate::setup::admit_installed_release_capsule(&self.data_dir, name, &capsule_dir).await?;
         let manifest = Self::read_capsule_manifest(name, &capsule_dir).await?;
         if let Some(expected) = admitted_cid {
@@ -990,6 +1028,7 @@ impl Supervisor {
             )
         })?;
         self.verify_host_artifact("crosvm", &self.crosvm_config.crosvm_bin)?;
+        files.add(self.crosvm_config.kernel_path.clone()).await;
         crate::setup::verify_guest_kernel_in(&self.data_dir, &self.crosvm_config.kernel_path)?;
 
         // Assign vsock CID (unique per VM)
@@ -1098,17 +1137,16 @@ impl Supervisor {
         vm_config.carrier_socket_path = Some(carrier_socket.clone());
         vm_config.boot_args = format!("{} elastos.carrier_path=/dev/hvc0", vm_config.boot_args);
 
-        // Create rootfs overlay (writable copy)
-        let mut launch_overlay = None;
-        if rootfs_base.is_file() {
-            let overlay_dir = self.crosvm_config.rootfs_cache_dir.join("overlays");
-            tokio::fs::create_dir_all(&overlay_dir).await?;
-            let overlay_path = overlay_dir.join(format!("{}.ext4", handle));
-            let _ = tokio::fs::remove_file(&overlay_path).await;
-            tokio::fs::copy(&rootfs_base, &overlay_path).await?;
-            launch_overlay = Some(overlay_path.clone());
-            vm_config.rootfs_path = overlay_path;
-        }
+        // The machine writes into an image of its own.
+        let image = if rootfs_base.is_file() {
+            rootfs_base
+        } else {
+            vm_config.rootfs_path.clone()
+        };
+        let overlay_dir = self.crosvm_config.rootfs_cache_dir.join("overlays");
+        tokio::fs::create_dir_all(&overlay_dir).await?;
+        let overlay_path = overlay_dir.join(format!("{}.ext4", handle));
+        copy_boot_files(&mut vm_config, &image, &overlay_path, &files).await?;
 
         let provides = manifest.provides.clone();
 
@@ -1153,7 +1191,7 @@ impl Supervisor {
                 &claim_owner,
                 provides.as_deref(),
                 guest_payload,
-                launch_overlay.as_deref(),
+                Some(&overlay_path),
             )
             .await?;
 
@@ -1319,7 +1357,7 @@ impl Supervisor {
                     .rootfs_cache_dir
                     .join("overlays")
                     .join(format!("{}.ext4", handle));
-                let _ = tokio::fs::remove_file(&overlay_path).await;
+                let _ = remove_launch_copies(&overlay_path).await;
             }
             CapsuleBackend::HostProcess => {
                 // Carrier service child process is killed when CarrierServiceProvider
@@ -1400,7 +1438,7 @@ impl Supervisor {
                     .rootfs_cache_dir
                     .join("overlays")
                     .join(format!("{}.ext4", handle));
-                let _ = tokio::fs::remove_file(&overlay_path).await;
+                let _ = remove_launch_copies(&overlay_path).await;
                 code
             }
             CapsuleBackend::HostProcess => {
@@ -1671,6 +1709,56 @@ mod tests {
                 .contains("Entrypoint rootfs.ext4 is not a regular file"),
             "{error}"
         );
+    }
+
+    /// The launch stops before its copies on a computer without KVM, so this
+    /// asks the copying itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_vm_starts_from_copies_of_the_checked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let (image, kernel) = (app.join("rootfs.ext4"), dir.path().join("vmlinux"));
+        std::fs::write(&image, b"checked image").unwrap();
+        std::fs::write(&kernel, b"checked kernel").unwrap();
+        let overlay = dir.path().join("machine-3.ext4");
+        // What an earlier machine of this name left.
+        std::fs::write(&overlay, b"left").unwrap();
+        std::fs::write(overlay.with_extension("kernel"), b"left").unwrap();
+
+        let manifest = test_capsule_manifest("machine");
+        let mut files = elastos_crosvm::BootFiles::of_folder(&app, Some(&manifest)).await;
+        files.add(kernel.clone()).await;
+        let mut config = VmConfig::from_manifest(&manifest, &app, &kernel);
+        copy_boot_files(&mut config, &image, &overlay, &files)
+            .await
+            .unwrap();
+        assert_eq!(config.rootfs_path, overlay);
+        assert_eq!(
+            std::fs::read(&config.rootfs_path).unwrap(),
+            b"checked image"
+        );
+        assert_ne!(config.kernel_path, kernel);
+        assert_eq!(
+            std::fs::read(&config.kernel_path).unwrap(),
+            b"checked kernel"
+        );
+        remove_launch_copies(&overlay).await.unwrap();
+        assert!(!config.rootfs_path.exists() && !config.kernel_path.exists());
+
+        for changed in [&image, &kernel] {
+            let mut files = elastos_crosvm::BootFiles::of_folder(&app, Some(&manifest)).await;
+            files.add(kernel.clone()).await;
+            let mut config = VmConfig::from_manifest(&manifest, &app, &kernel);
+            std::fs::write(changed, b"changed after its check").unwrap();
+            let error = copy_boot_files(&mut config, &image, &overlay, &files)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("changed while"), "{error}");
+            assert_eq!(config.kernel_path, kernel);
+            assert!(!overlay.exists() && !overlay.with_extension("kernel").exists());
+        }
     }
 
     #[test]
@@ -3984,7 +4072,7 @@ pub(crate) mod claim_lifecycle_tests {
     /// A program that another test starts has a copy of each socket that is open
     /// here, until its own code runs. Such a copy may go a moment later. The one
     /// of this process must be gone by now.
-    async fn released(addr: &str) {
+    pub(crate) async fn released(addr: &str) {
         let addr: std::net::SocketAddr = addr.parse().unwrap();
         #[cfg(unix)]
         for open in std::fs::read_dir("/dev/fd").unwrap() {

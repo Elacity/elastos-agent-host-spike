@@ -77,14 +77,16 @@ test("Browser paints a status before scripts, through preparation and actionable
       assert.match(await status.innerText(), /checking its Engine/);
       assert.equal(opened, 0);
       releaseSummary();
-      const pollDeadline = Date.now() + 10_000;
-      while (!polled && Date.now() < pollDeadline) await new Promise(resolve => setTimeout(resolve, 25));
+      const pollDeadline = performance.now() + 10_000;
+      while (!polled && performance.now() < pollDeadline) await new Promise(resolve => setTimeout(resolve, 25));
       assert.ok(polled, "Browser polls its startup status within 10 s of opening");
       const preparing = await status.innerText();
       assert.ok(preparing.trim(), "preparation keeps a visible status");
       assert.doesNotMatch(preparing, /close|\d+s\b/i, "preparation is one calm line, without a Close instruction or early timer");
       if (!elapsedChecked) {
         elapsedChecked = true;
+        // The computer's clock is put back an hour. The person has waited as long as before.
+        await page.evaluate(() => { const clock = Date.now.bind(Date); Date.now = () => clock() - 3_600_000; });
         await page.waitForFunction(() => /\b\d+s\b/.test(document.querySelector("#browser-status")?.textContent || ""), null, { timeout: 10_000 });
         assert.doesNotMatch(await status.innerText(), /close/i);
       }

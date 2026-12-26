@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {signinFixture,installSigninProviders,evmAddress,bitcoinAddress,sampleMethod} from './lib/wallet-signin-fixture.mjs';
 import {requireProductSmokePlaywright} from './product-smoke-browser.mjs';
@@ -9,7 +10,7 @@ async function fixture(t) {
   t.after(async()=>{await context.close();await browser.close();await f.close();});
   f.state.methods=[];await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
   const system=page.frameLocator('iframe[title=system]'),dialog=page.locator('.signin-dialog');
-  return {f,page,system,dialog,open:()=>system.getByRole('button',{name:'Add wallet',exact:true}).click(),choose:()=>dialog.locator('.connection-option').filter({hasText:'MetaMask'}).click()};
+  return {f,page,system,dialog,open:()=>system.getByRole('button',{name:'Add wallet',exact:true}).click(),choose:()=>pressSeen(dialog.locator('.connection-option').filter({hasText:'MetaMask'}))};
 }
 test('Accounts Add wallet uses the Home chooser and a second click returns to that request',async t=>{
   const {f,page,system,dialog,open}=await fixture(t);await open();await dialog.locator('.connection-option').nth(2).waitFor();

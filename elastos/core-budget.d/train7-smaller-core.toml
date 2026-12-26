@@ -1,0 +1,2 @@
+delta = -80
+reason = "The seventh group's joined core is smaller: Linux and macOS start the model provider and its hosted socket with the same code, and Home waits for the end of its helpers in place of looking for it. python3 scripts/core-size.py measured 19025 code lines on the merged tree; the limit was 19105."

@@ -44,7 +44,6 @@ let accentCustomWriteTimer = 0;
 let focusSwitch = null;
 let approvalsRow = null;
 let approvalsDetail = null;
-let carrierDetail = null;
 let soundsSwitch = null;
 let dockSwitch = null;
 let desktopIconsSwitch = null;
@@ -75,7 +74,6 @@ export function bindControlCentre() {
   focusSwitch = document.querySelector("#control-centre-focus");
   approvalsRow = document.querySelector("#control-centre-approvals");
   approvalsDetail = document.querySelector("#control-centre-approvals-detail");
-  carrierDetail = document.querySelector("#control-centre-carrier-detail");
   soundsSwitch = document.querySelector("#control-centre-sounds");
   dockSwitch = document.querySelector("#control-centre-dock");
   desktopIconsSwitch = document.querySelector("#control-centre-desktop-icons");
@@ -299,7 +297,6 @@ export function syncControlCentre(summary) {
   syncAccentRow();
   syncFocusSwitch();
   syncApprovals(summary);
-  syncCarrier(summary);
   syncSoundsSwitch();
   syncDockSwitch();
   syncDesktopIconsSwitch();
@@ -436,17 +433,21 @@ function syncFocusSwitch() {
   focusSwitch.setAttribute("aria-checked", focusModeEnabled() ? "true" : "false");
 }
 
+/* What waits for an answer. A message opens its chat, and Home's own news only
+   tells; neither is an approval. */
 function pendingApprovalEntries(summary) {
   const entries = Array.isArray(summary?.notifications?.entries)
     ? summary.notifications.entries
     : [];
   return entries.filter((entry) => {
-    if (entry?.kind === "home_update_available") return false;
+    if (["direct_message", "community_message"].includes(entry?.kind)) return false;
     const status = String(entry?.status || "").toLowerCase();
     if (status && status !== "pending" && status !== "open" && status !== "unread") {
       return false;
     }
-    return Boolean(entry?.action_ref?.action_id || entry?.kind);
+    // This request has no action for a person who is not the owner; it waits all the same.
+    if (entry?.kind === "capability_request") return true;
+    return Boolean(entry?.action_ref?.action_id) && entry.severity !== "info";
   });
 }
 
@@ -456,15 +457,6 @@ function syncApprovals(summary) {
   }
   const count = pendingApprovalEntries(summary).length;
   approvalsDetail.textContent = count > 0 ? `${formatBadgeCount(count)} pending` : "None";
-}
-
-function syncCarrier(summary) {
-  if (carrierDetail) {
-    const status = summary?.people?.discovery?.status;
-    carrierDetail.textContent =
-      status === "visible" ? "Online" :
-      status === "runtime_unavailable" ? "Unavailable" : "Idle";
-  }
 }
 
 function syncSoundsSwitch() {

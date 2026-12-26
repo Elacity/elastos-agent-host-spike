@@ -320,7 +320,10 @@ fn run_child(
             false => UpdateDeadline::Continue(1),
         })
     });
-    let result = call_child(&mut store, &module, input);
+    let result = {
+        let _guest = super::component::guest_clock::enter();
+        call_child(&mut store, &module, input)
+    };
     run.fuel = store.get_fuel().unwrap_or(0).min(lent);
     match result {
         Err(_) if run.fuel == 0 => Err("the part used up the computing time its app could lend"),

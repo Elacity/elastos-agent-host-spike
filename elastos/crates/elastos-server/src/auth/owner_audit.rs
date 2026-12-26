@@ -108,11 +108,15 @@ impl OwnerAuditList {
 }
 
 /// An entry of the owner, of the owner's agent, or of Home itself. A sign-in that is
-/// only extended is not kept: it would push out the rest.
+/// only extended, work on files and what a page in Browser reads from a chain are
+/// not kept: they would push out the rest.
 fn is_the_owners(state: &AuthState, event: &RuntimeAuditEventV1) -> bool {
     let find = |id: &str| state.principals.iter().find(|one| one.principal_id == id);
     match event.principal_id.as_deref() {
         _ if event.event_type == "auth.session.refreshed" => false,
+        _ if event.event_type.starts_with("object.provider.") => false,
+        _ if event.event_type.starts_with("library.viewer.") => false,
+        _ if event.event_type.starts_with("browser.chain_read.") => false,
         Some(id) => find(id).is_some_and(|one| match one.kind {
             PrincipalKind::Agent => one.owner.as_deref().and_then(find).is_some_and(is_admin),
             _ => is_admin(one),
@@ -394,6 +398,8 @@ mod tests {
         add(None, "runtime.signing_key.rotated", 2, 1);
         add(Some(&owner), "auth.session.refreshed", 3, 1);
         add(None, "auth.challenge.created", 4, 1);
+        add(Some(&owner), "object.provider.completed", 5, 1);
+        add(Some(&owner), "library.viewer.completed", 6, 1);
         let first = load_auth_state(dir).unwrap().audit[0].event_id.clone();
         for round in 0..5 {
             add(
@@ -531,6 +537,45 @@ mod tests {
         assert_eq!(finding(), None);
         assert!(check_home_audit(dir).unwrap().owners_lost_at.is_none());
         assert_eq!(check_home_audit(dir).unwrap().owners.unwrap().0, 3);
+    }
+
+    /// A page in Browser that goes on reading from a chain leaves what the owner
+    /// approved in the list.
+    #[test]
+    fn a_page_that_reads_all_day_leaves_the_owners_approvals() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let owner = store_test_human_principal(dir, "person:local:owner").principal_id;
+        let add = |kinds: &[&str], count: usize| {
+            mutate_auth_state(dir, |state| {
+                state.principals[0].role = RuntimePrincipalRole::Admin;
+                for index in 0..count {
+                    for kind in kinds {
+                        let event = event(Some(&owner), kind, index);
+                        push_audit_event(dir, state, sign_audit_event(dir, event)?)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+        add(&["wallet.approval.completed"], 1);
+        let reads = [
+            "browser.chain_read.requested",
+            "browser.chain_read.completed",
+        ];
+        add(&reads, LIMIT + 1);
+        let state = load_auth_state(dir).unwrap();
+        let record: Vec<_> = state.audit.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(
+            record,
+            reads.repeat(LIMIT / 2),
+            "every read is written down"
+        );
+        let list = state.owner_audit.as_ref().unwrap();
+        let kept: Vec<_> = list.events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(kept, ["wallet.approval.completed"]);
+        assert_eq!(check_home_audit(dir).unwrap().owners.unwrap().0, 1);
     }
 
     /// Remembers what is on the disk when the file about the list is saved and the

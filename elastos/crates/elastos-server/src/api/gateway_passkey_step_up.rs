@@ -203,6 +203,11 @@ pub(super) async fn passkey_step_up_begin(
     headers: HeaderMap,
     Json(input): Json<PasskeyStepUpBeginRequest>,
 ) -> Response {
+    if let Some(refused) =
+        gateway_guest_saves::refuse_step_up(&state.data_dir, &headers, &input.operation)
+    {
+        return refused;
+    }
     match passkey_step_up_begin_inner(&state, &headers, input).await {
         Ok(response) => Json(response).into_response(),
         Err(err) => passkey_step_up_error_response(err),
@@ -331,6 +336,11 @@ async fn passkey_step_up_begin_inner(
     let expired = prepare_pending_capacity(&state.data_dir, now)?;
     for expired_id in expired {
         manager.cancel_challenge(&expired_id);
+    }
+    // Visitors together leave half of the places to the owners of this Home.
+    if gateway_guest_saves::from_a_visitor(&state.data_dir, headers) {
+        let held = committed_record_paths(&pending_root(&state.data_dir)?, "passkey step-up state")?;
+        anyhow::ensure!(held.len() < PASSKEY_STEP_UP_PENDING_CAPACITY / 2, "passkey step-up ceremony capacity exceeded");
     }
     let matching_credentials = manager
         .credentials()

@@ -365,7 +365,7 @@ pub(crate) mod tests {
                 resolve_did_route(did, &lookup).unwrap_err(),
                 UNACCEPTED_PROFILE_CONTACT
             );
-            let requests = b.store.pending_incoming_requests().unwrap();
+            let requests = b.store.pending_incoming_requests(now).unwrap();
             b.service
                 .submit_contact_decision(
                     &b.store,
@@ -398,7 +398,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             a.ask(&b, now).await;
-            let requests = b.store.pending_incoming_requests().unwrap();
+            let requests = b.store.pending_incoming_requests(now).unwrap();
             b.service
                 .submit_contact_decision(
                     &b.store,
@@ -445,7 +445,7 @@ pub(crate) mod tests {
                 .remove_contact(&b.store, &b.identity.profile, did, now + 1)
                 .await
                 .unwrap();
-            let requests = a.store.pending_incoming_requests().unwrap();
+            let requests = a.store.pending_incoming_requests(now + 1).unwrap();
             a.service
                 .submit_contact_decision(
                     &a.store,

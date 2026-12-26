@@ -15,10 +15,10 @@ const pages = join(root, "capsules/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const publisher = "did:key:z6MkPublisher";
-const home = { trusted: false, asked: false, installed: false, withdrawn: false, number: 3, calls: [] };
+const home = { looking: false, trusted: false, asked: false, installed: false, withdrawn: false, unread: false, undone: false, cid: "bafynotes", number: 3, calls: [] };
 
 const offer = () => ({
-  bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
+  bundle_cid: home.cid, name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
   publisher_did: publisher, publisher_fingerprint: "ab12-cd34-ef56-7890",
   trust_state: home.trusted ? "trusted" : home.asked ? "asked" : "untrusted", install_state: home.installed ? "installed" : "available",
   human_asks: "Read and write \"note.txt\" in its own folder.\nRead all of the acme-notes service.",
@@ -32,9 +32,11 @@ const installedApp = {
 
 function answer(path, body) {
   home.calls.push({ path, body });
-  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [{ ...installedApp, install_number: home.number }] : [] }];
+  const undone = home.undone ? { launchable: false, launch_target: null, publisher_approved: false }
+    : home.withdrawn ? { launchable: false, launch_target: null, trust_state: "revoked", description: "Revoked by publisher: It has a fault" } : {};
+  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [{ ...installedApp, ...undone, install_number: home.number }] : [] }];
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
-  if (path === "/api/apps/marketplace/capsules") return [200, { capsules: [offer()] }];
+  if (path === "/api/apps/marketplace/capsules") return home.unread ? [503, {}] : [200, home.looking ? { capsules: [], looking: true } : { capsules: [offer()], looking: false }];
   if (path === "/api/apps/marketplace/capsules/install") {
     if (!home.trusted) {
       home.asked = true;
@@ -44,6 +46,7 @@ function answer(path, body) {
     home.installed = true;
     return [200, { active_cid: "bafynotes" }];
   }
+  if (path === "/api/apps/marketplace/capsules/ask-publisher") return [200, { asked: "notes-demo" }];
   if (path === "/api/apps/marketplace/capsules/remove") {
     home.installed = false;
     return [200, { removed: "notes-demo", saved_data: "kept", message: "The app is removed. Your saved data stays on this computer." }];
@@ -86,7 +89,7 @@ const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 try {
   for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
-    Object.assign(home, { trusted: false, asked: false, installed: false, withdrawn: false, number: 3, calls: [] });
+    Object.assign(home, { looking: true, trusted: false, asked: false, installed: false, withdrawn: false, cid: "bafynotes", number: 3, calls: [] });
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -98,9 +101,23 @@ try {
       await page.screenshot({ path: join(shots, `marketplace-${name}-${step}.png`) });
     };
 
+    // Home has just started and knows no offer yet. It says so, also in a search.
+    const looking = app.getByText("Looking for apps. This can take 15 minutes.", { exact: true });
+    await looking.waitFor();
+    await app.locator("#search-input").fill("notes");
+    await looking.waitFor();
+    assert.equal(await app.getByText("No results").count(), 0);
+    await app.locator("#search-input").fill("");
+    await shot("0-looking");
+    const again = () => app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
+      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
+    home.looking = false;
+    await again();
+
     // Find it, and read who published it and what it asks for.
     const row = app.locator("#found-apps .store-row");
     await row.waitFor();
+    assert.equal(await looking.count(), 0);
     assert.equal(await row.locator(".store-pill").innerText(), "Install");
     await shot("1-found");
     await row.locator(".store-row-title").click();
@@ -145,17 +162,20 @@ try {
 
     // Remove asks once more first.
     await mine.locator(".store-row-title").click();
-    await detail.getByRole("button", { name: "Remove" }).click();
-    assert.equal(home.installed, true, `${name}: one press already removed the app`);
+    // A double-click is one press: it asks, and does not answer the question.
+    const removals = () => home.calls.filter((call) => call.path === "/api/apps/marketplace/capsules/remove").length;
+    await detail.getByRole("button", { name: "Remove" }).dblclick();
+    const question = detail.getByRole("button", { name: "Remove this app?" });
+    await question.waitFor();
     // Somebody removes it elsewhere and installs it again, and the page reads
     // the list again while the question is still open.
     home.number = 5;
     const read = home.calls.length;
-    await app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
-      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
-    while (!home.calls.slice(read).some((call) => call.path === "/api/capsules/catalog")) await page.waitForTimeout(50);
-    await page.waitForTimeout(300);
-    await detail.getByRole("button", { name: "Remove this app?" }).click();
+    await again();
+    while (!home.calls.slice(read).some((call) => call.path === "/api/capsules/catalog")) await page.waitForResponse(/capsules\/catalog$/);
+    await page.waitForTimeout(500); // the time in which a second press does not count
+    assert.equal(removals(), 0, `${name}: a double-click already removed the app`);
+    await question.click();
     await app.getByText("The app is removed. Your saved data stays on this computer.").waitFor();
     // The page named the installation it showed.
     const removed = home.calls.find((call) => call.path === "/api/apps/marketplace/capsules/remove");
@@ -169,6 +189,56 @@ try {
     assert.equal(home.installed, false);
     assert.equal(await row.locator(".store-pill").innerText(), "Install");
     await shot("5-withdrawn");
+
+    // The publisher offers a new version while Home's question is open. A list
+    // that cannot be read says nothing about the offer, so the page goes on
+    // waiting then. An offer that is gone ends the waiting at once.
+    Object.assign(home, { withdrawn: false, trusted: false });
+    await row.locator(".store-pill").click();
+    await app.getByText("Home asks if you trust this publisher.").waitFor();
+    home.unread = true;
+    const unread = home.calls.length;
+    while (home.calls.slice(unread).filter((call) => call.path === "/api/apps/marketplace/capsules").length < 2) await page.waitForResponse(/marketplace\/capsules$/);
+    assert.equal(await row.locator(".store-pill").innerText(), "Installing…");
+    Object.assign(home, { unread: false, cid: "bafynotes2" });
+    await app.getByText("This offer changed or ended. The app was not installed.").waitFor({ timeout: 10000 });
+    assert.equal(home.installed, false);
+    assert.equal(await row.locator(".store-pill").innerText(), "Install");
+    assert.equal(await row.locator(".store-pill").isEnabled(), true);
+
+    // The owner took back the approval of an installed app's publisher. The
+    // app's page asks Home for it again, and then the app can be opened.
+    Object.assign(home, { installed: true, undone: true });
+    await app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
+      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
+    await mine.waitFor();
+    assert.equal(await mine.getByRole("button", { name: "Open" }).count(), 0);
+    await mine.locator(".store-row-title").click();
+    await shot("6-approval-taken-back");
+    await detail.getByRole("button", { name: "Approve publisher" }).click();
+    await app.getByText("Home asks if you trust this publisher. The app opens again when you agree.").waitFor();
+    const asked = home.calls.find((call) => call.path.endsWith("/ask-publisher"));
+    assert.deepEqual(JSON.parse(asked.body), { publisher_did: publisher, app_name: "notes-demo" });
+    home.undone = false;
+    await mine.getByRole("button", { name: "Open" }).waitFor({ timeout: 15000 });
+    await mine.locator(".store-row-title").click();
+    await detail.getByRole("button", { name: "Open", exact: true }).waitFor();
+    assert.equal(await detail.getByRole("button", { name: "Approve publisher" }).count(), 0);
+    await detail.locator(".modal-btn", { hasText: "Close" }).click();
+
+    // The publisher withdrew the installed version. Its page says why, and how
+    // the person gets another one. Nothing here has to be approved.
+    home.withdrawn = true;
+    await app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
+      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
+    await mine.getByRole("button", { name: "Open" }).waitFor({ state: "detached" });
+    await mine.locator(".store-row-title").click();
+    const withdrawn = await detail.innerText();
+    for (const words of ["Revoked by publisher: It has a fault", "If its publisher offers another version, remove this one and install that one. Saved data stays"]) {
+      assert.ok(withdrawn.includes(words), `${name}: the withdrawn app does not say "${words}": ${withdrawn}`);
+    }
+    assert.equal(await detail.getByRole("button", { name: "Approve publisher" }).count(), 0);
+    assert.equal(await detail.getByRole("button", { name: "Remove" }).count(), 1);
     assert.deepEqual(errors, []);
     await page.close();
   }

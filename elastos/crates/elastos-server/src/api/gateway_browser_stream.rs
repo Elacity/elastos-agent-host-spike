@@ -1198,7 +1198,7 @@ async fn bridge_browser_runtime_stream_to_carrier(
     let to_carrier = async {
         let copied = copy(&mut stream_read, carrier_send).await?;
         carrier_send.finish()?;
-        carrier_send.stopped().await.ok();
+        crate::carrier::confirmed_in_time(carrier_send.stopped()).await;
         Ok::<u64, anyhow::Error>(copied)
     };
     let from_carrier = async {

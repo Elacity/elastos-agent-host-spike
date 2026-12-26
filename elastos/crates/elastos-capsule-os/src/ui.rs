@@ -83,6 +83,8 @@ pub enum Block {
         items: Vec<Item>,
     },
     Rule,
+    /// Home shows only the text of this block, or the word "Picture" when it
+    /// has none. Use [`Block::Picture`] for a picture that a person should see.
     Image {
         grant: String,
         alt: String,

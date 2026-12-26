@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
@@ -555,6 +556,7 @@ struct SessionCleanup {
     path: PathBuf,
 }
 
+#[cfg(test)]
 pub(crate) struct ScopedEnvVar {
     name: &'static str,
     previous: Option<OsString>,
@@ -577,6 +579,7 @@ impl Drop for SessionCleanup {
     }
 }
 
+#[cfg(test)]
 impl ScopedEnvVar {
     pub(crate) fn set(name: &'static str, value: impl Into<OsString>) -> Self {
         let previous = std::env::var_os(name);
@@ -586,6 +589,7 @@ impl ScopedEnvVar {
     }
 }
 
+#[cfg(test)]
 impl Drop for ScopedEnvVar {
     fn drop(&mut self) {
         if let Some(value) = self.previous.take() {
@@ -617,6 +621,10 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
         )
         .await;
     }
+    let state = match status && !json {
+        true => home_state_line(&default_data_dir()).await,
+        false => String::new(),
+    };
     let snapshot = gather_snapshot().await?;
 
     if json {
@@ -632,7 +640,11 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
     }
 
     if status {
-        if let Err(err) = write_home_state_probe(&mut std::io::stdout().lock(), &snapshot) {
+        let mut stdout = std::io::stdout().lock();
+        let shown = writeln!(stdout, "{state}")
+            .map_err(anyhow::Error::from)
+            .and_then(|()| write_home_state_probe(&mut stdout, &snapshot));
+        if let Err(err) = shown {
             if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
                 if is_broken_pipe(io_err) {
                     return Ok(());
@@ -646,17 +658,53 @@ pub(crate) async fn run(status: bool, json: bool, cli_launch_token: bool) -> any
     install_gateway_terminal_parent_watchdog();
     let data_dir = default_data_dir();
     let _logging_guard = LoggingSuppressionGuard::enter();
-    let _quiet_runtime_notices = ScopedEnvVar::set("ELASTOS_QUIET_RUNTIME_NOTICES", "1");
-    let coords_override = data_dir.join("home-runtime-coords.json");
-    std::env::set_var("ELASTOS_RUNTIME_COORDS_FILE", &coords_override);
-    let coords = runtime_control::ensure_runtime_for_home(&data_dir).await?;
-    run_managed_dashboard(
-        data_dir,
-        coords,
-        reqwest::RequestBuilder::send,
-        dashboard_loop,
-    )
-    .await
+    runtime_control::use_terminal_home(&data_dir);
+    let stay = |coords| {
+        run_managed_dashboard(
+            data_dir.clone(),
+            coords,
+            reqwest::RequestBuilder::send,
+            dashboard_loop,
+        )
+    };
+    let start = runtime_control::ensure_runtime_for_home(&data_dir);
+    if !terminal_home(&data_dir, start, stay, window_closed()).await? {
+        // The page can still wait for keys of a terminal that is gone.
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+/// Resolves when the terminal window is closed or this process is asked to stop.
+async fn window_closed() {
+    #[cfg(unix)]
+    if let Ok(mut stop) = elastos_server::stop_request::StopSignals::listen() {
+        stop.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
+/// Home in a terminal, from its start until it is left. What this terminal
+/// started for it ends with it. False when the window was closed meanwhile.
+async fn terminal_home(
+    data_dir: &Path,
+    start: impl std::future::Future<Output = anyhow::Result<runtime_control::RuntimeCoords>>,
+    stay: impl AsyncFnOnce(runtime_control::RuntimeCoords) -> anyhow::Result<()>,
+    closed: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<bool> {
+    let using = runtime_control::TerminalUse::begin(data_dir)?;
+    tokio::pin!(closed);
+    let coords = tokio::select! {
+        coords = start => coords?,
+        () = &mut closed => return Ok(false),
+    };
+    let left = tokio::select! {
+        left = stay(coords.clone()) => left.map(|()| true),
+        () = &mut closed => Ok(false),
+    };
+    let ended = using.end(data_dir, &coords).await;
+    left.and_then(|open| ended.map(|()| open))
 }
 
 async fn run_managed_dashboard(
@@ -670,7 +718,7 @@ async fn run_managed_dashboard(
         HomeSession,
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let client = elastos_server::tls_provider::reqwest_client_builder()
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let shell = attach_status_shell_with(&client, &coords, send).await?;
@@ -2010,7 +2058,7 @@ async fn people_api_post(
     let data_dir = default_data_dir();
     let token = issue_capsule_launch_token(&data_dir, PEOPLE_CAPSULE_NAME)?;
     let api_url = gateway_home_cli_api_url().unwrap_or_else(|| coords.api_url.clone());
-    let client = elastos_server::tls_provider::reqwest_client_builder()
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let url = format!(
@@ -2152,7 +2200,10 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
                 elastos_server::binaries::checked_running_runtime(Path::new(&snapshot.data_dir))?;
             let prepared = admitted.prepare()?;
             let mut command = Command::new(prepared.exec_path());
-            command.args(args).env("ELASTOS_PARENT_SURFACE", "home");
+            command
+                .args(args)
+                .envs(runtime_control::terminal_home_environment())
+                .env("ELASTOS_PARENT_SURFACE", "home");
             prepared.attach_std(&mut command, false)?;
             let status = command.status()?;
             let exit = status
@@ -2184,6 +2235,7 @@ async fn run_capsule_action(data_dir: &Path, capsule_name: &str) -> anyhow::Resu
             "interactive",
             "--interactive",
         ])
+        .envs(runtime_control::terminal_home_environment())
         .env("ELASTOS_PARENT_SURFACE", "home");
     prepared.attach_std(&mut command, false)?;
     let status = command.status()?;
@@ -2367,7 +2419,18 @@ fn load_existing_did(data_dir: &Path) -> Option<String> {
 async fn load_runtime_nickname(
     data_dir: &Path,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    match elastos_identity::load_nickname(data_dir) {
+    // A question about Home makes no key: without a nickname there is nothing
+    // to read, and a nickname without its key is not readable.
+    let is_there = |file: &str| data_dir.join(file).try_exists().unwrap_or(true);
+    let nickname = match (
+        is_there("did/nickname.enc"),
+        is_there("identity/device.key"),
+    ) {
+        (false, _) => Ok(None),
+        (true, false) => Err(anyhow::anyhow!("identity device.key is missing")),
+        (true, true) => elastos_identity::load_nickname(data_dir),
+    };
+    match nickname {
         Ok(nickname) => Ok((nickname, None)),
         // The reason carries the single prefix; readers print it as it is.
         Err(_) => Ok((
@@ -2530,6 +2593,23 @@ async fn live_runtime_coords(data_dir: &Path) -> Option<runtime_control::Runtime
     .await
 }
 
+/// The first line of `home --status`: whether Home runs, whether it is locked,
+/// and where it is.
+async fn home_state_line(data_dir: &Path) -> String {
+    let Some(home) = runtime_control::running_home(data_dir).await else {
+        return "Home is stopped. Start it with `elastos home --browser`.".to_string();
+    };
+    let state = match runtime_control::ask_whether_home_is_open(&home).await {
+        Ok(true) => "Home is unlocked.",
+        Ok(false) => "Home is locked.",
+        Err(_) => "Home runs, but it did not say whether it is locked.",
+    };
+    match home.home_url.as_str() {
+        "" => state.to_string(),
+        url => format!("{state} It is at {url}"),
+    }
+}
+
 async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
     let Some(coords) = live_runtime_coords(data_dir).await else {
         return RuntimeStatus {
@@ -2546,7 +2626,7 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
         };
     };
 
-    let client = match elastos_server::tls_provider::reqwest_client_builder()
+    let client = match elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2596,7 +2676,7 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
     status.community = fetch_community_status(&client, &coords.api_url, &client_token).await;
     // Both roles read the same link fact; gateway has no capsule peer capability.
     if coords.is_gateway_runtime() {
-        status.note = Some(format!("Home is open at {}", coords.home_url));
+        status.note = Some(format!("Home runs at {}", coords.home_url));
         detach_status_shell(&client, &coords.api_url, &client_token).await;
         return status;
     }
@@ -2638,7 +2718,7 @@ async fn gather_home_summary_projection(
         }
         Err(_) => return Ok(None),
     };
-    let client = match elastos_server::tls_provider::reqwest_client_builder()
+    let client = match elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2710,7 +2790,7 @@ async fn gather_capsule_interface_snapshot(
             return Ok(elastos_server::api::gateway::capsule_interface_registry_snapshot(data_dir));
         }
     };
-    let client = elastos_server::tls_provider::reqwest_client_builder()
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let url = format!("{}/api/capsules/interfaces", api_url.trim_end_matches('/'));
@@ -3017,23 +3097,26 @@ fn write_home_state_probe(
     writeln!(out)?;
 
     writeln!(out, "Home")?;
-    writeln!(
-        out,
-        "  Network:   {}",
-        match snapshot.runtime.peer_count {
-            _ if snapshot
-                .runtime
-                .community
-                .as_ref()
-                .is_some_and(|status| status["state"] == "waiting_for_peers") =>
-                "Carrier bootstrap ready; waiting for another Home".to_string(),
-            // No Community status yet: the Carrier is up and no peer is known.
-            Some(0) if snapshot.runtime.community.is_none() => "Carrier ready".to_string(),
-            Some(1) => "1 Carrier peer known".to_string(),
-            Some(peers) => format!("{} Carrier peers known", peers),
-            None => "checking Carrier peers".to_string(),
-        }
-    )?;
+    // A Home that is stopped checks nothing.
+    if snapshot.runtime.running {
+        writeln!(
+            out,
+            "  Network:   {}",
+            match snapshot.runtime.peer_count {
+                _ if snapshot
+                    .runtime
+                    .community
+                    .as_ref()
+                    .is_some_and(|status| status["state"] == "waiting_for_peers") =>
+                    "Carrier bootstrap ready; waiting for another Home".to_string(),
+                // No Community status yet: the Carrier is up and no peer is known.
+                Some(0) if snapshot.runtime.community.is_none() => "Carrier ready".to_string(),
+                Some(1) => "1 Carrier peer known".to_string(),
+                Some(peers) => format!("{} Carrier peers known", peers),
+                None => "checking Carrier peers".to_string(),
+            }
+        )?;
+    }
     if let Some(detail) = snapshot
         .runtime
         .community
@@ -3117,8 +3200,10 @@ fn write_home_state_probe(
             .and_then(serde_json::Value::as_str)
             .is_some(),
     );
-    writeln!(out, "  Carrier:   {}", carrier)?;
-    writeln!(out, "  Delivery:  {}", delivery)?;
+    if snapshot.runtime.running {
+        writeln!(out, "  Carrier:   {}", carrier)?;
+        writeln!(out, "  Delivery:  {}", delivery)?;
+    }
     writeln!(out, "  Roots:     localhost://Users, localhost://UsersAI")?;
     writeln!(out, "  Profile:   elastos identity nickname set")?;
     writeln!(out)?;
@@ -4450,7 +4535,7 @@ pub(crate) mod tests {
             data_dir: "/tmp/elastos".to_string(),
             source: None,
             runtime: RuntimeStatus {
-                running: false,
+                running: true,
                 kind: None,
                 version: None,
                 api_url: None,
@@ -4707,7 +4792,7 @@ pub(crate) mod tests {
             "targets": [{
                 "target": "browser",
                 "title": "Browser",
-                "description": "Browse websites from this device.",
+                "description": "Browse websites from this Home.",
                 "route": "/apps/browser/",
                 "attach_kind": "iframe",
                 "role": "app",
@@ -5469,6 +5554,152 @@ pub(crate) mod tests {
         assert!(!session_path.unwrap().exists());
     }
 
+    #[cfg(unix)]
+    const PROGRAM: &str = "ELASTOS_TERMINAL_HOME_TEST_PROGRAM";
+
+    /// The program that a terminal Home starts, as far as others can see it: it
+    /// leads its own group, holds the Home and ends in order when asked to. It
+    /// also ends with the test that started it.
+    #[cfg(unix)]
+    async fn be_the_program(data: PathBuf) {
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(1);
+        });
+        let mut stop = elastos_server::stop_request::StopSignals::listen().unwrap();
+        let host = elastos_server::host_lock::acquire_host_process_lock;
+        let _host = host(&data, "serve", "127.0.0.1:1").unwrap();
+        runtime_control::write_runtime_coords(
+            &runtime_control::home_runtime_coord_path(&data),
+            &program_coords(std::process::id()),
+        )
+        .unwrap();
+        println!("holds this Home");
+        stop.recv().await;
+    }
+
+    #[cfg(unix)]
+    fn program_coords(pid: u32) -> runtime_control::RuntimeCoords {
+        serde_json::from_value(serde_json::json!({
+            "api_url": "http://127.0.0.1:1", "attach_secret": "fixture", "pid": pid,
+            "runtime_kind": runtime_control::RUNTIME_KIND_MANAGED_HOME,
+        }))
+        .unwrap()
+    }
+
+    /// Starts it as `ensure_runtime_for_home` does, which keeps no handle on it.
+    #[cfg(unix)]
+    async fn start_program(data: &Path) -> anyhow::Result<runtime_control::RuntimeCoords> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let name = "home_cmd::tests::a_terminal_home_that_is_left_ends_the_program_it_started";
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", name, "--nocapture"])
+            .env(PROGRAM, data)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        // Closes when this test process ends, however it ends.
+        std::mem::forget(child.stdin.take());
+        let said = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = said.map_while(Result::ok);
+        anyhow::ensure!(
+            ready
+                .into_iter()
+                .any(|line| line.contains("holds this Home")),
+            "the program did not start"
+        );
+        Ok(program_coords(child.id()))
+    }
+
+    #[cfg(unix)]
+    fn holder(data: &Path) -> Option<u32> {
+        let holder = elastos_server::host_lock::active_host_process(data).unwrap();
+        holder.map(|holder| holder.pid)
+    }
+
+    /// `q`, a page that fails and a closed window all leave the terminal Home,
+    /// and Home can then be opened in the browser.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_home_that_is_left_ends_the_program_it_started() {
+        use elastos_server::update_controller::refuse_browser_home_port_in_use;
+        if let Some(data) = std::env::var_os(PROGRAM) {
+            return be_the_program(data.into()).await;
+        }
+        for (how, open) in [
+            ("q", Some(true)),
+            ("failed", None),
+            ("window closed", Some(false)),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path();
+            let window_closed = tokio::sync::Notify::new();
+            let stay = async |coords: runtime_control::RuntimeCoords| {
+                assert_eq!(holder(data), Some(coords.pid));
+                match how {
+                    "q" => Ok(()),
+                    "failed" => anyhow::bail!("the page failed"),
+                    _ => {
+                        window_closed.notify_one();
+                        std::future::pending().await
+                    }
+                }
+            };
+            let start = start_program(data);
+            let left = terminal_home(data, start, stay, window_closed.notified()).await;
+            assert_eq!(left.ok(), open, "{how}");
+            assert_eq!(holder(data), None, "{how}");
+            refuse_browser_home_port_in_use(data, 0).unwrap();
+        }
+    }
+
+    /// What a terminal Home only joined goes on, and so does the program that it
+    /// started while another terminal uses it. A browser Home then says who is in
+    /// its way, and what helps.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_home_that_is_left_ends_no_home_that_goes_on() {
+        use elastos_server::update_controller::refuse_browser_home_port_in_use;
+        let stay = async |_: runtime_control::RuntimeCoords| Ok(());
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let host = elastos_server::host_lock::acquire_host_process_lock;
+        let running = host(data, "serve", "127.0.0.1:1").unwrap();
+        let joined = async { Ok(program_coords(std::process::id())) };
+        let left = terminal_home(data, joined, stay, std::future::pending()).await;
+        assert!(left.unwrap());
+        assert_eq!(holder(data), Some(std::process::id()));
+        // Not started for a terminal: the host lock names it, as before.
+        refuse_browser_home_port_in_use(data, 0).unwrap();
+        drop(running);
+
+        let other = runtime_control::TerminalUse::begin(data).unwrap();
+        let pid = std::cell::Cell::new(0);
+        let start = async {
+            let coords = start_program(data).await?;
+            pid.set(coords.pid);
+            Ok(coords)
+        };
+        let left = terminal_home(data, start, stay, std::future::pending()).await;
+        assert!(left.unwrap());
+        assert_eq!(holder(data), Some(pid.get()));
+        let said = refuse_browser_home_port_in_use(data, 0).unwrap_err();
+        let said = said.to_string();
+        assert!(said.starts_with("Home still runs for a terminal"), "{said}");
+        assert!(
+            said.contains(&format!("run `kill {}`", pid.get())),
+            "{said}"
+        );
+
+        drop(other);
+        let coords = async { Ok(program_coords(pid.get())) };
+        let left = terminal_home(data, coords, stay, std::future::pending()).await;
+        assert!(left.unwrap());
+        assert_eq!(holder(data), None);
+    }
+
     /// The renderer reads snapshots and writes intents. Consuming an
     /// intent must never need delete (it used to quit Home with 403 Forbidden
     /// after the first action).
@@ -5849,7 +6080,7 @@ pub(crate) mod tests {
         assert_eq!(serving.version.as_deref(), Some("2.0.1-test"));
         assert_eq!(
             serving.note.as_deref(),
-            Some("Home is open at http://localhost:8090/home/")
+            Some("Home runs at http://localhost:8090/home/")
         );
 
         // Its managed runtime, which runs the capsules, is reported once it is live.

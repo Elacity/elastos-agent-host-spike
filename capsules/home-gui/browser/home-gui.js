@@ -3,6 +3,7 @@ import {fitWindowBounds} from './shell-window-geometry.js?v=home-20261101d';
 import {
   desktop,
   desktopBackdrop,
+  desktopIsBeingRead,
   desktopShortcuts,
   desktopContextMenu,
   desktopWorkspace,
@@ -19,12 +20,14 @@ import {
   identityMenuShowDesktopButton,
   toolbarInboxButton,
   toolbarSignOutButton,
+  choosesWord,
   ensureHomeGuiDom,
   initializeRecentTargets,
   initializeShellLayout,
   rememberSharedUiPreferences,
   setFocusModeEnabled,
   shellInteractionActive,
+  focusedControlTakesKey,
   shouldIgnoreDesktopKeydown,
   targetById,
 } from "./shell-core.js?v=home-20261101d";
@@ -147,8 +150,7 @@ import {
   inboxRailOpen,
   inboxRailSessionMounted,
 } from "./shell-inbox-rail.js?v=home-20261101d";
-import { bindVersionList, fileVersionsFromSummary } from "./shell-version-list.js?v=home-20261101d";
-import { bindApproval } from "./shell-approval.js?v=home-20261101d";
+import { askInWindow, askedFrames } from "./shell-window-question.js?v=home-20261101d";
 import { bindFormFactor, FORM_FACTOR_EVENT, isPhone } from "./shell-form-factor.js?v=home-20261101d";
 import { bindPhoneDock } from "./shell-phone-dock.js?v=home-20261101d";
 import { bindPhoneStage, resetPhoneStage } from "./shell-phone-stage.js?v=home-20261101d";
@@ -174,10 +176,6 @@ bindMenubar({ closeWindow, openTarget, supportsNewWindow: supportsMenuNewWindow 
 bindControlCentre();
 bindWalletRail();
 bindInboxRail();
-bindVersionList({
-  readModel: () => fileVersionsFromSummary(shellState.currentSummary),
-});
-bindApproval();
 
 let homeGuiInteractionsBound = false;
 
@@ -500,6 +498,9 @@ function broadcastHomeGuiUiPreferences(preferences) {
   } catch (_error) {
     // Rail not mounted.
   }
+  for (const frame of askedFrames()) {
+    frame.contentWindow?.postMessage(message, OPAQUE_FRAME_TARGET);
+  }
   try {
     postToAssistantFrame(message);
   } catch (_error) {
@@ -650,6 +651,11 @@ function homeGuiWindowEntryForToken(homeToken) {
   return null;
 }
 
+export function askInHomeGuiWindow(homeToken, asked) {
+  const entry = homeGuiWindowEntryForToken(homeToken);
+  return Boolean(entry) && askInWindow(entry, asked);
+}
+
 export function focusHomeGuiWindowForToken(homeToken) {
   const entry=homeGuiWindowEntryForToken(homeToken);
   if(!entry)return false;
@@ -694,24 +700,39 @@ export function relaunchHomeGuiWindowForToken(homeToken) {
   return true;
 }
 
+// Two apps also have a place that is no window: Assistant's room behind the
+// Dock and the Inbox behind the bell. Both stay loaded while they are hidden.
+function shellFrameForToken(homeToken) {
+  for (const [target, id] of [["assistant", "#assistant-space-frame"], ["inbox", "#inbox-rail-frame"]]) {
+    const frame = document.querySelector(id);
+    if (homeToken && homeLaunchTokenFromRoute(frame?.dataset.route || "") === homeToken) return { target, frame };
+  }
+  return null;
+}
+
 export function renewHomeGuiFrameAuthority(homeToken, launched, homeOrigin, apply = true) {
   const entry = homeGuiWindowEntryForToken(homeToken);
-  const frame = entry?.node?.querySelector(".window-frame");
+  const place = entry ? { target: entry.targetId, frame: entry.node?.querySelector(".window-frame") }
+    : shellFrameForToken(homeToken);
+  const frame = place?.frame;
   const freshToken = homeLaunchTokenFromRoute(launched?.route || "");
   let route;
   try { route = new URL(launched?.route, homeOrigin); } catch { return false; }
-  if (!entry || entry.targetId !== launched?.target || !frame?.contentWindow
-    || !["chat-room", "assistant", "library",
+  if (!place || place.target !== launched?.target || !frame?.contentWindow
+    // An answer to Home that is still open names the token it was asked with.
+    || entry?.systemRequest || entry?.selectionRequest
+    || !["system", "inbox", "chat-room", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(launched?.target)
     || launched.attach_kind !== "iframe"
     || (launched.launch_status && launched.launch_status !== "launched")
-    || route.origin !== homeOrigin || route.pathname !== `/apps/${entry.targetId}/`
+    || route.origin !== homeOrigin || route.pathname !== `/apps/${place.target}/`
     || route.username || route.password
     || !freshToken || freshToken === homeToken) return false;
   if (!apply) return true;
   // The existing document keeps its drafts; Home's window controls and
   // presentation handshake follow its renewed Runtime launch authority.
   frame.dataset.route = launched.route;
+  if (!entry) return true;
   entry.homeNavigation = null;
   probeHomeNavigation(entry, true);
   return true;
@@ -911,6 +932,9 @@ function desktopObjectsSignature(summary) {
     Array.isArray(summary.desktop_objects.objects)
     ? summary.desktop_objects.objects
     : [];
+  if (desktopIsBeingRead(summary)) {
+    return "being read";
+  }
   return objects
     .map((object) => [
       object && object.uri,
@@ -1208,13 +1232,12 @@ export function bindHomeGuiInteractions(options = {}) {
 
   toolbarSignOutButton?.addEventListener("click", () => {
     document.body.dataset.homeStatus = "booting";
-    signOut()
-      .catch((error) => {
-        console.error("home-gui sign out failed", error);
-      })
-      .finally(() => {
-        window.location.reload();
-      });
+    // Home takes this desktop away. Loaded again by itself it has no launch and does not start, and the desktop of the
+    // next sign-in would not start either: its address differs only behind the "#".
+    signOut().catch((error) => {
+      console.error("home-gui sign out failed", error);
+      document.body.dataset.homeStatus = "ready";
+    });
   });
 
   document.querySelector("#toolbar-spotlight")?.addEventListener("click", () => {
@@ -1234,6 +1257,9 @@ export function bindHomeGuiInteractions(options = {}) {
   });
 
   launcherSearch?.addEventListener("keydown", (event) => {
+    if (choosesWord(event)) {
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       moveLauncherSelection(1);
@@ -1360,7 +1386,7 @@ export function bindHomeGuiInteractions(options = {}) {
       clearDesktopSelection();
       return;
     }
-    if ((event.key === "Enter" || event.key === " ") && shellState.selectedDesktopTargetId) {
+    if ((event.key === "Enter" || event.key === " ") && shellState.selectedDesktopTargetId && !focusedControlTakesKey(event)) {
       event.preventDefault();
       openSelectedDesktopEntry();
     }

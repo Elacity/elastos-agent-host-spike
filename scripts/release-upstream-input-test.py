@@ -658,6 +658,36 @@ class UpstreamTest(unittest.TestCase):
         second = upstream.package(recipe, self.cache, self.root / "second")
         self.assertEqual(first, second)
 
+    def test_a_published_package_ships_again_byte_for_byte(self):
+        recipe = self.recipe(self.tar([("fixture/binary", "file"), ("fixture/lib/runtime.so", "file")]))
+        recipe.update(format="tar.gz", extract_path="fixture", binary_path="binary")
+        built = self.package(recipe)
+        before = (self.output / built["release_path"]).read_bytes()
+        # Today's source and recipe differ from those of the earlier release.
+        recipe["max_unpacked_entries"] = upstream.MAX_FILES
+        recipe["source"] = self.source("rebuilt", self.tar([("fixture/binary", "file"), ("fixture/other.so", "file")]))
+        recipe["published"] = self.source("published", before)
+        spec = importlib.util.spec_from_file_location("assets", Path(__file__).with_name("release-upstream-assets.py"))
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        with patch.object(assets, "selected_recipes", return_value=[recipe]), \
+             patch.object(assets, "resolved_recipe", side_effect=lambda original, *_: original):
+            shipped = assets.prepare("linux-amd64", self.cache, self.root / "shipped")["external"]["fixture"]["platforms"]["linux-amd64"]
+        self.assertEqual((self.root / "shipped" / shipped["release_path"]).read_bytes(), before)
+        self.assertEqual(shipped, {key: built[key] for key in shipped})
+        self.assertIn("executable_checksum", shipped)
+        self.assertEqual(upstream.published_package(recipe, self.cache, self.root / "receipt"), built)
+        self.assertNotEqual(upstream.package(recipe, self.cache, self.root / "rebuilt-package")["checksum"], built["checksum"])
+
+        Path(recipe["published"]["path"]).write_bytes(before[:-1] + bytes([before[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            upstream.published_package(recipe, self.root / "other-cache", self.root / "changed")
+        self.assertEqual(list((self.root / "changed").glob("*")), [])
+        for refused in ({"build": {}}, {"model_content": {}},
+                        {"published": {**recipe["published"], "checksum": "sha512:" + "0" * 128}}):
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, "published bytes"):
+                upstream.validate_recipe({**recipe, **refused})
+
     def test_archive_unpacked_bound_and_missing_entrypoint_refused(self):
         recipe = self.recipe(self.tar([('fixture/binary', 'file'), ('fixture/lib/runtime.so', 'file')]))
         recipe["format"] = "tar.gz"

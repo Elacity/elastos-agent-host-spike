@@ -49,7 +49,7 @@ async fn exchange_once<B: peer_route::CarrierPeerRoute>(
     // any stream opens.
     let bytes = carrier_provider_invoke_line(invocation, request)?;
     let (mut send, recv) = B::open(client).await.context(CarrierTransportFailure)?;
-    send.write_all(&bytes)
+    super::write_in_time(&mut send, &bytes)
         .await
         .context(CarrierTransportFailure)?;
     B::finish(&mut send)
@@ -356,6 +356,11 @@ pub(super) fn legacy_content_line(value: &serde_json::Value) -> Vec<u8> {
     content_line(value, || {
         "This file is too large for a single reply.".into()
     })
+}
+
+pub(super) fn says_too_large(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line)
+        .is_ok_and(|answer| answer["code"] == super::CARRIER_CONTENT_TOO_LARGE)
 }
 
 // For a range or metadata read, only the reply is known to exceed the cap.

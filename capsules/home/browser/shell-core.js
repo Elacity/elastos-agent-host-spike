@@ -104,14 +104,18 @@ export async function fetchJson(url, init) {
   const authorityHeaders = requiresHomeAuthority && homeAuthorityToken
     ? { "x-elastos-home-token": homeAuthorityToken }
     : {};
-  const response = await fetch(url, {
+  // home-boot-hint.js asked the first two questions before this file had come.
+  const early = globalThis.homeFirstAnswers?.get(url);
+  if (early) globalThis.homeFirstAnswers.delete(url);
+  const response = await (early || fetch(url, {
     ...init,
     headers: {
       "content-type": "application/json",
       ...authorityHeaders,
       ...(init && init.headers ? init.headers : {}),
     },
-  });
+  }));
+  if (early) init?.signal?.throwIfAborted();
   if (!response.ok) {
     if ([401,403].includes(response.status) && url !== "/api/auth/sessions/refresh") {
       window.dispatchEvent(new Event("home:session-check"));
@@ -121,6 +125,7 @@ export async function fetchJson(url, init) {
       `request failed: ${response.status} ${response.statusText}${detail ? ` ${detail}` : ""}`,
     );
     error.status = response.status;
+    error.detail = detail.trim();
     error.retryAfter = Number(response.headers?.get("retry-after"));
     throw error;
   }

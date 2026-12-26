@@ -2,9 +2,11 @@
 """The facts check itself: what was not seen, or is bad in one worker, never passes."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -70,6 +72,65 @@ class Facts(unittest.TestCase):
             for one in (hidden, partial):
                 with self.assertRaisesRegex(facts.NotSeen, f"the worker of {name}: "):
                     facts.look({"a": 1, "b": 2}, "/h", "d", one)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the rules of a Mac's box")
+class OwnRules(unittest.TestCase):
+    """Connections and signals are tried under the rules that this very process was started with."""
+    CLOSED = """(version 1)(deny default)(deny network*)(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))
+(allow file-read*)(allow sysctl-read)"""
+
+    def boxed(self, rules, starts):
+        """A program that is started as Home starts a worker, and goes on running."""
+        with starts:
+            child = subprocess.Popen(["/usr/bin/sandbox-exec", "-p", rules, "-D", "PROVIDER_EXECUTABLE=/bin/cat", "/bin/cat"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.wait)
+            self.addCleanup(child.stdin.close)
+            child.stdin.write(b"up\n")
+            child.stdin.flush()
+            self.assertEqual(child.stdout.readline(), b"up\n")
+        return child.pid
+
+    def refused(self, pid, starts):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            # Which files it opens is asked elsewhere: the rules here let /bin/cat start, so they allow reading.
+            real = starts.box["macos_allowed"]
+            box = {**starts.box, "macos_allowed": lambda one, name, *more:
+                   False if one == pid and name == b"file-read-data" else real(one, name, *more)}
+            with mock.patch.object(facts.runpy, "run_path", return_value=box):
+                return facts.macos_refusals([pid], home, {}, starts)
+
+    def test_a_closed_box_refuses_and_every_opening_is_found(self):
+        starts = facts.Starts(os.getpid())
+        pid = self.boxed(self.CLOSED, starts)
+        self.assertEqual(starts.of(pid), (self.CLOSED, ["PROVIDER_EXECUTABLE", "/bin/cat"]))
+        self.assertLessEqual(set(facts.TRIED), set(self.refused(pid, starts)[pid]))
+        for rule, what in (('(allow network-outbound (remote ip "localhost:*"))', "connect to an address"),
+                           ("(allow signal (target pgrp))", "signal another process")):
+            with self.subTest(rule):
+                pid = self.boxed(self.CLOSED + rule, starts)
+                with self.assertRaisesRegex(AssertionError, f"it can {what}"):
+                    self.refused(pid, starts)
+
+    def test_a_start_that_was_not_seen_is_no_result(self):
+        starts = facts.Starts(os.getpid())
+        pid = self.boxed(self.CLOSED, starts)
+        with self.assertRaisesRegex(facts.NotSeen, "its start"):
+            facts.Starts(os.getpid()).of(pid)
+        started, _ = starts.seen[pid]
+        # Before and after `sandbox-exec` cut the name from the path. The kernel shows five words both times.
+        for words in (["PROVIDER_EXECUTABLE=/bin/cat", "/bin/cat"], ["PROVIDER_EXECUTABLE", "/bin/cat"]):
+            starts.seen[pid] = started, [self.CLOSED, "-D", *words]
+            self.assertEqual(starts.of(pid), (self.CLOSED, ["PROVIDER_EXECUTABLE", "/bin/cat"]))
+        for start, words, why in (((0, 0), ["-D", "PROVIDER_EXECUTABLE=/bin/cat"], "another process"),
+                                  (started, ["-D", "PROVIDER_EXECUTABLE"], "is missing"), (started, ["-D"], "is missing"),
+                                  (started, ["-D", "OTHER", "/bin/cat", "-D"], "is missing"), (started, [], "is missing")):
+            with self.subTest(words), self.assertRaisesRegex(facts.NotSeen, why):
+                starts.seen[pid] = start, [self.CLOSED, *words]
+                starts.of(pid)
 
 
 if __name__ == "__main__":

@@ -55,7 +55,10 @@ def prepare(platform, cache, output, llama_arm64_bundle=None, llama_amd64_bundle
     external, receipts = {}, []
     for original in recipes:
         recipe = resolved_recipe(original, llama_arm64_bundle, llama_amd64_bundle)
-        receipt = upstream.package(recipe, cache, output)
+        # `published` names the package of an earlier release that this release ships again.
+        # CI still builds the engine from `source`, and tests that.
+        package = upstream.published_package if "published" in recipe else upstream.package
+        receipt = package(recipe, cache, output)
         fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
         info = {key: receipt[key] for key in fields if key in receipt}
         metadata = receipt["capsule_metadata"]

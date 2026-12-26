@@ -20,6 +20,8 @@ export function foundApps(body) {
       asked: row.trust_state === "asked",
       installState: String(row.install_state || "available"),
       asks: sentences(row.human_asks, "It asks for nothing."),
+      // The app opens only for a person who holds its pass.
+      paid: Boolean(row.access),
       announcement: row.announcement,
     }));
 }
@@ -38,7 +40,9 @@ export function foundAction(app) {
 export async function readFoundApps({ fetch, token }) {
   const response = await fetch(LIST, { headers: { "x-elastos-home-token": token } });
   if (!response.ok) throw new Error("Published apps are not available right now.");
-  return foundApps(await response.json());
+  const body = await response.json();
+  // Other Homes repeat their offers only now and then.
+  return { apps: foundApps(body), looking: body?.looking === true };
 }
 
 const REFUSALS = {
@@ -46,7 +50,7 @@ const REFUSALS = {
   invalid_announcement: "This offer is not what its publisher announced. The app was not installed.",
   announcement_manifest_mismatch: "This app is not what its publisher announced. It was not installed.",
   publisher_mismatch: "Someone else signed this app. It was not installed.",
-  resident_name_reserved: "This app uses the name of an app that belongs to Home. It was not installed.",
+  resident_name_reserved: "Home keeps this name for its own apps, like every name that starts with “home” or “wallet”. The app was not installed.",
   installed_from_another_publisher: "This app is installed from another publisher. Remove that one first. Its saved data stays.",
   install_store_full: "This Home has no room for another app. Remove one first.",
   publisher_not_reached: "The app was not installed. Its publisher may be offline. Try again later.",
@@ -55,6 +59,15 @@ const REFUSALS = {
   app_requires_bus_v2: "This app was made for an older version of Home. It was not installed.",
   app_cannot_open: "This app cannot open on this Home. It was not installed.",
 };
+
+/** Why Home does not take an app, from its answer. */
+export function installRefusal(body) {
+  return REFUSALS[body?.code] || body?.message
+    || "The app was not installed. Something went wrong on this Home. Try again later.";
+}
+
+// An owner who signed in with a wallet is told to use the passkey. Anybody else is not the owner.
+const ownerOnly = (body, words) => body.code === "passkey_sign_in" && body.message ? body.message : words;
 
 // What happened, and whether the page should keep asking for the owner's answer.
 export async function installFoundApp({ fetch, token, app }) {
@@ -68,14 +81,27 @@ export async function installFoundApp({ fetch, token, app }) {
     return { done: true, message: `${app.name} is installed.` };
   }
   if (body.code === "publisher_trust_required") {
-    return { waiting: true, message: "Home asks if you trust this publisher. The app installs when you agree." };
+    return { waiting: true, message: "Home asks if you trust this publisher. The app installs when you agree. Keep Marketplace open." };
   }
   if (body.code === "app_update_pending") {
     return { done: true, message: "This version asks for more. Review it in Inbox. The version you have stays." };
   }
-  if (response.status === 403) return { failed: true, message: "Only the owner of this Home can install apps." };
-  return { failed: true, message: REFUSALS[body.code] || body.message
-    || "The app was not installed. Something went wrong on this Home. Try again later." };
+  if (response.status === 403) return { failed: true, message: ownerOnly(body, "Only the owner of this Home can install apps.") };
+  return { failed: true, message: installRefusal(body) };
+}
+
+// The owner took back the approval of this app's publisher and wants the app
+// again. Home asks with the same card as for a new publisher.
+export async function askForPublisher({ fetch, token, app }) {
+  const response = await fetch(`${LIST}/ask-publisher`, {
+    method: "POST",
+    headers: { "x-elastos-home-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name }),
+  });
+  if (response.ok) return { done: true, message: "Home asks if you trust this publisher. The app opens again when you agree." };
+  return { failed: true, message: response.status === 403
+    ? "Only the owner of this Home can approve a publisher."
+    : "Home could not ask about this publisher. Try again later." };
 }
 
 export async function removeInstalledApp({ fetch, token, app }) {
@@ -88,6 +114,6 @@ export async function removeInstalledApp({ fetch, token, app }) {
   return response.ok
     ? { done: true, message: String(body.message || "The app is removed.") }
     : { failed: true, message: response.status === 403
-      ? "Only the owner of this Home can remove apps."
+      ? ownerOnly(body, "Only the owner of this Home can remove apps.")
       : String(body.message || "The app was not removed. Close it and try again.") };
 }

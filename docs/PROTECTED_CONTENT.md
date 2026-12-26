@@ -606,6 +606,41 @@ tab until Add settles. A refresh invalidates cached results and retries.
 Runtime returns an opaque account-bound `access_subject`, so an answer from a
 previous account cannot become the current account's access result.
 
+### Buying the pass of an app
+
+A paid app's signed manifest names the item that opens it (`access`), and the
+publisher's signed offer in Marketplace names the same item. Install refuses an
+offer that names another item than the app does.
+
+`POST /api/apps/marketplace/capsules/pass` says whether a wallet of this person
+holds the pass, a purchase of it is under way, or at which price the chain
+offers it: the lowest price in each currency that this Home knows by name. It
+asks Wallet for nothing. `POST /api/apps/marketplace/capsules/buy` starts the
+purchase, or goes on with the recorded one. It uses the same record, the same
+Wallet request and the same end as `buy_offer`, keyed by the same item, so one
+item is never bought through both. It differs in what comes first:
+
+- Only the owner buys, because only the owner can install the app.
+- The app's publisher is approved. Before Wallet is asked, Home fetches the app
+  from its publisher and checks it as Install does: it is the announced one, for
+  the same item, and it opens. Only the pass is not asked for, nothing is stored,
+  and Install checks everything again.
+- No wallet of this person holds the pass, by the check that every start of the
+  app makes. Whoever holds it pays nothing, also when a request still waits.
+- The account has the price and the highest fee of each request. A payment in a
+  token has two. The chain can say what the second one needs only after the
+  allowance, so Home counts 2,000,000 gas for it before, and asks the chain again
+  before it hands Wallet the payment.
+- The item needs no asset folder and no KID: an app is not protected content.
+
+A purchase that is complete is not repeated, also when the wallet has given the
+pass away since. Wallet shows price, seller and chain of a purchase only when
+Runtime prepared the request itself and the instruction that is signed says the
+same.
+
+What nobody can do yet is put such a pass up for sale from Home. See
+[the open decisions](DEFERRED_WORK.md#the-pass-of-a-paid-app).
+
 ## Listing metadata
 
 A mint's token URI resolves to a DIRECTORY, never to a file inside it. The
@@ -830,10 +865,14 @@ across retries of the same live release. A Runtime or decrypt restart settles
 open sessions and requires a new open. Runtime keeps receipt files through
 viewer close and restart. The owner-only `protected-content/play-receipts`
 folder holds at most 4,096 files, with at most 4 KiB per file (16 MiB total).
-At capacity, existing receipts can recover. A new play returns
-`play_receipt_unavailable` and releases zero segment bytes. The operator exports
-accepted evidence before removing its retained files to make room for new plays.
-Runtime validates existing receipt permissions and signatures before reuse.
+At capacity, existing receipts can recover. For a new play Runtime first moves
+the receipts of plays that are over, unchanged and under the same name, to the
+owner-only `protected-content/play-receipts.archive` folder. Runtime deletes no
+receipt and sets no limit on the archive; the operator may export its files and
+remove them. A play whose receipt is archived gets no second one. If no receipt
+can move, a new play returns `play_receipt_unavailable` and releases zero
+segment bytes. Runtime validates existing receipt permissions and signatures
+before reuse.
 
 ## Private providers
 
@@ -1316,7 +1355,17 @@ The current limits are:
 - **2-of-3 Runtime pools.** Discovery takes the slot count from the
   threshold, but the Runtime loader installs 2-of-3 pools until L1.
 - **No changes to a live pool.** Adding a node to an installed pool comes
-  later.
+  later. An owner cannot ask a member that stopped serving again either.
+- **A member's Stop sends no message.** The owner sees in Custody that the
+  member does not answer.
+- **The owner's Home has to run from time to time.** The owner signs the
+  pool's descriptor for 30 days, and its Home signs the next one after a week
+  while it runs. So the Home can be off for 23 days at any time, once the
+  members received the newest one. After the descriptor ends, the pool's items
+  do not open until the owner's Home has signed a new one, also when every
+  member answers.
+- **Shares of a stopped pool stay.** They keep counting against the member's
+  storage maximum. Nothing deletes them.
 - **Stop keeps only recorded pins.** When a Home stops serving a pool, a pin
   that the pool's copy made stays only if a Library publication or a runtime
   listing on this Home also names its CID. A pin made outside those records,

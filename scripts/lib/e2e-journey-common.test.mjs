@@ -8,6 +8,7 @@ import {
   assertPlainUserSurface,
   assertViewportFit,
   captureDesktopAndPhone,
+  pressPhoneIcon,
   writeRedactedE2eReceipt,
 } from "./e2e-journey-common.mjs";
 
@@ -1236,4 +1237,29 @@ test("writeRedactedE2eReceipt rejects an undefined payload and replaces the file
   } finally {
     receipt.cleanup();
   }
+});
+
+test("pressPhoneIcon puts Home's notice away before it presses the icon, and only when there is one", async () => {
+  const pressed = async (shown, goes = false) => {
+    const did = [];
+    const at = (name) => ({
+      first: () => at(name),
+      locator: (inner) => at(inner),
+      isVisible: async () => shown,
+      waitFor: async ({ state }) => did.push(`${name} is ${state}`),
+      click: async () => {
+        // The browser tool waits for a button that does not show, until its time is over.
+        if (goes && name === "#home-notification-dismiss") throw new Error(`${name} is not visible`);
+        did.push(`press ${name}`);
+      },
+      dispatchEvent: async (event) => did.push(event === "click" ? `press ${name}` : event),
+    });
+    await pressPhoneIcon({ locator: at }, "people", { timeout: 1, state: "visible" });
+    return did;
+  };
+  const icon = 'press #phone-home .phone-home-app[data-target="people"]';
+  assert.deepEqual(await pressed(true), ["press #home-notification-dismiss", "#home-notification-toast is hidden", icon]);
+  assert.deepEqual(await pressed(false), [icon]);
+  // It went by itself after the look.
+  assert.deepEqual(await pressed(true, true), await pressed(true));
 });

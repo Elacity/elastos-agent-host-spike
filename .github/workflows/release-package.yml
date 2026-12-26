@@ -1,5 +1,5 @@
 # Key-free release inputs: native Mac and Linux pairs (install N, update N+1
-# that reuses N's support) and the optional Linux seed package, all from
+# that reuses N's support) and the Linux seed package, all from
 # one exact source. Signing and seed import are operator steps; see
 # docs/VERSIONING.md.
 name: Release package
@@ -36,9 +36,9 @@ on:
         type: string
         default: ''
       seed_package:
-        description: Also build the Linux seed package (only to upgrade the seed Runtime)
+        description: Build the Linux seed package (every release needs its receipt)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read

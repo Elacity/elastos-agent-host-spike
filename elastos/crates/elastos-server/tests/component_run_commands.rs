@@ -162,6 +162,57 @@ mod app_catalog {
         Ok(())
     }
 
+    /// An app of the present interface, as a build leaves it.
+    fn present_app(home: &Path) -> anyhow::Result<(std::path::PathBuf, String)> {
+        let manifest = MANIFEST
+            .replace("elastos:bus@v1", elastos_common::ELASTOS_BUS_V2_CONTRACT)
+            .replace(
+                "7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2",
+                &elastos_common::elastos_bus_v2_wit_sha256(),
+            );
+        let app = folder(home, &manifest);
+        let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+        fs::write(app.join("my-app.component.wasm"), wat::parse_str(wat)?)?;
+        Ok((app, manifest))
+    }
+
+    /// `--bundle` is enough: Home has one publisher key and takes no other. A
+    /// refusal says what the person can do.
+    #[test]
+    fn publish_takes_this_homes_own_key_and_says_what_is_missing() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        assert_isolated_home(home);
+        let (app, manifest) = present_app(home)?;
+        let publish = |more: &[&str]| {
+            let args = ["publish", app.to_str().unwrap(), "--bundle"];
+            let out = command(home, &[&args[..], more].concat());
+            (out.status.success(), text(&out))
+        };
+        let (done, told) = publish(&[]);
+        assert!(!done, "{told}");
+        assert!(told.contains("`elastos capsule sign` makes it"), "{told}");
+
+        let key = publisher_key(home);
+        elastos_identity::load_or_create_did(key.parent().unwrap().parent().unwrap())?;
+        let other = home.join("other.key");
+        fs::copy(&key, &other)?;
+        let (done, told) = publish(&["--key", other.to_str().unwrap()]);
+        assert!(!done, "{told}");
+        assert!(told.contains(key.to_str().unwrap()), "{told}");
+        for more in [&[][..], &["--key", key.to_str().unwrap()]] {
+            let (done, told) = publish(more);
+            assert!(done, "{told}");
+        }
+
+        let changed = manifest.replace(r#""version""#, r#""description":"Changed","version""#);
+        fs::write(app.join("capsule.json"), changed)?;
+        let (done, told) = publish(&[]);
+        assert!(!done, "{told}");
+        assert!(told.contains("raise `version` in capsule.json"), "{told}");
+        Ok(())
+    }
+
     /// Publishing signs a copy of the app, so the build of this app printed
     /// another ID. A person who mixes the two up has to learn it.
     #[test]
@@ -172,24 +223,20 @@ mod app_catalog {
         let key = publisher_key(home);
         let data = key.parent().unwrap().parent().unwrap();
         elastos_identity::load_or_create_did(data)?;
-        let manifest = MANIFEST
-            .replace("elastos:bus@v1", elastos_common::ELASTOS_BUS_V2_CONTRACT)
-            .replace(
-                "7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2",
-                &elastos_common::elastos_bus_v2_wit_sha256(),
-            );
-        let app = folder(home, &manifest);
-        let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
-        fs::write(app.join("my-app.component.wasm"), wat::parse_str(wat)?)?;
+        let (app, manifest) = present_app(home)?;
         let built = bundle_cid(&app)?;
-        let publish = |version: &str| -> anyhow::Result<String> {
-            fs::write(app.join("capsule.json"), manifest.replace("0.1.0", version))?;
+        let publish_as = |name: &str, version: &str| -> anyhow::Result<String> {
+            let manifest = manifest
+                .replace("cli-component", name)
+                .replace("0.1.0", version);
+            fs::write(app.join("capsule.json"), manifest)?;
             let (app, key) = (app.to_str().unwrap(), key.to_str().unwrap());
             let out = command(home, &["publish", app, "--bundle", "--key", key]);
             anyhow::ensure!(out.status.success(), "{}", text(&out));
             let notice: serde_json::Value = serde_json::from_slice(&out.stdout)?;
             Ok(notice["payload"]["bundle_cid"].as_str().unwrap().into())
         };
+        let publish = |version: &str| publish_as("cli-component", version);
         let revoke = |cid: &str, more: &[&str]| {
             let args = ["catalog", "revoke", cid, "--reason", "A fault"];
             let out = command(home, &[&args[..], more].concat());
@@ -203,13 +250,25 @@ mod app_catalog {
         assert!(told.contains(&format!("cli-component 0.1.0  {first}")));
         assert!(told.contains("--unlisted"), "{told}");
 
-        // This Home still offers the earlier version, and says so.
+        // A newer version takes the place of the earlier one. After it is
+        // withdrawn this Home still offers another app, and says so.
+        let other = publish_as("other-component", "0.1.0")?;
         let second = publish("0.2.0")?;
+        let (done, told) = revoke(&first, &[]);
+        assert!(!done, "{told}");
+        assert!(told.contains(&format!("cli-component 0.2.0  {second}")));
+        assert!(!told.contains(&format!("0.1.0  {first}")), "{told}");
         let (done, told) = revoke(&second, &[]);
         assert!(done, "{told}");
         assert!(told.contains("Withdrawn: cli-component 0.2.0\n"), "{told}");
-        assert!(told.contains(&format!("cli-component 0.1.0  {first}")));
+        assert!(told.contains("Give a repaired version a higher number"));
+        assert!(told.contains(&format!("other-component 0.1.0  {other}")));
         assert!(!told.contains(&format!("0.2.0  {second}")), "{told}");
+        assert!(!told.contains(&format!("0.1.0  {first}")), "{told}");
+        assert!(revoke(&other, &[]).0);
+
+        // The publisher can offer the earlier version again on purpose.
+        assert_eq!(publish("0.1.0")?, first);
         let (done, told) = revoke(&first, &[]);
         assert!(done, "{told}");
         assert!(told.contains("Withdrawn: cli-component 0.1.0\n"), "{told}");
@@ -816,6 +875,103 @@ mod with_a_passphrase {
     }
 }
 
+/// Beside a Home with pages, a second Home does not start. So a command that
+/// needs the other kind says where the page is, and sends nobody in a circle.
+#[cfg(unix)]
+#[test]
+fn a_command_beside_a_home_with_pages_names_its_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, data_dir) = development_home();
+    let app = bundle_named(home.path(), "notes", &manifest_named("notes", None));
+    let forms: [&[&str]; 2] = [
+        &["capsule", "notes"],
+        &["run", "--dev-unsigned-component", app.to_str().unwrap()],
+    ];
+    let refused = |form: &[&str]| {
+        let output = command(home.path(), form);
+        assert!(!output.status.success(), "{form:?} {}", text(&output));
+        text(&output)
+    };
+    for form in forms {
+        let alone = refused(form);
+        assert!(
+            alone.contains("This command requires a running runtime."),
+            "{alone}"
+        );
+    }
+    home_that_answers(&data_dir, &app, Some(true));
+    let served = data_dir.join("runtime-coords.json");
+    let mut coords: serde_json::Value =
+        serde_json::from_slice(&fs::read(&served).unwrap()).unwrap();
+    coords["runtime_kind"] = "gateway".into();
+    coords["home_url"] = "http://localhost:1/home/".into();
+    fs::remove_file(&served).unwrap();
+    let pages = data_dir.join("gateway-runtime-coords.json");
+    fs::write(&pages, coords.to_string()).unwrap();
+    fs::set_permissions(&pages, fs::Permissions::from_mode(0o600)).unwrap();
+    for form in forms {
+        let beside = refused(form);
+        assert!(
+            beside.contains("Home already runs. Open http://localhost:1/home/ in your browser"),
+            "{beside}"
+        );
+        assert!(beside.contains("stop Home and start it with"), "{beside}");
+        assert!(!beside.contains("requires a running runtime"), "{beside}");
+    }
+}
+
+/// `home --status` starts with the state of Home and where it is. A Home that
+/// is stopped checks nothing, and the question leaves no file behind.
+#[cfg(unix)]
+#[test]
+fn home_status_starts_with_the_state_of_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let status = |home: &Path| {
+        let output = command(home, &["home", "--status"]);
+        assert!(output.status.success(), "{}", text(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let empty = tempfile::tempdir().unwrap();
+    let stopped = status(empty.path());
+    let made = fs::read_dir(empty.path()).unwrap().count();
+    assert_eq!(
+        (stopped.lines().next(), stopped.contains("checking"), made),
+        (
+            Some("Home is stopped. Start it with `elastos home --browser`."),
+            false,
+            0
+        ),
+        "{stopped}"
+    );
+
+    let (home, data_dir) = development_home();
+    let app = home.path().join("app");
+    for (open, says) in [
+        (Some(false), "Home is locked."),
+        (Some(true), "Home is unlocked."),
+        (None, "Home runs, but it did not say whether it is locked."),
+    ] {
+        home_that_answers(&data_dir, &app, open);
+        let shown = status(home.path());
+        assert!(shown.starts_with(&format!("{says}\n")), "{shown}");
+        // A Home with pages also says where they are.
+        let served = data_dir.join("runtime-coords.json");
+        let mut coords: serde_json::Value =
+            serde_json::from_slice(&fs::read(&served).unwrap()).unwrap();
+        coords["runtime_kind"] = "gateway".into();
+        coords["home_url"] = "http://localhost:1/home/".into();
+        fs::remove_file(&served).unwrap();
+        let pages = data_dir.join("gateway-runtime-coords.json");
+        fs::write(&pages, coords.to_string()).unwrap();
+        fs::set_permissions(&pages, fs::Permissions::from_mode(0o600)).unwrap();
+        let shown = status(home.path());
+        let line = format!("{says} It is at http://localhost:1/home/\n");
+        assert!(shown.starts_with(&line), "{shown}");
+        assert!(!shown.contains("Home is open"), "{shown}");
+        fs::remove_file(&pages).unwrap();
+    }
+}
+
 /// The owner can lock Home while a command still gets its app. Then the app does
 /// not start, not even for the moment until Home is asked again.
 #[cfg(unix)]
@@ -1369,6 +1525,15 @@ fn installed_start_refuses_a_pinned_member_changed_between_stage_and_launch() {
     assert!(refusal.contains("requirement needed"), "{refusal}");
 }
 
+/// No provider has a folder for its files, whatever the folder's name.
+#[cfg(unix)]
+fn no_provider_folder(data: &std::path::Path) -> bool {
+    std::fs::read_dir(data).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        !name.starts_with("provider-") || name == "provider-copies"
+    })
+}
+
 #[cfg(unix)]
 #[test]
 fn run_bundle_rechecks_an_older_stdio_provider_record() {
@@ -1421,7 +1586,7 @@ fn run_bundle_rechecks_an_older_stdio_provider_record() {
         "{}",
         text(&ran)
     );
-    assert!(!data.join(format!("provider-{cid}")).exists());
+    assert!(no_provider_folder(&data));
     println!("{}", text(&ran));
 
     // A valid record passes both checks. The owner still has to approve the grant.
@@ -1435,7 +1600,7 @@ fn run_bundle_rechecks_an_older_stdio_provider_record() {
         "{}",
         text(&pending)
     );
-    assert!(!data.join(format!("provider-{valid}")).exists());
+    assert!(no_provider_folder(&data));
 }
 
 #[cfg(unix)]

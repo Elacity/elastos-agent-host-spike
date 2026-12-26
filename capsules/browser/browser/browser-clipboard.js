@@ -1,4 +1,4 @@
-import { DATACHANNEL_INPUT_SETTLE_MS } from "./browser-input.js?v=browser-20261022b";
+import { DATACHANNEL_INPUT_SETTLE_MS } from "./browser-input.js?v=browser-20261225a";
 
 export const MAX_CLIPBOARD_TEXT_UTF8_BYTES = 65_536;
 export const MAX_CLIPBOARD_ENCODED_BYTES =

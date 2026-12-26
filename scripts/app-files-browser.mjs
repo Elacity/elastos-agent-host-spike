@@ -65,7 +65,7 @@ async function shellToken(page) {
 // Home's desktop, and what its icons do.
 async function desktop({ page, answers }) {
   try {
-    await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+    await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
       && document.body.dataset.homeAuthority === "signed", null, wait);
   } catch (error) {
     const first = await said(page);
@@ -74,7 +74,7 @@ async function desktop({ page, answers }) {
       JSON.stringify(await said(page))}. Last answers: ${answers.slice(-14).join(", ")}`, { cause: error });
   }
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   return async (target) => {
     const homeToken = await shellToken(page);
@@ -128,6 +128,14 @@ async function shareFiles({ page, name }, size, running) {
     await screen.getByText(words).waitFor({ state: "visible", ...wait });
     await dialog.waitFor({ state: "hidden", timeout: 5000 });
   };
+  // The picture in its place, on a page of its own. That page says itself what it is: where the browser gives it a
+  // process of its own, as the full Chromium does, Playwright's list of frames has no address for it.
+  const drawnIn = async (place) => {
+    const image = place.contentFrame().locator("img");
+    await image.waitFor({ state: "visible", ...wait });
+    assert.equal(await image.evaluate((drawn) => drawn.ownerDocument.URL), "about:srcdoc", "the picture has a page of its own");
+    return image;
+  };
   await screen.getByText("Shared file", { exact: true }).waitFor({ state: "visible", ...wait });
   // Escape answers the question and leaves the app open.
   await ask();
@@ -137,12 +145,10 @@ async function shareFiles({ page, name }, size, running) {
   const place = screen.locator('iframe[title="The picture you chose"]');
   for (const [file, kind] of [["small.png", "png"], ["small.jpg", "jpeg"], ["small.webp", "webp"]]) {
     await choose(file, "The file is a picture.");
-    await place.and(page.locator(`iframe[srcdoc*="data:image/${kind};"]`)).waitFor({ state: "visible", ...wait });
+    const shown = place.and(page.locator(`iframe[srcdoc*="data:image/${kind};"]`));
+    await shown.waitFor({ state: "visible", ...wait });
     assert.equal(await place.getAttribute("sandbox"), "", "the picture's own page has no rights");
-    const drawn = page.frames().find((frame) => frame.parentFrame() === page.mainFrame() && frame.url() === "about:srcdoc");
-    assert(drawn, "the picture has a page of its own");
-    await drawn.locator("img").waitFor({ state: "visible", ...wait });
-    assert.equal(await drawn.locator("img").evaluate((image) => image.decode().then(() => image.naturalWidth)), 24, file);
+    assert.equal(await (await drawnIn(shown)).evaluate((image) => image.decode().then(() => image.naturalWidth)), 24, file);
   }
   // Exactly 12 KiB is shown, and one byte more is not. The picture before has the same words, so look at the bytes.
   await choose("limit.png", "The file is a picture.");
@@ -155,8 +161,7 @@ async function shareFiles({ page, name }, size, running) {
   // A picture wider than the window, while it is on the screen: nothing scrolls sideways, and all of it is seen.
   await choose("wide.png", "The file is a picture.");
   await place.waitFor({ state: "visible", ...wait });
-  const drawn = page.frames().find((frame) => frame.parentFrame() === page.mainFrame() && frame.url() === "about:srcdoc");
-  const inside = await drawn.locator("img").evaluate((image) => image.decode().then(() => {
+  const inside = await (await drawnIn(place)).evaluate((image) => image.decode().then(() => {
     const [all, seen] = [document.scrollingElement, image.getBoundingClientRect()];
     return { across: all.scrollWidth - innerWidth, down: all.scrollHeight - innerHeight,
       right: seen.right - innerWidth, bottom: seen.bottom - innerHeight, width: seen.width, height: seen.height };

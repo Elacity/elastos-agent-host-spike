@@ -111,6 +111,17 @@ struct ProviderIo {
     reader: Box<dyn AsyncBufRead + Unpin + Send>,
 }
 
+/// A started model provider, its engine sockets (assigned and free), the settings
+/// it accepted, and the socket on which Runtime takes its online requests.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub type ConfinedModel = (
+    ProviderBridge,
+    BTreeMap<String, String>,
+    Vec<String>,
+    ProviderConfig,
+    tokio::net::UnixListener,
+);
+
 /// Bridge to a provider capsule process.
 ///
 /// Manages serial request/response communication over stdin/stdout.
@@ -154,6 +165,8 @@ pub struct BridgeTail {
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
+    /// Goes with the bridge, after its `child`. Whoever subscribed learns of the drop.
+    held: tokio::sync::watch::Sender<()>,
     /// The S1 worker settles on pipe EOF and accepts no provider requests.
     worker: bool,
     worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
@@ -1860,7 +1873,7 @@ impl ProviderBridge {
             .unwrap_or_else(|err| err.into_inner()) = Some(resolver);
     }
 
-    fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
+    pub(super) fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
         self.chain_resolver
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1966,35 +1979,16 @@ impl ProviderBridge {
     pub async fn spawn_confined_model(
         binary: &CheckedExecutable,
         config: ProviderConfig,
-    ) -> Result<
-        (
-            Self,
-            BTreeMap<String, String>,
-            Vec<String>,
-            ProviderConfig,
-            tokio::net::UnixListener,
-        ),
-        BridgeError,
-    > {
-        let (bridge, sockets, vacant, config, listener) =
-            Self::spawn_model_checked(binary, config).await?;
-        Ok((
-            bridge,
-            sockets,
-            vacant,
-            config,
-            listener.expect("macOS hosted listener"),
-        ))
+    ) -> Result<ConfinedModel, BridgeError> {
+        Self::spawn_model_checked(binary, config).await
     }
 
     #[cfg(target_os = "linux")]
     pub async fn spawn_confined_model_linux(
         binary: &CheckedExecutable,
         config: ProviderConfig,
-    ) -> Result<(Self, BTreeMap<String, String>, Vec<String>, ProviderConfig), BridgeError> {
-        let (bridge, sockets, vacant, config, _listener) =
-            Self::spawn_model_checked(binary, config).await?;
-        Ok((bridge, sockets, vacant, config))
+    ) -> Result<ConfinedModel, BridgeError> {
+        Self::spawn_model_checked(binary, config).await
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2014,16 +2008,7 @@ impl ProviderBridge {
     async fn spawn_model_checked(
         binary: &CheckedExecutable,
         mut config: ProviderConfig,
-    ) -> Result<
-        (
-            Self,
-            BTreeMap<String, String>,
-            Vec<String>,
-            ProviderConfig,
-            Option<tokio::net::UnixListener>,
-        ),
-        BridgeError,
-    > {
+    ) -> Result<ConfinedModel, BridgeError> {
         let authority: ProviderAuthority = serde_json::from_value(
             config.extra["runtime_provider_authority"].take(),
         )
@@ -2111,26 +2096,21 @@ impl ProviderBridge {
             }
         }
         sockets = retained;
-        #[cfg(target_os = "macos")]
-        let listener = Some({
-            let hosted = ipc_path.join("hosted.sock");
-            let hosted_text = hosted
-                .to_str()
-                .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
-            if hosted_text.len() >= 104
-                || !hosted_text.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-                })
-            {
-                return Err(BridgeError::Refused("hosted socket path too long".into()));
-            }
-            let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
-            config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
-            paths.push(hosted);
-            listener
-        });
-        #[cfg(not(target_os = "macos"))]
-        let listener = None;
+        // On Linux no longer than an engine socket's name: where those fit, it fits.
+        let linux = cfg!(target_os = "linux");
+        let hosted = ipc_path.join(if linux { "h.sock" } else { "hosted.sock" });
+        let hosted_text = hosted
+            .to_str()
+            .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
+        // Only the macOS box writes this path into a profile.
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+        if hosted_text.len() >= 104 || cfg!(target_os = "macos") && !hosted_text.bytes().all(plain)
+        {
+            return Err(BridgeError::Refused("hosted socket path too long".into()));
+        }
+        let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
+        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
+        paths.push(hosted);
         let mut plan =
             super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
         let executable = binary.duplicate();
@@ -2154,6 +2134,13 @@ impl ProviderBridge {
         .map_err(BridgeError::Refused)?;
         let (pid, birth) = launched.payload_generation;
         owner.watch_provider(launched.process.exit_watch());
+        // The doors close with the provider. One wait serves them all.
+        let doors: Vec<_> = brokers.0.iter().map(|door| door.abort_handle()).collect();
+        let mut exit = launched.process.exit_watch();
+        tokio::spawn(async move {
+            let _ = exit.wait_for(Option::is_some).await;
+            doors.iter().for_each(|door| door.abort());
+        });
         let bridge = Self::from_io(
             tokio::io::BufReader::new(tokio::fs::File::from_std(std::fs::File::from(
                 launched.from_child,
@@ -2389,18 +2376,14 @@ impl ProviderBridge {
                                         .flatten()
                                 });
                         if body["stream"] != true
-                            || object.keys().any(|key| {
-                                !matches!(
-                                    key.as_str(),
-                                    "model"
-                                        | "stream"
-                                        | "max_tokens"
-                                        | "messages"
-                                        | "venice_parameters"
-                                )
-                            })
-                            || body.get("venice_parameters").is_some_and(|value| {
-                                *value != serde_json::json!({"include_venice_system_prompt": false})
+                            || object.iter().any(|(key, value)| match key.as_str() {
+                                "model" | "stream" | "max_tokens" | "messages" => false,
+                                "venice_parameters" => {
+                                    *value
+                                        != serde_json::json!({"include_venice_system_prompt": false})
+                                }
+                                "provider" => *value != serde_json::json!({"allow_fallbacks": false}),
+                                _ => true,
                             })
                         {
                             None
@@ -2610,34 +2593,38 @@ impl ProviderBridge {
         Ok(bridge)
     }
 
+    /// Looks when a child of the Runtime ends or the bridge goes away, and sleeps in between.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn watch_executable_copy(&self) {
-        let child = self.child.clone();
-        let copy = self.executable_copy.clone();
+        let (child, copy) = (self.child.clone(), self.executable_copy.clone());
+        let mut held = self.tail.held.subscribe();
+        // Without this signal Tokio could not start the child either.
+        let child_ends = tokio::signal::unix::SignalKind::child();
+        let Ok(mut ends) = tokio::signal::unix::signal(child_ends) else {
+            return;
+        };
         tokio::spawn(async move {
-            loop {
-                if copy.lock().await.is_none() {
-                    return;
-                }
-                let reaped = {
-                    let mut guard = child.lock().await;
-                    match guard.as_mut() {
-                        Some(process) => {
-                            // Dropping a bridge ends its provider. Hold the copy
-                            // until the child is reaped, even across that drop.
-                            if Arc::strong_count(&child) == 1 {
-                                let _ = process.start_kill();
-                            }
-                            matches!(process.try_wait(), Ok(Some(_)))
+            let mut dropped = false;
+            while copy.lock().await.is_some() {
+                let reaped = match child.lock().await.as_mut() {
+                    Some(process) => {
+                        // Dropping a bridge ends its provider. Hold the copy
+                        // until the child is reaped, even across that drop.
+                        if dropped {
+                            let _ = process.start_kill();
                         }
-                        None => true,
+                        matches!(process.try_wait(), Ok(Some(_)))
                     }
+                    None => true,
                 };
                 if reaped {
                     copy.lock().await.take();
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::select! {
+                    _ = ends.recv() => {}
+                    _ = held.changed(), if !dropped => dropped = true,
+                }
             }
         });
     }
@@ -2646,25 +2633,14 @@ impl ProviderBridge {
     /// been reaped, including when the bridge stays held after the exit.
     #[cfg(target_os = "macos")]
     fn watch_confined_executable_copy(&self) {
-        let Some(exited) = self
-            .fork
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|fork| fork.exited_flag()))
-        else {
+        let fork = self.fork.try_lock().ok();
+        let Some(mut exit) = fork.and_then(|fork| fork.as_ref().map(ForkChild::exit_watch)) else {
             return;
         };
         let copy = Arc::clone(&self.executable_copy);
         tokio::spawn(async move {
-            loop {
-                if copy.lock().await.is_none() {
-                    return;
-                }
-                if exited.load(Ordering::Acquire) {
-                    copy.lock().await.take();
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if exit.wait_for(Option::is_some).await.is_ok() {
+                copy.lock().await.take();
             }
         });
     }
@@ -4267,6 +4243,17 @@ mod tests {
         let mut venice = body.clone();
         venice["venice_parameters"] = serde_json::json!({"include_venice_system_prompt":true});
         assert!(!matches("text", &venice));
+        let mut openrouter = body.clone();
+        openrouter["provider"] = serde_json::json!({"allow_fallbacks":false});
+        assert!(matches("text", &openrouter));
+        for other in [
+            serde_json::json!({"allow_fallbacks":true}),
+            serde_json::json!({"allow_fallbacks":false,"order":["other"]}),
+            serde_json::json!({}),
+        ] {
+            openrouter["provider"] = other;
+            assert!(!matches("text", &openrouter));
+        }
         assert!(!matches(
             "responses",
             &serde_json::json!({"model":"fixture","stream":true,"store":false,"input":messages,"max_output_tokens":32})
@@ -6264,6 +6251,57 @@ mod tests {
         .expect("the killed provider's copy must go while the bridge remains live");
     }
 
+    /// The tests beside this one end children too, and each end wakes whoever waits for one: about ten in three
+    /// seconds. A look on a clock was at least 150 for one helper.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const FEW_WAKES: u64 = 75;
+
+    /// How often this thread wakes in three seconds in which nothing happens. A slow machine cannot make it more.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn wakes_while_nothing_happens() -> u64 {
+        // What the start still has to do is done first.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let parks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .worker_park_count(0)
+        };
+        let before = parks();
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        parks() - before
+    }
+
+    /// Home has about 25 helpers and nearly all of them rest nearly always. A look at each, however short, wakes a
+    /// laptop's processor. So the wake-ups are counted, and the end of a helper is still seen (the tests above).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_resting_provider_does_not_wake_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("resting-provider");
+        std::fs::write(
+            &binary,
+            b"#!/bin/sh\nIFS= read -r _init || exit 1\nprintf '%s\\n' '{\"status\":\"ok\"}'\nwhile IFS= read -r _request; do :; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary))
+            .await
+            .unwrap();
+        let wakes = wakes_while_nothing_happens().await;
+        assert!(
+            wakes <= FEW_WAKES,
+            "{wakes} wake-ups beside a resting helper"
+        );
+        drop(bridge);
+        let (_temp, _copy, confined) = start_confined_stdio(false).await;
+        let wakes = wakes_while_nothing_happens().await;
+        assert!(
+            wakes <= FEW_WAKES,
+            "{wakes} wake-ups beside a resting confined helper"
+        );
+        drop(confined);
+    }
+
     /// A confined provider that answers Init. `exit_on_second_line` makes it
     /// answer the next request and exit; otherwise it answers until shutdown.
     #[cfg(target_os = "macos")]
@@ -7106,7 +7144,7 @@ int main(void) {
                 .await
                 .unwrap();
         #[cfg(target_os = "linux")]
-        let (bridge, sockets, _, _) = ProviderBridge::spawn_confined_model_linux(
+        let (bridge, sockets, _, _, _hosted_listener) = ProviderBridge::spawn_confined_model_linux(
             &CheckedExecutable::for_test(binary),
             config,
         )
@@ -7308,7 +7346,7 @@ int main(void) {
             config,
         )
         .await;
-        let (bridge, sockets, vacant, _) = spawned.unwrap();
+        let (bridge, sockets, vacant, _, _hosted_listener) = spawned.unwrap();
         let pid = bridge._local_provider_pid.load(Ordering::Acquire);
         assert_ne!(pid, 0, "egress-filtered provider payload pid");
         // One `name=value` line per kernel observation, each asserted alone.
@@ -7672,15 +7710,17 @@ int main(void) {
             extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":committed_authority("model")}),
             ..Default::default()
         };
-        let (bridge, _, _, config) = ProviderBridge::spawn_confined_model_linux(
+        let (bridge, _, _, config, _hosted_listener) = ProviderBridge::spawn_confined_model_linux(
             &CheckedExecutable::for_test(&binary),
             config,
         )
         .await
         .unwrap();
         assert!(
-            config.extra.get("runtime_hosted_socket").is_none(),
-            "Linux initial Init uses its existing hosted transport"
+            config.extra["runtime_hosted_socket"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/h.sock") && Path::new(path).exists()),
+            "Linux initial Init names the hosted socket that Runtime listens on"
         );
         bridge
             .init_provider(config.clone(), INIT_TIMEOUT)
@@ -7710,6 +7750,85 @@ int main(void) {
         assert_eq!(bridge.confined_model_identity(), None);
         assert_eq!(bridge._local_provider_pid.load(Ordering::Acquire), 0);
         assert_eq!(bridge._local_provider_birth.load(Ordering::Acquire), 0);
+    }
+
+    /// Nobody can use the doors of a provider that is gone, and no door looks for it: its end closes them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_doors_of_a_model_provider_close_when_it_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let binary = build_confined_probe(&base, Path::new(""), "ok");
+        let config = ProviderConfig {
+            base_path: base.to_string_lossy().into_owned(),
+            extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":committed_authority("model")}),
+            ..Default::default()
+        };
+        let (bridge, _, vacant, _, _hosted_listener) = ProviderBridge::spawn_confined_model_linux(
+            &CheckedExecutable::for_test(&binary),
+            config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS);
+        for door in &vacant {
+            std::os::unix::net::UnixStream::connect(door).expect("open while it runs");
+        }
+        let wakes = wakes_while_nothing_happens().await;
+        assert!(
+            wakes <= FEW_WAKES,
+            "{wakes} wake-ups beside a resting AI helper"
+        );
+        let (pid, _) = bridge.confined_model_identity().expect("it runs");
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for door in &vacant {
+                while std::os::unix::net::UnixStream::connect(door).is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .expect("every door closes when the provider ended");
+        assert_eq!(bridge.confined_model_identity(), None);
+        let _ = bridge.shutdown().await;
+    }
+
+    /// The online socket takes no temporary folder away from local models: the
+    /// longest one in which the engine sockets fit still starts the provider.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_model_starts_wherever_the_engine_sockets_fit() {
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let short = short.path().canonicalize().unwrap();
+        // "/em-" with six letters, then the last engine socket, 103 bytes in all.
+        let last = format!("/em-123456/{}.sock", MAX_LOCAL_MODEL_SLOTS - 1);
+        let start = |length: usize| {
+            let folder = short.join("t".repeat(length - short.as_os_str().len() - 1));
+            std::fs::create_dir(&folder).unwrap();
+            assert_eq!(folder.as_os_str().len(), length);
+            let name =
+                "provider::bridge::tests::linux_model_init_refresh_keeps_hosted_transport_identity";
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("TMPDIR", &folder)
+                .output()
+                .unwrap()
+        };
+        let fits = start(103 - last.len());
+        assert!(fits.status.success(), "{fits:?}");
+        assert!(
+            String::from_utf8_lossy(&fits.stdout).contains("1 passed"),
+            "{fits:?}"
+        );
+        // One byte more and the engine sockets themselves are refused.
+        let refused = start(104 - last.len());
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stdout)
+                .contains("model start refused: socket path too long"),
+            "{refused:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

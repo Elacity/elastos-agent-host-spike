@@ -333,6 +333,35 @@ impl Fixture {
         owner
     }
 }
+/// Most Homes have no engine most of the time. The owner's looks are counted, not its seconds: an hour without an
+/// engine needs none, and a request is answered as before.
+#[tokio::test(start_paused = true)]
+async fn an_owner_without_an_engine_sleeps() {
+    let (requests, receiver) = mpsc::channel(128);
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = looks.clone();
+    let mut owner = Box::pin(actor(
+        receiver,
+        authority(),
+        plain(ample_memory),
+        Default::default(),
+        Default::default(),
+    ));
+    tokio::spawn(std::future::poll_fn(move |cx| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        std::future::Future::poll(owner.as_mut(), cx)
+    }));
+    for hour in 1..=2 {
+        let before = looks.load(std::sync::atomic::Ordering::Acquire);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let looked = looks.load(std::sync::atomic::Ordering::Acquire) - before;
+        assert!(looked <= 2, "hour {hour} without an engine: {looked} looks");
+        let (reply, done) = oneshot::channel();
+        requests.send(Request::Release(None, reply)).await.unwrap();
+        done.await.unwrap().unwrap();
+    }
+}
+
 #[test]
 fn runtime_owner_refuses_engine_outside_installed_artifacts() {
     let fixture = Fixture::new();
@@ -2470,6 +2499,39 @@ async fn actor_barrier(owner: &EngineOwner) {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+/// With no engine there is nothing to check. The keeper is looked at only when
+/// somebody asks it, and it still answers.
+#[tokio::test(start_paused = true)]
+async fn a_keeper_without_an_engine_sleeps_until_it_is_asked() {
+    let (requests, receiver) = mpsc::channel(128);
+    let owner = EngineOwner {
+        slots: Arc::new(RwLock::new(BTreeMap::new())),
+        requests,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let mut keeper = Box::pin(actor(
+        receiver,
+        authority(),
+        plain(ample_memory),
+        owner.active.clone(),
+        Default::default(),
+    ));
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = looks.clone();
+    tokio::spawn(std::future::poll_fn(move |context| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::Future::poll(keeper.as_mut(), context)
+    }));
+    actor_barrier(&owner).await;
+    let before = looks.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let looked = looks.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert!(
+        looked < 10,
+        "an idle keeper woke {looked} times in a second"
+    );
+    actor_barrier(&owner).await;
 }
 struct HeldStart<const N: usize> {
     gate: HeldLaunch<N>,

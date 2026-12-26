@@ -117,14 +117,8 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         ),
         (
             "elastos-server/src/main.rs",
-            "open_browser",
+            "browser_openers",
             "command",
-            OperatingSystem,
-        ),
-        (
-            "elastos-server/src/main.rs",
-            "open_browser",
-            "spawn()",
             OperatingSystem,
         ),
         (
@@ -296,7 +290,7 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         // The program that runs one app. The app was admitted before.
         (
             "elastos-server/src/worker_load_home.rs",
-            "spawn",
+            "confined",
             "ProviderBridge::spawn",
             SignedProgram,
         ),
@@ -446,10 +440,11 @@ fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static
             1,
             system,
         ),
-        ("ipfs-provider/src/main.rs", "start_kubo", 2, companion),
+        ("ipfs-provider/src/main.rs", "start_kubo", 1, companion),
+        ("ipfs-provider/src/main.rs", "set_up_repo", 1, companion),
         ("ipfs-provider/src/main.rs", "is_pid_alive", 1, system),
         ("ipfs-provider/src/main.rs", "find_kubo_binary", 1, system),
-        ("ipfs-provider/src/main.rs", "spawn_idle_watcher", 2, system),
+        ("ipfs-provider/src/main.rs", "signal_kubo_stop", 1, system),
         (
             "ipfs-provider/src/public_store.rs",
             "public_start",

@@ -376,32 +376,52 @@ pub async fn start_collaboration_runtime_service(
     )?;
     #[cfg(not(unix))]
     register_profile_contexts(data_root)?;
-    // A local initial join can fail while Carrier is starting. Keep the service
-    // and its visible status alive so the same bounded worker can repair it.
-    tracing::info!("collaboration startup: joining the configured Community topic");
-    let joined = match tokio::time::timeout(
-        COMMUNITY_LINK_HEALTH_TIMEOUT,
-        join_collaboration_network(carrier.clone(), &profile),
-    )
-    .await
-    {
-        Ok(Ok(joined)) => joined,
-        result => {
-            let reason = match result {
-                Ok(Err(error)) => community_failure_reason(&error, "Community initial join failed"),
-                Err(_) => "Community initial join timed out",
-                Ok(Ok(_)) => unreachable!(),
-            };
-            tracing::warn!(
-                reason,
-                "Community initial join failed; waiting for paced repair"
-            );
-            product_port.set_community_recovery(CommunityRecoveryView {
-                reason: Some("Community topic is absent"),
-                ..Default::default()
-            });
-            crate::collaboration_carrier::JoinedCollaborationNetwork::pending(carrier, &profile)?
+    let joined = if core.community_membership().joined() {
+        // A local initial join can fail while Carrier is starting. Keep the service
+        // and its visible status alive so the same bounded worker can repair it.
+        tracing::info!("collaboration startup: joining the configured Community topic");
+        match tokio::time::timeout(
+            COMMUNITY_LINK_HEALTH_TIMEOUT,
+            join_collaboration_network(carrier.clone(), &profile),
+        )
+        .await
+        {
+            Ok(Ok(joined)) => joined,
+            result => {
+                let reason = match result {
+                    Ok(Err(error)) => {
+                        community_failure_reason(&error, "Community initial join failed")
+                    }
+                    Err(_) => "Community initial join timed out",
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                tracing::warn!(
+                    reason,
+                    "Community initial join failed; waiting for paced repair"
+                );
+                product_port.set_community_recovery(CommunityRecoveryView {
+                    reason: Some("Community topic is absent"),
+                    ..Default::default()
+                });
+                crate::collaboration_carrier::JoinedCollaborationNetwork::pending(
+                    carrier, &profile,
+                )?
+            }
         }
+    } else {
+        // The owner's choice outlives a restart. Direct messages and published
+        // apps still use the addresses of the bootstrap peers.
+        tracing::info!("collaboration startup: this Home left Community and does not join it");
+        let left =
+            crate::collaboration_carrier::JoinedCollaborationNetwork::pending(carrier, &profile)?;
+        let remembered = tokio::time::timeout(
+            COMMUNITY_LINK_HEALTH_TIMEOUT,
+            left.remember_bootstrap_peers(),
+        );
+        if !matches!(remembered.await, Ok(Ok(()))) {
+            tracing::warn!("Carrier did not take the addresses of the bootstrap peers");
+        }
+        left
     }
     .with_runtime_node_id(runtime_node_id);
     tracing::info!("Community worker is starting; Runtime will check the link");
@@ -654,6 +674,11 @@ async fn run_collaboration_worker(
                 .await;
             }
         ),
+        run_community_place_worker(
+            shutdown.clone(),
+            membership.subscribe(),
+            driver.community_link(),
+        ),
         run_community_bootstrap_worker(
             shutdown.clone(),
             membership.subscribe(),
@@ -666,6 +691,56 @@ async fn run_collaboration_worker(
             |view| product_port.set_community_recovery(view),
         ),
     );
+}
+
+/// Keeps this Home's place in the Community topic in step with the owner's
+/// choice. Leaving gives the place up, and is repeated until Carrier confirms
+/// it. Joining takes the place again at once; the watchdog repairs a join that
+/// fails.
+async fn run_community_place_worker<L: CommunityLink>(
+    mut shutdown: watch::Receiver<bool>,
+    mut joined: watch::Receiver<bool>,
+    link: &L,
+) {
+    let mut left = false;
+    loop {
+        let stays = *joined.borrow_and_update();
+        if *shutdown.borrow() {
+            return;
+        }
+        let change = async {
+            match (stays, left) {
+                (false, false) => Some(link.leave().await),
+                (true, true) => Some(link.rejoin().await),
+                _ => None,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = tokio::time::timeout(COMMUNITY_LINK_STEP_TIMEOUT, change) => result,
+        };
+        let failure = match result {
+            Ok(None | Some(Ok(()))) => None,
+            Ok(Some(Err(error))) => Some(community_failure_reason(&error, "Carrier refused it")),
+            Err(_) => Some("Carrier did not answer"),
+        };
+        if let Some(reason) = failure {
+            tracing::warn!(reason, stays, "Community membership change is not finished");
+        }
+        let again = !stays && failure.is_some();
+        left = !stays && failure.is_none();
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+            }
+            changed = joined.changed() => {
+                if changed.is_err() { return; }
+            }
+            _ = tokio::time::sleep(COLLABORATION_BOOTSTRAP_CADENCE), if again => {}
+        }
+    }
 }
 
 /// Keeps one health observation for repair and every product projection.
@@ -1344,12 +1419,13 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 pub(crate) async fn run_community_core_fixture(
     shutdown: watch::Receiver<bool>,
+    joined: watch::Receiver<bool>,
     link: &crate::collaboration_carrier::JoinedCollaborationNetwork,
     status: impl Fn(bool) + Send,
 ) {
-    let (_membership, joined) = watch::channel(true);
     let status = std::sync::Mutex::new(status);
     tokio::join!(
+        run_community_place_worker(shutdown.clone(), joined.clone(), link),
         run_community_bootstrap_worker(shutdown.clone(), joined.clone(), link),
         run_community_link_watchdog(shutdown, joined, link, |view| (status.lock().unwrap())(
             view.connected()
@@ -1740,6 +1816,12 @@ mod tests {
 
     #[cfg(unix)]
     fn configured_root(with_grant: bool) -> (tempfile::TempDir, ConfigMaterial) {
+        let material = config_material(with_grant);
+        (configured_root_with(&material), material)
+    }
+
+    #[cfg(unix)]
+    fn configured_root_with(material: &ConfigMaterial) -> tempfile::TempDir {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
@@ -1748,12 +1830,11 @@ mod tests {
         }
         let temp = builder.tempdir().unwrap();
         crate::collaboration_core::ensure_owner_only_directory(temp.path()).unwrap();
-        let material = config_material(with_grant);
         write_config(
             temp.path(),
-            &canonical_startup_config_bytes(&config_file(&material)).unwrap(),
+            &canonical_startup_config_bytes(&config_file(material)).unwrap(),
         );
-        (temp, material)
+        temp
     }
 
     #[cfg(unix)]
@@ -1847,6 +1928,17 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_op(carrier: &FakeCarrier, op: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !request_ops(carrier).iter().any(|asked| asked == op) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Home did not ask for {op}: {:?}", request_ops(carrier)));
     }
     #[cfg(unix)]
     #[test]
@@ -2917,6 +3009,162 @@ mod tests {
             request_ops(&restart_carrier),
             ["gossip_join_exact", "gossip_peek", "gossip_ack"]
         );
+    }
+
+    /// A Home with one bootstrap peer, the reply that names this peer, and its ID.
+    #[cfg(unix)]
+    fn root_with_a_bootstrap_peer() -> (tempfile::TempDir, serde_json::Value, String) {
+        let node = iroh::SecretKey::from_bytes(&[151; 32]).public();
+        let address = iroh::EndpointAddr::from_parts(
+            node,
+            [iroh::TransportAddr::Ip("127.0.0.1:12345".parse().unwrap())],
+        );
+        let ticket = serde_json::json!({"topic":null, "endpoints":[address]});
+        let connect_ticket = data_encoding::BASE32_NOPAD
+            .encode(&serde_json::to_vec(&ticket).unwrap())
+            .to_ascii_lowercase();
+        let node_id = node.to_string();
+        let root = configured_root_with(&config_material_with_bootstraps(
+            true,
+            vec![crate::collaboration_network::CollaborationBootstrapPeer {
+                node_id: node_id.clone(),
+                connect_ticket,
+            }],
+        ));
+        let remembered = serde_json::json!({"status":"ok", "data":{"added":[node_id]}});
+        (root, remembered, node_id)
+    }
+
+    #[cfg(unix)]
+    async fn start_with(root: &Path, carrier: &Arc<FakeCarrier>) -> CollaborationRuntimeService {
+        start_collaboration_runtime_service(
+            root,
+            generate_keypair().0,
+            load_and_accept_collaboration_startup_configuration(root).unwrap(),
+            Some(carrier.clone()),
+            Arc::new(ProviderRegistry::new()),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaving_community_leaves_its_topic_once() {
+        let (temp, remembered, _) = root_with_a_bootstrap_peer();
+        let carrier = FakeCarrier::new([]);
+        carrier.push_for("remember_peer", [FakeReply::Value(remembered)]);
+        carrier.push_for("gossip_join_exact", [FakeReply::JoinEcho]);
+        carrier.push_for("gossip_leave", [FakeReply::JoinEcho]);
+        let mut service = start_with(temp.path(), &carrier).await;
+        let port = service.chat_product_port();
+        port.set_community_joined(false).unwrap();
+        wait_for_op(&carrier, "gossip_leave").await;
+        // A second press changes nothing.
+        port.set_community_joined(false).unwrap();
+        tokio::task::yield_now().await;
+        service.shutdown().await.unwrap();
+        let asked = carrier.requests();
+        let topic = |op: &str| {
+            let of = asked.iter().filter(|request| request["op"] == op);
+            of.map(|request| request["topic"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(topic("gossip_join_exact").len(), 1);
+        assert_eq!(topic("gossip_leave"), topic("gossip_join_exact"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_that_left_community_joins_no_topic_at_its_start() {
+        let (temp, remembered, node_id) = root_with_a_bootstrap_peer();
+        crate::collaboration_release_network::CommunityMembership::load(temp.path(), NETWORK)
+            .unwrap()
+            .set_joined(false)
+            .unwrap();
+        let carrier = FakeCarrier::new([]);
+        let remembered = || FakeReply::Value(remembered.clone());
+        carrier.push_for("remember_peer", [remembered(), remembered()]);
+        carrier.push_for("gossip_join_exact", [FakeReply::JoinEcho]);
+        let not_joined = serde_json::json!({"status":"error", "code":"not_joined"});
+        carrier.push_for("gossip_leave", [FakeReply::Value(not_joined)]);
+
+        let mut service = start_with(temp.path(), &carrier).await;
+        assert_eq!(
+            request_ops(&carrier),
+            ["remember_peer"],
+            "the start keeps the peer's address and joins nothing"
+        );
+        wait_for_op(&carrier, "gossip_leave").await;
+        assert_eq!(request_ops(&carrier), ["remember_peer", "gossip_leave"]);
+        let port = service.chat_product_port();
+        assert_eq!(port.community_status()["state"], "left");
+
+        // Rejoin takes the place at once, without another start.
+        port.set_community_joined(true).unwrap();
+        wait_for_op(&carrier, "gossip_join_exact").await;
+        service.shutdown().await.unwrap();
+        let requests = carrier.requests();
+        let joined = requests
+            .iter()
+            .find(|request| request["op"] == "gossip_join_exact")
+            .unwrap();
+        assert_eq!(joined["peers"], serde_json::json!([node_id]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_that_carrier_refuses_is_repeated_until_it_holds() {
+        #[derive(Default)]
+        struct RefusingLink(Mutex<Vec<&'static str>>);
+        impl CommunityLink for RefusingLink {
+            async fn recovers_its_link(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn link_health(&self) -> anyhow::Result<CommunityLinkHealth> {
+                anyhow::bail!("not_joined")
+            }
+            fn host_addresses(
+                &self,
+            ) -> Option<crate::collaboration_carrier::CommunityHostAddresses> {
+                None
+            }
+            async fn rejoin(&self) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push("join");
+                Ok(())
+            }
+            async fn rebuild_gossip(&self) -> anyhow::Result<usize> {
+                Ok(1)
+            }
+            async fn leave(&self) -> anyhow::Result<()> {
+                let mut asked = self.0.lock().unwrap();
+                asked.push("leave");
+                anyhow::ensure!(asked.len() > 2, "recovery_busy");
+                Ok(())
+            }
+        }
+        let link = RefusingLink::default();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let (membership, joined) = watch::channel(true);
+        let owner = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                link.0.lock().unwrap().is_empty(),
+                "a Home that stays asks nothing"
+            );
+            membership.send_replace(false);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(*link.0.lock().unwrap(), ["leave", "leave", "leave"]);
+            membership.send_replace(true);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        };
+        tokio::select! {
+            _ = run_community_place_worker(shutdown_rx, joined, &link) => panic!("the worker stays"),
+            _ = owner => {}
+        }
+        assert_eq!(*link.0.lock().unwrap(), ["leave", "leave", "leave", "join"]);
     }
 
     #[cfg(unix)]

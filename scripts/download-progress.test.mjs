@@ -116,7 +116,7 @@ test("update admission handles a missing candidate with an error", async () => {
 test("changed capsule entry points retain download progress and current cache versions", async () => {
   const { readFile } = await import("node:fs/promises");
   for (const [name, entry, version, progressModule] of [
-    ["system", "system.js", "home-sixth-1", "transfer-progress.js?v=download-progress-20261112"],
+    ["system", "system.js", "kit-saved-1", "transfer-progress.js?v=download-progress-20261112"],
     ["library", "src/app.js", "home-sixth-1", "model.js?v=home-sixth-1"],
     ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261222a"],
   ]) {

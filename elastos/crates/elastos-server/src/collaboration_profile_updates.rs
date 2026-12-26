@@ -73,6 +73,9 @@ struct ProfileUpdateInner {
     /// restart re-announces, and the receiver treats that as an idempotent
     /// replay.
     acknowledged: Mutex<BTreeMap<(String, String), u64>>,
+    /// The contact each local Profile announced to last. The next pass goes on
+    /// after them.
+    last_announced: Mutex<BTreeMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -82,19 +85,13 @@ struct ProfileUpdateContext {
     authority: ProfileUpdateContextAuthority,
 }
 
-/// Why a registered context is allowed to announce and receive. The product
-/// path is always a proof-bound Home session, revalidated on every use; the
-/// test variant exists so two-runtime proofs can exercise the wire without
-/// fabricating browser sessions.
+/// Why a registered context is allowed to announce and receive, checked again
+/// on every use. The test variant exists so two-runtime proofs can exercise the
+/// wire without fabricating browser sessions.
 #[derive(Clone)]
 enum ProfileUpdateContextAuthority {
-    Session {
-        session_id: String,
-        proof_binding_id: Option<String>,
-        grant_id: String,
-    },
-    /// Registered by the Runtime at startup for the person who owns this
-    /// Home, so a contact's rename reaches them whenever their Home is
+    /// Registered by the Runtime at startup, and again whenever the person
+    /// uses Home, so a contact's rename reaches them whenever their Home is
     /// running. Accepting an update is gated by the signed chain from an
     /// accepted contact, not by whether anyone has a browser open.
     ///
@@ -130,7 +127,7 @@ impl CollaborationProfileUpdateService {
     fn compare_registered_profile(
         existing: &VerifiedCollaborationProfileDocument,
         incoming: &VerifiedCollaborationProfileDocument,
-    ) -> anyhow::Result<std::cmp::Ordering> {
+    ) -> anyhow::Result<()> {
         let ordering = incoming
             .document()
             .revision
@@ -144,7 +141,7 @@ impl CollaborationProfileUpdateService {
         {
             anyhow::bail!("profile update context Profile revision conflicts");
         }
-        Ok(ordering)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -157,16 +154,6 @@ impl CollaborationProfileUpdateService {
                 .iter()
                 .map(|(key, context)| {
                     let authority = match &context.authority {
-                        ProfileUpdateContextAuthority::Session {
-                            session_id,
-                            proof_binding_id,
-                            grant_id,
-                        } => serde_json::json!({
-                            "kind": "session",
-                            "session_id": session_id,
-                            "proof_binding_id": proof_binding_id,
-                            "grant_id": grant_id,
-                        }),
                         ProfileUpdateContextAuthority::RuntimeOwned { proof_binding_id } => {
                             serde_json::json!({
                                 "kind": "runtime_owned",
@@ -206,6 +193,7 @@ impl CollaborationProfileUpdateService {
             contexts: Mutex::new(BTreeMap::new()),
             recovered_roots: Mutex::new(BTreeSet::new()),
             acknowledged: Mutex::new(BTreeMap::new()),
+            last_announced: Mutex::new(BTreeMap::new()),
         });
         let provider: Arc<dyn Provider> = Arc::new(CollaborationProfileUpdateProvider {
             inner: inner.clone(),
@@ -217,47 +205,23 @@ impl CollaborationProfileUpdateService {
         Ok(Self { inner })
     }
 
+    /// The caller has just checked the Home session behind `proof_binding_id`.
+    /// It proves who the person is; receiving then belongs to the running Home
+    /// and goes on when that session ends. Announcing is up to the sync worker,
+    /// which checks the session itself.
     pub(crate) fn register_context(
         &self,
         contact_store: Arc<CollaborationContactStore>,
         profile: VerifiedCollaborationProfileDocument,
-        session_id: &str,
         proof_binding_id: Option<&str>,
-        grant_id: &str,
     ) -> anyhow::Result<()> {
-        if contact_store.local_profile_did() != profile.document().profile_did {
-            anyhow::bail!("profile update context profile does not match the scoped store");
-        }
-        let mut contexts = self
-            .inner
-            .contexts
-            .lock()
-            .map_err(|_| anyhow::anyhow!("profile update context lock is poisoned"))?;
-        crate::collaboration_discovery_runtime::ensure_recovered_profile_not_ahead_of_disk(
-            &self.inner.recovered_roots,
-            contact_store.as_ref(),
-            &profile,
-        )?;
-        let key = profile.document().profile_did.clone();
-        if !contexts.contains_key(&key) && contexts.len() >= MAX_PROFILE_UPDATE_CONTEXTS {
-            anyhow::bail!("profile update context limit reached");
-        }
-        if let Some(existing) = contexts.get(&key) {
-            Self::compare_registered_profile(&existing.profile, &profile)?;
-        }
-        contexts.insert(
-            key,
-            ProfileUpdateContext {
-                contact_store,
-                profile,
-                authority: ProfileUpdateContextAuthority::Session {
-                    session_id: session_id.to_string(),
-                    proof_binding_id: proof_binding_id.map(ToOwned::to_owned),
-                    grant_id: grant_id.to_string(),
-                },
-            },
-        );
-        Ok(())
+        self.register_runtime_owned_context(
+            contact_store,
+            profile,
+            proof_binding_id.ok_or_else(|| {
+                anyhow::anyhow!("profile update context requires a proof binding")
+            })?,
+        )
     }
 
     #[cfg(unix)]
@@ -298,14 +262,16 @@ impl CollaborationProfileUpdateService {
         }
     }
 
-    /// Announces the local signed chain segment to accepted contacts that have
-    /// not acknowledged the current head. Bounded per pass.
-    pub(crate) async fn announce_pending(
+    /// The next announcements: one per accepted contact that has not
+    /// acknowledged the current head. Bounded per pass; each pass goes on
+    /// after the last contact of the pass before, so contacts who stay away do
+    /// not keep the news from the others.
+    fn announcements(
         &self,
+        context: &ProfileUpdateContext,
         local_profile_did: &str,
         now: u64,
-    ) -> anyhow::Result<()> {
-        let context = self.context(local_profile_did, now)?;
+    ) -> anyhow::Result<Vec<crate::collaboration_delivery::DeliveryPlanItem>> {
         let head_revision = context.profile.document().revision;
         let Some(segment) = profile_chain_segment(
             context.contact_store.data_root(),
@@ -313,7 +279,7 @@ impl CollaborationProfileUpdateService {
             context.contact_store.localhost_root(),
         )?
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         if segment.is_empty() || segment.len() > MAX_RETAINED_PROFILE_REVISIONS {
             anyhow::bail!("local profile chain segment is unusable");
@@ -326,11 +292,8 @@ impl CollaborationProfileUpdateService {
             crate::collaboration_delivery::DeliveryEndOfLife::RegenerateFromTruth
         ));
         let contacts = context.contact_store.snapshot()?;
-        let mut plan = Vec::new();
+        let mut waiting = Vec::new();
         for contact in contacts.contacts() {
-            if plan.len() >= MAX_PROFILE_ANNOUNCEMENTS_PER_PASS {
-                break;
-            }
             let key = (
                 local_profile_did.to_string(),
                 contact.remote_profile_did().to_string(),
@@ -345,13 +308,36 @@ impl CollaborationProfileUpdateService {
             {
                 continue;
             }
+            waiting.push(contact);
+        }
+        {
+            let mut last_announced = self
+                .inner
+                .last_announced
+                .lock()
+                .map_err(|_| anyhow::anyhow!("profile update cursor lock is poisoned"))?;
+            // Contacts come sorted by their Profile DID.
+            let start = last_announced.get(local_profile_did).map_or(0, |last| {
+                waiting.partition_point(|contact| contact.remote_profile_did() <= last.as_str())
+            });
+            waiting.rotate_left(start);
+            waiting.truncate(MAX_PROFILE_ANNOUNCEMENTS_PER_PASS);
+            if let Some(last) = waiting.last() {
+                last_announced.insert(
+                    local_profile_did.to_string(),
+                    last.remote_profile_did().to_string(),
+                );
+            }
+        }
+        let mut plan = Vec::new();
+        for contact in waiting {
             let envelope = prepare_profile_update(
                 &self.inner.signing_key,
                 &self.inner.network,
                 &context.profile,
                 contact.conversation_id(),
                 contact.remote_profile_did(),
-                &segment,
+                contact.needed_profile_segment(&segment),
                 now,
             )?;
             plan.push(crate::collaboration_delivery::DeliveryPlanItem {
@@ -360,6 +346,19 @@ impl CollaborationProfileUpdateService {
                 recipient_endpoint_did: contact.remote_presence_device_did().to_string(),
             });
         }
+        Ok(plan)
+    }
+
+    /// Announces the local signed chain to accepted contacts, to each from the
+    /// Profile they accepted on.
+    pub(crate) async fn announce_pending(
+        &self,
+        local_profile_did: &str,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let context = self.context(local_profile_did)?;
+        let head_revision = context.profile.document().revision;
+        let plan = self.announcements(&context, local_profile_did, now)?;
         let service = &self;
         crate::collaboration_delivery::run_bounded_delivery_pass(
             plan,
@@ -408,7 +407,7 @@ impl CollaborationProfileUpdateService {
                 transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
                     peer_did: recipient_endpoint_did.to_string(),
                     timeout_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
-                    reply_wait_ms: None,
+                    reply_wait_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
                 }),
             })
             .await?;
@@ -428,7 +427,11 @@ impl CollaborationProfileUpdateService {
         }
         let receipt = decode(&response.receipt, "profile update receipt")?;
         let verified = verify_profile_update(message, &self.inner.network, now)?;
-        let receipt = verify_collaboration_acceptance_receipt(&receipt, &verified.0, now)?;
+        let receipt = verify_collaboration_acceptance_receipt(
+            &receipt,
+            &verified.0,
+            crate::collaboration_direct_messages::answer_clock(now),
+        )?;
         if receipt.accepting_endpoint_did() != recipient_endpoint_did {
             anyhow::bail!("profile update receipt came from another endpoint");
         }
@@ -457,7 +460,7 @@ impl CollaborationProfileUpdateService {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("profile update recipient is not registered"))?;
         drop(contexts);
-        self.revalidate_context(&context, now)?;
+        self.revalidate_context(&context)?;
 
         let (verified, payload) = verify_profile_update(message, &self.inner.network, now)?;
         let signed_profiles = payload
@@ -477,7 +480,7 @@ impl CollaborationProfileUpdateService {
         )
     }
 
-    fn context(&self, local_profile_did: &str, now: u64) -> anyhow::Result<ProfileUpdateContext> {
+    fn context(&self, local_profile_did: &str) -> anyhow::Result<ProfileUpdateContext> {
         let context = self
             .inner
             .contexts
@@ -486,25 +489,12 @@ impl CollaborationProfileUpdateService {
             .get(local_profile_did)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("profile update context is not registered"))?;
-        self.revalidate_context(&context, now)?;
+        self.revalidate_context(&context)?;
         Ok(context)
     }
 
-    fn revalidate_context(&self, context: &ProfileUpdateContext, now: u64) -> anyhow::Result<()> {
+    fn revalidate_context(&self, context: &ProfileUpdateContext) -> anyhow::Result<()> {
         match &context.authority {
-            ProfileUpdateContextAuthority::Session {
-                session_id,
-                proof_binding_id,
-                grant_id,
-            } => crate::collaboration_discovery_runtime::ensure_sync_context_authorized(
-                context.contact_store.as_ref(),
-                &context.profile,
-                context.contact_store.principal_id(),
-                session_id,
-                proof_binding_id.as_deref(),
-                grant_id,
-                now,
-            ),
             ProfileUpdateContextAuthority::RuntimeOwned { proof_binding_id } => {
                 // Read the durable authority from disk rather than
                 // comparing this context against itself, so a revoked
@@ -521,8 +511,7 @@ impl CollaborationProfileUpdateService {
     }
 
     /// Register the receiving side for a Home's owner without a session, so
-    /// a contact's rename lands while the Home is simply running. A
-    /// signed-in session knows more and always wins.
+    /// a contact's rename lands while the Home is simply running.
     pub(crate) fn register_runtime_owned_context(
         &self,
         contact_store: Arc<CollaborationContactStore>,
@@ -544,30 +533,20 @@ impl CollaborationProfileUpdateService {
         )?;
         let key = profile.document().profile_did.clone();
         if let Some(existing) = contexts.get_mut(&key) {
-            let ordering = Self::compare_registered_profile(&existing.profile, &profile)?;
-            match &existing.authority {
-                ProfileUpdateContextAuthority::Session { .. } => {
-                    if ordering == std::cmp::Ordering::Greater {
-                        existing.contact_store = contact_store;
-                        existing.profile = profile;
-                    }
-                    return Ok(());
+            Self::compare_registered_profile(&existing.profile, &profile)?;
+            #[cfg(test)]
+            if matches!(
+                existing.authority,
+                ProfileUpdateContextAuthority::VerifiedForTest
+            ) {
+                if profile.document().revision > existing.profile.document().revision {
+                    existing.contact_store = contact_store;
+                    existing.profile = profile;
                 }
-                ProfileUpdateContextAuthority::RuntimeOwned { .. } => {
-                    if ordering != std::cmp::Ordering::Greater {
-                        return Ok(());
-                    }
-                }
-                #[cfg(test)]
-                ProfileUpdateContextAuthority::VerifiedForTest => {
-                    if ordering == std::cmp::Ordering::Greater {
-                        existing.contact_store = contact_store;
-                        existing.profile = profile;
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
         }
+        free_places_of_removed_accounts(&mut contexts, &key);
         if !contexts.contains_key(&key) && contexts.len() >= MAX_PROFILE_UPDATE_CONTEXTS {
             anyhow::bail!("profile update context limit reached");
         }
@@ -618,6 +597,32 @@ impl CollaborationProfileUpdateService {
         });
         Ok(())
     }
+}
+
+/// When every place is taken and `key` needs one, a removed account gives its
+/// place back.
+fn free_places_of_removed_accounts(
+    contexts: &mut BTreeMap<String, ProfileUpdateContext>,
+    key: &str,
+) {
+    if contexts.contains_key(key) || contexts.len() < MAX_PROFILE_UPDATE_CONTEXTS {
+        return;
+    }
+    contexts.retain(|_, context| {
+        let proof_binding_id = match &context.authority {
+            ProfileUpdateContextAuthority::RuntimeOwned { proof_binding_id } => {
+                Some(proof_binding_id.as_str())
+            }
+            #[cfg(test)]
+            ProfileUpdateContextAuthority::VerifiedForTest => None,
+        };
+        !proof_binding_id.is_some_and(|proof_binding_id| {
+            crate::collaboration_direct_messages::account_is_removed(
+                &context.contact_store,
+                proof_binding_id,
+            )
+        })
+    });
 }
 
 struct CollaborationProfileUpdateProvider {
@@ -1159,6 +1164,161 @@ mod tests {
             replayed.contacts()[0].conversation_id(),
             pair.conversation_id
         );
+    }
+
+    /// Answers nobody, and remembers whom Home tried to reach.
+    struct UnreachablePeers {
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::ProviderCarrierInvoker for UnreachablePeers {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            _invocation: &ProviderInvocation,
+            _request: serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
+                panic!("a Profile update goes to one contact");
+            };
+            self.asked.lock().unwrap().push(peer_did.clone());
+            Err(ProviderError::Unavailable("nobody answers".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn contacts_who_stay_away_do_not_keep_a_profile_update_from_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::durable_profile_peer_pair(temp.path())
+                .await;
+        let profile = &pair.identity_a.profile;
+        for _ in 0..MAX_PROFILE_ANNOUNCEMENTS_PER_PASS {
+            crate::collaboration_discovery_runtime::tests::add_offline_contact_for(
+                &pair.service_a,
+                &pair.store_a,
+                profile,
+            );
+        }
+        let service = pair.service_a.profile_update_service();
+        service
+            .register_verified_context_for_test(pair.store_a.clone(), profile.clone())
+            .unwrap();
+        let peers = Arc::new(UnreachablePeers {
+            asked: Mutex::new(Vec::new()),
+        });
+        service
+            .inner
+            .registry
+            .held()
+            .unwrap()
+            .set_carrier_invoker(peers.clone())
+            .await;
+
+        let local_did = &profile.document().profile_did;
+        for _ in 0..2 {
+            assert!(service
+                .announce_pending(local_did, crate::auth::now_ts())
+                .await
+                .is_err());
+        }
+
+        let asked = peers.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2 * MAX_PROFILE_ANNOUNCEMENTS_PER_PASS);
+        let everyone = pair
+            .store_a
+            .snapshot()
+            .unwrap()
+            .contacts()
+            .iter()
+            .map(|contact| contact.remote_presence_device_did().to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(everyone.len(), MAX_PROFILE_ANNOUNCEMENTS_PER_PASS + 1);
+        assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), everyone);
+    }
+
+    /// Bob had two other names before he met Alice. Her Home gets the name he
+    /// has now and the ones after it, over the wire and after a restart, and
+    /// never one from before.
+    #[tokio::test]
+    async fn a_new_contact_gets_no_name_from_before_they_met() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::durable_profile_peer_pair_after_renames(
+                temp.path(),
+                &["Vulpes", "Fox"],
+            )
+            .await;
+        let now = crate::auth::now_ts();
+        let bob = pair.identity_b.profile.document().profile_did.clone();
+        let updates = pair.service_b.profile_update_service();
+        updates
+            .register_verified_context_for_test(
+                pair.store_b.clone(),
+                pair.identity_b.profile.clone(),
+            )
+            .unwrap();
+        pair.service_a
+            .profile_update_service()
+            .register_verified_context_for_test(
+                pair.store_a.clone(),
+                pair.identity_a.profile.clone(),
+            )
+            .unwrap();
+        let retained = profile_chain_segment(
+            pair.store_b.data_root(),
+            pair.store_b.principal_id(),
+            pair.store_b.localhost_root(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained.len(), 3, "Bob's own Home still keeps every name");
+
+        let sent = |at: u64| {
+            let context = updates.context(&bob).unwrap();
+            updates
+                .announcements(&context, &bob, at)
+                .unwrap()
+                .into_iter()
+                .map(|item| {
+                    let (_, payload) =
+                        verify_profile_update(&item.envelope, &updates.inner.network, at).unwrap();
+                    payload
+                        .signed_profiles
+                        .iter()
+                        .map(|signed| signed.payload().display_name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(now), [["Fox"]]);
+        updates.announce_pending(&bob, now).await.unwrap();
+        assert!(sent(now).is_empty(), "Alice's Home acknowledged it");
+
+        let renamed = crate::collaboration_profile_authority::update_profile_authority(
+            &temp.path().join("b"),
+            &pair.identity_b.principal_id,
+            &pair.identity_b.localhost_root,
+            &pair.identity_b.proof_binding_id,
+            "Red Fox",
+            None,
+            now + 1,
+        )
+        .unwrap();
+        updates
+            .register_verified_context_for_test(pair.store_b.clone(), renamed)
+            .unwrap();
+        for _ in 0..2 {
+            // The second time stands for a restart, which forgets who acknowledged.
+            updates.forget_acknowledgements_for_test();
+            assert_eq!(sent(now + 2), [["Fox", "Red Fox"]]);
+            updates.announce_pending(&bob, now + 2).await.unwrap();
+            assert_eq!(
+                pair.store_a.snapshot().unwrap().contacts()[0].remote_display_name(),
+                "Red Fox"
+            );
+        }
     }
 
     #[tokio::test]

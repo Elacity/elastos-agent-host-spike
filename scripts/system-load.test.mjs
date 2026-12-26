@@ -90,7 +90,7 @@ test("a section that the person chose before System had started stays", () => {
 });
 
 test("the system document retries its loader instead of a one-shot module tag", () => {
-  assert.equal(page.includes('src="./system.js?v=home-sixth-1"'), false);
+  assert.equal(page.includes('src="./system.js?v=kit-saved-1"'), false);
   assert.equal(page.includes('src="./model-management.js?v=download-progress-20261112"'), false);
   assert.match(page, /data-system-cutover-retry/);
   assert.match(page, /system-load\.mjs\?v=update-hop-1/);

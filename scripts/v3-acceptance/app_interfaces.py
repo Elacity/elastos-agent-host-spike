@@ -1,6 +1,9 @@
-"""BUS-1 on an installed Home: an app names the interfaces it uses, each by its own version and digest, and gets
-exactly those. `prove` is one row of the v3 table: path-02 calls it. Everything is made with the installed program,
-except the build of the app of 2.0.2: the build script of the source tree makes that one.
+"""BUS-1 on an installed Home: An app names each interface that it uses, with its version. Four interfaces have a version
+of their own: core, screen, parts and messages. There are none for files and connections yet.
+
+The app gets exactly the interfaces that it names. path-09 tries the one for messages. `prove` is one row of the v3
+table: path-02 calls it. Everything is made with the installed program, except the build of the app of 2.0.2: the build
+script of the source tree makes that one.
 
 `elastos capsule init` writes an app whose manifest names its interface packages. A test whose own source speaks the
 one whole interface of before calls `whole_interface(project)` after it.
@@ -146,7 +149,7 @@ def app_of_2_0_2(home):
     """An app as 2.0.2 makes it: its `elastos init` wrote these same files, and its guide names this build script.
     Its manifest names the one interface of that version by one digest."""
     name = "app-of-2-0-2"
-    home.run("init", name)
+    home.run("init", name, "--type", "wasm")
     project = home.folder / name
     wit = project / "wit/elastos-bus-v1.wit"
     written = manifest_of(project)
@@ -198,4 +201,5 @@ def prove(home, add, works, proven):
            "person adds it to Home and uses it. An interface it does not name, another digest and another version are "
            "refused at the build and at install. The parts of an app are an interface it names. An app that names the "
            "whole interface by one digest works as before. An app as 2.0.2 makes it, built with the build "
-           "script of the source tree, installs and runs with the installed program")
+           "script of the source tree, installs and runs with the installed program. There are no interfaces for files and "
+           "connections yet")
