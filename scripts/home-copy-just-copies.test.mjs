@@ -2,7 +2,7 @@
 // real browser; each app is a small page with the product's own clipboard client.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DOCUMENTS, libraryItem, startHomePages } from "./lib/home-pages-fixture.mjs";
+import { DOCUMENTS, libraryItem, pressSeen, startHomePages } from "./lib/home-pages-fixture.mjs";
 
 const ADDRESS = "0x2222222222222222222222222222222222222222";
 const SECRET = "words that nobody else may read";
@@ -34,6 +34,7 @@ const app = (target, buttons, unasked) => `<!doctype html><title>${target}</titl
   });
   setInterval(() => { if (!navigator.userActivation.isActive) top.postMessage("nobody has pressed in ${target}", "*"); }, 100);
   addEventListener("message", (event) => { if (event.data === "copy without a press" && "${target}" === "chat-room") say(client.writeText(${JSON.stringify(unasked)}, { purpose: "${buttons[0][1]}" })); });
+  output.dataset.answers = "";
 </script>`;
 
 async function open(t, prepare) {
@@ -56,13 +57,20 @@ async function open(t, prepare) {
   const question = visit.page.locator("#home-clipboard-prompt");
   return {
     ...visit, home, question,
+    // An app's buttons stand before its script has run. From then on they answer.
+    async open(target) {
+      const content = await visit.open(target);
+      if (home.standIns[target]) await content.locator("output[data-answers]").waitFor({ state: "attached" });
+      return content;
+    },
     clipboard: () => visit.page.evaluate(() => navigator.clipboard.readText()),
     said: (frame, text) => frame.locator("output").filter({ hasText: new RegExp(`^${text}$`) }).waitFor(),
-    press: (frame, name) => frame.getByRole("button", { name, exact: true }).click(),
+    press: (frame, name) => pressSeen(frame.getByRole("button", { name, exact: true })),
+    cancel: () => pressSeen(visit.page.locator("#home-clipboard-cancel")),
     async allow(title) {
       await question.waitFor();
       assert.equal(await visit.page.locator("#home-clipboard-title").textContent(), title);
-      await visit.page.locator("#home-clipboard-allow").click();
+      await pressSeen(visit.page.locator("#home-clipboard-allow"));
       await question.waitFor({ state: "hidden" });
     },
   };
@@ -88,12 +96,12 @@ test("one press copies, with the mouse and with a key, and Home asks nothing", {
 });
 
 test("the wallet's recovery key and every paste still ask", { timeout: 90_000 }, async (t) => {
-  const { open: openApp, page, question, clipboard, said, press, allow } = await open(t);
+  const { open: openApp, question, clipboard, said, press, allow, cancel } = await open(t);
   const wallet = await openApp("wallet");
   await press(wallet, "Copy recovery key");
   await question.waitFor();
   assert.equal(await clipboard(), "what lay there before", "nothing is copied before the yes");
-  await page.locator("#home-clipboard-cancel").click();
+  await cancel();
   await said(wallet, "cancelled");
   assert.equal(await clipboard(), "what lay there before");
   await press(wallet, "Copy recovery key");
@@ -106,7 +114,7 @@ test("the wallet's recovery key and every paste still ask", { timeout: 90_000 },
   assert.equal(await browser.locator("output").textContent(), "waiting", "Browser gets nothing before the yes");
   await allow("Paste into Browser?");
   await said(browser, `got ${SECRET}`);
-  await browser.locator("h1").click();
+  await pressSeen(browser.locator("h1"));
   await question.waitFor();
   assert.equal(await browser.locator("output").textContent(), "waiting", "nor when the press is noted on the paste");
   await allow("Paste into Browser?");
@@ -114,7 +122,7 @@ test("the wallet's recovery key and every paste still ask", { timeout: 90_000 },
 });
 
 test("a press in one window is no yes for another one", { timeout: 90_000 }, async (t) => {
-  const { open: openApp, page, windowOf, question, clipboard, said } = await open(t);
+  const { open: openApp, page, windowOf, question, clipboard, said, cancel } = await open(t);
   const chat = await openApp("chat-room");
   const wallet = await openApp("wallet");
   // This test's own looks into Chat count as presses there for a few seconds.
@@ -134,7 +142,7 @@ test("a press in one window is no yes for another one", { timeout: 90_000 }, asy
   await question.waitFor();
   assert.equal(await page.locator("#home-clipboard-title").textContent(), "Copy this person's ID?", "it is Chat that has to ask");
   assert.equal(await clipboard(), ADDRESS, "nothing took the place of what was copied");
-  await page.locator("#home-clipboard-cancel").click();
+  await cancel();
   await said(chat, "cancelled");
   assert.equal(await clipboard(), ADDRESS);
   assert.ok(await windowOf("chat-room").count());
@@ -191,4 +199,19 @@ test("Library's own page copies at one press and says so", { timeout: 90_000 }, 
   assert.equal(await clipboard(), `${DOCUMENTS}/Contract.pdf`);
   assert.equal(await question.isVisible(), false);
   assert.deepEqual(home.errors, []);
+});
+
+test("a press finds a button that is drawn anew, and ends when the pointer never reaches it", { timeout: 90_000 }, async (t) => {
+  const home = await startHomePages(t);
+  const { context } = await home.visit();
+  const page = await context.newPage();
+  await page.setContent(`<button onclick="document.title = 'pressed'">Go</button><script>
+    addEventListener("pointerover", (event) => { event.target.replaceWith(event.target.cloneNode(true)); }, { once: true });
+  </script>`);
+  await pressSeen(page.getByRole("button"));
+  assert.equal(await page.title(), "pressed");
+  await page.setContent(`<button>Go</button><script>
+    addEventListener("pointermove", (event) => event.stopPropagation(), true);
+  </script>`);
+  await assert.rejects(pressSeen(page.getByRole("button"), { timeout: 1000 }), /the pointer never reached/);
 });

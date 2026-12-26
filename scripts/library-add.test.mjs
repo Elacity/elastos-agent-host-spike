@@ -80,7 +80,9 @@ test("the whole window takes a file, and a place in it takes it for itself", { t
   assert.equal(await drag(".toolbar", "drop", "bar.jpg"), true);
   assert.equal(await library.locator("#library-shell").getAttribute("data-files-over"), "false");
   await library.locator(".item").filter({ hasText: "bar.jpg" }).waitFor();
+  const stored = visit.page.waitForResponse((answer) => answer.url().includes("place.jpg") && answer.request().method() !== "OPTIONS");
   await drag('.place[data-root-id="pictures"]', "drop", "place.jpg");
+  await stored;
   await drag("#content", "drop", "page.jpg");
   await library.locator(".item").filter({ hasText: "page.jpg" }).waitFor();
   assert.deepEqual(home.uploads.map(([uri]) => uri), [`${DOCUMENTS}/bar.jpg`, "localhost://Users/fixture/Pictures/place.jpg", `${DOCUMENTS}/page.jpg`]);

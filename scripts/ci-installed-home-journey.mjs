@@ -329,11 +329,10 @@ async function repairJourney(assistant, offer) {
   assert(restarted.home_restarted && restarted.weights_bytes > 0);
   modelRepair.interrupted_get = { kept_weights_bytes: restarted.weights_bytes, kept_weights_prefix_sha256: restarted.weights_prefix_sha256 };
   // Each wait after the restart has its own fixed label, so a failure names it.
+  // The open page hears that Home is locked again and loads itself with the passphrase question. A load from here would
+  // run into that one, and "Sign in" is no longer there to be pressed: the question stands in its place.
   subcheck = "restarted_page_load";
-  assert((await page.goto(`${base}/home/`, { waitUntil: "domcontentloaded" })).ok());
-  subcheck = "restarted_home_ready";
-  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" || document.querySelector("#home-unlock")?.hidden === false, null, { timeout: 60000 });
-  if (await page.locator("#home-unlock").isVisible()) await page.locator("#home-unlock-primary").click();
+  await page.locator("#home-keys").waitFor({ state: "visible", timeout: 60000 });
   subcheck = "restarted_signed_in";
   await openInstalledHomeKeys(page, "Unlock Home");
   subcheck = "restarted_desktop";
@@ -454,7 +453,7 @@ async function checkHomeLock(owner, desktop) {
   assert.equal(read("ElastOS/SystemServices/Wallet/wallet-key.enc").key_purpose, "wallet-storage");
   assert(!readdirSync(data, { recursive: true }).some(p => ["wallet-key.hex", "recovery-archive.key"].includes(basename(p))));
   assert(read("ElastOS/System/Auth/auth-state.json").audit.some(e => e.event_type === "auth.setup_key.destroyed" && e.signature));
-  await page.reload({ waitUntil: "domcontentloaded" });
+  // The open page hears of the lock and loads itself again with the question. A reload from here would run into that load.
   await openInstalledHomeKeys(page, "Unlock Home");
   assert.equal((await managed(200)).accounts[0].address, account);
   assert.equal((await layout()).desktopIconsVisible, false);

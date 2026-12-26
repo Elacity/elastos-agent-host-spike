@@ -236,6 +236,30 @@ test("Home keys: setup, unlock and who is asked", { timeout: 60_000 }, async t =
       assert.deepEqual(view.errors, []);
     });
 
+    await t.test("an installed journey unlocks a Home that was locked behind its open page, and loads nothing itself", async () => {
+      const home = { ...fresh, kek_backend: "passphrase-argon2id" }, view = await openPage(browser, home), { page } = view;
+      await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed");
+      await page.waitForLoadState("networkidle");
+      // Until Home has said who may sign in, a card with a "Sign in" that nobody can press stands there.
+      let answer;
+      await page.route("**/api/auth/passkey/status", async route => { await new Promise(done => { answer = done; }); await route.fallback(); });
+      let loads = 0;
+      page.on("domcontentloaded", () => { loads += 1; });
+      home.locked = true;
+      const opened = openInstalledHomeKeys(page, "Unlock Home", 20_000, PHRASE);
+      opened.catch(() => {});
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      const signIn = page.locator("#home-unlock-primary");
+      await signIn.waitFor({ state: "visible" });
+      assert.equal(await signIn.isEnabled(), false);
+      assert.equal(await view.button("Unlock Home").isVisible(), false);
+      answer();
+      await opened;
+      assert.deepEqual([home.locked, view.asked, loads], [false, [["unlock", PHRASE]], 2], "one load shows the question and one opens Home");
+      assert.equal(await signIn.isVisible(), false);
+      assert.deepEqual(view.errors, []);
+    });
+
     await t.test("a locked Home says that it will finish protecting files", async () => {
       const sentence = "Home was stopped while it protected some of your files. Unlock Home, and it finishes that first.";
       const home = { ...fresh, locked: true, kek_backend: "passphrase-argon2id", protectionStopped: sentence };

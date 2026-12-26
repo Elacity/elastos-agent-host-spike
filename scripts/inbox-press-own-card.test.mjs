@@ -19,7 +19,7 @@ const request = (name, created_at) => ({
 });
 
 async function openInbox(t, view, entries) {
-  const home = { entries, decided: [], refuse: "" };
+  const home = { entries, decided: [], refuse: "", looks: 0, held: null };
   const server = http.createServer(async (incoming, response) => {
     const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token" };
     const send = (status, type, body) => response.writeHead(status, { ...headers, "content-type": type }).end(body);
@@ -31,7 +31,10 @@ async function openInbox(t, view, entries) {
         style="border:0;width:100%;height:100vh" src="/apps/inbox/?presentation=${view}&home_origin=${origin}#home_token=t"></iframe>`);
     }
     if (pathname === "/api/apps/inbox/summary") {
-      return send(200, "application/json", JSON.stringify({ wallet_session: false, notifications: { entries: home.entries } }));
+      const answer = JSON.stringify({ wallet_session: false, notifications: { entries: home.entries } });
+      home.looks += 1;
+      await home.held;
+      return send(200, "application/json", answer);
     }
     if (pathname === "/api/apps/inbox/actions") {
       let body = "";
@@ -59,19 +62,29 @@ async function openInbox(t, view, entries) {
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   const inbox = page.frameLocator("iframe");
   await inbox.locator(".entry-actions[data-entry-id]").first().waitFor();
+  // Drawing puts new cards in the place of the old ones.
+  const nextDrawing = async () => {
+    const old = await inbox.locator("#entry-rows > *").first().elementHandle();
+    return () => old.waitForElementState("hidden");
+  };
+  const tell = () => page.evaluate(() => document.querySelector("iframe").contentWindow.postMessage({
+    type: "elastos:runtime-events", events: [{ kind: "inbox.changed", scope: "inbox" }] }, "*"));
+  // So much time in one step makes the page look again, as it does every few
+  // minutes. The test begins when that look has drawn its cards.
+  const redrawn = await nextDrawing();
   await page.clock.pauseAt(2_000_000);
+  await redrawn();
   return {
-    home, page, inbox,
+    home, page, inbox, tell,
     approve: (name) => inbox.locator(`[data-action-id="capability-approve-request:${name}"]`),
     shown: () => inbox.locator(".entry-actions[data-entry-id]").evaluateAll((nodes) => nodes.map((node) => node.dataset.entryId)),
     moment: () => page.clock.runFor(A_MOMENT),
     // Home tells its open apps that something changed. The cards are drawn new.
     async change(next) {
       home.entries = next;
-      const old = await inbox.locator("#entry-rows > *").first().elementHandle();
-      await page.evaluate(() => document.querySelector("iframe").contentWindow.postMessage({
-        type: "elastos:runtime-events", events: [{ kind: "inbox.changed", scope: "inbox" }] }, "*"));
-      await old.waitForElementState("hidden");
+      const redrawn = await nextDrawing();
+      await tell();
+      await redrawn();
     },
     async hover(button) {
       const box = await button.boundingBox();
@@ -179,4 +192,28 @@ test("window: a list that the person asks for opens its first request", async (t
   assert.deepEqual(await shown(), ["capability-request:notes"]);
   await inbox.getByRole("button", { name: "Needs Review" }).click();
   assert.deepEqual(await shown(), ["capability-request:stranger"]);
+});
+
+test("a request that arrives while Inbox still reads its list is shown right after", async (t) => {
+  const notes = request("notes", 10);
+  const { home, inbox, approve, tell, shown } = await openInbox(t, "rail", [notes]);
+  await inbox.locator("body").evaluate((body) => {
+    body.dataset.told = "";
+    addEventListener("message", () => { body.dataset.told += "x"; });
+  });
+  let answer;
+  home.held = new Promise((now) => { answer = now; });
+  const looks = home.looks;
+  await tell();
+  for (let wait = 0; home.looks === looks; wait += 1) {
+    assert(wait < 500, "Inbox did not look again");
+    await new Promise((next) => setTimeout(next, 20));
+  }
+  // The list without the new request is on its way when the request arrives.
+  home.entries = [request("stranger", 20), notes];
+  await tell();
+  await inbox.locator('body[data-told="xx"]').waitFor();
+  answer();
+  await approve("stranger").waitFor();
+  assert.deepEqual(await shown(), ["capability-request:stranger", "capability-request:notes"]);
 });

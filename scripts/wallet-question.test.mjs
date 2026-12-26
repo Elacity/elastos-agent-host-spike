@@ -94,10 +94,10 @@ test("a guest reads who can allow it, and gets no button and no address", async 
 });
 
 test("a Wallet without an address asks for nothing", async (t) => {
-  const { frame, calls } = await runtimeView(t, "wallet", home({ accounts: [] }));
+  const { page, frame, calls } = await runtimeView(t, "wallet", home({ accounts: [] }));
   await frame.locator("#wallet-create-cta").waitFor();
   await frame.locator("#wallet-balance-state").filter({ hasText: "This Home account has no wallet yet." }).waitFor();
-  while (!calls.some(({ path }) => path === "/api/wallet/prices")) await new Promise((next) => setTimeout(next, 20));
+  while (!calls.some(({ path }) => path === "/api/wallet/prices")) await page.waitForResponse(/wallet\/prices$/);
   await frame.locator("body").evaluate(() => new Promise((next) => requestAnimationFrame(() => requestAnimationFrame(next))));
   assert.equal(await frame.locator("#wallet-web-access").isVisible(), false);
   assert.equal(calls.some(({ path }) => path === "/api/apps/wallet/web-access"), false);

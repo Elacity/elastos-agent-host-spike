@@ -392,7 +392,9 @@
         return;
       }
       if (message.events.some(runtimeEventIsRelevant)) {
-        requestInboxRefresh().catch(() => {});
+        // A look that is under way may have been answered before this change.
+        const earlier = state.refreshInFlight;
+        (earlier ? earlier.catch(() => {}).then(requestInboxRefresh) : requestInboxRefresh()).catch(() => {});
       }
     }
 

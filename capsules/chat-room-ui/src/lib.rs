@@ -6841,9 +6841,12 @@ fn configured_shared_participant_visible(participant: &ParticipantView) -> bool 
 }
 
 /// A messages request marks a conversation read only while it is the open
-/// conversation and Chat is on screen now.
+/// conversation and Chat is on screen now. Community waits for the person's
+/// answer to Home's question: until then the question stands in its room.
 fn mark_read_decision(state: &AppState, visible: bool, conversation_id: Option<&str>) -> bool {
-    visible && state.direct.selected_conversation_id.as_deref() == conversation_id
+    visible
+        && state.direct.selected_conversation_id.as_deref() == conversation_id
+        && (conversation_id.is_some() || state.community_presence.as_deref() != Some("requested"))
 }
 
 /// The cursor and read flag for one Community poll. A poll that cannot mark
@@ -7582,6 +7585,23 @@ mod tests {
             text: "hi".into(),
         });
         assert!(!super::mark_read_decision(&state, false, Some("buddy")));
+    }
+
+    #[test]
+    fn community_is_marked_read_only_after_homes_question_is_answered() {
+        let mut state = super::AppState {
+            community_presence: Some("requested".into()),
+            ..Default::default()
+        };
+        assert!(!super::mark_read_decision(&state, true, None));
+        for answer in ["always", "while_open", "deferred", "refused", "hidden"] {
+            state.community_presence = Some(answer.into());
+            assert!(super::mark_read_decision(&state, true, None), "{answer}");
+        }
+        // A friend's chat has no question in it.
+        state.community_presence = Some("requested".into());
+        state.direct.selected_conversation_id = Some("buddy".into());
+        assert!(super::mark_read_decision(&state, true, Some("buddy")));
     }
 
     #[test]

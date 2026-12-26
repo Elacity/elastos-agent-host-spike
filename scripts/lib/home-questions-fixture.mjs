@@ -256,8 +256,9 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   t.after(() => browser.close());
 
-  home.visit = async ({ phone = false, viewport = phone ? { width: 390, height: 844 } : { width: 1440, height: 900 }, scale = 1 } = {}) => {
+  home.visit = async ({ phone = false, viewport = phone ? { width: 390, height: 844 } : { width: 1440, height: 900 }, scale = 1, script } = {}) => {
     const context = await browser.newContext({ viewport, hasTouch: phone, isMobile: phone, deviceScaleFactor: scale });
+    if (script) await context.addInitScript(script);
     // The device's own passkey sheet. It says yes unless the test says otherwise.
     await context.addInitScript(() => {
       if (window.top !== window) return;

@@ -218,16 +218,12 @@ export function start() {
     wasm.start();
 }
 
-function wasm_bindgen__convert__closures_____invoke__h1a8c4bdb931b58ff(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h1a8c4bdb931b58ff(arg0, arg1, arg2);
-}
-
-function wasm_bindgen__convert__closures_____invoke__hfad0044182045621(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__hfad0044182045621(arg0, arg1, arg2);
-}
-
 function wasm_bindgen__convert__closures_____invoke__h186bc5377d08c838(arg0, arg1) {
     wasm.wasm_bindgen__convert__closures_____invoke__h186bc5377d08c838(arg0, arg1);
+}
+
+function wasm_bindgen__convert__closures_____invoke__h1a8c4bdb931b58ff(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h1a8c4bdb931b58ff(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__ha7be0fe250c4d259(arg0, arg1) {
@@ -236,6 +232,10 @@ function wasm_bindgen__convert__closures_____invoke__ha7be0fe250c4d259(arg0, arg
 
 function wasm_bindgen__convert__closures_____invoke__h4dd873b7f9e4f5ed(arg0, arg1, arg2) {
     wasm.wasm_bindgen__convert__closures_____invoke__h4dd873b7f9e4f5ed(arg0, arg1, arg2);
+}
+
+function wasm_bindgen__convert__closures_____invoke__hfad0044182045621(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__hfad0044182045621(arg0, arg1, arg2);
 }
 
 const __wbindgen_enum_RequestCredentials = ["omit", "same-origin", "include"];

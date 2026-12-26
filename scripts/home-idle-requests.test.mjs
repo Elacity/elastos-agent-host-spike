@@ -16,7 +16,8 @@ const settle = async () => { for (let turn = 0; turn < 12; turn += 1) await new 
 async function pass(ms) {
   const end = now + ms;
   await settle();
-  for (;;) {
+  for (let steps = 0; ; steps += 1) {
+    assert(steps < 20_000, "the page goes on without a pause");
     const [id, timer] = [...timers].filter(([, one]) => one.at <= end).sort((a, b) => a[1].at - b[1].at)[0] || [];
     if (!timer) break;
     now = Math.max(now, timer.at);

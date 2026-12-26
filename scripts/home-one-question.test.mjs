@@ -94,7 +94,7 @@ async function openHome(t, home = {}) {
     paths: () => sent.map(([path]) => path),
     // A question can go from the screen a moment before Home hears the answer.
     heard: async paths => {
-      while (sent.length < paths.length) await new Promise(done => setTimeout(done, 20));
+      while (sent.length < paths.length) { const next = paths[sent.length]; await page.waitForResponse(answer => answer.url().endsWith(next)); }
       assert.deepEqual(sent.map(([path]) => path), paths);
     } };
 }

@@ -35,6 +35,27 @@ export function libraryItem(name, mime, { size = 1024, daysAgo = 0, uri = `${DOC
   };
 }
 
+/** Presses a button as a person does: when it can be seen. The browser sends a press to what it has drawn. A question that
+    came just now is not drawn yet, and one that went just now still is: the press would go to the other page. So the
+    pointer moves over the button until the button itself hears of it, also when it is drawn anew meanwhile. */
+export async function pressSeen(button, { timeout = 30_000 } = {}) {
+  const until = performance.now() + timeout;
+  for (let step = 0; ; step += 1) {
+    const at = await button.evaluate((node, first) => {
+      if (first || node.heard === undefined) {
+        node.heard = false;
+        node.addEventListener("pointermove", () => { node.heard = true; }, { once: true });
+      }
+      const { width, height } = node.getBoundingClientRect();
+      return node.heard ? null : { x: width / 2, y: height / 2 };
+    }, step === 0);
+    if (!at) break;
+    if (performance.now() > until) throw new Error(`the pointer never reached ${button}`);
+    await button.hover({ position: { x: at.x + (step % 2), y: at.y } });
+  }
+  await button.click();
+}
+
 /** Starts one browser and one Home. `capsules` may name another copy of the page files. */
 export async function startHomePages(t, { capsules = new URL("../../capsules/", import.meta.url), titles = APPS } = {}) {
   const home = {
@@ -179,7 +200,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
     // The first desktop asks what the person would like to do first. They look around.
     if (!home.layout) {
       const wishes = desktop.locator("#setup-sheet");
-      await wishes.getByRole("button", { name: "Just look around", exact: true }).click();
+      await pressSeen(wishes.getByRole("button", { name: "Just look around", exact: true }));
       await wishes.waitFor({ state: "hidden" });
     }
     return {
@@ -189,7 +210,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
       /** Opens an app from its icon and gives back its page. */
       async open(target) {
         const place = desktop.locator(`.taskbar-item[data-target="${target}"]:visible, .phone-home-app[data-target="${target}"]:visible`).first();
-        await (phone ? place.tap() : place.click());
+        await (phone ? place.tap() : pressSeen(place));
         const frame = desktop.locator(`.window[data-target="${target}"] iframe.window-frame[src]`);
         const content = await (await frame.elementHandle()).contentFrame();
         await content.locator("body").waitFor();
@@ -199,6 +220,8 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
       async openLibrary() {
         const content = await this.open("library");
         await content.locator(".item, .empty").first().waitFor();
+        // The desktop tells it by a message that this is a phone.
+        if (phone) await content.locator('html[data-el-form-factor="phone"]').waitFor();
         return content;
       },
     };

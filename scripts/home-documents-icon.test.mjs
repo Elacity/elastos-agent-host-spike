@@ -10,6 +10,12 @@ const saved = () => ({
   homeDock: ["documents", "chat-room", "library"], homePages: [["documents", "wallet"], ["system"]],
 });
 
+// Soon after it opens, Home gets the side panel of the Wallet ready by itself. What comes after that, the person opened.
+const readyWallet = async (home, page) => {
+  while (!home.launches.some(([target]) => target === "wallet")) await page.waitForResponse(/home\/launch$/);
+  return home.launches.length;
+};
+
 test("no icon opens Documents without a file, in a new Home and in one that had the icon", { timeout: 120_000 }, async (t) => {
   const home = await startHomePages(t);
   for (const layout of [undefined, saved()]) {
@@ -32,15 +38,16 @@ test("no icon opens Documents without a file, in a new Home and in one that had 
 
 test("a search for Documents opens the folder", { timeout: 90_000 }, async (t) => {
   const home = await startHomePages(t);
-  const { desktop, windowOf } = await home.visit();
+  const { page, desktop, windowOf } = await home.visit();
+  const before = await readyWallet(home, page);
   await desktop.locator("#toolbar-spotlight").click();
   await desktop.locator("#spotlight-input").fill("documents");
   const found = desktop.locator(".spotlight-item");
   await found.first().waitFor();
   assert.deepEqual(await found.locator(".spotlight-title").allTextContents(), ["Documents"]);
   await found.first().click();
-  await windowOf("library").waitFor();
-  assert.deepEqual(home.launches.filter(([target]) => target !== "home-gui").map(([target, query]) => [target, query.uri]),
+  await windowOf("library").locator("iframe.window-frame[src]").waitFor(); // Home has answered
+  assert.deepEqual(home.launches.slice(before).map(([target, query]) => [target, query.uri]),
     [["library", DOCUMENTS]]);
 });
 
@@ -50,8 +57,9 @@ test("an open document stands in the Dock, can be chosen there, and leaves no ic
   const visit = await home.visit();
   const { desktop, dock, windowOf } = visit;
   const library = await visit.openLibrary();
+  await readyWallet(home, visit.page);
   await library.locator(".item").dblclick();
-  await windowOf("documents").waitFor();
+  await windowOf("documents").locator("iframe.window-frame[src]").waitFor(); // Home has answered
   assert.deepEqual(home.launches.at(-1), ["documents", home.launches.at(-1)[1]]);
   assert.equal(home.launches.at(-1)[1].uri, `${DOCUMENTS}/Birthday list.txt`);
   assert.equal(await dock("documents").locator(".taskbar-item-name").textContent(), "Documents");

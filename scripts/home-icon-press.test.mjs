@@ -74,7 +74,7 @@ test("a window that was closed comes back at the next press on its icon, however
     document.querySelector('.window[data-target="marketplace"] [data-action="close"]').click();
     document.querySelector(icon).click();
   }, icon);
-  await windowOf("marketplace").locator("iframe.window-frame[src]").waitFor();
+  await windowOf("marketplace").frameLocator("iframe.window-frame[src]").locator("textarea").waitFor();
   assert.equal(home.loads.marketplace, 2);
   // Both presses of a double press are one: the window does not go away with the second.
   await desktop.waitForTimeout(400);

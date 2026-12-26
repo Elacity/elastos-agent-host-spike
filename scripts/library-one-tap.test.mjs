@@ -53,7 +53,7 @@ test("three dots on every file hold the rest, large enough for a thumb; Delete g
   }
   assert.deepEqual(documentsOpened(home), [], "the dots do not open the file");
   assert.equal(await library.locator(".item-action:visible").count(), 0, "a phone's row has only the dots");
-  const deleted = visit.page.waitForRequest(/provider\/object\/trash$/);
+  const deleted = visit.page.waitForResponse((answer) => answer.url().endsWith("/provider/object/trash") && answer.request().method() === "POST");
   await entries.filter({ hasText: /^Delete$/ }).tap();
   await deleted;
   assert.ok(home.requests.some(([operation, uri]) => operation === "trash" && uri === `${DOCUMENTS}/Birthday list.txt`));

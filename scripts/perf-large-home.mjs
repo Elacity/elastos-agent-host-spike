@@ -115,7 +115,9 @@ const savesWorkspace = answer => new URL(answer.url()).pathname.endsWith("/works
 
 /** Assistant may save by itself after it was opened. This waits until it has not done so for two seconds, and counts it. */
 async function savesUntilQuiet() {
+  const until = Date.now() + WAIT;
   for (let saves = 0; ; saves += 1) {
+    assert(Date.now() < until, "Assistant goes on saving");
     const saved = await home.page.waitForResponse(savesWorkspace, { timeout: 2000 }).catch(() => null);
     if (!saved) return saves;
     await saved.finished();

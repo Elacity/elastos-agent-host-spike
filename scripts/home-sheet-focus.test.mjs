@@ -26,6 +26,7 @@ const APP = `<title>app</title><input id="before"><input id="field"><input id="a
   };
   // F8 and F9 stand for the key or the button that makes an app ask.
   addEventListener("keydown", (event) => { ({ F8: asks.clipboard, F9: asks.link })[event.key]?.(); });
+  document.body.dataset.answers = "";
 </script>`;
 
 async function openField() {
@@ -35,6 +36,7 @@ async function openField() {
       && { schema: "elastos.home.external-link.result/v1", app_id: "library", app_title: "Library", url: LINK },
   });
   const app = await home.open("library");
+  await app.locator("body[data-answers]").waitFor(); // its field stands before its script has run
   await app.locator("#field").click();
   await home.page.keyboard.type("a");
   assert.equal(await app.locator("#field").inputValue(), "a");

@@ -246,6 +246,19 @@ def browser_log_tail(path, roots=()):
     return [redact(line, roots)[:BROWSER_LOG_TAIL_LINE_CHARS] for line in lines]
 
 
+PAGE_TEXT_CHARS = 1500
+
+
+def record_browser_failure(record, control, roots=()):
+    """The browser's own error, and the text that stood on each of its pages, redacted."""
+    if (control / "error.private.txt").exists():
+        record["browser_failure"] = redact((control / "error.private.txt").read_text(), roots)[:1200]
+    if (control / "pages.private.json").exists():
+        for page, text in zip(record["pages_at_failure"], json.loads((control / "pages.private.json").read_text())):
+            # No text is a page that did not answer, not an empty one.
+            page["text"] = None if text is None else redact(text, roots)[:PAGE_TEXT_CHARS]
+
+
 # Repair control answers name only these reasons. Paths and process details stay private.
 REPAIR_CONTROL_REASONS = {
     "repair journey engine deadline": "no_engine",
@@ -2813,8 +2826,8 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
             for name, exchange in observed.pop("exchanges", {}).items():
                 record["transitions"].setdefault(name, {}).update(exchange)
             record.update(observed)
-            if browser.returncode and (control / "error.private.txt").exists():
-                record["browser_failure"] = redact((control / "error.private.txt").read_text(), [str(root)])[:1200]
+            if browser.returncode:
+                record_browser_failure(record, control, [str(root)])
             assert browser.returncode == 0, "installed two-Home browser journey failed"
             require_running()
             assert all(record["results"].get(name) == "passed" for name in (
@@ -3019,20 +3032,21 @@ def two_home_message_matrix(arguments, platform=sys.platform):
                         "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                         "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                         "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "stage", "browser_failure",
-                        "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                        "failed_step", "pages_at_failure", "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
                     if result.returncode == 0:
                         assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                         if arrangement != "same-host":
                             assert record["relay_selection"] == "compiled_release_default"
                 records[arrangement] = record
-                if result.returncode:
-                    raise RuntimeError("installed message journey failed: " + arrangement)
                 if args.evidence_dir:
                     destination = args.evidence_dir.resolve() / arrangement
                     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                    failed = [path.name for path in sorted(evidence.glob("failed-*.png"))]
+                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png", *failed):
                         if (evidence / name).is_file():
                             shutil.copy2(evidence / name, destination / name)
+                if result.returncode:
+                    raise RuntimeError("installed message journey failed: " + arrangement)
                 print("installed message journey: PASS " + arrangement, flush=True)
         if args.evidence_dir:
             summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}

@@ -172,7 +172,7 @@ try {
     home.number = 5;
     const read = home.calls.length;
     await again();
-    while (!home.calls.slice(read).some((call) => call.path === "/api/capsules/catalog")) await page.waitForTimeout(50);
+    while (!home.calls.slice(read).some((call) => call.path === "/api/capsules/catalog")) await page.waitForResponse(/capsules\/catalog$/);
     await page.waitForTimeout(500); // the time in which a second press does not count
     assert.equal(removals(), 0, `${name}: a double-click already removed the app`);
     await question.click();
@@ -198,7 +198,7 @@ try {
     await app.getByText("Home asks if you trust this publisher.").waitFor();
     home.unread = true;
     const unread = home.calls.length;
-    while (home.calls.slice(unread).filter((call) => call.path === "/api/apps/marketplace/capsules").length < 2) await page.waitForTimeout(50);
+    while (home.calls.slice(unread).filter((call) => call.path === "/api/apps/marketplace/capsules").length < 2) await page.waitForResponse(/marketplace\/capsules$/);
     assert.equal(await row.locator(".store-pill").innerText(), "Installing…");
     Object.assign(home, { unread: false, cid: "bafynotes2" });
     await app.getByText("This offer changed or ended. The app was not installed.").waitFor({ timeout: 10000 });

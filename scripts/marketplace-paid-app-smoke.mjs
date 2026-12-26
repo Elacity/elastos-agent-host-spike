@@ -144,7 +144,7 @@ try {
     // The page asks again, and a screen reader hears the same words only once.
     await price.evaluate((box) => { window.said = 0; new MutationObserver(() => { window.said += 1; }).observe(box, { childList: true }); });
     const before = bought().length;
-    while (bought().length < before + 2) await page.waitForTimeout(200);
+    while (bought().length < before + 2) await page.waitForResponse(/marketplace\/capsules\/buy$/);
     assert.equal(await price.evaluate(() => window.said), 0, `${name}: the same words are said again`);
     home.pass = { state: "held" };
     home.buy = [{ state: "held" }];

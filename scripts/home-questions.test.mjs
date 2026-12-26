@@ -9,6 +9,19 @@ const SIZES = [["a desk", {}], ["a phone", { phone: true }]];
 const asks = (home) => home.answers.map((one) => [one.by, one.action_id]);
 const plain = (text) => assert.doesNotMatch(text, /Internet|network|Carrier|\bDID\b/i, text);
 const community = (chat) => chat.locator('[data-conversation-choice="shared"]');
+// The desktop hears of the question only when the test says so.
+const holdQuestion = () => {
+  const hold = (event) => {
+    if (event.data?.command !== "ask-in-window") return;
+    event.stopImmediatePropagation();
+    const { data, origin, source } = event;
+    window.askNow = () => {
+      removeEventListener("message", hold, true);
+      dispatchEvent(new MessageEvent("message", { data, origin, source }));
+    };
+  };
+  addEventListener("message", hold, true);
+};
 // Where the question stands, and that all of its buttons can be reached.
 const inside = async (question, view) => {
   const { width, height } = view.page.viewportSize();
@@ -22,11 +35,20 @@ const inside = async (question, view) => {
 for (const [size, visit] of SIZES) {
   test(`Community asks at its own door, on ${size}`, async (t) => {
     const home = await startHome(t);
-    const view = await home.visit(visit);
+    const view = await home.visit({ ...visit, script: holdQuestion });
     const chat = await view.open("chat-room");
     await community(chat).waitFor();
     assert.equal(await view.desktop.locator(".window-question").count(), 0, "nothing is asked before the person goes in");
+    const twoLooks = async () => {
+      const looks = home.reads.length;
+      while (home.reads.length < looks + 2) await view.page.waitForResponse(/chat-room\/poll$/);
+    };
     await community(chat).click();
+    await view.desktop.waitForFunction(() => window.askNow);
+    // Chat looks for news while Home's question is still on its way.
+    await twoLooks();
+    assert.equal(await view.desktop.locator(".window-question").count(), 0);
+    await view.desktop.evaluate(() => window.askNow());
     const question = view.question("chat-room");
     await question.getByRole("heading", { name: "Say hello to the Community?" }).waitFor();
     const text = await question.locator(".question-card").innerText();
@@ -44,12 +66,16 @@ for (const [size, visit] of SIZES) {
     assert.equal(await chat.locator(".conversation-surface, .chat-thread").evaluateAll((parts) => parts.some((part) => part.inert)), true);
     const answered = () => asks(home).filter(([, action]) => !action.startsWith("notification-read:"));
     assert.deepEqual([home.heartbeats, answered()], [0, []]);
-    assert.equal(home.reads.some(([, marked]) => marked), false, "nothing counts as read behind the question");
+    // Chat goes on looking for news behind the question.
+    await twoLooks();
+    assert.equal(home.reads.some(([, marked]) => marked), false, "nothing counts as read before the answer");
 
     await question.getByRole("button", { name: "Join" }).click();
     await view.desktop.locator(".window-question").waitFor({ state: "detached" });
     assert.deepEqual(answered(), [["inbox", `community-presence-open:${home.asked}`]], "only Inbox's own page answered");
     assert.equal(home.presence, "while_open");
+    // From then on what the person sees counts as read.
+    await view.page.waitForRequest((request) => /chat-room\/poll$/.test(request.url()) && request.postDataJSON()?.mark_read === true);
     await chat.locator("#message-input:enabled").waitFor();
     await chat.waitForFunction(() => ![...document.querySelectorAll(".conversation-surface, .chat-thread")].some((part) => part.inert));
     view.noErrors();
@@ -68,6 +94,7 @@ test("Just look keeps the person unseen, and Join in the room asks again", async
   await view.page.keyboard.press("Tab");
   await question.getByRole("button", { name: "Just look" }).and(question.locator(":focus")).waitFor();
   await view.page.keyboard.press("Enter");
+  await view.desktop.locator(".window-question").waitFor({ state: "detached" });
   await chat.getByText("Nobody sees that you are here.").waitFor();
   assert.equal(home.presence, "deferred");
   assert.equal(home.heartbeats, 0);
