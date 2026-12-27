@@ -66,7 +66,7 @@ environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
 with (home / "documents-runtime.private.log").open("wb") as log:
     child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", f"127.0.0.1:{number}"], env=environment, stdout=log, stderr=log, start_new_session=True)
     try:
-        journey["wait_healthy"](child, address, "Documents")
+        journey["wait_healthy"](child, address, "Documents", log=home / "documents-runtime.private.log")
         subprocess.run(["node", "scripts/documents-typed-frame-installed-smoke.mjs", f"http://{address}", str(data), str(evidence)], env=environment, check=True, timeout=240)
     finally:
         cleanup = journey["cleanup_runtime"](child, data)

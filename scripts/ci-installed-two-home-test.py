@@ -6,6 +6,7 @@ import copy
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import os
 import shutil
@@ -1287,6 +1288,107 @@ class FixtureManifestTests(unittest.TestCase):
         self.assertNotIn("disposable-fixture-input", " ".join(arguments))
         self.assertEqual(json.loads(run.call_args.kwargs["input"])["body"], {"secret":"disposable-fixture-input"})
         self.assertEqual(run.call_args.kwargs["timeout"], 65)
+
+    def test_a_port_in_a_private_network_stays_its_homes_own(self):
+        topology = NETWORK["MessageNetwork"].__new__(NETWORK["MessageNetwork"])
+        topology.given, topology.home_ips = set(), {"community": "127.0.0.1"}
+        kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+        numbers = [topology.free_port("community", kind) for kind in kinds for _home in range(2)]
+        self.assertEqual(len(set(numbers)), 4)
+        for number in numbers:
+            self.assertLess(number, 32768, "the system gives higher numbers to any program, also while Home is stopped")
+        for kind in kinds:
+            with socket.socket(socket.AF_INET, kind) as other:
+                other.bind(("127.0.0.1", 0))
+                taken = other.getsockname()[1]
+                with mock.patch.dict(topology.free_port.__func__.__globals__, {"NUMBERS": (taken, numbers[0])}):
+                    topology.given = set()
+                    self.assertEqual(topology.free_port("community", kind), numbers[0], "a taken number is left out")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        topology.free_port("community", kind)
+
+    def private_log(self, text):
+        file = tempfile.NamedTemporaryFile(suffix=".private.log")
+        self.addCleanup(file.close)
+        file.write(text.encode())
+        file.flush()
+        return Path(file.name)
+
+    def test_a_refused_start_names_its_reason_class_and_nothing_private(self):
+        reason = JOURNEY["start_reason"]
+        starting = ("[gateway] ElastOS 3.0.0 starting on 127.0.0.1:20001\n"
+                    "\x1b[2m2026-12-27T16:16:55Z\x1b[0m \x1b[32m INFO\x1b[0m elastos: checking local app files\n"
+                    "\x1b[33m WARN\x1b[0m elastos: a helper was refused: Permission denied (os error 13)\n"
+                    "INFO elastos::server_infra: collaboration startup: starting Carrier\n")
+        carrier = ("Error: Configured Carrier listener could not start\n\nCaused by:\n"
+                   "    0: Failed to bind requested Carrier address 10.0.2.2:46307\n"
+                   "    1: Failed to bind sockets\n    2: Address already in use (os error 98)\n")
+        self.assertEqual(reason(self.private_log(starting + carrier)),
+                         "its Carrier port is taken, while it started Carrier")
+        web = "Error: Port 20001 is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address.\n"
+        started = starting + "INFO collaboration startup: background workers started\n"
+        self.assertEqual(reason(self.private_log(started + web)), "its web port is taken, after Community had started")
+        held = "Error: another ElastOS host already owns /home/ana/data/host-process.lock (pid 7, role 'gateway')\n"
+        self.assertEqual(reason(self.private_log(held)),
+                         "another process holds the lock of its data folder, before its first line")
+        begun = "[gateway] ElastOS 3.0.0 starting on 127.0.0.1:20001\n"
+        self.assertEqual(reason(self.private_log(begun + held)),
+                         "another process holds the lock of its data folder, before it started its services")
+        entering = 'setting the network namespace "carrier-1" failed: Invalid argument\n'
+        self.assertEqual(reason(self.private_log(entering)), "its private network could not be entered, before its first line")
+        # A cause that nobody expected is said to be unknown. Its text stays private.
+        unknown = reason(self.private_log(starting + "Error: ana@example.org is not welcome\n"))
+        self.assertEqual(unknown, "Home gave a reason that this check does not know, while it started Carrier")
+        # Home went on after a warning, so the warning is not why it ended.
+        self.assertEqual(reason(self.private_log(starting)), "Home gave no reason, while it started Carrier")
+        panic = "thread 'main' panicked at /home/ana/src/main.rs:7:1:\nPermission denied\n"
+        self.assertEqual(reason(self.private_log(starting + panic)), "the program panicked, while it started Carrier")
+        # What an earlier start of the same Home said does not count.
+        earlier = starting + carrier
+        log = self.private_log(earlier + started + web)
+        self.assertEqual(reason(log, len(earlier.encode())), "its web port is taken, after Community had started")
+        self.assertEqual(reason(log, len((earlier + started + web).encode())),
+                         "Home gave no reason, before its first line")
+        self.assertIn("cannot be read", reason(log.with_name("missing.private.log")))
+        with mock.patch.dict(reason.__globals__, {"START_LOG_LIMIT": 8}):
+            self.assertIn("too long", reason(log))
+
+    def test_the_health_wait_says_why_a_home_ended_and_where_a_slow_one_stands(self):
+        wait = JOURNEY["wait_healthy"]
+        log = self.private_log("Error: another ElastOS host already owns /home/ana/data\n")
+        child = mock.Mock(spec=["poll"])
+        child.poll.return_value = 1
+        with self.assertRaises(AssertionError) as raised:
+            wait(child, "127.0.0.1:1", "two-Home b", log=log)
+        said = "installed two-Home b did not become healthy (exit 1): another process holds the lock of its data folder, before its first line"
+        self.assertEqual(str(raised.exception), said)
+        receipt = JOURNEY["observer_failure"]("two_home_messages", raised.exception)
+        self.assertEqual(receipt["message"], said, "the receipt keeps the words")
+        child.poll.return_value = None
+        with mock.patch.dict(wait.__globals__, {"time": mock.Mock(monotonic=mock.Mock(side_effect=[0, 200]))}), \
+                self.assertRaisesRegex(RuntimeError, r"^installed two-Home b health deadline: another process holds"):
+            wait(child, "127.0.0.1:1", "two-Home b", log=log)
+
+    def test_every_reason_class_stands_in_homes_own_source_and_keeps_its_words_in_the_receipt(self):
+        crates = ROOT / "elastos/crates/elastos-server/src"
+        source = "".join(path.read_text() for path in crates.rglob("*.rs"))
+        systems = {"Address already in use", "Resource temporarily unavailable", "No space left on device",
+                   "Too many open files", "Permission denied", "panicked at", "network namespace", "mount of /sys failed",
+                   "exec of "}  # the last three are said by `ip netns exec`
+        rows = [(name, mark) for name, marks in JOURNEY["START_REFUSALS"] for mark in marks if mark not in systems]
+        for name, mark in [*rows, *JOURNEY["START_STEPS"]]:
+            with self.subTest(name=name):
+                self.assertIn(mark, source, "Home no longer says this, so the check would call it unknown")
+        for name, _marks in JOURNEY["START_REFUSALS"]:
+            self.assertEqual(JOURNEY["redact"](name), name)
+
+    def test_every_launched_home_hands_its_log_to_the_health_wait(self):
+        for name in ("scripts/ci-installed-journeys.py", "scripts/ci-installed-journeys.sh"):
+            text = (ROOT / name).read_text()
+            calls = re.findall(r"""(?<!def )wait_healthy(?:"\])?\((?:[^()]|\([^()]*\))*\)""", text)
+            self.assertEqual(len(calls), 4 if name.endswith("py") else 1)
+            for call in calls:
+                self.assertIn("log=", call)
 
     def test_runtime_input_preserves_bytes_and_passes_the_single_link_artifact_gate(self):
         with tempfile.TemporaryDirectory() as temporary:

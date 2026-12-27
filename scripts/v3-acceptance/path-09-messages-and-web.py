@@ -25,6 +25,7 @@ from app_interfaces import WHOLE_APP, whole_interface
 import connection_modules
 import people_app
 import v3home
+from two_homes import fixed_address
 from v3home import ROOT, Case, NoResult, Outside, edit_manifest, script, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
@@ -1121,12 +1122,8 @@ def reopened(messenger, cid):
 
 def people_home(case, name):
     """An installed Home whose direct address stays the same when it starts again."""
-    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-
     def edit(home):
-        (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
+        fixed_address(home)
         people_app.lay_out(home)
     home = case.home(name).install(edit)
     people_app.record(home)

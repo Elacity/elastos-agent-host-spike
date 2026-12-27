@@ -31,6 +31,7 @@ import os
 import pathlib
 import platform
 import re
+import runpy
 import signal
 import socket
 import subprocess
@@ -200,9 +201,7 @@ class Home:
         # Bytes changed after signing, as another program on this computer could.
         for source in swapped.iterdir() if swapped else ():
             (self.data / "bin" / source.name).write_bytes(source.read_bytes())
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.address = "127.0.0.1:%d" % probe.getsockname()[1]
+        self.address = "127.0.0.1:%d" % runpy.run_path(str(ROOT / "scripts/fixture_port.py"))["own_port"]()
         self.environment = {"HOME": str(home), "PATH": "/usr/bin:/bin", "RUST_LOG": "info",
                             "TMPDIR": str(self.root)}
         self.start([*prefix, str(self.binary), "serve", "-a", self.address,

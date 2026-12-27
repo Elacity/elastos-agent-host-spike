@@ -194,7 +194,8 @@ class TableTest(unittest.TestCase):
         # The runner from a folder of its own, so that local changes in this checkout do not colour the results.
         self.run_py = self.root / "harness/scripts/v3-acceptance/run.py"
         shutil.copytree(SOURCE, self.run_py.parent, ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy2(HERE / "v3-installed-binary-acceptance.sh", self.run_py.parent.parent)
+        for name in ("v3-installed-binary-acceptance.sh", "fixture_port.py"):
+            shutil.copy2(HERE / name, self.run_py.parent.parent)
         for name in ("elastos", "other"):
             (self.root / name).write_text(f'#!/bin/sh\n# {name}\n[ "$1" = crash ] && kill -SEGV $$\necho "$1"\n')
             (self.root / name).chmod(0o755)

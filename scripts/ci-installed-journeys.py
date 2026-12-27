@@ -1678,19 +1678,83 @@ def free_port(kind=socket.SOCK_STREAM):
     return PORTS["own_port"](kind)
 
 
-def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):
+# Why a Home that this journey started ended before it was healthy. Only these fixed
+# words can leave the private log, never a line of it. All marks of a row must stand
+# in the log of this one start, and the first such row counts. The marks are Home's
+# own sentences (ci-installed-two-home-test.py finds each in its source) or the
+# system's.
+START_REFUSALS = (
+    ("its Carrier port is taken", ("Configured Carrier listener could not start", "Address already in use")),
+    ("its web port is taken", (" is in use, perhaps by another Home on this computer",)),
+    ("another process holds the lock of its data folder", ("another ElastOS host already owns",)),
+    ("a lock is held", ("Resource temporarily unavailable",)),
+    ("the disk is full", ("No space left on device",)),
+    ("too many files are open", ("Too many open files",)),
+    ("the program panicked", ("panicked at",)),
+    ("a sign-in or identity file is refused", ("Home cannot start: ",)),
+    ("a sign-in or identity file is refused", ("identity/device.key cannot be read",)),
+    ("its audit record is refused", ("Home did not start. ",)),
+    ("its protected folders are not ready", ("Home readiness is blocked until offline recovery completes",)),
+    ("its record of rights is refused", ("capability store unavailable",)),
+    ("its Community settings are refused", ("collaboration startup configuration",)),
+    ("a port is taken", ("Address already in use",)),
+    ("its private network could not be entered", ("network namespace",)),  # said by `ip netns exec`
+    ("its private network could not be entered", ("mount of /sys failed",)),
+    ("the program could not be run", ("exec of ",)),
+    ("a file may not be opened", ("Permission denied",)),
+    ("its Carrier connection could not start", ("Configured Carrier listener could not start",)),
+)
+START_STEPS = (  # the last one that Home reached, latest first
+    ("after its web port was open", "ElastOS Gateway v"),
+    ("after Community had started", "collaboration startup: background workers started"),
+    ("while it started Community", "collaboration startup: entering configured collaboration setup"),
+    ("while it started Carrier", "collaboration startup: starting Carrier"),
+    ("while it started its services", "checking local app files"),
+    ("before it started its services", "[gateway] ElastOS "),
+)
+START_LOG_LIMIT = 4 * 1024 ** 2
+
+
+def start_reason(log, since=0):
+    """The reason class of a start that failed. `since` is the size of the log before that start."""
+    try:
+        with Path(log).open("rb") as source:
+            source.seek(since)
+            said = source.read(START_LOG_LIMIT + 1)
+    except OSError:
+        return "why is not known, its private log cannot be read"
+    if len(said) > START_LOG_LIMIT:
+        return "why is not known, its private log is too long"
+    said = re.sub(r"\x1b\[[0-9;]*m", "", said.decode("utf-8", "replace"))
+    step = next((name for name, mark in START_STEPS if mark in said), None)
+    # A warning names a cause too, and Home goes on after it. What ends Home is its last
+    # "Error: " and what follows, or a panic. Before Home's first line everything counts:
+    # then the program that enters the private network can have spoken.
+    errors = re.split(r"^(?=Error: )", said, flags=re.MULTILINE)[1:]
+    panics = re.findall(r"^.*panicked at", said, flags=re.MULTILINE)
+    ended = errors[-1] if errors else panics[-1] if panics else said if step is None else ""
+    why = next((name for name, marks in START_REFUSALS if all(mark in ended for mark in marks)),
+               "Home gave a reason that this check does not know" if ended else "Home gave no reason")
+    return f"{why}, {step or 'before its first line'}"
+
+
+def wait_healthy(child, address, label, stop=None, evidence=None, probe=None, log=None, since=0):
     """Refuse a Runtime that stops before health or leaves observation.
 
-    The message names the observed status or signal and the evidence file the
-    harness already writes. Runtime output stays in its private log; it never
-    reaches a CI log line, redacted or not.
+    The message names the observed status or signal, the reason class when the
+    caller names the private `log`, and the evidence file the harness already
+    writes. Runtime output stays in its private log; it never reaches a CI log
+    line, redacted or not.
     """
+    def reason():
+        # When the check itself ended the watch, it says why, and Home has no reason of its own.
+        return f": {start_reason(log, since)}" if log and not getattr(child, "failure", None) else ""
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline and not (stop and stop.is_set()):
         code = child.poll()
         if code is not None:
             status = (f" (exit {code})" if code >= 0 else f" (signal {-code})") if type(code) is int else ""
-            raise AssertionError(f"installed {label} did not become healthy{status}"
+            raise AssertionError(f"installed {label} did not become healthy{status}{reason()}"
                                  + failure_suffix(getattr(child, "failure", None))
                                  + (f"; evidence: {evidence}" if evidence else ""))
         try:
@@ -1703,7 +1767,7 @@ def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):
                     return
         except (OSError, subprocess.SubprocessError):
             time.sleep(0.25)
-    raise RuntimeError(f"installed {label} health deadline")
+    raise RuntimeError(f"installed {label} health deadline{reason()}")
 
 
 def post_json(url, body, token=None):
@@ -1752,7 +1816,8 @@ def start_holder(home, data, consumer_data, consumer_environment, evidence=None)
         child = subprocess.Popen([installed, "gateway", "--addr", f"127.0.0.1:{number}"], env=environment,
                                  stdout=log, stderr=log, start_new_session=True)
     try:
-        wait_healthy(child, f"localhost:{number}", "holder Runtime", evidence=evidence)
+        wait_healthy(child, f"localhost:{number}", "holder Runtime", evidence=evidence,
+                     log=home / "holder-runtime.private.log")
         deadline = time.monotonic() + 30
         while not (data / "gateway-runtime-coords.json").is_file() and time.monotonic() < deadline:
             time.sleep(0.25)
@@ -1974,8 +2039,10 @@ class RepairRuntime:
                 value.update(part)
                 remaining -= len(part)
         self.kept = {"weights_bytes": whole, "weights_prefix_sha256": value.hexdigest(), "interrupted_process_cleanup": cleanup}
+        before = Path(self.log.name).stat().st_size
         self.launch()
-        wait_healthy(self.child, self.address, "restarted Runtime", self.stop, evidence=self.evidence)
+        wait_healthy(self.child, self.address, "restarted Runtime", self.stop, evidence=self.evidence,
+                     log=self.log.name, since=before)
         self.record["runtime_episodes"].append(self.identity())
         if weights.lstat().st_size < whole:
             raise RuntimeError("repair journey restart lost its kept prefix")
@@ -2170,7 +2237,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
             cleanup_runtime(holder, holder_data)
         raise error
     try:
-        wait_healthy(child, address, "Runtime", evidence=evidence / "installed-journeys.json")
+        wait_healthy(child, address, "Runtime", evidence=evidence / "installed-journeys.json",
+                     log=home / "journey-runtime.private.log")
         command = ["node", "scripts/ci-installed-home-journey.mjs", f"http://{address}", str(evidence), str(data)]
         if finite:
             command += ["--memory-refusal" if memory_gib == 1 else "--resource-lifecycle", str(finite.control)]
@@ -2780,12 +2848,14 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
     def launch(name):
         assert name not in children, "Home already has an owned Runtime"
         owner = fixtures[name]
-        with (owner.home / "runtime.private.log").open("ab") as log:
+        private_log = owner.home / "runtime.private.log"
+        with private_log.open("ab") as log:
+            before = os.fstat(log.fileno()).st_size
             child = subprocess.Popen([*(topology.prefix(name) if topology else []), str(owner.data / "bin/elastos"), "gateway", "--addr", owner.api],
                                      env=environment(owner), stdout=log, stderr=log, start_new_session=True)
         children[name] = child
         probe = (lambda: topology.http_json(name, f"http://{owner.api}/healthz", health=True)) if topology else None
-        wait_healthy(child, owner.api, "two-Home " + name, probe=probe)
+        wait_healthy(child, owner.api, "two-Home " + name, probe=probe, log=private_log, since=before)
         ticket = carrier_ticket(owner, topology, name)
         decoded = json.loads(base64.b32decode(ticket.upper() + "=" * (-len(ticket) % 8)))
         endpoints = decoded["endpoints"]

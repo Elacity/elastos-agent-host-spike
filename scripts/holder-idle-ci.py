@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import socket
 import subprocess
@@ -36,9 +37,7 @@ def identity(pid):
 
 
 def port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    return runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"](kind)
 
 
 def provider_identity(observer, holder_fixture, host, provider):

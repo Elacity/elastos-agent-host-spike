@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import runpy
 import shutil
 import signal
 import socket
@@ -56,9 +57,7 @@ def owner_dir(path):
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    return runpy.run_path(str(ROOT / "scripts/fixture_port.py"))["own_port"]()
 
 
 def wait_listener(port, expected=True):

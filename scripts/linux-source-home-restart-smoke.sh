@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import platform
+import runpy
 import shutil
 import signal
 import socket
@@ -65,9 +66,7 @@ def write(path, value, mode=0o600):
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    return runpy.run_path(str(ROOT / "scripts/fixture_port.py"))["own_port"]()
 
 
 def process_alive(pid):

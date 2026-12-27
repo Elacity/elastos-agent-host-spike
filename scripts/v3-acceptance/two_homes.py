@@ -1,18 +1,17 @@
 """Installed Homes in one community, for paths 5, 6 and 13."""
-import contextlib
 import json
 import os
 import shutil
 import socket
+
+from v3home import own_port
 
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
 
 
 def fixed_address(home):
     """Give this Home a direct address that stays the same when it starts again."""
-    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port = own_port(socket.SOCK_DGRAM)  # nobody else is given it while this Home is stopped
     (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
 
 

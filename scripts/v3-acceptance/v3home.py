@@ -21,6 +21,7 @@ import mmap
 import os
 import platform
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -35,6 +36,7 @@ from pathlib import Path
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
 
+own_port = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_port.py"))["own_port"]
 ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
 LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
 STOP_LIMIT = 15  # seconds that Home and its programs have to end
@@ -492,9 +494,7 @@ class Home:
                     raise NoResult(why)
                 raise Outside("port", why)
         else:
-            with contextlib.closing(socket.socket()) as probe:
-                probe.bind(("127.0.0.1", 0))
-                self.port = probe.getsockname()[1]
+            self.port = own_port()
             arguments = "gateway", "--addr", f"127.0.0.1:{self.port}"
         self.started_as(way, f"settings {', '.join(lost)}" if lost else "")
         self.running = self.installed()  # an update may replace the file while this program goes on running

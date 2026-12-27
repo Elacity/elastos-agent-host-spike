@@ -5325,9 +5325,8 @@ CLI_CONTACT_COMMANDS = tuple(CLI_CONTACT + end for end in ("-authority", "-boots
 
 
 def cli_free_port(kind):
-    with socket.socket(socket.AF_INET, kind) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """The number stays this Home's own, also while it is stopped."""
+    return runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"](kind)
 
 
 def cli_fixed_carrier(home_path):

@@ -125,6 +125,7 @@ pub(crate) struct DurableOutgoingMessage {
     envelope_bytes: Vec<u8>,
     envelope_sha256: String,
     created_at: u64,
+    expires_at: u64,
     shared_chat: bool,
     accepted_endpoints: Vec<String>,
     /// A presence announcement's principal and sender Profile DID; the send
@@ -145,13 +146,14 @@ impl PendingOutgoingProductProjection {
 impl DurableOutgoingMessage {
     /// A Shared post as the schedule of its repeats sees it.
     #[cfg(test)]
-    pub(crate) fn post_for_test(name: &str, created_at: u64, confirmed: bool) -> Self {
+    pub(crate) fn post_for_test(name: &str, created_at: u64, accepted: Vec<String>) -> Self {
         Self {
             envelope_bytes: Vec::new(),
             envelope_sha256: name.to_string(),
             created_at,
+            expires_at: created_at + crate::collaboration_product::CHAT_MESSAGE_TTL_SECS,
             shared_chat: true,
-            accepted_endpoints: confirmed.then(String::new).into_iter().collect(),
+            accepted_endpoints: accepted,
             presence_sender: None,
         }
     }
@@ -178,8 +180,17 @@ impl DurableOutgoingMessage {
         self.created_at
     }
 
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
     pub(crate) fn remote_acceptance_recorded(&self) -> bool {
         !self.accepted_endpoints.is_empty()
+    }
+
+    /// So many Homes more can confirm it: a full record refuses the next one.
+    pub(crate) fn free_acceptances(&self) -> usize {
+        MAX_ACCEPTANCE_RECEIPTS_PER_OUTGOING.saturating_sub(self.accepted_endpoints.len())
     }
 
     pub(crate) fn presence_sender(&self) -> Option<(&str, &str)> {
@@ -3445,6 +3456,7 @@ fn outgoing_handle(
         envelope_bytes: entry.envelope.as_bytes().to_vec(),
         envelope_sha256: verified.envelope_sha256().to_string(),
         created_at: verified.envelope().payload.created_at,
+        expires_at: verified.envelope().payload.expires_at,
         shared_chat: verified.envelope().payload.payload_type
             == COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE,
         accepted_endpoints: entry

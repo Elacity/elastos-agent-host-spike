@@ -8,10 +8,14 @@ only Carrier crosses the MASQUERADE routers. The fixture owns the namespaces.
 import os
 from pathlib import Path
 import json
+import random
+import runpy
 import secrets
 import subprocess
 import sys
 import urllib.request
+
+NUMBERS = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["NUMBERS"]
 
 
 def command(*args):
@@ -25,6 +29,7 @@ class MessageNetwork:
             raise RuntimeError("two-NAT journey requires an isolated Linux user/network namespace")
         self.names = {name: "carrier-" + secrets.token_hex(4) for name in ("nat-a", "nat-b", "a", "b")}
         self.created = []
+        self.given = set()
         self.home_ips = {"community": "203.0.113.1", "a": "10.0.1.2", "b": "10.0.2.2"}
         self.router_ips = {"a": "203.0.113.11", "b": "203.0.113.12"}
         try:
@@ -78,10 +83,26 @@ class MessageNetwork:
         return command(*self.prefix(name), *args)
 
     def free_port(self, name, kind):
-        script = "import socket,sys; s=socket.socket(socket.AF_INET,int(sys.argv[1])); s.bind(('127.0.0.1' if int(sys.argv[1])==socket.SOCK_STREAM else sys.argv[2],0)); print(s.getsockname()[1])"
-        result = subprocess.run([*self.prefix(name), sys.executable, "-c", script, str(kind), self.home_ips[name]],
+        """The number is this Home's own until the journey ends, also while the Home is stopped.
+
+        The system never gives it to a program that asks for any port (see fixture_port.py), and nobody else
+        in these namespaces is given it: Home C runs in the namespace of Home B.
+        """
+        free = [one for one in NUMBERS if one not in self.given]
+        numbers = random.SystemRandom().sample(free, min(20, len(free)))
+        script = ("import errno,socket,sys\n"
+                  "for number in map(int, sys.argv[2:]):\n"
+                  "    with socket.socket(socket.AF_INET, int(sys.argv[1])) as probe:\n"
+                  "        try: probe.bind(('', number))\n"
+                  "        except OSError as error:\n"
+                  "            if error.errno != errno.EADDRINUSE: raise\n"
+                  "        else: print(number); break\n"
+                  "else: sys.exit('every port for a fixture Home is taken')\n")
+        result = subprocess.run([*self.prefix(name), sys.executable, "-c", script, str(int(kind)), *map(str, numbers)],
                                 check=True, capture_output=True, text=True, timeout=10)
-        return int(result.stdout)
+        number = int(result.stdout)
+        self.given.add(number)
+        return number
 
     def block_paths(self, blocked):
         # This rule affects Carrier across the owned NAT only. The browser and

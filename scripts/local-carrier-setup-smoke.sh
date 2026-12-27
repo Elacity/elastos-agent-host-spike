@@ -67,14 +67,7 @@ DATA_DIR="${XDG_DATA_HOME}/elastos"
 PUBLISHER_ROOT="${DATA_DIR}/ElastOS/SystemServices/Publisher"
 ARTIFACTS_DIR="${PUBLISHER_ROOT}/artifacts"
 LOG_PATH="${TEST_ROOT}/serve.log"
-API_PORT="$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
+API_PORT="$(python3 "${REPO_ROOT}/scripts/fixture_port.py")"
 
 stop_source_runtime() {
     if [[ -z "${SERVE_PID:-}" ]]; then
